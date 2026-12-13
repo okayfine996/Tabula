@@ -62,7 +62,11 @@ jobs:
       - name: Install cargo-packager
         run: cargo install cargo-packager --version 0.11.8 --locked
       - name: Create native package
+        if: matrix.artifact != 'windows-arm64'
         run: cargo packager --release --config Packager.toml
+      - name: Create Windows ARM64 installer
+        if: matrix.artifact == 'windows-arm64'
+        run: cargo packager --release --config Packager.toml --formats nsis
       - name: Preserve architecture-specific Pacman build recipe
         if: runner.os == 'Linux'
         run: |
