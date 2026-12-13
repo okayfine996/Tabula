@@ -61,6 +61,14 @@ jobs:
         run: cargo build --locked --release
       - name: Install cargo-packager
         run: cargo install cargo-packager --version 0.11.8 --locked
+      - name: Set executable permissions on AppImage runtime
+        if: runner.os == 'Linux'
+        run: |
+          arch="$(uname -m)"
+          runtime="$HOME/.cache/.cargo-packager/AppImage/AppRun-${arch}"
+          mkdir -p "$(dirname "$runtime")"
+          curl -fsSL "https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-${arch}" -o "$runtime"
+          chmod 0755 "$runtime"
       - name: Create native package
         if: matrix.artifact != 'windows-arm64'
         run: cargo packager --release --config Packager.toml
