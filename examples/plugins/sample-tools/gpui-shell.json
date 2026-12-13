@@ -1,0 +1,8 @@
+{
+  "id": "tabula.sample-tools",
+  "name": "Tabula Sample Tools",
+  "version": "1.0.0",
+  "shell-version": "0.12.0",
+  "entry": "index.js",
+  "capabilities": {}
+}

@@ -1,0 +1,13 @@
+name = "tabula"
+product-name = "Tabula"
+version = "0.1.0"
+identifier = "dev.Tabula.Tabula"
+description = "A cross-platform database client"
+category = "DeveloperTool"
+out-dir = "dist"
+binaries-dir = "target/release"
+binaries = [{ path = "tabula", main = true }]
+
+# Use each host platform's supported default installer format. Release CI
+# packages each supported OS independently to avoid cross-platform installers.
+formats = ["all"]
