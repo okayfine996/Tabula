@@ -27,7 +27,7 @@ serde = { version = "1", features = ["derive", "rc"] }
 sha2 = "0.10"
 serde_json = { version = "1", features = ["arbitrary_precision", "preserve_order"] }
 chrono = { version = "0.4", features = ["serde"] }
-toml = "0.8"
+toml = "1.2"
 csv = "1"
 crc = "3"
 calamine = { version = "0.40", features = ["dates"] }
