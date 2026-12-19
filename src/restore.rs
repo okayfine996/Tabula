@@ -1,41 +1,106 @@
-use crate::config::connection::DatabaseKind;
-use crate::db::{DatabaseDriver, sql_splitter};
-use anyhow::{Context, Result};
+//! SQL dump scanning runs on a blocking worker. Safety checks and execution
+//! use the same bounded, dialect-aware reader, including compound statements.
 use std::{
     fs::File,
-    io::{BufRead, BufReader},
-    path::PathBuf,
+    io::{BufRead, BufReader, Read},
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
-/// Scan a SQL dump without executing it and report whether it contains an
-/// operation that Safe Mode requires the user to confirm.
-pub fn file_contains_unsafe_statement(path: &PathBuf, kind: &DatabaseKind) -> Result<bool> {
-    let file = File::open(path).with_context(|| format!("Could not open {}", path.display()))?;
-    let mut reader = BufReader::new(file);
-    let mut chunk = Vec::new();
-    let mut pending = String::new();
+use anyhow::{Context, Result, bail, ensure};
+use tokio::{
+    sync::{mpsc, watch},
+    task::spawn_blocking,
+};
+use tokio_util::sync::CancellationToken;
+
+use crate::{
+    config::connection::DatabaseKind,
+    db::{DatabaseDriver, sql_splitter},
+};
+
+const MAX_PENDING: usize = 64 * 1024 * 1024;
+const BATCH: usize = 64 * 1024;
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "Only run on the blocking worker shared by restore and preflight; supports \
+              std::io::BufRead"
+)]
+fn scan_dump(
+    path: &Path,
+    kind: &DatabaseKind,
+    cancel: &CancellationToken,
+    visit: impl FnMut(String) -> Result<bool>,
+) -> Result<bool> {
+    ensure!(path.metadata()?.is_file(), "请选择普通 SQL 文件");
+    let file = File::open(path).context("无法打开 SQL 文件")?;
+    scan(BufReader::new(file), kind, cancel, MAX_PENDING, visit)
+}
+
+fn scan(
+    mut input: impl BufRead,
+    kind: &DatabaseKind,
+    cancel: &CancellationToken,
+    limit: usize,
+    mut visit: impl FnMut(String) -> Result<bool>,
+) -> Result<bool> {
+    let mut pending = Vec::new();
+    let mut target = BATCH.min(limit);
+    let mut first = true;
     loop {
-        chunk.clear();
-        let size = reader.read_until(b';', &mut chunk)?;
-        if size == 0 {
-            break;
+        ensure!(!cancel.is_cancelled(), "SQL restore cancelled");
+        let remaining = limit.saturating_sub(pending.len()).saturating_add(1);
+        let read = input
+            .by_ref()
+            .take(u64::try_from(remaining)?)
+            .read_until(b';', &mut pending)?;
+        ensure!(
+            pending.len() <= limit,
+            "未分隔的 SQL 超过 {} 字节，请拆分语句或缩小转储批次",
+            limit
+        );
+        // Scan at delimiter boundaries, never part way through a UTF-8 scalar.
+        // Doubling avoids quadratic rescans of quoted strings full of semicolons.
+        if read != 0 && pending.len() < target {
+            continue;
         }
-        pending.push_str(std::str::from_utf8(&chunk).context("SQL dump is not valid UTF-8")?);
-        let (statements, consumed) = sql_splitter::split_sql_prefix_with_kind(&pending, Some(kind));
-        if statements
-            .iter()
-            .any(|statement| sql_splitter::is_unsafe_statement_with_kind(statement, Some(kind)))
-        {
-            return Ok(true);
+        if first && pending.starts_with(b"\xef\xbb\xbf") {
+            pending.drain(..3);
         }
-        if consumed > 0 {
-            pending.drain(..consumed);
+        first = false;
+        let text = std::str::from_utf8(&pending).context("SQL dump is not valid UTF-8")?;
+        let (statements, consumed) = if read == 0 {
+            (
+                sql_splitter::split_sql_with_kind(text, Some(kind)),
+                pending.len(),
+            )
+        } else {
+            sql_splitter::split_sql_prefix_with_kind(text, Some(kind))
+        };
+        for sql in statements {
+            ensure!(!cancel.is_cancelled(), "SQL restore cancelled");
+            if visit(sql)? {
+                return Ok(true);
+            }
         }
+        if read == 0 {
+            return Ok(false);
+        }
+        ensure!(consumed <= pending.len(), "无法确定 SQL 语句边界");
+        pending.drain(..consumed);
+        target = pending.len().saturating_mul(2).max(BATCH).min(limit);
     }
-    Ok(sql_splitter::split_sql_with_kind(&pending, Some(kind))
-        .iter()
-        .any(|statement| sql_splitter::is_unsafe_statement_with_kind(statement, Some(kind))))
+}
+
+/// Return early when Safe Mode requires the user to review the dump.
+pub fn file_contains_unsafe_statement(path: &Path, kind: &DatabaseKind) -> Result<bool> {
+    scan_dump(path, kind, &CancellationToken::new(), |sql| {
+        Ok(sql_splitter::is_unsafe_statement_with_kind(
+            &sql,
+            Some(kind),
+        ))
+    })
 }
 
 /// Read a SQL file incrementally and execute statements in source order.
@@ -43,81 +108,126 @@ pub async fn restore_sql_file(
     path: PathBuf,
     driver: Arc<dyn DatabaseDriver>,
     kind: DatabaseKind,
-    progress: tokio::sync::watch::Sender<u64>,
-    cancel: tokio_util::sync::CancellationToken,
+    progress: watch::Sender<u64>,
+    cancel: CancellationToken,
     allow_unsafe: bool,
 ) -> Result<u64> {
-    let (sender, mut receiver) = tokio::sync::mpsc::channel::<String>(32);
+    let (sender, mut receiver) = mpsc::channel::<String>(2);
     let scan_kind = kind.clone();
-    let reader_task = tokio::task::spawn_blocking(move || -> Result<()> {
-        let file =
-            File::open(&path).with_context(|| format!("Could not open {}", path.display()))?;
-        let mut reader = BufReader::new(file);
-        let mut chunk = Vec::new();
-        let mut pending = String::new();
-        loop {
-            chunk.clear();
-            let size = reader.read_until(b';', &mut chunk)?;
-            if size == 0 {
-                break;
-            }
-            pending.push_str(std::str::from_utf8(&chunk).context("SQL dump is not valid UTF-8")?);
-            let (statements, consumed) =
-                sql_splitter::split_sql_prefix_with_kind(&pending, Some(&scan_kind));
-            if consumed > 0 {
-                for statement in statements {
-                    sender
-                        .blocking_send(statement)
-                        .context("SQL restore executor stopped")?;
-                }
-                pending.drain(..consumed);
-            }
-        }
-        for statement in sql_splitter::split_sql_with_kind(&pending, Some(&scan_kind)) {
-            sender
-                .blocking_send(statement)
-                .context("SQL restore executor stopped")?;
-        }
-        Ok(())
+    let scan_stop = cancel.child_token();
+    let reader_cancel = scan_stop.clone();
+    let reader_task = spawn_blocking(move || {
+        scan_dump(&path, &scan_kind, &reader_cancel, |sql| {
+            Ok(sender.blocking_send(sql).is_err())
+        })
     });
+    let result = execute(
+        &mut receiver,
+        driver.as_ref(),
+        &kind,
+        progress,
+        &cancel,
+        allow_unsafe,
+    )
+    .await;
+    // Wake a blocked sender on every early exit. Always join the reader so
+    // a failed restore never leaves an open input file or a parked thread.
+    scan_stop.cancel();
+    drop(receiver);
+    let read_result = reader_task
+        .await
+        .context("SQL restore reader task failed")?;
+    let executed = result?;
+    read_result?;
+    ensure!(!cancel.is_cancelled(), "SQL restore cancelled");
+    Ok(executed)
+}
 
+async fn execute(
+    receiver: &mut mpsc::Receiver<String>,
+    driver: &dyn DatabaseDriver,
+    kind: &DatabaseKind,
+    progress: watch::Sender<u64>,
+    cancel: &CancellationToken,
+    allow_unsafe: bool,
+) -> Result<u64> {
     let mut executed = 0_u64;
     loop {
         let statement = tokio::select! {
-            _ = cancel.cancelled() => anyhow::bail!("SQL restore cancelled"),
+            biased;
+            _ = cancel.cancelled() => bail!("SQL restore cancelled"),
             statement = receiver.recv() => match statement {
                 Some(statement) => statement,
-                None => break,
+                None => return Ok(executed),
             },
         };
-        if !allow_unsafe && sql_splitter::is_unsafe_statement_with_kind(&statement, Some(&kind)) {
-            anyhow::bail!(
-                "Safe Mode blocked a potentially destructive statement; review the dump and explicitly confirm restore"
+        if !allow_unsafe && sql_splitter::is_unsafe_statement_with_kind(&statement, Some(kind)) {
+            bail!(
+                "Safe Mode blocked a potentially destructive statement; review the dump and \
+                 explicitly confirm restore"
             );
         }
         let execution = tokio::select! {
             result = driver.execute_sql(&statement) => result,
             _ = cancel.cancelled() => {
-                driver
-                    .cancel_running_query()
-                    .await
-                    .context("could not cancel the active SQL restore statement")?;
-                anyhow::bail!("SQL restore cancelled");
+                driver.cancel_running_query().await.context("could not cancel the active SQL restore statement")?;
+                bail!("SQL restore cancelled");
             },
         };
-        execution.with_context(|| format!("SQL restore failed at statement {}", executed + 1))?;
-        executed += 1;
+        let number = executed.checked_add(1).context("恢复语句计数超出范围")?;
+        execution.with_context(|| format!("SQL restore failed at statement {number}"))?;
+        executed = number;
         progress.send_replace(executed);
     }
-    reader_task
-        .await
-        .context("SQL restore reader task failed")??;
-    Ok(executed)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_should_limit_unterminated_input_and_keep_utf8_and_semicolons() -> Result<()> {
+        let token = CancellationToken::new();
+        let kind = DatabaseKind::Sqlite;
+        let sql = "\u{feff}SELECT '林;溪';\nSELECT 2";
+        let mut found = Vec::new();
+        scan(sql.as_bytes(), &kind, &token, 40, |sql| {
+            found.push(sql);
+            Ok(false)
+        })?;
+        assert_eq!(found, ["SELECT '林;溪'", "SELECT 2"]);
+        assert!(scan(b"no terminator".as_slice(), &kind, &token, 8, |_| Ok(false)).is_err());
+        assert!(
+            scan(b"select '\xff'".as_slice(), &kind, &token, 32, |_| Ok(
+                false
+            ))
+            .is_err()
+        );
+        token.cancel();
+        assert!(scan(sql.as_bytes(), &kind, &token, 40, |_| Ok(false)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_should_keep_postgres_function_body_across_chunks() -> Result<()> {
+        let sql = format!(
+            "CREATE FUNCTION f() RETURNS TEXT AS $$ SELECT '{}' $$ LANGUAGE SQL; SELECT 2;",
+            "中;".repeat(26000)
+        );
+        let mut count = 0;
+        scan(
+            sql.as_bytes(),
+            &DatabaseKind::Postgres,
+            &CancellationToken::new(),
+            MAX_PENDING,
+            |_| {
+                count += 1;
+                Ok(false)
+            },
+        )?;
+        assert_eq!(count, 2);
+        Ok(())
+    }
     use crate::db::{DatabaseDriver, PageQueryRequest, sqlite::SqliteDriver};
 
     #[tokio::test]
@@ -185,7 +295,7 @@ mod tests {
         dump.write_all(b"INSERT INTO items VALUES (1); DROP TABLE items;")
             .expect("write unsafe SQL dump");
         assert!(
-            file_contains_unsafe_statement(&dump.path().to_path_buf(), &DatabaseKind::Sqlite)
+            file_contains_unsafe_statement(dump.path(), &DatabaseKind::Sqlite)
                 .expect("scan dump for unsafe statements")
         );
 

@@ -1,3 +1,4 @@
+pub mod outline;
 use crate::{
     config::connection::DatabaseKind,
     db::{QueryResultSet, value::DbValue},
@@ -31,6 +32,7 @@ pub fn explain_sql(kind: &DatabaseKind, sql: &str, analyze: bool) -> anyhow::Res
         (DatabaseKind::Mysql, true) => format!("EXPLAIN ANALYZE {statement}"),
         (DatabaseKind::Clickhouse, false) => format!("EXPLAIN PLAN {statement}"),
         (DatabaseKind::Clickhouse, true) => format!("EXPLAIN ANALYZE {statement}"),
+        (DatabaseKind::Odbc, _) => anyhow::bail!("请按 ODBC 数据源的 SQL 方言手动查询执行计划"),
         (DatabaseKind::Redis, _) => anyhow::bail!("Redis does not support SQL execution plans"),
         (DatabaseKind::SqlServer, false) => {
             format!("SET SHOWPLAN_XML ON; {statement}; SET SHOWPLAN_XML OFF")
@@ -175,10 +177,28 @@ fn render_postgres_node(node: &serde_json::Value, depth: usize, lines: &mut Vec<
         .and_then(serde_json::Value::as_f64)
         .map(|value| format!(" · actual {value:.3} ms"))
         .unwrap_or_default();
-    lines.push(format!(
+    let mut line = format!(
         "{}{label}{relation}{cost}{rows}{actual}",
         "  ".repeat(depth)
-    ));
+    );
+    for (name, caption) in [
+        ("Actual Rows", "actual rows"),
+        ("Actual Loops", "loops"),
+        ("Index Name", "index"),
+        ("Index Cond", "index condition"),
+        ("Hash Cond", "hash condition"),
+        ("Filter", "filter"),
+        ("Rows Removed by Filter", "filtered"),
+        ("Sort Method", "sort"),
+        ("Sort Space Used", "sort KiB"),
+        ("Shared Hit Blocks", "buffer hits"),
+        ("Shared Read Blocks", "buffer reads"),
+    ] {
+        if let Some(v) = node.get(name).filter(|v| !v.is_null()) {
+            line.push_str(&format!(" · {caption} {}", value_label(v)));
+        }
+    }
+    lines.push(line);
     if let Some(children) = node.get("Plans").and_then(serde_json::Value::as_array) {
         for child in children {
             render_postgres_node(child, depth + 1, lines);
@@ -189,7 +209,7 @@ fn render_postgres_node(node: &serde_json::Value, depth: usize, lines: &mut Vec<
 fn render_mysql_node(node: &serde_json::Value, depth: usize, lines: &mut Vec<String>) {
     if let Some(block) = node.get("query_block") {
         let cost = block
-            .pointer("cost_info.query_cost")
+            .pointer("/cost_info/query_cost")
             .map(value_label)
             .map(|value| format!(" · cost {value}"))
             .unwrap_or_default();
@@ -208,18 +228,27 @@ fn render_mysql_node(node: &serde_json::Value, depth: usize, lines: &mut Vec<Str
             .unwrap_or("unknown");
         let rows = table
             .get("rows_examined_per_scan")
+            .or_else(|| table.get("rows"))
             .map(value_label)
             .map(|value| format!(" · rows/scan {value}"))
             .unwrap_or_default();
         let cost = table
-            .pointer("cost_info.read_cost")
+            .pointer("/cost_info/read_cost")
             .map(value_label)
             .map(|value| format!(" · read cost {value}"))
             .unwrap_or_default();
-        lines.push(format!(
-            "{}{name} · access {access}{rows}{cost}",
-            "  ".repeat(depth)
-        ));
+        let mut line = format!("{}{name} · access {access}{rows}{cost}", "  ".repeat(depth));
+        for (key, label) in [
+            ("key", "index"),
+            ("filtered", "filtered %"),
+            ("rows_produced_per_join", "join rows"),
+            ("attached_condition", "condition"),
+        ] {
+            if let Some(value) = table.get(key) {
+                line.push_str(&format!(" · {label} {}", value_label(value)))
+            }
+        }
+        lines.push(line);
         render_mysql_node(table, depth + 1, lines);
         return;
     }
@@ -227,15 +256,32 @@ fn render_mysql_node(node: &serde_json::Value, depth: usize, lines: &mut Vec<Str
         for (key, value) in object {
             if matches!(
                 key.as_str(),
-                "cost_info" | "used_columns" | "attached_condition" | "ordering_operation"
+                "cost_info" | "used_columns" | "attached_condition" | "possible_keys" | "ref"
             ) {
                 continue;
             }
             if value.is_object() {
-                if key == "nested_loop" {
-                    lines.push(format!("{}Nested loop", "  ".repeat(depth)));
+                let operation = match key.as_str() {
+                    "ordering_operation" | "filesort" => Some("Sort"),
+                    "grouping_operation" => Some("Group aggregate"),
+                    "nested_loop" => Some("Nested loop"),
+                    "duplicates_removal" => Some("Distinct"),
+                    "union_result" => Some("Union"),
+                    "materialized_from_subquery" => Some("Materialize subquery"),
+                    "windowing" => Some("Window"),
+                    _ => None,
+                };
+                if let Some(op) = operation {
+                    let mut line = format!("{}{op}", "  ".repeat(depth));
+                    if value.get("using_filesort").and_then(|v| v.as_bool()) == Some(true) {
+                        line.push_str(" · filesort")
+                    }
+                    if value.get("using_temporary_table").and_then(|v| v.as_bool()) == Some(true) {
+                        line.push_str(" · temporary table")
+                    }
+                    lines.push(line);
                 }
-                render_mysql_node(value, depth + usize::from(key != "query_block"), lines);
+                render_mysql_node(value, depth + usize::from(operation.is_some()), lines);
             } else if let Some(array) = value.as_array() {
                 if key == "nested_loop" {
                     lines.push(format!("{}Nested loop", "  ".repeat(depth)));
@@ -253,6 +299,7 @@ fn value_label(value: &serde_json::Value) -> String {
         .as_str()
         .map(str::to_owned)
         .unwrap_or_else(|| value.to_string())
+        .replace(['\n', '\r'], " ")
 }
 
 fn render_sqlite(result: &QueryResultSet) -> Option<String> {
@@ -322,6 +369,13 @@ fn render_sqlite(result: &QueryResultSet) -> Option<String> {
 
 pub fn is_expensive_scan(line: &str) -> bool {
     let line = line.to_ascii_lowercase();
+    if line.trim_start().starts_with("scan ")
+        && (line.contains("using index ")
+            || line.contains("using covering index ")
+            || line.contains("constant row"))
+    {
+        return false;
+    }
     line.contains("seq scan")
         || line.contains("full table scan")
         || line.contains("access all")
@@ -431,9 +485,10 @@ fn render_mongodb_plan_nodes(value: &serde_json::Value, depth: usize, lines: &mu
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
     use crate::db::Column;
-    use std::sync::Arc;
 
     fn result(column: &str, value: DbValue) -> QueryResultSet {
         QueryResultSet {
@@ -501,6 +556,7 @@ mod tests {
         )
         .unwrap();
         assert!(mysql.contains("users · access ALL · rows/scan 12"));
+        assert!(mysql.contains("Query block · cost 2.0"));
         assert!(is_expensive_scan("users · access ALL"));
 
         let sqlite = QueryResultSet {

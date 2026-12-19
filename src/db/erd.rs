@@ -1,5 +1,6 @@
-use super::schema::TableSchema;
 use std::collections::BTreeSet;
+
+use super::schema::TableSchema;
 
 #[derive(Debug, Clone)]
 pub struct ErDiagram {

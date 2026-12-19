@@ -1,29 +1,41 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <title>Tabula</title>
   <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#173944"/>
-      <stop offset="1" stop-color="#101b2a"/>
+    <linearGradient id="tile" x1="0.22" y1="0" x2="0.68" y2="1">
+      <stop stop-color="#20bfa6"/>
+      <stop offset=".54" stop-color="#008678"/>
+      <stop offset="1" stop-color="#07534e"/>
     </linearGradient>
-    <linearGradient id="sheet" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#f7fbfa"/>
-      <stop offset="1" stop-color="#e4eff0"/>
+    <linearGradient id="rim" x1="0" y1="0" x2=".3" y2="1">
+      <stop stop-color="#cbfff4" stop-opacity=".61"/>
+      <stop offset=".52" stop-color="#eafff9" stop-opacity=".04"/>
+      <stop offset="1" stop-color="#073839" stop-opacity=".42"/>
     </linearGradient>
-    <filter id="shadow" x="-20%" y="-20%" width="140%" height="150%">
-      <feDropShadow dx="0" dy="18" stdDeviation="18" flood-color="#061018" flood-opacity=".35"/>
+    <linearGradient id="top" x1="0" y1="0" x2=".42" y2="1">
+      <stop stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#ddfff7"/>
+    </linearGradient>
+    <linearGradient id="left" x1=".1" y1="0" x2="1" y2=".9">
+      <stop stop-color="#edfff9"/>
+      <stop offset="1" stop-color="#99edde"/>
+    </linearGradient>
+    <linearGradient id="right" x1=".22" y1=".9" x2="1" y2=".12">
+      <stop stop-color="#77ddc9"/>
+      <stop offset="1" stop-color="#d3fff4"/>
+    </linearGradient>
+    <filter id="lift" x="-.3" y="-.3" width="1.6" height="1.6">
+      <feGaussianBlur stdDeviation="15"/>
     </filter>
   </defs>
-  <rect width="512" height="512" rx="112" fill="url(#bg)"/>
-  <path d="M32 348c72-44 128-55 185-39 77 22 144 16 263-50v221H32z" fill="#1c5260" opacity=".32"/>
-  <g filter="url(#shadow)">
-    <rect x="92" y="82" width="328" height="348" rx="34" fill="url(#sheet)"/>
-    <path d="M126 82h260a34 34 0 0 1 34 34v48H92v-48a34 34 0 0 1 34-34z" fill="#49c5b3"/>
-    <circle cx="128" cy="123" r="8" fill="#e9fffa" opacity=".95"/>
-    <circle cx="158" cy="123" r="8" fill="#e9fffa" opacity=".6"/>
-    <circle cx="188" cy="123" r="8" fill="#e9fffa" opacity=".35"/>
-    <rect x="124" y="192" width="264" height="196" rx="15" fill="#d5e5e7"/>
-    <path d="M124 241h264M124 290h264M124 339h264M212 192v196M300 192v196" fill="none" stroke="#a9c4c9" stroke-width="8"/>
-    <rect x="220" y="249" width="72" height="33" rx="8" fill="#f0a56a"/>
-    <rect x="132" y="200" width="72" height="33" rx="8" fill="#6ed8c7"/>
-    <rect x="308" y="347" width="72" height="33" rx="8" fill="#6ed8c7"/>
+  <rect x="109" y="132" width="806" height="806" rx="183" fill="#001c23" opacity=".22" filter="url(#lift)"/>
+  <rect x="102" y="102" width="820" height="820" rx="184" fill="url(#tile)"/>
+  <rect x="106" y="106" width="812" height="812" rx="180" fill="none" stroke="url(#rim)" stroke-width="7"/>
+  <g fill="#003c36" opacity=".44" transform="translate(0 20)" filter="url(#lift)">
+    <path d="M483 247Q512 233 541 247L781 361Q809 375 781 389L541 503Q512 517 483 503L243 389Q215 375 243 361Z"/>
+    <path d="M250 458L483 569V773L287 680Q250 663 250 620Z"/>
+    <path d="M541 569L774 458V549L541 660ZM541 703L774 592V620Q774 663 737 680L541 773Z"/>
   </g>
+  <path d="M483 247Q512 233 541 247L781 361Q809 375 781 389L541 503Q512 517 483 503L243 389Q215 375 243 361Z" fill="url(#top)"/>
+  <path d="M250 458L483 569V773L287 680Q250 663 250 620Z" fill="url(#left)" stroke="url(#rim)" stroke-width="3"/>
+  <path d="M541 569L774 458V549L541 660ZM541 703L774 592V620Q774 663 737 680L541 773Z" fill="url(#right)" stroke="url(#rim)" stroke-width="3"/>
 </svg>

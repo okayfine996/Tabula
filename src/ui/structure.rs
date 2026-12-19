@@ -1,0 +1,705 @@
+use super::*;
+
+pub(super) fn field_icon(ty: &str) -> I {
+    let ty = ty.to_ascii_lowercase();
+    if ty.contains("date") || ty.contains("time") {
+        I::CalendarDays
+    } else if ty.contains("int")
+        || ty.contains("float")
+        || ty.contains("double")
+        || ty.contains("decimal")
+        || ty.contains("numeric")
+        || ty.contains("real")
+    {
+        I::Hash
+    } else if ty.contains("json") {
+        I::Braces
+    } else if ty.contains("bool") {
+        I::SquareCheck
+    } else if ty.contains("blob") || ty.contains("binary") {
+        I::Binary
+    } else {
+        I::Type
+    }
+}
+
+fn cell(width: f32) -> Div {
+    row()
+        .flex_shrink_0()
+        .h_full()
+        .gap_2()
+        .px_3()
+        .overflow_hidden()
+        .when(width > 0., |r| r.w(px(width)))
+        .when(width <= 0., |r| r.flex_1())
+        .border_r_1()
+        .border_color(hairline())
+}
+fn label(width: f32, value: &str) -> Div {
+    let empty = value.is_empty();
+    cell(width)
+        .when(empty, |r| r.text_color(soft_icon()))
+        .child(
+            div()
+                .truncate()
+                .child(if empty { "—" } else { value }.to_owned()),
+        )
+}
+fn record(index: usize) -> Div {
+    row()
+        .h(px(39.))
+        .w_full()
+        .flex_shrink_0()
+        .text_size(px(13.))
+        .bg(if index.is_multiple_of(2) {
+            paper()
+        } else {
+            stripe()
+        })
+        .border_b_1()
+        .border_color(hairline())
+        .hover(|s| s.bg(hover()))
+}
+fn fields(columns: &[(&str, f32)]) -> Div {
+    row()
+        .h(px(34.))
+        .w_full()
+        .flex_shrink_0()
+        .bg(panel())
+        .text_color(subtext())
+        .text_size(px(12.))
+        .font_semibold()
+        .border_b_1()
+        .border_color(line())
+        .children(
+            columns
+                .iter()
+                .map(|(text, width)| label(*width, text).border_color(line())),
+        )
+}
+
+fn blank(icon: I, title: &str, detail: &str) -> Div {
+    column()
+        .size_full()
+        .justify_center()
+        .items_center()
+        .p_5()
+        .gap_2()
+        .child(glyph(icon, 25.).text_color(soft_icon()))
+        .child(
+            div()
+                .font_medium()
+                .text_sm()
+                .text_color(ink())
+                .child(title.to_owned()),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(muted())
+                .max_w(px(440.))
+                .child(detail.to_owned()),
+        )
+}
+
+impl Workspace {
+    fn columns_grid(&self, schema: &TableSchema, width: f32) -> Div {
+        let total = width.max(835.);
+        let columns = &[
+            ("字段", 198.),
+            ("数据类型", 167.),
+            ("约束", 102.),
+            ("允许空值", 93.),
+            ("默认值", 170.),
+            ("备注", 0.),
+        ];
+        column()
+            .w(px(total))
+            .flex_shrink_0()
+            .child(fields(columns))
+            .children(schema.columns.iter().enumerate().map(|(i, col)| {
+                let fk = schema.foreign_keys.iter().any(|fk| fk.column == col.name);
+                let name = col.name.clone();
+                let ty = col.data_type.clone();
+                let constraints = cell(102.)
+                    .text_size(px(12.))
+                    .font_medium()
+                    .when(col.primary_key, |c| {
+                        c.child(
+                            row()
+                                .gap_1()
+                                .text_color(warning())
+                                .child(glyph(I::KeyRound, 14.))
+                                .child("主键"),
+                        )
+                    })
+                    .when(fk && !col.primary_key, |c| {
+                        c.child(
+                            row()
+                                .gap_1()
+                                .text_color(info())
+                                .child(glyph(I::Link2, 14.))
+                                .child("外键"),
+                        )
+                    })
+                    .when(!fk && !col.primary_key, |c| {
+                        c.text_color(soft_icon()).child("—")
+                    });
+                let nullable = col.nullable && !col.primary_key;
+                record(i)
+                    .child(
+                        cell(198.)
+                            .child(glyph(field_icon(&col.data_type), 14.).text_color(soft_icon()))
+                            .child(div().truncate().font_medium().child(col.name.clone())),
+                    )
+                    .child(
+                        label(167., &col.data_type)
+                            .text_color(info())
+                            .font_family(mono_font()),
+                    )
+                    .child(constraints)
+                    .child(
+                        cell(93.)
+                            .text_color(if nullable { good() } else { muted() })
+                            .child(glyph(if nullable { I::Check } else { I::Minus }, 14.))
+                            .child(if nullable { "是" } else { "否" }),
+                    )
+                    .child(
+                        label(170., col.default_value.as_deref().unwrap_or(""))
+                            .font_family(mono_font()),
+                    )
+                    .child(
+                        label(0., col.comment.as_deref().unwrap_or(&col.extra))
+                            .text_color(subtext()),
+                    )
+                    .context_menu(move |m, _, _| {
+                        let name = name.clone();
+                        let ty = ty.clone();
+                        m.item(
+                            PopupMenuItem::new("复制字段名")
+                                .icon(glyph(I::Copy, 15.))
+                                .on_click(move |_, _, cx| {
+                                    cx.write_to_clipboard(name.clone().into())
+                                }),
+                        )
+                        .item(
+                            PopupMenuItem::new("复制数据类型")
+                                .icon(glyph(I::Type, 15.))
+                                .on_click(move |_, _, cx| cx.write_to_clipboard(ty.clone().into())),
+                        )
+                    })
+            }))
+    }
+    fn indexes_grid(&self, schema: &TableSchema, width: f32) -> Div {
+        if schema.indexes.is_empty() {
+            return blank(
+                I::ListOrdered,
+                "没有独立索引",
+                "该对象没有返回可查看的索引。",
+            );
+        }
+        column()
+            .w(px(width.max(740.)))
+            .flex_shrink_0()
+            .child(fields(&[
+                ("索引名称", 265.),
+                ("类型", 130.),
+                ("唯一索引", 103.),
+                ("索引字段", 0.),
+            ]))
+            .children(schema.indexes.iter().enumerate().map(|(i, idx)| {
+                record(i)
+                    .child(
+                        cell(265.)
+                            .child(glyph(I::ListOrdered, 14.).text_color(soft_icon()))
+                            .child(div().truncate().font_medium().child(idx.name.clone())),
+                    )
+                    .child(label(130., &idx.index_type).text_color(info()))
+                    .child(label(103., if idx.unique { "是" } else { "否" }))
+                    .child(label(0., &idx.columns.join(", ")).font_family(mono_font()))
+            }))
+    }
+    fn foreign_keys_grid(&self, schema: &TableSchema, width: f32, cx: &mut Context<Self>) -> Div {
+        if schema.foreign_keys.is_empty() {
+            return blank(I::Link2, "没有外键", "该对象没有引用其他表的外键约束。");
+        }
+        let db_schema = self
+            .active
+            .as_ref()
+            .and_then(|a| a.config.schema.as_deref());
+        column()
+            .w(px(width.max(870.)))
+            .flex_shrink_0()
+            .child(fields(&[
+                ("字段", 170.),
+                ("引用表", 200.),
+                ("引用字段", 155.),
+                ("更新规则", 132.),
+                ("删除规则", 132.),
+                ("外键名称", 0.),
+            ]))
+            .children(schema.foreign_keys.iter().enumerate().map(|(i, fk)| {
+                let table = fk.referenced_table.clone();
+                let same_schema = fk
+                    .referenced_schema
+                    .as_deref()
+                    .is_none_or(|name| Some(name) == db_schema);
+                let display = fk
+                    .referenced_schema
+                    .as_ref()
+                    .map_or_else(|| table.clone(), |ns| format!("{ns}.{table}"));
+                record(i)
+                    .child(
+                        cell(170.)
+                            .child(glyph(I::Link2, 14.).text_color(info()))
+                            .child(div().truncate().font_medium().child(fk.column.clone())),
+                    )
+                    .child(
+                        cell(200.)
+                            .when(same_schema, |c| {
+                                c.child(
+                                    chip(("open-fk", i))
+                                        .px_0()
+                                        .max_w(px(170.))
+                                        .text_color(accent())
+                                        .child(div().truncate().child(display.clone()))
+                                        .child(glyph(I::ArrowUpRight, 14.))
+                                        .on_click(cx.listener(move |s, _, w, cx| {
+                                            s.open_structure_tab(&table, false, w, cx)
+                                        })),
+                                )
+                            })
+                            .when(!same_schema, |c| c.child(div().truncate().child(display))),
+                    )
+                    .child(label(155., &fk.referenced_column))
+                    .child(label(132., &fk.on_update).text_color(subtext()))
+                    .child(label(132., &fk.on_delete).text_color(subtext()))
+                    .child(label(0., &fk.name))
+            }))
+    }
+    fn ddl_definition(
+        &mut self,
+        schema: &TableSchema,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        if schema.ddl.is_empty() {
+            return blank(I::FileCode, "没有可用的 DDL", "当前数据库未返回定义语句。");
+        }
+        let language = self.active.as_ref().map_or("sql", |a| {
+            crate::sql_highlighting::language_for(&a.config.kind)
+        });
+        let editor = match &self.structure_ddl_editor {
+            Some((ddl, lang, editor)) if ddl == &schema.ddl && lang == language => editor.clone(),
+            _ => {
+                let editor = cx.new(|cx| {
+                    EditorState::new(window, cx)
+                        .language(language)
+                        .default_value(schema.ddl.clone())
+                        .searchable(true)
+                });
+                self.structure_ddl_editor =
+                    Some((schema.ddl.clone(), language.to_owned(), editor.clone()));
+                editor
+            }
+        };
+        let sql = schema.ddl.clone();
+        column()
+            .size_full()
+            .child(
+                div().flex_1().min_h_0().py_2().px_1().child(
+                    Editor::new(&editor)
+                        .h(relative(1.))
+                        .readonly(true)
+                        .bordered(false)
+                        .appearance(false)
+                        .aria_label("表定义 SQL")
+                        .text_size(px(self.editor_font_size as f32))
+                        .line_height(relative(1.6)),
+                ),
+            )
+            .child(
+                row()
+                    .h(px(40.))
+                    .px_3()
+                    .flex_shrink_0()
+                    .border_t_1()
+                    .border_color(line())
+                    .gap_2()
+                    .child(glyph(I::LockKeyhole, 13.).text_color(muted()))
+                    .child(div().text_xs().text_color(muted()).child("只读定义"))
+                    .child(div().flex_1())
+                    .child(
+                        tool("ddl-new-query", I::SquareTerminal, "在查询中打开")
+                            .on_click(cx.listener(move |s, _, w, cx| s.open_sql_copy(&sql, w, cx))),
+                    ),
+            )
+    }
+
+    fn comparison(&self, cx: &mut Context<Self>) -> Div {
+        let Some(diffs) = self.schema_diffs.lock().clone() else {
+            return blank(I::GitCompare, "比较表结构", &self.notice.lock());
+        };
+        if diffs.is_empty() {
+            return blank(I::CircleCheck, "表结构一致", "没有检测到差异。");
+        }
+        column()
+            .p_4()
+            .gap_3()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(muted())
+                    .child("请核对同步 SQL。涉及删除、主键或外键的变更需要手动处理。"),
+            )
+            .children(diffs.into_iter().enumerate().map(|(i, diff)| {
+                let sql = diff.sync_sql;
+                let copy = sql.clone();
+                let apply = sql.clone();
+                column()
+                    .bg(stripe())
+                    .border_1()
+                    .border_color(line())
+                    .rounded_md()
+                    .p_3()
+                    .gap_2()
+                    .child(
+                        row()
+                            .gap_2()
+                            .child(glyph(I::GitCompare, 16.).text_color(info()))
+                            .child(div().font_semibold().text_sm().child(format!(
+                                "{}.{}  →  {}",
+                                diff.source_schema, diff.table, diff.target_schema
+                            ))),
+                    )
+                    .children(
+                        diff.changes.into_iter().map(|change| {
+                            div().text_size(px(13.)).text_color(subtext()).child(change)
+                        }),
+                    )
+                    .when(!sql.is_empty(), |c| {
+                        c.child(
+                            div()
+                                .font_family(mono_font())
+                                .text_size(px(13.))
+                                .p_3()
+                                .bg(paper())
+                                .child(sql),
+                        )
+                        .child(
+                            row()
+                                .gap_2()
+                                .child(tool(("copy-sync", i), I::Copy, "复制 SQL").on_click(
+                                    cx.listener(move |_, _, _, cx| {
+                                        cx.write_to_clipboard(copy.clone().into())
+                                    }),
+                                ))
+                                .child(
+                                    tool(("apply-sync", i), I::SquareTerminal, "在新查询中打开")
+                                        .on_click(cx.listener(move |s, _, w, cx| {
+                                            s.open_sql_copy(&apply, w, cx)
+                                        })),
+                                ),
+                        )
+                    })
+            }))
+    }
+
+    pub(super) fn render_structure_dock(
+        &mut self,
+        width: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let table = self.selected_table.lock().clone().unwrap_or_default();
+        let view = self.selected_table_is_view;
+        let schema = self.schema.lock().clone().filter(|s| s.name == table);
+        let can_compare = !view
+            && self.active.as_ref().is_some_and(|a| match a.config.kind {
+                DatabaseKind::Postgres => self.schemas.len() > 1,
+                DatabaseKind::Mysql => self.databases.len() > 1,
+                _ => false,
+            });
+        let editable = !view
+            && self.active.as_ref().is_some_and(|a| {
+                !a.config.read_only
+                    && matches!(
+                        a.config.kind,
+                        DatabaseKind::Sqlite
+                            | DatabaseKind::Mysql
+                            | DatabaseKind::Postgres
+                            | DatabaseKind::SqlServer
+                    )
+            });
+        let sql = schema.as_ref().map(|s| s.ddl.clone()).unwrap_or_default();
+        let ix = self.structure_tab.min(if can_compare { 5 } else { 4 });
+        let data = table.clone();
+        let mut bar = row()
+            .h(px(48.))
+            .flex_shrink_0()
+            .px_3()
+            .gap_1()
+            .overflow_hidden()
+            .child(glyph(if view { I::Eye } else { I::Table2 }, 17.).text_color(accent()))
+            .child(
+                div()
+                    .ml_1()
+                    .text_size(px(15.))
+                    .font_semibold()
+                    .truncate()
+                    .child(table),
+            )
+            .child(
+                icon_btn("refresh-structure", I::RefreshCw, "刷新结构").on_click(cx.listener(
+                    move |s, _, _, cx| match ix {
+                        4 => s.generate_er_diagram(cx),
+                        5 => s.compare_table_across_schemas(cx),
+                        _ => s.load_structure(cx),
+                    },
+                )),
+            )
+            .child(div().flex_1());
+        if width > 480. {
+            bar = bar.child(
+                tool("data-from-structure", I::Table2, "数据")
+                    .on_click(cx.listener(move |s, _, w, cx| s.open_sidebar_table(&data, w, cx))),
+            );
+        }
+        let copy = if width > 515. {
+            tool("copy-ddl", I::Copy, "复制 DDL")
+        } else {
+            icon_btn("copy-ddl", I::Copy, "复制 DDL")
+        };
+        bar = bar
+            .child(
+                copy.disabled(sql.is_empty())
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        cx.write_to_clipboard(sql.clone().into());
+                        *s.notice.lock() = "已复制定义语句".into();
+                        cx.notify();
+                    })),
+            )
+            .when(editable, |r| {
+                r.child(separator()).child(
+                    action_btn("edit-structure", I::Pencil, "设计表")
+                        .disabled(schema.is_none())
+                        .on_click(cx.listener(|s, _, w, cx| s.open_ddl_designer(false, w, cx))),
+                )
+            });
+        let mut tabs = vec![
+            (I::Columns3, "字段"),
+            (I::ListOrdered, "索引"),
+            (I::Link2, "外键"),
+            (I::FileCode, "DDL"),
+            (I::Network, "关系图"),
+        ];
+        if can_compare {
+            tabs.push((I::GitCompare, "结构对比"));
+        }
+        let strip = row()
+            .h(px(38.))
+            .gap_1()
+            .px_2()
+            .flex_shrink_0()
+            .border_b_1()
+            .border_color(line())
+            .children(tabs.into_iter().enumerate().map(|(i, (icon, text))| {
+                let count = schema.as_ref().and_then(|s| match i {
+                    0 => Some(s.columns.len()),
+                    1 => Some(s.indexes.len()),
+                    2 => Some(s.foreign_keys.len()),
+                    _ => None,
+                });
+                super::results::result_switch(("structure-tab", i), i == ix, icon, text)
+                    .when(width > 610., |r| {
+                        r.when_some(count, |r, count| {
+                            r.child(div().text_xs().text_color(muted()).child(count.to_string()))
+                        })
+                    })
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.structure_tab = i;
+                        if i == 4 && s.er_diagram.lock().is_none() {
+                            s.generate_er_diagram(cx);
+                        }
+                        if i == 5 {
+                            s.compare_table_across_schemas(cx);
+                        }
+                        cx.notify();
+                    }))
+            }));
+        let mut page = column()
+            .size_full()
+            .overflow_hidden()
+            .bg(paper())
+            .child(bar)
+            .child(
+                div()
+                    .h(px(38.))
+                    .flex_shrink_0()
+                    .child(strip.overflow_x_scrollbar()),
+            );
+        let content = if ix == 4 {
+            self.relationships(width, cx)
+        } else if ix == 5 {
+            div()
+                .size_full()
+                .child(self.comparison(cx).overflow_y_scrollbar())
+        } else if let Some(schema) = schema {
+            if ix == 3 {
+                self.ddl_definition(&schema, window, cx)
+            } else {
+                let grid = match ix {
+                    1 => self.indexes_grid(&schema, width),
+                    2 => self.foreign_keys_grid(&schema, width, cx),
+                    _ => self.columns_grid(&schema, width),
+                };
+                div().size_full().child(grid.overflow_scrollbar())
+            }
+        } else {
+            let status = self.notice.lock().clone();
+            blank(
+                I::TableProperties,
+                if status.contains("失败") {
+                    "无法读取表结构"
+                } else {
+                    "正在读取表结构…"
+                },
+                &status,
+            )
+        };
+        page = page.child(div().flex_1().min_h_0().overflow_hidden().child(content));
+        page
+    }
+}
+
+impl Workspace {
+    /// Non-focused splits keep their data visible without exposing the active
+    /// pane's editable controls. Clicking inside restores the tab's full session.
+    pub(super) fn render_background_object(
+        &self,
+        tab: &QueryTab,
+        width: f32,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let Some((connection, table)) = tab.object() else {
+            return div();
+        };
+        let grid = tab.grid_context.as_ref();
+        let connected = self
+            .active
+            .as_ref()
+            .is_some_and(|a| connection.matches(&a.config));
+        let label = if grid.is_some() {
+            table.to_owned()
+        } else {
+            format!("{table} · 结构")
+        };
+        let mut page = column().size_full().overflow_hidden().bg(paper()).child(
+            row()
+                .h(px(46.))
+                .px_3()
+                .flex_shrink_0()
+                .gap_2()
+                .border_b_1()
+                .border_color(line())
+                .child(
+                    glyph(
+                        if grid.is_some() {
+                            I::Table2
+                        } else {
+                            I::Columns3
+                        },
+                        16.,
+                    )
+                    .text_color(accent()),
+                )
+                .child(div().flex_1().truncate().font_medium().child(label))
+                .child(div().text_xs().text_color(muted()).child("点击聚焦")),
+        );
+        if !connected {
+            return page.child(blank(I::Unplug, "需要重新连接", "点击此面板以选择连接"));
+        }
+        if let Some(grid) = grid {
+            let session = &grid.session;
+            if !session.loaded {
+                return page.child(blank(I::RefreshCw, "点击加载数据", ""));
+            }
+            let mut filters = session.visual_conditions.clone();
+            if !session.filter.is_empty() {
+                filters.push(session.filter.clone());
+            }
+            let count = tab.results.lock().first().map_or(0, |r| r.rows.len());
+            page = page
+                .child(
+                    row()
+                        .px_3()
+                        .h(px(44.))
+                        .flex_shrink_0()
+                        .border_b_1()
+                        .border_color(line())
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .text_color(muted())
+                                .truncate()
+                                .child(if filters.is_empty() {
+                                    "无筛选条件".into()
+                                } else {
+                                    filters.join(" AND ")
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_hidden()
+                        .child(self.render_results(tab, width, cx)),
+                )
+                .child(
+                    row()
+                        .px_3()
+                        .h(px(39.))
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(muted())
+                        .border_t_1()
+                        .border_color(line())
+                        .child(format!(
+                            "{}–{} 行",
+                            if count == 0 {
+                                0
+                            } else {
+                                session.page_offset + 1
+                            },
+                            session.page_offset + count as u64
+                        )),
+                );
+        } else if let Some(schema) = tab.presentation.schema.as_ref().filter(|s| s.name == table) {
+            let section = tab
+                .structure_context
+                .as_ref()
+                .map_or(0, |c| c.structure_tab);
+            let content = match section {
+                1 => self.indexes_grid(schema, width),
+                2 => self.foreign_keys_grid(schema, width, cx),
+                3 => div()
+                    .p_4()
+                    .text_sm()
+                    .font_family(mono_font())
+                    .child(schema.ddl.clone()),
+                4 => self.relationships(width, cx),
+                _ => self.columns_grid(schema, width),
+            };
+            page = page.child(
+                div()
+                    .flex_1()
+                    .overflow_hidden()
+                    .child(content.overflow_scrollbar()),
+            );
+        } else {
+            page = page.child(blank(I::TableProperties, "点击读取表结构", ""));
+        }
+        page
+    }
+}

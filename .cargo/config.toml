@@ -1,3 +1,2 @@
 [build]
 target-dir = "target"
-rustflags = ["-Zcrate-attr=feature(drop_guard,result_option_map_or_default,trim_prefix_suffix)"]

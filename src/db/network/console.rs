@@ -1,0 +1,263 @@
+//! The editor keeps transactions, temporary tables, USE and SET LOCAL on one
+//! physical session. Object browsing must use the configured namespace just
+//! like managed edits and metadata, regardless of what the editor has run.
+use sqlx::{
+    AssertSqlSafe, Connection, MySql, Postgres, SqlSafeStr, Statement, ValueRef,
+    pool::PoolConnection,
+};
+
+use super::*;
+
+pub(super) enum Target {
+    Editor,
+    Browser,
+}
+
+#[derive(Default)]
+pub(super) struct Session {
+    connection: Option<Console>,
+    pub(super) pending: bool,
+}
+
+enum Console {
+    Postgres(PoolConnection<Postgres>, u64),
+    Mysql(PoolConnection<MySql>, u64),
+}
+
+impl NetworkDriver {
+    async fn open_console(&self) -> Result<Console> {
+        match self {
+            Self::Postgres(pool, ..) => {
+                let mut conn = pool.acquire().await?;
+                conn.close_on_drop();
+                let sql = "select pg_backend_pid()";
+                let started = std::time::Instant::now();
+                let result = sqlx::query_scalar::<_, i32>(sql)
+                    .fetch_one(&mut *conn)
+                    .await;
+                self.log_query(
+                    sql,
+                    started,
+                    u64::from(result.is_ok()),
+                    result.as_ref().err().map(ToString::to_string),
+                );
+                Ok(Console::Postgres(conn, result? as u64))
+            }
+            Self::Mysql(pool, ..) => {
+                let mut conn = pool.acquire().await?;
+                conn.close_on_drop();
+                let sql = "select connection_id()";
+                let started = std::time::Instant::now();
+                let result = sqlx::query_scalar::<_, u64>(sql)
+                    .fetch_one(&mut *conn)
+                    .await;
+                self.log_query(
+                    sql,
+                    started,
+                    u64::from(result.is_ok()),
+                    result.as_ref().err().map(ToString::to_string),
+                );
+                Ok(Console::Mysql(conn, result?))
+            }
+        }
+    }
+
+    pub(super) async fn execute_in_session(
+        &self,
+        sql: &str,
+        target: Target,
+    ) -> Result<Vec<QueryResultSet>> {
+        let (kind, active, context) = match self {
+            Self::Postgres(_, active, context) => (DatabaseKind::Postgres, active, context),
+            Self::Mysql(_, active, context) => (DatabaseKind::Mysql, active, context),
+        };
+        let statements = super::super::sql_splitter::split_sql_with_kind(sql, Some(&kind));
+        if statements.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut guard = match target {
+            Target::Editor => context.console.lock().await,
+            Target::Browser => context.browser.lock().await,
+        };
+        let Session {
+            connection,
+            pending,
+        } = &mut *guard;
+        let console = match connection.as_mut() {
+            Some(console) => console,
+            None => connection.insert(self.open_console().await?),
+        };
+        let id = match console {
+            Console::Postgres(_, id) | Console::Mysql(_, id) => *id,
+        };
+        let total = statements.len();
+        let mut results = Vec::with_capacity(total);
+        for (index, statement) in statements.into_iter().enumerate() {
+            let started = std::time::Instant::now();
+            active.store(id, Ordering::SeqCst);
+            // A select! cancellation drops the query future before the
+            // server's response arrives. Drain that response *before*
+            // issuing the next command. Never retry a user statement.
+            if *pending {
+                let ready = console.drain_cancelled().await;
+                if let Err(error) = ready {
+                    active.store(0, Ordering::SeqCst);
+                    return Err(error.context("无法恢复上一次查询的连接"));
+                }
+            }
+            *pending = true;
+            let result = console.execute(&statement).await;
+            *pending = false;
+            active.store(0, Ordering::SeqCst);
+            if matches!(target, Target::Editor) {
+                // SQL tokenization may be expensive for very large scripts.
+                // The UI reads the transaction state every frame.
+                let mut state = *context.transaction.lock();
+                state.observe(&kind, &statement, result.is_ok());
+                *context.transaction.lock() = state;
+            }
+            self.log_query(
+                &statement,
+                started,
+                result
+                    .as_ref()
+                    .map_or(0, |r| r.affected_rows.max(r.rows.len() as u64)),
+                result.as_ref().err().map(|e| format!("{e:#}")),
+            );
+            results.push(super::super::batch_step(result, index, total)?);
+        }
+        Ok(results)
+    }
+}
+
+impl Console {
+    async fn drain_cancelled(&mut self) -> Result<()> {
+        for attempt in 0..2 {
+            let ready = match self {
+                Self::Postgres(conn, _) => conn.flush().await,
+                Self::Mysql(conn, _) => conn.flush().await,
+            };
+            match ready {
+                Ok(()) => break,
+                Err(sqlx::Error::Database(_)) if attempt == 0 => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
+    }
+
+    async fn execute(&mut self, sql: &str) -> Result<QueryResultSet> {
+        // This boundary executes complete SQL from the local editor or
+        // a dialect-specific generator. Never concatenate a bind value here.
+        let command = AssertSqlSafe(sql).into_sql_str();
+        let affected_rows = match self {
+            Self::Postgres(conn, _) if returns_rows(sql) => {
+                // The text protocol gives every PostgreSQL type a lossless
+                // server representation, including arrays, enums and NUMERIC.
+                let rows = (&mut **conn)
+                    .fetch_all(command.clone())
+                    .await
+                    .context("PostgreSQL 查询失败")?;
+                let columns = if let Some(row) = rows.first() {
+                    row.columns()
+                        .iter()
+                        .map(|c| Column {
+                            name: c.name().to_owned(),
+                        })
+                        .collect()
+                } else {
+                    (&mut **conn)
+                        .prepare(command)
+                        .await
+                        .map(|d| {
+                            d.columns()
+                                .iter()
+                                .map(|c| Column {
+                                    name: c.name().to_owned(),
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                };
+                let values = rows
+                    .iter()
+                    .map(|row| {
+                        (0..row.len())
+                            .map(|index| pg_value(row, index))
+                            .collect::<Result<Vec<_>>>()
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                return Ok(QueryResultSet {
+                    columns,
+                    rows: Arc::new(values),
+                    affected_rows: 0,
+                });
+            }
+            Self::Mysql(conn, _) if returns_rows(sql) => {
+                let rows = sqlx::query(command.clone())
+                    .fetch_all(&mut **conn)
+                    .await
+                    .context("MySQL 查询失败")?;
+                let fallback = if rows.is_empty() {
+                    (&mut **conn)
+                        .prepare(command)
+                        .await
+                        .map(|d| {
+                            d.columns()
+                                .iter()
+                                .map(|c| Column {
+                                    name: c.name().to_owned(),
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                return Ok(mysql_set(rows, fallback));
+            }
+            Self::Postgres(conn, _) => (&mut **conn)
+                .execute(command)
+                .await
+                .context("PostgreSQL 执行失败")?
+                .rows_affected(),
+            // MySQL rejects BEGIN and some administrative commands in
+            // prepared statements. The console has no parameters to bind.
+            Self::Mysql(conn, _) => (&mut **conn)
+                .execute(command)
+                .await
+                .context("MySQL 执行失败")?
+                .rows_affected(),
+        };
+        Ok(QueryResultSet {
+            columns: Vec::new(),
+            rows: Arc::new(Vec::new()),
+            affected_rows,
+        })
+    }
+}
+
+fn pg_value(row: &sqlx::postgres::PgRow, index: usize) -> Result<DbValue> {
+    let value = row.try_get_raw(index)?;
+    if value.is_null() {
+        return Ok(DbValue::Null);
+    }
+    let kind = row.columns()[index].type_info().name();
+    if kind == "BYTEA" {
+        return Ok(DbValue::Bytes(row.try_get(index)?));
+    }
+    let text = value
+        .as_str()
+        .map_err(|e| anyhow::anyhow!("无法读取 PostgreSQL 类型 {kind} · {e}"))?;
+    Ok(match kind {
+        "BOOL" => DbValue::Bool(row.try_get(index)?),
+        "INT2" | "INT4" | "INT8" => DbValue::Int(text.parse()?),
+        "FLOAT4" | "FLOAT8" => DbValue::Float(text.parse()?),
+        "JSON" | "JSONB" => DbValue::Json(text.to_owned()),
+        "DATE" | "TIME" | "TIMETZ" | "TIMESTAMP" | "TIMESTAMPTZ" => {
+            DbValue::DateTime(text.to_owned())
+        }
+        // Decimal strings intentionally avoid any f64 round-trip.
+        _ => DbValue::Text(text.to_owned()),
+    })
+}

@@ -1,8 +1,3 @@
-use crate::config::connection::DatabaseKind;
-use crate::db::schema::{ForeignKeySchema, TableSchema};
-use crate::db::{DatabaseDriver, PageQueryRequest, QueryResultSet, value::DbValue};
-use anyhow::Result;
-use rust_xlsxwriter::{Format, Workbook};
 use std::{
     collections::BTreeSet,
     fs,
@@ -14,7 +9,29 @@ use std::{
     },
 };
 
-static EXPORT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+use anyhow::Result;
+use rust_xlsxwriter::{Format, Workbook};
+
+use crate::{
+    config::connection::DatabaseKind,
+    db::{
+        DatabaseDriver, PageQueryRequest, QueryResultSet,
+        schema::{ForeignKeySchema, TableSchema},
+        value::DbValue,
+    },
+};
+
+/// Place the temporary file next to its destination so publication is
+/// atomic, including when the user selects a different volume.
+fn export_scratch(path: &std::path::Path) -> Result<tempfile::NamedTempFile> {
+    let folder = path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("Missing export folder"))?;
+    Ok(tempfile::Builder::new()
+        .prefix(".tabula-")
+        .suffix(".partial")
+        .tempfile_in(folder)?)
+}
 
 fn export_checkpoint(
     cancel: Option<&tokio_util::sync::CancellationToken>,
@@ -90,7 +107,8 @@ pub fn to_json(result: &QueryResultSet) -> Result<String> {
                         .map(serde_json::Value::Number)
                         .ok_or_else(|| {
                             anyhow::anyhow!(
-                                "JSON export cannot represent a non-finite value in column {column}"
+                                "JSON export cannot represent a non-finite value in column \
+                                 {column}"
                             )
                         })?,
                     DbValue::Json(raw) => serde_json::from_str(raw)
@@ -172,13 +190,11 @@ fn to_sql_insert_into_schema_with_identity_override(
                     DbValue::Int(value) => value.to_string(),
                     DbValue::Float(value) if value.is_finite() => value.to_string(),
                     DbValue::Float(_) => anyhow::bail!(
-                        "SQL INSERT export cannot represent a non-finite floating-point value for {kind:?}"
+                        "SQL INSERT export cannot represent a non-finite floating-point value for \
+                         {kind:?}"
                     ),
                     DbValue::Bytes(bytes) => {
-                        let hex = bytes
-                            .iter()
-                            .map(|byte| format!("{byte:02x}"))
-                            .collect::<String>();
+                        let hex = crate::db::value::hex_bytes(bytes);
                         match kind {
                             DatabaseKind::Postgres => format!("decode('{hex}', 'hex')"),
                             DatabaseKind::SqlServer => format!("0x{hex}"),
@@ -187,12 +203,11 @@ fn to_sql_insert_into_schema_with_identity_override(
                     }
                     DbValue::Text(value) | DbValue::Json(value) | DbValue::DateTime(value) => {
                         if *kind == DatabaseKind::Mysql {
-                            let hex = value
-                                .as_bytes()
-                                .iter()
-                                .map(|byte| format!("{byte:02x}"))
-                                .collect::<String>();
+                            let hex = crate::db::value::hex_bytes(value.as_bytes());
                             format!("CONVERT(X'{hex}' USING utf8mb4)")
+                        } else if *kind == DatabaseKind::Sqlite && value.contains('\0') {
+                            let hex = crate::db::value::hex_bytes(value.as_bytes());
+                            format!("CAST(X'{hex}' AS TEXT)")
                         } else if *kind == DatabaseKind::SqlServer {
                             format!("N'{}'", value.replace('\'', "''"))
                         } else {
@@ -311,24 +326,25 @@ pub fn to_sql_insert_for_schema(
     Ok(output)
 }
 
-#[derive(Clone, Copy)]
-pub enum StreamFormat {
-    Csv,
-    Json,
-    Ndjson,
-    Sql,
-}
+mod binary;
+mod formats;
+pub use formats::StreamFormat;
 
 pub struct ExportStream {
+    binary: Option<binary::Binary>,
+    #[expect(
+        clippy::disallowed_types,
+        reason = "The streaming encoders require a synchronous Write handle from \
+                  NamedTempFile::into_parts"
+    )]
     file: Option<fs::File>,
     path: PathBuf,
-    temporary_path: PathBuf,
+    temporary_path: tempfile::TempPath,
     format: StreamFormat,
     kind: DatabaseKind,
     table: String,
     columns: Option<Vec<String>>,
     wrote_rows: bool,
-    finished: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -438,7 +454,7 @@ fn generated_for_insert(kind: &DatabaseKind, column: &crate::db::schema::TableCo
                 )
         }
         DatabaseKind::Clickhouse => extra.contains("MATERIALIZED") || extra == "ALIAS",
-        DatabaseKind::Redis | DatabaseKind::MongoDb => false,
+        DatabaseKind::Odbc | DatabaseKind::Redis | DatabaseKind::MongoDb => false,
     }
 }
 
@@ -465,34 +481,38 @@ fn default_insert_statement(
             Ok(format!("INSERT INTO {table_identifier} DEFAULT VALUES;\n"))
         }
         _ => anyhow::bail!(
-            "SQL dump cannot insert rows into a table with only generated columns for this data source"
+            "SQL dump cannot insert rows into a table with only generated columns for this data \
+             source"
         ),
     }
 }
 
 pub struct SqlDumpStream {
+    #[expect(
+        clippy::disallowed_types,
+        reason = "The streaming encoders require a synchronous Write handle from \
+                  NamedTempFile::into_parts"
+    )]
     file: Option<fs::File>,
     path: PathBuf,
-    temporary_path: PathBuf,
+    temporary_path: tempfile::TempPath,
     kind: DatabaseKind,
     table: String,
     schema: Option<String>,
-    finished: bool,
 }
 
 pub struct ExcelStream {
     workbook: Workbook,
     path: PathBuf,
-    temporary_path: PathBuf,
+    temporary_path: tempfile::TempPath,
     sheet_name: String,
     next_row: u32,
     columns: Option<Vec<String>>,
-    finished: bool,
 }
 
 impl ExcelStream {
-    pub fn create(sheet_name: &str) -> Result<Self> {
-        let (path, temporary_path) = export_paths("xlsx")?;
+    pub fn create(sheet_name: &str, path: PathBuf) -> Result<Self> {
+        let temporary_path = export_scratch(&path)?.into_temp_path();
         let mut workbook = Workbook::new();
         let worksheet = workbook.add_worksheet_with_constant_memory()?;
         let mut safe_name = sheet_name
@@ -511,7 +531,6 @@ impl ExcelStream {
             sheet_name: safe_name,
             next_row: 0,
             columns: None,
-            finished: false,
         })
     }
 
@@ -566,9 +585,8 @@ impl ExcelStream {
             anyhow::bail!("The query returned no columns");
         }
         self.workbook.save(&self.temporary_path)?;
-        fs::rename(&self.temporary_path, &self.path)?;
-        self.finished = true;
-        Ok(self.path.clone())
+        self.temporary_path.persist(&self.path)?;
+        Ok(self.path)
     }
 }
 
@@ -585,23 +603,34 @@ fn write_excel_value(
         DbValue::Bool(value) => {
             worksheet.write_boolean(row, column, *value)?;
         }
-        DbValue::Int(value) if value.unsigned_abs() <= 9_007_199_254_740_991 => {
+        DbValue::Int(value) if value.unsigned_abs() <= 999_999_999_999_999 => {
             worksheet.write_number(row, column, *value as f64)?;
         }
         DbValue::Float(value) if value.is_finite() => {
             worksheet.write_number(row, column, *value)?;
         }
         DbValue::Bytes(bytes) => {
-            let hex = bytes
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect::<String>();
+            let hex = crate::db::value::hex_bytes(bytes);
             worksheet.write_string(row, column, hex)?;
         }
         value => {
             worksheet.write_string(row, column, value.display())?;
         }
     }
+    Ok(())
+}
+
+fn write_sql_statement(file: &mut impl Write, statement: &str) -> Result<()> {
+    let statement = statement.trim_end();
+    anyhow::ensure!(
+        !statement.is_empty(),
+        "Cannot export an empty SQL definition"
+    );
+    file.write_all(statement.as_bytes())?;
+    if !statement.ends_with(';') {
+        file.write_all(b";")?;
+    }
+    file.write_all(b"\n\n")?;
     Ok(())
 }
 
@@ -612,28 +641,16 @@ impl SqlDumpStream {
         mode: SqlDumpMode,
         table_schema: Option<&str>,
         schema: Option<&crate::db::schema::TableSchema>,
+        path: PathBuf,
     ) -> Result<Self> {
-        let (path, temporary_path) = export_paths("sql")?;
-        let mut file = fs::File::create(&temporary_path)?;
-        let header_result = (|| -> Result<()> {
-            if let Some(schema) = schema.filter(|_| {
-                matches!(
-                    mode,
-                    SqlDumpMode::StructureOnly | SqlDumpMode::StructureAndData
-                )
-            }) {
-                file.write_all(schema.ddl.as_bytes())?;
-                if !schema.ddl.ends_with('\n') {
-                    file.write_all(b"\n")?;
-                }
-                file.write_all(b"\n")?;
-            }
-            Ok(())
-        })();
-        if let Err(error) = header_result {
-            drop(file);
-            let _ = fs::remove_file(&temporary_path);
-            return Err(error);
+        let (mut file, temporary_path) = export_scratch(&path)?.into_parts();
+        if let Some(schema) = schema.filter(|_| {
+            matches!(
+                mode,
+                SqlDumpMode::StructureOnly | SqlDumpMode::StructureAndData
+            )
+        }) {
+            write_sql_statement(&mut file, &schema.ddl)?;
         }
         Ok(Self {
             file: Some(file),
@@ -642,7 +659,6 @@ impl SqlDumpStream {
             kind,
             table: table.to_string(),
             schema: table_schema.map(str::to_owned),
-            finished: false,
         })
     }
 
@@ -664,12 +680,7 @@ impl SqlDumpStream {
     }
 
     pub fn write_statement(&mut self, statement: &str) -> Result<()> {
-        self.file_mut()?.write_all(statement.as_bytes())?;
-        if !statement.ends_with('\n') {
-            self.file_mut()?.write_all(b"\n")?;
-        }
-        self.file_mut()?.write_all(b"\n")?;
-        Ok(())
+        write_sql_statement(self.file_mut()?, statement)
     }
 
     pub fn set_identity_insert(&mut self, table: &str, enabled: bool) -> Result<()> {
@@ -750,11 +761,14 @@ impl SqlDumpStream {
     pub fn finish(mut self) -> Result<PathBuf> {
         self.file_mut()?.flush()?;
         drop(self.file.take());
-        fs::rename(&self.temporary_path, &self.path)?;
-        self.finished = true;
-        Ok(self.path.clone())
+        self.temporary_path.persist(&self.path)?;
+        Ok(self.path)
     }
 
+    #[expect(
+        clippy::disallowed_types,
+        reason = "The codecs share the synchronous output handle until the final flush"
+    )]
     fn file_mut(&mut self) -> Result<&mut fs::File> {
         self.file
             .as_mut()
@@ -767,6 +781,7 @@ pub async fn dump_database_sql(
     kind: DatabaseKind,
     database: &str,
     mode: SqlDumpMode,
+    destination: PathBuf,
     cancel: tokio_util::sync::CancellationToken,
     progress: Arc<AtomicU64>,
 ) -> Result<(PathBuf, usize, u64)> {
@@ -782,13 +797,13 @@ pub async fn dump_database_sql(
     );
     let mut tables = Vec::new();
     let mut views = Vec::new();
-    for namespace in namespaces {
+    for namespace in &namespaces {
         if cancel.is_cancelled() {
             anyhow::bail!("Database export cancelled");
         }
         tables.extend(
             driver
-                .list_tables(&namespace)
+                .list_tables(namespace)
                 .await?
                 .into_iter()
                 .map(|name| DumpTable {
@@ -799,24 +814,36 @@ pub async fn dump_database_sql(
         if include_structure {
             views.extend(
                 driver
-                    .list_views(&namespace)
+                    .list_views(namespace)
                     .await?
                     .into_iter()
                     .map(|name| (namespace.clone(), name)),
             );
         }
     }
-    let mut stream = SqlDumpStream::create(kind.clone(), "", mode, None, None)?;
+    let mut stream = SqlDumpStream::create(kind.clone(), "", mode, None, None, destination)?;
     let mut table_orders = Vec::with_capacity(tables.len());
     let mut table_foreign_keys = Vec::with_capacity(tables.len());
-    let mut table_ddls = Vec::with_capacity(tables.len());
+    let mut after_data = Vec::new();
     let mut table_has_identity = Vec::with_capacity(tables.len());
     let mut table_schemas = Vec::with_capacity(tables.len());
     for table in &tables {
         if cancel.is_cancelled() {
             anyhow::bail!("Database export cancelled");
         }
-        let schema = driver.describe_table(&table.namespace, &table.name).await?;
+        let schema = if include_structure {
+            let (schema, finish) = driver
+                .describe_for_dump(
+                    &table.namespace,
+                    &table.name,
+                    matches!(mode, SqlDumpMode::StructureAndData),
+                )
+                .await?;
+            after_data.extend(finish);
+            schema
+        } else {
+            driver.describe_table(&table.namespace, &table.name).await?
+        };
         table_orders.push(table_export_order(&schema));
         table_foreign_keys.push(schema.foreign_keys.clone());
         table_has_identity.push(
@@ -826,16 +853,23 @@ pub async fn dump_database_sql(
                     .iter()
                     .any(|column| column.extra.starts_with("IDENTITY(")),
         );
-        table_ddls.push(include_structure.then(|| schema.ddl.clone()));
         table_schemas.push(schema);
     }
     let dependency_order = database_table_order(&tables, &table_foreign_keys, &kind);
     if include_structure {
+        if postgres {
+            for namespace in namespaces {
+                stream.write_statement(&format!(
+                    "CREATE SCHEMA IF NOT EXISTS \"{}\";",
+                    namespace.replace('"', "\"\"")
+                ))?;
+            }
+        }
         for index in &dependency_order {
             if cancel.is_cancelled() {
                 anyhow::bail!("Database export cancelled");
             }
-            stream.write_statement(table_ddls[*index].as_deref().unwrap_or_default())?;
+            stream.write_statement(&table_schemas[*index].ddl)?;
         }
     }
     for (namespace, view) in &views {
@@ -896,36 +930,61 @@ pub async fn dump_database_sql(
             stream.set_identity_insert(&table.name, false)?;
         }
     }
+    // Triggers belong after the data. Replaying them during restore could
+    // duplicate derived rows or reject a valid historical row.
+    let mut trigger_count = 0;
+    if kind == DatabaseKind::Sqlite && include_structure {
+        let sets = driver
+            .execute_object_sql(
+                "SELECT sql FROM main.sqlite_master WHERE type='trigger' AND sql IS NOT NULL \
+                 ORDER BY rowid",
+            )
+            .await?;
+        for set in sets {
+            for row in set.rows.iter() {
+                export_checkpoint(Some(&cancel), None)?;
+                if let Some(DbValue::Text(sql)) = row.first() {
+                    stream.write_statement(sql)?;
+                    trigger_count += 1;
+                }
+            }
+        }
+    }
+    for statement in after_data {
+        export_checkpoint(Some(&cancel), None)?;
+        stream.write_statement(&statement)?;
+    }
     if cancel.is_cancelled() {
         anyhow::bail!("Database export cancelled");
     }
     Ok((
         stream.finish()?,
-        tables.len().saturating_add(views.len()),
+        tables
+            .len()
+            .saturating_add(views.len())
+            .saturating_add(trigger_count),
         exported_rows,
     ))
 }
 
 impl ExportStream {
-    pub fn create(format: StreamFormat, kind: DatabaseKind, table: &str) -> Result<Self> {
-        let extension = match format {
-            StreamFormat::Csv => "csv",
-            StreamFormat::Json => "json",
-            StreamFormat::Ndjson => "ndjson",
-            StreamFormat::Sql => "sql",
-        };
-        let (path, temporary_path) = export_paths(extension)?;
-        let file = fs::File::create(&temporary_path)?;
+    pub fn create(
+        format: StreamFormat,
+        kind: DatabaseKind,
+        table: &str,
+        path: PathBuf,
+    ) -> Result<Self> {
+        let (file, temporary_path) = export_scratch(&path)?.into_parts();
         Ok(Self {
             file: Some(file),
             path,
             temporary_path,
+            binary: None,
             format,
             kind,
             table: table.to_string(),
             columns: None,
             wrote_rows: false,
-            finished: false,
         })
     }
 
@@ -944,21 +1003,48 @@ impl ExportStream {
             .iter()
             .map(|column| column.name.clone())
             .collect::<Vec<_>>();
+        anyhow::ensure!(
+            result.rows.iter().all(|row| row.len() == columns.len()),
+            "行宽与列数不一致"
+        );
         if let Some(previous) = &self.columns {
             if previous != &columns {
                 anyhow::bail!("Column metadata changed while exporting");
             }
         } else {
-            self.columns = Some(columns);
-            if matches!(self.format, StreamFormat::Json) {
-                self.file_mut()?.write_all(b"[")?;
+            self.format.validate(&columns)?;
+            if matches!(self.format, StreamFormat::Dbf | StreamFormat::Parquet) {
+                let file = self
+                    .file
+                    .take()
+                    .ok_or_else(|| anyhow::anyhow!("输出文件已关闭"))?;
+                self.binary = Some(binary::Binary::new(self.format, file, result)?);
+            } else {
+                let title = self.table.clone();
+                self.format.header(self.file_mut()?, &title, &columns)?;
             }
+            self.columns = Some(columns);
         }
 
         match self.format {
-            StreamFormat::Csv => {
+            StreamFormat::Dbf | StreamFormat::Parquet => {
+                self.binary
+                    .as_mut()
+                    .ok_or_else(|| anyhow::anyhow!("输出文件已关闭"))?
+                    .page(result, cancel, progress)?;
+            }
+            StreamFormat::Xml | StreamFormat::Html | StreamFormat::Markdown => {
+                self.format
+                    .report(self.file_mut()?, result, cancel, progress)?;
+            }
+            StreamFormat::Csv | StreamFormat::Tsv | StreamFormat::Text => {
                 let write_header = !self.wrote_rows;
                 let mut writer = csv::WriterBuilder::new()
+                    .delimiter(if self.format == StreamFormat::Csv {
+                        b','
+                    } else {
+                        b'\t'
+                    })
                     .has_headers(false)
                     .from_writer(self.file_mut()?);
                 if write_header {
@@ -1021,46 +1107,26 @@ impl ExportStream {
         if self.columns.is_none() {
             anyhow::bail!("The table returned no columns");
         }
-        if matches!(self.format, StreamFormat::Json) {
-            self.file_mut()?.write_all(b"]")?;
+        if let Some(writer) = self.binary.take() {
+            writer.finish()?;
+        } else {
+            let footer = self.format.footer();
+            self.file_mut()?.write_all(footer)?;
+            self.file_mut()?.flush()?;
+            drop(self.file.take());
         }
-        self.file_mut()?.flush()?;
-        drop(self.file.take());
-        fs::rename(&self.temporary_path, &self.path)?;
-        self.finished = true;
-        Ok(self.path.clone())
+        self.temporary_path.persist(&self.path)?;
+        Ok(self.path)
     }
 
+    #[expect(
+        clippy::disallowed_types,
+        reason = "The codecs share the synchronous output handle until the final flush"
+    )]
     fn file_mut(&mut self) -> Result<&mut fs::File> {
         self.file
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("Export stream is already finalized"))
-    }
-}
-
-impl Drop for ExportStream {
-    fn drop(&mut self) {
-        if !self.finished {
-            drop(self.file.take());
-            let _ = fs::remove_file(&self.temporary_path);
-        }
-    }
-}
-
-impl Drop for SqlDumpStream {
-    fn drop(&mut self) {
-        if !self.finished {
-            drop(self.file.take());
-            let _ = fs::remove_file(&self.temporary_path);
-        }
-    }
-}
-
-impl Drop for ExcelStream {
-    fn drop(&mut self) {
-        if !self.finished {
-            let _ = fs::remove_file(&self.temporary_path);
-        }
     }
 }
 
@@ -1076,38 +1142,92 @@ fn db_value_json(value: &DbValue) -> serde_json::Value {
         _ => value.display().into(),
     }
 }
-pub fn export_dir() -> Result<PathBuf> {
-    let p = directories::ProjectDirs::from("dev", "Tabula", "Tabula")
-        .ok_or_else(|| anyhow::anyhow!("no application data directory"))?
-        .data_dir()
-        .join("exports");
-    fs::create_dir_all(&p)?;
-    Ok(p)
-}
-fn export_paths(extension: &str) -> Result<(PathBuf, PathBuf)> {
-    let directory = export_dir()?;
-    let stem = format!("tabula-{}", chrono_stamp());
-    Ok((
-        directory.join(format!("{stem}.{extension}")),
-        directory.join(format!("{stem}.{extension}.partial")),
-    ))
-}
-fn chrono_stamp() -> String {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let sequence = EXPORT_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    format!("{nanos:x}-{sequence:x}")
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{to_csv, to_json, to_sql_insert_into};
-    use crate::config::connection::DatabaseKind;
-    use crate::db::{Column, QueryResultSet, value::DbValue};
     use std::sync::Arc;
+
+    use super::{
+        ExcelStream, ExportStream, SqlDumpMode, SqlDumpStream, StreamFormat, to_csv, to_json,
+        to_sql_insert_into,
+    };
+    use crate::{
+        config::connection::DatabaseKind,
+        db::{Column, QueryResultSet, value::DbValue},
+    };
+
+    #[tokio::test]
+    async fn export_publishes_only_complete_files_and_keeps_the_selected_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("订单.csv");
+        tokio::fs::write(&target, b"existing").await.unwrap();
+        for format in StreamFormat::ALL {
+            let mut cancelled =
+                ExportStream::create(format, DatabaseKind::Sqlite, "orders", target.clone())
+                    .unwrap();
+            let cancel = tokio_util::sync::CancellationToken::new();
+            cancel.cancel();
+            assert!(
+                cancelled
+                    .write_page_cancellable(&sample_result(), Some(&cancel), None)
+                    .is_err()
+            );
+            drop(cancelled);
+            assert_eq!(tokio::fs::read(&target).await.unwrap(), b"existing");
+            assert_eq!(
+                crate::local_file::test_file_count(dir.path())
+                    .await
+                    .unwrap(),
+                1
+            );
+        }
+        let mut stream = ExportStream::create(
+            StreamFormat::Csv,
+            DatabaseKind::Sqlite,
+            "orders",
+            target.clone(),
+        )
+        .unwrap();
+        stream
+            .write_page_cancellable(&sample_result(), None, None)
+            .unwrap();
+        assert_eq!(stream.finish().unwrap(), target);
+        assert_eq!(
+            tokio::fs::read(&target).await.unwrap(),
+            to_csv(&sample_result()).unwrap()
+        );
+        let mut sheet = ExcelStream::create("orders", target.with_extension("xlsx")).unwrap();
+        sheet
+            .write_page_cancellable(&sample_result(), None, None)
+            .unwrap();
+        assert!(
+            tokio::fs::read(sheet.finish().unwrap())
+                .await
+                .unwrap()
+                .starts_with(b"PK")
+        );
+        let mut sql = SqlDumpStream::create(
+            DatabaseKind::Sqlite,
+            "orders",
+            SqlDumpMode::DataOnly,
+            None,
+            None,
+            target.with_extension("sql"),
+        )
+        .unwrap();
+        sql.write_statement("SELECT 1;").unwrap();
+        assert!(
+            tokio::fs::read_to_string(sql.finish().unwrap())
+                .await
+                .unwrap()
+                .contains("SELECT 1;")
+        );
+        assert_eq!(
+            crate::local_file::test_file_count(dir.path())
+                .await
+                .unwrap(),
+            3
+        );
+    }
 
     fn sample_result() -> QueryResultSet {
         QueryResultSet {

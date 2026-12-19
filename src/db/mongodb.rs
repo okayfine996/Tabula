@@ -1,9 +1,13 @@
-use super::{
-    Column, DatabaseDriver, PageQueryRequest, QueryResultSet, ServerInfo,
-    schema::{IndexSchema, TableColumn, TableSchema},
-    value::DbValue,
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::Write,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Instant,
 };
-use crate::{config::connection::ConnectionConfig, state::RawQueryLogger};
+
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use futures_util::TryStreamExt;
@@ -12,15 +16,16 @@ use mongodb::{
     bson::{Bson, Document, doc},
     options::IndexOptions,
 };
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    io::Write,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
-    time::Instant,
+use parking_lot::Mutex;
+use secrecy::SecretString;
+use tokio::task::spawn_blocking;
+
+use super::{
+    Column, DatabaseDriver, PageQueryRequest, QueryResultSet, ServerInfo,
+    schema::{IndexSchema, TableColumn, TableSchema},
+    value::DbValue,
 };
+use crate::{config::connection::ConnectionConfig, local_file::read_pem, state::RawQueryLogger};
 
 pub struct MongoDriver {
     client: Client,
@@ -39,7 +44,11 @@ struct ActiveCursorQuery {
 }
 
 impl MongoDriver {
-    pub async fn connect(config: &ConnectionConfig, password: Option<&str>) -> Result<Self> {
+    pub async fn connect(
+        config: &ConnectionConfig,
+        password: Option<&str>,
+        ssh_secret: Option<&SecretString>,
+    ) -> Result<Self> {
         if config.ssl_cert.is_some() != config.ssl_key.is_some() {
             anyhow::bail!("MongoDB mutual TLS requires both a client certificate and private key");
         }
@@ -115,17 +124,23 @@ impl MongoDriver {
         }
         let mut tls_cert_file = None;
         if let (Some(cert_path), Some(key_path)) = (&config.ssl_cert, &config.ssl_key) {
-            let mut cert_file = tempfile::NamedTempFile::new()
-                .context("create temporary MongoDB client identity file")?;
-            cert_file
-                .write_all(&std::fs::read(cert_path).context("read MongoDB client certificate")?)
-                .context("write MongoDB client certificate")?;
-            cert_file
-                .write_all(b"\n")
-                .context("write MongoDB client identity separator")?;
-            cert_file
-                .write_all(&std::fs::read(key_path).context("read MongoDB client key")?)
-                .context("write MongoDB client key")?;
+            let cert = read_pem(cert_path)
+                .await
+                .context("read MongoDB client certificate")?;
+            let key = read_pem(key_path)
+                .await
+                .context("read MongoDB client key")?;
+            let cert_file = spawn_blocking(move || -> Result<_> {
+                let mut file = tempfile::NamedTempFile::new()
+                    .context("create temporary MongoDB client identity file")?;
+                file.write_all(&cert)
+                    .context("write MongoDB client certificate")?;
+                file.write_all(b"\n")?;
+                file.write_all(&key).context("write MongoDB client key")?;
+                Ok(file)
+            })
+            .await
+            .context("创建 MongoDB 客户端身份文件失败")??;
             set_mongodb_uri_option(
                 &mut uri_options,
                 "tlsCertificateKeyFile",
@@ -157,14 +172,15 @@ impl MongoDriver {
                 .any(|(key, _)| key.eq_ignore_ascii_case("replicaSet"))
             {
                 anyhow::bail!(
-                    "MongoDB replica-set discovery cannot be routed through a single SSH tunnel endpoint"
+                    "MongoDB replica-set discovery cannot be routed through a single SSH tunnel \
+                     endpoint"
                 );
             }
             let tunnel = tokio::time::timeout(
                 std::time::Duration::from_secs(5),
                 super::ssh_tunnel::SshTunnel::open(
                     ssh,
-                    &config.id,
+                    ssh_secret,
                     host,
                     config.port.unwrap_or(27017),
                 ),
@@ -237,30 +253,21 @@ impl MongoDriver {
     async fn collection_catalog(&self, database: &str) -> Result<Vec<Document>> {
         let command = format!("{{ listCollections: 1, nameOnly: false, $db: {database:?} }}");
         let started = Instant::now();
-        let result = self
-            .db(database)
-            .run_command(doc! {"listCollections": 1, "nameOnly": false})
-            .await;
-        let rows = result
-            .as_ref()
-            .ok()
-            .and_then(|response| response.get_document("cursor").ok())
-            .and_then(|cursor| cursor.get_array("firstBatch").ok())
-            .map_or(0, |rows| rows.len() as u64);
+        let result = async {
+            let cursor = self
+                .db(database)
+                .run_cursor_command(doc! {"listCollections": 1, "nameOnly": false})
+                .await?;
+            cursor.try_collect::<Vec<_>>().await
+        }
+        .await;
         self.log(
             &command,
             started,
-            rows,
+            result.as_ref().map_or(0, |v| v.len() as u64),
             result.as_ref().err().map(ToString::to_string),
         );
-        let response = result.context("list MongoDB collections")?;
-        Ok(response
-            .get_document("cursor")?
-            .get_array("firstBatch")?
-            .iter()
-            .filter_map(Bson::as_document)
-            .cloned()
-            .collect())
+        result.context("list MongoDB collections")
     }
     fn log(&self, command: &str, started: Instant, rows: u64, error: Option<String>) {
         if let Some(logger) = &self.logger {
@@ -270,7 +277,7 @@ impl MongoDriver {
 
     fn begin_cursor_query(&self, command: String, started: Instant) -> u64 {
         let id = self.next_cursor_query_id.fetch_add(1, Ordering::Relaxed);
-        *self.active_cursor_query.lock().unwrap() = Some(ActiveCursorQuery {
+        *self.active_cursor_query.lock() = Some(ActiveCursorQuery {
             id,
             command,
             started,
@@ -279,63 +286,22 @@ impl MongoDriver {
     }
 
     fn finish_cursor_query(&self, id: u64) {
-        let mut active = self.active_cursor_query.lock().unwrap();
+        let mut active = self.active_cursor_query.lock();
         if active.as_ref().is_some_and(|query| query.id == id) {
             *active = None;
         }
     }
-
-    async fn find_documents(
-        &self,
-        db: &str,
-        collection: &str,
-        filter: Document,
-        sort: Option<Document>,
-        skip: u64,
-        limit: u32,
-        query_log: String,
-    ) -> Result<Vec<Document>> {
-        let coll = self.db(db).collection::<Document>(collection);
-        let mut operation = coll.find(filter).skip(skip).limit(limit as i64);
-        if let Some(sort) = sort {
-            operation = operation.sort(sort);
-        }
-        let query_id = self.begin_cursor_query(query_log, Instant::now());
-        let result = async {
-            let cursor = operation.await?;
-            Ok(cursor.try_collect().await?)
-        }
-        .await;
-        self.finish_cursor_query(query_id);
-        result
-    }
 }
 
-pub fn parse_commands(input: &str) -> Result<Vec<Document>> {
-    let input = input.trim();
-    if input.is_empty() {
-        return Ok(Vec::new());
-    }
-    if let Ok(command) = serde_json::from_str::<Document>(input) {
-        return Ok(vec![command]);
-    }
-    input
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with("//"))
-        .map(|line| {
-            serde_json::from_str::<Document>(line)
-                .context("MongoDB editor accepts a JSON command document per line")
-        })
-        .collect()
-}
+mod commands;
+pub use commands::{at_cursor, format_commands, parse_commands, parse_document, parse_value};
 
 pub fn explain_command(input: &str, analyze: bool) -> Result<String> {
     let mut commands = parse_commands(input)?;
     if commands.len() != 1 {
         anyhow::bail!("Explain one MongoDB command at a time");
     }
-    let command = commands.pop().context("MongoDB command is empty")?;
+    let mut command = commands.pop().context("MongoDB command is empty")?;
     let (name, _) = command_name(&command).context("MongoDB command is empty")?;
     if !matches!(name.as_str(), "find" | "aggregate") {
         anyhow::bail!("MongoDB explain is available for find and aggregate commands");
@@ -343,7 +309,7 @@ pub fn explain_command(input: &str, analyze: bool) -> Result<String> {
     if is_write_command(&command) {
         anyhow::bail!("MongoDB explain is available for read queries only");
     }
-    let database = command.get_str("$db").ok().map(str::to_owned);
+    let database = command.remove("$db");
     let mut explain = doc! {
         "explain": command,
         "verbosity": if analyze { "executionStats" } else { "queryPlanner" },
@@ -351,7 +317,9 @@ pub fn explain_command(input: &str, analyze: bool) -> Result<String> {
     if let Some(database) = database {
         explain.insert("$db", database);
     }
-    Ok(serde_json::to_string(&explain)?)
+    Ok(serde_json::to_string(
+        &Bson::Document(explain).into_relaxed_extjson(),
+    )?)
 }
 
 pub fn is_write_command(command: &Document) -> bool {
@@ -493,7 +461,7 @@ fn filter_document(raw: Option<&str>) -> Result<Document> {
         return Ok(Document::new());
     };
     if raw.starts_with('{') {
-        return serde_json::from_str(raw).context("MongoDB filter must be a JSON document");
+        return parse_document(raw).context("MongoDB filter must be a JSON document");
     }
     let normalized = raw.replace(" AND ", "\n").replace(" and ", "\n");
     let mut clauses = Vec::new();
@@ -605,6 +573,9 @@ fn set_mongodb_uri_option(
 
 #[async_trait]
 impl DatabaseDriver for MongoDriver {
+    fn mongo_database(&self) -> Option<mongodb::Database> {
+        Some(self.db(&self.database))
+    }
     async fn ping(&self) -> Result<ServerInfo> {
         let started = Instant::now();
         let ping = tokio::time::timeout(
@@ -769,6 +740,7 @@ impl DatabaseDriver for MongoDriver {
             while let Some(index) = cursor.try_next().await? {
                 let options: IndexOptions = index.options.unwrap_or_default();
                 indexes.push(IndexSchema {
+                    simple: false,
                     name: options.name.unwrap_or_default(),
                     columns: index.keys.keys().cloned().collect(),
                     unique: options.unique.unwrap_or(false),
@@ -797,7 +769,8 @@ impl DatabaseDriver for MongoDriver {
             indexes,
             foreign_keys: Vec::new(),
             ddl: format!(
-                "// MongoDB collection `{collection}`\n// Sample document schema (up to 100 documents):\n{sample}"
+                "// MongoDB collection `{collection}`\n// Sample document schema (up to 100 \
+                 documents):\n{sample}"
             ),
         })
     }
@@ -805,80 +778,19 @@ impl DatabaseDriver for MongoDriver {
     async fn execute_sql(&self, input: &str) -> Result<Vec<QueryResultSet>> {
         let commands = parse_commands(input)?;
         let mut results = Vec::new();
-        for command in commands {
+        let total = commands.len();
+        for (index, mut command) in commands.into_iter().enumerate() {
             let started = Instant::now();
             let logged_command = serde_json::to_string(&command).unwrap_or_default();
-            let db = command.get_str("$db").unwrap_or(&self.database).to_owned();
-            let (name, value) = command_name(&command).context("MongoDB command is empty")?;
-            let result: Result<QueryResultSet> = async {
-                match name.as_str() {
-                    "find" => {
-                        let collection = value.as_str().context("find must name a collection")?;
-                        let filter = command.get_document("filter").cloned().unwrap_or_default();
-                        let sort = command.get_document("sort").ok().cloned();
-                        let skip = command.get_i64("skip").unwrap_or(0).max(0) as u64;
-                        let limit = command
-                            .get_i64("limit")
-                            .unwrap_or(200)
-                            .unsigned_abs()
-                            .clamp(1, 1000) as u32;
-                        Ok(documents_result(
-                            self.find_documents(
-                                &db,
-                                collection,
-                                filter,
-                                sort,
-                                skip,
-                                limit,
-                                logged_command.clone(),
-                            )
-                            .await?,
-                        ))
-                    }
-                    "count" => {
-                        let collection = value.as_str().context("count must name a collection")?;
-                        let filter = command.get_document("query").cloned().unwrap_or_default();
-                        let count = self
-                            .db(&db)
-                            .collection::<Document>(collection)
-                            .count_documents(filter)
-                            .await?;
-                        Ok(documents_result(vec![doc! {"n": count as i64}]))
-                    }
-                    "aggregate" => {
-                        let collection =
-                            value.as_str().context("aggregate must name a collection")?;
-                        let pipeline = command
-                            .get_array("pipeline")
-                            .cloned()
-                            .unwrap_or_default()
-                            .into_iter()
-                            .map(|stage| {
-                                stage
-                                    .as_document()
-                                    .cloned()
-                                    .context("aggregate pipeline stages must be documents")
-                            })
-                            .collect::<Result<Vec<_>>>()?;
-                        let query_id = self.begin_cursor_query(logged_command.clone(), started);
-                        let result = async {
-                            let cursor = self
-                                .db(&db)
-                                .collection::<Document>(collection)
-                                .aggregate(pipeline)
-                                .await?;
-                            Ok::<_, anyhow::Error>(documents_result(cursor.try_collect().await?))
-                        }
-                        .await;
-                        self.finish_cursor_query(query_id);
-                        result
-                    }
-                    _ => Ok(documents_result(vec![
-                        self.db(&db).run_command(command.clone()).await?,
-                    ])),
-                }
-            }
-            .await;
+            // The driver adds $db when serializing the wire command.
+            let db = match command.remove("$db") {
+                Some(Bson::String(name)) if !name.is_empty() => name,
+                Some(_) => anyhow::bail!("MongoDB $db must name a database"),
+                None => self.database.clone(),
+            };
+            let result = self
+                .run_document(&db, command, &logged_command, started)
+                .await;
             let rows = result.as_ref().map_or(0, |result| result.rows.len() as u64);
             self.log(
                 &logged_command,
@@ -886,13 +798,13 @@ impl DatabaseDriver for MongoDriver {
                 rows,
                 result.as_ref().err().map(ToString::to_string),
             );
-            results.push(result?);
+            results.push(super::batch_step(result, index, total)?);
         }
         Ok(results)
     }
 
     async fn execute_transaction(&self, _statements: &[String]) -> Result<u64> {
-        anyhow::bail!("MongoDB document edits and generic file imports are not enabled")
+        anyhow::bail!("MongoDB 不支持通用 SQL 事务批次，请使用文档编辑器或集合导入工具")
     }
     fn supports_transactions(&self) -> bool {
         false
@@ -900,7 +812,7 @@ impl DatabaseDriver for MongoDriver {
 
     async fn query_page(&self, request: PageQueryRequest) -> Result<QueryResultSet> {
         let filter = filter_document(request.where_clause.as_deref())?;
-        let sort = if request.order_by.is_empty() {
+        let sort: Option<Document> = if request.order_by.is_empty() {
             None
         } else {
             Some(
@@ -912,25 +824,18 @@ impl DatabaseDriver for MongoDriver {
             )
         };
         let started = Instant::now();
+        let mut query = doc! {"find":&request.table,"filter":filter,
+        "skip":i64::try_from(request.offset)?, "limit":i64::from(request.limit)};
+        if let Some(sort) = sort {
+            query.insert("sort", sort);
+        }
         let command = format!(
             "find {} skip {} limit {}",
             request.table, request.offset, request.limit
         );
-        let result: Result<QueryResultSet> = async {
-            Ok(documents_result(
-                self.find_documents(
-                    &self.database,
-                    &request.table,
-                    filter,
-                    sort,
-                    request.offset,
-                    request.limit,
-                    command.clone(),
-                )
-                .await?,
-            ))
-        }
-        .await;
+        let result = self
+            .run_document(&self.database, query, &command, started)
+            .await;
         self.log(
             &command,
             started,
@@ -958,7 +863,7 @@ impl DatabaseDriver for MongoDriver {
     }
 
     async fn cancel_running_query(&self) -> Result<()> {
-        let active_query = self.active_cursor_query.lock().unwrap().take();
+        let active_query = self.active_cursor_query.lock().take();
         if let Some(active_query) = active_query {
             // Dropping the in-flight cursor (when execute_sql/query_page is
             // cancelled) makes the MongoDB driver send killCursors.
@@ -976,13 +881,14 @@ impl DatabaseDriver for MongoDriver {
 
 #[cfg(test)]
 mod tests {
+    use anyhow::Context;
+    use mongodb::bson::doc;
+
     use super::MongoDriver;
     use crate::{
         config::connection::ConnectionConfig,
         db::{DatabaseDriver, PageQueryRequest, value::DbValue},
     };
-    use anyhow::Context;
-    use mongodb::bson::doc;
 
     #[tokio::test]
     #[ignore = "requires TABULA_TEST_MONGODB_URI pointing to a disposable MongoDB database"]
@@ -997,7 +903,7 @@ mod tests {
         });
         let config = ConnectionConfig::from_uri("MongoDB integration test", &uri)
             .expect("valid MongoDB connection configuration");
-        let driver = MongoDriver::connect(&config, password.as_deref())
+        let driver = MongoDriver::connect(&config, password.as_deref(), None)
             .await
             .expect("connect to MongoDB");
         let server = driver.ping().await.expect("ping MongoDB");

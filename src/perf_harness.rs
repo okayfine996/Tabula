@@ -1,5 +1,6 @@
-use crate::db::{Column, QueryResultSet, value::DbValue};
 use std::{env, sync::Arc, time::Duration};
+
+use crate::db::{Column, QueryResultSet, value::DbValue};
 
 pub struct ScrollConfig {
     pub rows: usize,
@@ -9,9 +10,7 @@ pub struct ScrollConfig {
 }
 
 pub fn scroll_config() -> Option<ScrollConfig> {
-    if env::var_os("TABULA_PERF_SCROLL").is_none() {
-        return None;
-    }
+    env::var_os("TABULA_PERF_SCROLL")?;
 
     Some(ScrollConfig {
         rows: 100_000,

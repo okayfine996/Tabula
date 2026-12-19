@@ -1,14 +1,23 @@
-use anyhow::{Context, Result};
-use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    fs,
     path::PathBuf,
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
 };
+
+use anyhow::{Context, Result};
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+
+use super::palette::CellColors;
+use crate::local_file::{MIB, read_text, write_limited};
+
+const SETTINGS_LIMIT: u64 = MIB;
+const LAYOUT_LIMIT: u64 = 8 * MIB;
+const DRAFT_LIMIT: u64 = 64 * MIB;
+
 static DRAFT_WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static SETTINGS_WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static DOCK_LAYOUT_WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -21,11 +30,16 @@ pub struct AppSettings {
     pub formatter_indent_width: u8,
     pub editor_font_size: u8,
     pub grid_row_height: u8,
+    #[serde(rename = "cellColors")]
+    pub(crate) cell_colors: CellColors,
+    /// Zero lets the workbench adapt the split to the current window.
     pub result_panel_height: u16,
     pub editor_font_family: String,
     pub connection_sync_path: Option<String>,
     pub ai_endpoint: String,
     pub ai_model: String,
+    pub ai_credential_account: Option<String>,
+    pub ai_keyless: bool,
     pub shortcut_overrides: BTreeMap<String, String>,
     pub vim_mode_enabled: bool,
 }
@@ -36,13 +50,16 @@ impl Default for AppSettings {
             follow_system: true,
             formatter_lowercase_keywords: false,
             formatter_indent_width: 2,
-            editor_font_size: 12,
+            editor_font_size: 14,
             grid_row_height: 36,
-            result_panel_height: 300,
+            cell_colors: CellColors::default(),
+            result_panel_height: 0,
             editor_font_family: "monospace".into(),
             connection_sync_path: None,
             ai_endpoint: "https://api.openai.com/v1".into(),
             ai_model: String::new(),
+            ai_credential_account: None,
+            ai_keyless: false,
             shortcut_overrides: BTreeMap::new(),
             vim_mode_enabled: false,
         }
@@ -54,201 +71,90 @@ fn path() -> Result<PathBuf> {
         .config_dir()
         .join("settings.toml"))
 }
-fn commit_temp_file(
-    temporary: &std::path::Path,
-    path: &std::path::Path,
-    label: &str,
-) -> Result<()> {
-    match fs::rename(temporary, path) {
-        Ok(()) => Ok(()),
-        Err(error) if path.exists() => {
-            let nonce = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos();
-            let backup = path.with_extension(format!("backup.{}.{}", std::process::id(), nonce));
-            fs::rename(path, &backup)
-                .with_context(|| format!("preserve {} after {error}", path.display()))?;
-            if let Err(replace_error) = fs::rename(temporary, path) {
-                return match fs::rename(&backup, path) {
-                    Ok(()) => Err(replace_error)
-                        .with_context(|| format!("{label}; previous file was restored")),
-                    Err(restore_error) => Err(anyhow::anyhow!(
-                        "{label} failed: {replace_error}; restoring previous file failed: {restore_error}; backup remains at {}",
-                        backup.display()
-                    )),
-                };
-            }
-            let _ = fs::remove_file(backup);
-            Ok(())
-        }
-        Err(error) => Err(error).with_context(|| label.to_owned()),
+fn load_for_edit() -> Result<AppSettings> {
+    let path = path()?;
+    if !path.try_exists()? {
+        return Ok(AppSettings::default());
     }
+    let text = read_text(&path, SETTINGS_LIMIT)?;
+    toml::from_str(&text).context("无法解析设置，已保留原文件")
 }
+
 pub fn load() -> AppSettings {
-    path()
-        .ok()
-        .and_then(|p| fs::read_to_string(p).ok())
-        .and_then(|s| toml::from_str(&s).ok())
-        .unwrap_or_default()
+    load_for_edit().unwrap_or_else(|_| {
+        tracing::warn!("无法读取本地设置，暂时使用默认值");
+        AppSettings::default()
+    })
 }
 fn save_unlocked(settings: &AppSettings) -> Result<()> {
-    let p = path()?;
-    fs::create_dir_all(p.parent().context("settings path has no parent")?)?;
-    let temporary = p.with_extension("toml.tmp");
-    fs::write(&temporary, toml::to_string_pretty(settings)?)?;
-    commit_temp_file(&temporary, &p, "save settings")
+    write_limited(
+        &path()?,
+        toml::to_string_pretty(settings)?.as_bytes(),
+        SETTINGS_LIMIT,
+    )
 }
 pub fn save_if_current(
     settings: &AppSettings,
     revision: u64,
     latest_revision: &Arc<AtomicU64>,
 ) -> Result<()> {
-    let _guard = SETTINGS_WRITE_LOCK
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .unwrap();
+    let _guard = SETTINGS_WRITE_LOCK.get_or_init(|| Mutex::new(())).lock();
     if latest_revision.load(Ordering::Relaxed) != revision {
         return Ok(());
     }
-    save_unlocked(settings)
+    // Layout saves are debounced. Read the latest unrelated settings under
+    // the write lock so a drag cannot undo a keymap or sync change.
+    let mut current = load_for_edit()?;
+    current.light_theme = settings.light_theme;
+    current.follow_system = settings.follow_system;
+    current.formatter_lowercase_keywords = settings.formatter_lowercase_keywords;
+    current.formatter_indent_width = settings.formatter_indent_width;
+    current.editor_font_size = settings.editor_font_size;
+    current
+        .editor_font_family
+        .clone_from(&settings.editor_font_family);
+    current.grid_row_height = settings.grid_row_height;
+    current.cell_colors = settings.cell_colors;
+    current.result_panel_height = settings.result_panel_height;
+    save_unlocked(&current)
 }
 
 pub fn set_connection_sync_path(sync_path: Option<String>) -> Result<()> {
-    let _guard = SETTINGS_WRITE_LOCK
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .unwrap();
-    let mut settings = load();
+    let _guard = SETTINGS_WRITE_LOCK.get_or_init(|| Mutex::new(())).lock();
+    let mut settings = load_for_edit()?;
     settings.connection_sync_path = sync_path;
     save_unlocked(&settings)
 }
 
-pub fn set_ai_config(endpoint: String, model: String) -> Result<()> {
-    let _guard = SETTINGS_WRITE_LOCK
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .unwrap();
-    let mut settings = load();
+pub fn set_ai_config(
+    endpoint: String,
+    model: String,
+    account: String,
+    keyless: bool,
+) -> Result<()> {
+    let _guard = SETTINGS_WRITE_LOCK.get_or_init(|| Mutex::new(())).lock();
+    let mut settings = load_for_edit()?;
     settings.ai_endpoint = endpoint;
     settings.ai_model = model;
+    settings.ai_credential_account = Some(account);
+    settings.ai_keyless = keyless;
     save_unlocked(&settings)
 }
 
 pub fn set_shortcut_overrides(overrides: BTreeMap<String, String>) -> Result<()> {
-    let _guard = SETTINGS_WRITE_LOCK
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .unwrap();
-    let mut settings = load();
+    let _guard = SETTINGS_WRITE_LOCK.get_or_init(|| Mutex::new(())).lock();
+    let mut settings = load_for_edit()?;
     settings.shortcut_overrides = overrides;
     save_unlocked(&settings)
 }
 
 pub fn set_vim_mode_enabled(enabled: bool) -> Result<()> {
-    let _guard = SETTINGS_WRITE_LOCK
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .unwrap();
-    let mut settings = load();
+    let _guard = SETTINGS_WRITE_LOCK.get_or_init(|| Mutex::new(())).lock();
+    let mut settings = load_for_edit()?;
     settings.vim_mode_enabled = enabled;
     save_unlocked(&settings)
 }
 
-pub fn valid_shortcut_syntax(value: &str) -> bool {
-    let mut parts = value.split('-').collect::<Vec<_>>();
-    let Some(key) = parts.pop() else {
-        return false;
-    };
-    if key.is_empty() || key.len() > 12 {
-        return false;
-    }
-    if parts
-        .iter()
-        .any(|part| !matches!(*part, "cmd" | "ctrl" | "alt" | "shift" | "fn"))
-    {
-        return false;
-    }
-    if !parts.is_empty()
-        && parts
-            .iter()
-            .collect::<std::collections::BTreeSet<_>>()
-            .len()
-            != parts.len()
-    {
-        return false;
-    }
-    let supported_key = matches!(
-        key,
-        "space" | "enter" | "escape" | "tab" | "backspace" | "delete"
-    ) || (key.len() <= 3
-        && key
-            .chars()
-            .all(|character| character.is_ascii_alphanumeric()))
-        || (key.len() == 1 && ".,;/'\\[]=-".contains(key));
-    supported_key && shortcut_identity(value).is_some()
-}
-
-fn shortcut_identity(value: &str) -> Option<String> {
-    let keystroke =
-        gpui_kit::Keystroke::parse_with_os(value, gpui_kit::OperatingSystem::Mac).ok()?;
-    let modifiers = keystroke.modifiers;
-    Some(format!(
-        "{}:{}:{}:{}:{}:{}",
-        modifiers.control,
-        modifiers.alt,
-        modifiers.shift,
-        modifiers.platform,
-        modifiers.function,
-        keystroke.key
-    ))
-}
-
-pub fn valid_shortcut_overrides(overrides: &BTreeMap<String, String>) -> bool {
-    const ACTIONS: &[(&str, &[&str])] = &[
-        ("command_palette", &["cmd-k", "ctrl-k"]),
-        ("new_query", &["cmd-n", "ctrl-n"]),
-        ("close_tab", &["cmd-w", "ctrl-w"]),
-        ("toggle_sidebar", &["cmd-b", "ctrl-b"]),
-        ("toggle_inspector", &["cmd-shift-i", "ctrl-shift-i"]),
-        ("execute_query", &["cmd-enter", "ctrl-enter"]),
-        ("execute_all", &["cmd-shift-enter", "ctrl-shift-enter"]),
-        ("commit_grid", &["cmd-s", "ctrl-s"]),
-        ("refresh_objects", &["cmd-r", "ctrl-r", "f5"]),
-        ("stop_query", &["cmd-.", "ctrl-.", "escape"]),
-    ];
-    // Completion is bound outside the configurable action set in `main`, so
-    // reserve it here as part of the effective shortcut map.
-    let mut effective = std::collections::BTreeSet::from([
-        shortcut_identity("ctrl-space").expect("fixed shortcut is valid")
-    ]);
-    if overrides
-        .keys()
-        .any(|key| !ACTIONS.iter().any(|(action, _)| action == key))
-    {
-        return false;
-    }
-    for (action, defaults) in ACTIONS {
-        if let Some(value) = overrides.get(*action) {
-            if !valid_shortcut_syntax(value) {
-                return false;
-            }
-            if !effective.insert(shortcut_identity(value).unwrap()) {
-                return false;
-            }
-        } else {
-            for default in *defaults {
-                let Some(identity) = shortcut_identity(default) else {
-                    return false;
-                };
-                if !effective.insert(identity) {
-                    return false;
-                }
-            }
-        }
-    }
-    true
-}
 fn dock_layout_path() -> Result<PathBuf> {
     Ok(directories::ProjectDirs::from("dev", "Tabula", "Tabula")
         .context("no application config directory")?
@@ -256,26 +162,18 @@ fn dock_layout_path() -> Result<PathBuf> {
         .join("dock-layout.json"))
 }
 pub fn load_dock_layout() -> Option<String> {
-    fs::read_to_string(dock_layout_path().ok()?).ok()
+    read_text(&dock_layout_path().ok()?, LAYOUT_LIMIT).ok()
 }
 pub fn save_dock_layout_if_current(
     layout: &str,
     revision: u64,
     latest_revision: &Arc<AtomicU64>,
 ) -> Result<()> {
-    let _guard = DOCK_LAYOUT_WRITE_LOCK
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .unwrap();
+    let _guard = DOCK_LAYOUT_WRITE_LOCK.get_or_init(|| Mutex::new(())).lock();
     if latest_revision.load(Ordering::Relaxed) != revision {
         return Ok(());
     }
-    let path = dock_layout_path()?;
-    let parent = path.parent().context("dock layout path has no parent")?;
-    fs::create_dir_all(parent)?;
-    let temporary = path.with_extension("json.tmp");
-    fs::write(&temporary, layout)?;
-    commit_temp_file(&temporary, &path, "save dock layout")
+    write_limited(&dock_layout_path()?, layout.as_bytes(), LAYOUT_LIMIT)
 }
 fn draft_path() -> Result<PathBuf> {
     Ok(directories::ProjectDirs::from("dev", "Tabula", "Tabula")
@@ -284,7 +182,7 @@ fn draft_path() -> Result<PathBuf> {
         .join("draft.sql"))
 }
 pub fn load_draft() -> Option<String> {
-    fs::read_to_string(draft_path().ok()?).ok()
+    read_text(&draft_path().ok()?, DRAFT_LIMIT).ok()
 }
 fn drafts_path() -> Result<PathBuf> {
     Ok(directories::ProjectDirs::from("dev", "Tabula", "Tabula")
@@ -293,32 +191,23 @@ fn drafts_path() -> Result<PathBuf> {
         .join("drafts.json"))
 }
 pub fn load_drafts() -> Vec<String> {
-    if let Ok(path) = drafts_path() {
-        if let Ok(contents) = fs::read_to_string(path) {
-            if let Ok(drafts) = serde_json::from_str::<Vec<String>>(&contents) {
-                return drafts;
-            }
-        }
+    if let Ok(path) = drafts_path()
+        && let Ok(contents) = read_text(&path, DRAFT_LIMIT)
+        && let Ok(drafts) = serde_json::from_str::<Vec<String>>(&contents)
+    {
+        return drafts;
     }
     load_draft().into_iter().collect()
 }
 pub fn save_drafts(drafts: &[String]) -> Result<()> {
-    let path = drafts_path()?;
-    let parent = path.parent().context("drafts path has no parent")?;
-    fs::create_dir_all(parent)?;
-    let temporary = path.with_extension("json.tmp");
-    fs::write(&temporary, serde_json::to_vec(drafts)?)?;
-    commit_temp_file(&temporary, &path, "save SQL drafts")
+    write_limited(&drafts_path()?, &serde_json::to_vec(drafts)?, DRAFT_LIMIT)
 }
 pub fn save_drafts_if_current(
     drafts: &[String],
     revision: u64,
     latest_revision: &Arc<AtomicU64>,
 ) -> Result<()> {
-    let _guard = DRAFT_WRITE_LOCK
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .unwrap();
+    let _guard = DRAFT_WRITE_LOCK.get_or_init(|| Mutex::new(())).lock();
     if latest_revision.load(Ordering::Relaxed) != revision {
         return Ok(());
     }

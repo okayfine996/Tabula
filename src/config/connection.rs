@@ -1,13 +1,22 @@
-use anyhow::{Context, Result};
-use serde::{Deserialize, Serialize};
 use std::{
-    fs,
     path::PathBuf,
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
 };
+
+use anyhow::{Context, Result};
+use parking_lot::Mutex;
+use secrecy::SecretString;
+use serde::{Deserialize, Serialize};
+use tracing::warn;
+
+use super::ssh::{SshTunnelConfig, is_ssh_option};
+use crate::local_file::{MIB, read_text, write_limited};
+
+const MAX_PROFILE_FILE: u64 = 16 * MIB;
+const MAX_CONNECTIONS: usize = 4096;
 
 static CONNECTION_WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static CONNECTION_SYNC_WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -21,6 +30,7 @@ pub enum DatabaseKind {
     Redis,
     SqlServer,
     MongoDb,
+    Odbc,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ConnectionConfig {
@@ -45,6 +55,9 @@ pub struct ConnectionConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub folder: Option<String>,
     pub read_only: bool,
+    /// Ask at connection time instead of reading or saving a database password.
+    #[serde(default)]
+    pub prompt_password: bool,
     #[serde(default = "default_true")]
     pub safe_mode: bool,
     #[serde(default)]
@@ -68,28 +81,17 @@ pub struct ConnectionConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uri_options: Option<String>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct SshTunnelConfig {
-    pub host: String,
-    #[serde(default = "default_ssh_port")]
-    pub port: u16,
-    pub username: String,
-    #[serde(default = "default_ssh_auth")]
-    pub auth: String,
-    #[serde(default)]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub private_key: Option<String>,
+/// Short-lived credentials are kept outside the serializable settings.
+#[derive(Debug)]
+pub(crate) struct ConnectionInput {
+    pub(crate) config: ConnectionConfig,
+    pub(crate) password: Option<SecretString>,
+    pub(crate) ssh_secret: Option<SecretString>,
 }
 
 #[derive(Serialize, Deserialize)]
 struct ConnectionFile {
     connections: Vec<ConnectionConfig>,
-}
-fn default_ssh_port() -> u16 {
-    22
-}
-fn default_ssh_auth() -> String {
-    "agent".into()
 }
 fn default_true() -> bool {
     true
@@ -97,9 +99,63 @@ fn default_true() -> bool {
 fn default_ssl_mode() -> String {
     "prefer".into()
 }
+pub fn validate_dsn(name: &str) -> Result<()> {
+    anyhow::ensure!(
+        !name.trim().is_empty()
+            && name.trim() == name
+            && name.chars().count() <= 32
+            && !name
+                .chars()
+                .any(|ch| ch.is_control() || "[]{}(),;?*=!@\\/".contains(ch)),
+        "请输入已注册的数据源名称（DSN），不支持连接字符串或文件路径"
+    );
+    Ok(())
+}
+
 impl ConnectionConfig {
+    /// Database selection can change within the same authenticated endpoint.
+    /// DSNs, topology, and SSH routing determine where a saved secret is sent.
+    pub(crate) fn same_login(&self, other: &Self) -> bool {
+        self.kind == other.kind
+            && self.host == other.host
+            && self.port == other.port
+            && self.username == other.username
+            && self.ssh_tunnel == other.ssh_tunnel
+            && self.uri_scheme == other.uri_scheme
+            && self.uri_options == other.uri_options
+            && (self.kind != DatabaseKind::Odbc || self.database == other.database)
+    }
+
+    /// Namespace used by metadata and paging APIs. PostgreSQL resolves an
+    /// unspecified schema through the driver's search path.
+    pub fn catalog_namespace(&self) -> &str {
+        let database = self.database.as_deref();
+        match self.kind {
+            DatabaseKind::Sqlite => "main",
+            DatabaseKind::Postgres | DatabaseKind::Odbc => {
+                self.schema.as_deref().unwrap_or_default()
+            }
+            DatabaseKind::Mysql => database.unwrap_or_default(),
+            DatabaseKind::Clickhouse => database.unwrap_or("default"),
+            DatabaseKind::Redis => database.unwrap_or("0"),
+            DatabaseKind::SqlServer => database.unwrap_or("master"),
+            DatabaseKind::MongoDb => database.unwrap_or("test"),
+        }
+    }
+
     pub fn from_uri(name: impl Into<String>, uri: &str) -> Result<Self> {
-        let name = name.into();
+        Ok(Self::parse_input(name.into(), uri)?.config)
+    }
+
+    pub(crate) fn parse_input(name: String, uri: &str) -> Result<ConnectionInput> {
+        anyhow::ensure!(
+            uri.len() <= 64 * 1024 && name.len() <= 1024,
+            "连接名或地址过长"
+        );
+        anyhow::ensure!(
+            !uri.chars().any(char::is_control),
+            "连接地址不能包含控制字符"
+        );
         if uri == ":memory:" || uri.starts_with("sqlite:") {
             let raw_path = uri
                 .strip_prefix("sqlite://")
@@ -113,35 +169,57 @@ impl ConnectionConfig {
             } else {
                 path
             };
-            return Ok(Self {
-                id: name.clone(),
-                name,
-                kind: DatabaseKind::Sqlite,
-                host: None,
-                port: None,
-                username: None,
-                database: None,
-                schema: None,
-                sqlite_path: Some(if path.is_empty() {
-                    ":memory:".into()
-                } else {
-                    path
-                }),
-                environment: "Local".into(),
-                folder: None,
-                read_only: false,
-                safe_mode: true,
-                is_demo: false,
-                ssl_mode: default_ssl_mode(),
-                ssl_ca: None,
-                ssl_cert: None,
-                ssl_key: None,
-                ssh_tunnel: None,
-                uri_scheme: None,
-                uri_options: None,
+            return Ok(ConnectionInput {
+                password: None,
+                ssh_secret: None,
+                config: Self {
+                    id: name.clone(),
+                    name,
+                    kind: DatabaseKind::Sqlite,
+                    host: None,
+                    port: None,
+                    username: None,
+                    database: None,
+                    schema: None,
+                    sqlite_path: Some(if path.is_empty() {
+                        ":memory:".into()
+                    } else {
+                        path
+                    }),
+                    environment: "Local".into(),
+                    folder: None,
+                    read_only: false,
+                    prompt_password: false,
+                    safe_mode: true,
+                    is_demo: false,
+                    ssl_mode: default_ssl_mode(),
+                    ssl_ca: None,
+                    ssl_cert: None,
+                    ssl_key: None,
+                    ssh_tunnel: None,
+                    uri_scheme: None,
+                    uri_options: None,
+                },
             });
         }
         let u = url::Url::parse(uri).context("invalid database URI")?;
+        anyhow::ensure!(
+            u.query_pairs().take(129).count() <= 128 && u.port() != Some(0),
+            "连接选项过多或端口无效"
+        );
+        let password = u
+            .password()
+            .map(|encoded| -> Result<SecretString> {
+                let value = percent_encoding::percent_decode_str(encoded)
+                    .decode_utf8()
+                    .context("数据库密码编码无效")?;
+                anyhow::ensure!(
+                    value.len() <= 4096 && !value.contains(char::from(0)),
+                    "数据库密码过长或包含空字符"
+                );
+                Ok(SecretString::from(value.into_owned()))
+            })
+            .transpose()?;
         let kind = match u.scheme() {
             "postgres" | "postgresql" => DatabaseKind::Postgres,
             "mysql" | "mariadb" => DatabaseKind::Mysql,
@@ -149,11 +227,23 @@ impl ConnectionConfig {
             "redis" | "rediss" => DatabaseKind::Redis,
             "sqlserver" | "mssql" => DatabaseKind::SqlServer,
             "mongodb" | "mongodb+srv" => DatabaseKind::MongoDb,
+            "odbc" => DatabaseKind::Odbc,
             _ => anyhow::bail!("unsupported database URI scheme"),
         };
         let database = percent_encoding::percent_decode_str(u.path().trim_start_matches('/'))
             .decode_utf8_lossy()
             .into_owned();
+        if kind == DatabaseKind::Odbc {
+            anyhow::ensure!(
+                matches!(u.host_str(), None | Some("localhost"))
+                    && u.port().is_none()
+                    && u.fragment().is_none()
+                    && u.query_pairs().all(|(key, _)| key == "schema"),
+                "ODBC 请使用 odbc://用户名@localhost/数据源名?schema=模式，主机和 TLS 在系统 DSN \
+                 中配置"
+            );
+            validate_dsn(&database)?;
+        }
         let ssl_mode = u
             .query_pairs()
             .find(|(key, _)| matches!(key.as_ref(), "sslmode" | "ssl-mode"))
@@ -202,16 +292,7 @@ impl ConnectionConfig {
                 .map(|(_, value)| value.into_owned())
         };
         let schema = query_value(&["schema", "search_path", "currentSchema"]);
-        let ssh_host = query_value(&["sshhost", "ssh-host"]);
-        let ssh_tunnel = ssh_host.map(|host| SshTunnelConfig {
-            host,
-            port: query_value(&["sshport", "ssh-port"])
-                .and_then(|p| p.parse().ok())
-                .unwrap_or_else(default_ssh_port),
-            username: query_value(&["sshuser", "ssh-user"]).unwrap_or_else(|| "root".into()),
-            auth: query_value(&["sshauth", "ssh-auth"]).unwrap_or_else(default_ssh_auth),
-            private_key: query_value(&["sshkey", "ssh-key"]),
-        });
+        let (ssh_tunnel, ssh_secret) = SshTunnelConfig::parse(&u)?;
         let clickhouse_secure = matches!(
             ssl_mode.to_ascii_lowercase().as_str(),
             "require"
@@ -223,19 +304,38 @@ impl ConnectionConfig {
                 | "no-verify"
                 | "insecure"
         );
-        let port = u.port().or_else(|| match &kind {
+        let redis = if kind == DatabaseKind::Redis {
+            let opts = super::redis::Options::parse(u.query())?;
+            opts.validate(&database, ssh_tunnel.is_some())?;
+            Some(opts)
+        } else {
+            None
+        };
+        let port = u.port().or(match &kind {
             DatabaseKind::Clickhouse if clickhouse_secure => Some(8443),
             DatabaseKind::Clickhouse => Some(8123),
+            DatabaseKind::Redis
+                if matches!(
+                    redis.as_ref().map(|o| &o.mode),
+                    Some(super::redis::Mode::Sentinel { .. })
+                ) =>
+            {
+                Some(26379)
+            }
             DatabaseKind::Redis => Some(6379),
             DatabaseKind::SqlServer => Some(1433),
             DatabaseKind::MongoDb => Some(27017),
             _ => None,
         });
         let (uri_scheme, uri_options) = if kind == DatabaseKind::MongoDb {
-            let options = u.query_pairs().collect::<Vec<_>>();
+            let options = u
+                .query_pairs()
+                .filter(|(key, _)| !is_ssh_option(key))
+                .collect::<Vec<_>>();
             if options.iter().any(|(key, _)| is_sensitive_uri_option(key)) {
                 anyhow::bail!(
-                    "Sensitive MongoDB URI query options cannot be stored in the connection file; use Keychain credentials instead"
+                    "Sensitive MongoDB URI query options cannot be stored in the connection file; \
+                     use Keychain credentials instead"
                 );
             }
             let mut serializer = url::form_urlencoded::Serializer::new(String::new());
@@ -250,9 +350,9 @@ impl ConnectionConfig {
                 (!query.is_empty()).then_some(query),
             )
         } else {
-            (None, None)
+            (None, redis.and_then(|opts| opts.query()))
         };
-        Ok(Self {
+        let config = Self {
             id: name.clone(),
             name,
             kind,
@@ -273,6 +373,7 @@ impl ConnectionConfig {
             environment: "Development".into(),
             folder: None,
             read_only: false,
+            prompt_password: false,
             safe_mode: true,
             is_demo: false,
             ssl_mode,
@@ -282,12 +383,18 @@ impl ConnectionConfig {
             ssh_tunnel,
             uri_scheme,
             uri_options,
+        };
+        validate_persistable_connection(&config)?;
+        Ok(ConnectionInput {
+            config,
+            password,
+            ssh_secret,
         })
     }
     pub fn demo() -> Self {
         Self {
             id: "demo-sqlite".into(),
-            name: "Example SQLite".into(),
+            name: "示例商店".into(),
             kind: DatabaseKind::Sqlite,
             host: None,
             port: None,
@@ -298,6 +405,7 @@ impl ConnectionConfig {
             environment: "Local".into(),
             folder: None,
             read_only: false,
+            prompt_password: false,
             safe_mode: true,
             is_demo: true,
             ssl_mode: default_ssl_mode(),
@@ -319,11 +427,10 @@ pub fn config_path() -> Result<PathBuf> {
 fn publish_connections(items: &[ConnectionConfig]) {
     let _guard = CONNECTION_SYNC_WRITE_LOCK
         .get_or_init(|| Mutex::new(()))
-        .lock()
-        .unwrap();
+        .lock();
     let latest = load_connections().unwrap_or_else(|_| items.to_vec());
-    if let Err(error) = super::sync::publish_configured_locked(&latest) {
-        eprintln!("Tabula encrypted sync update failed: {error}");
+    if super::sync::publish_configured_locked(&latest).is_err() {
+        warn!("无法更新加密的连接配置包");
     }
 }
 
@@ -335,10 +442,7 @@ pub(crate) fn merge_synced_connections(
     let changed;
     let merged;
     {
-        let _guard = CONNECTION_WRITE_LOCK
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .unwrap();
+        let _guard = CONNECTION_WRITE_LOCK.get_or_init(|| Mutex::new(())).lock();
         let existing = load_connections()?;
         let mut updated = existing.clone();
         for incoming in imported {
@@ -376,10 +480,7 @@ pub(crate) fn save_connections_if_current_locked(
     latest_revision: &Arc<AtomicU64>,
 ) -> Result<bool> {
     {
-        let _guard = CONNECTION_WRITE_LOCK
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .unwrap();
+        let _guard = CONNECTION_WRITE_LOCK.get_or_init(|| Mutex::new(())).lock();
         if latest_revision.load(Ordering::Relaxed) != revision {
             return Ok(false);
         }
@@ -392,57 +493,49 @@ pub fn save_connections_to(path: &std::path::Path, items: &[ConnectionConfig]) -
     for item in items {
         validate_persistable_connection(item)?;
     }
-    let p = path;
-    if let Some(parent) = p.parent().filter(|parent| !parent.as_os_str().is_empty()) {
-        fs::create_dir_all(parent)?;
-    }
-    let temp = p.with_extension("toml.tmp");
+    anyhow::ensure!(items.len() <= MAX_CONNECTIONS, "连接配置过多");
     let document = ConnectionFile {
         connections: items.to_vec(),
     };
-    fs::write(&temp, toml::to_string_pretty(&document)?)?;
-    match fs::rename(&temp, p) {
-        Ok(()) => {}
-        Err(error) if p.exists() => {
-            let nonce = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos();
-            let backup = p.with_extension(format!("toml.{}.{}.bak", std::process::id(), nonce));
-            fs::rename(p, &backup)
-                .with_context(|| format!("preserve {} after {error}", p.display()))?;
-            if let Err(replace_error) = fs::rename(&temp, p) {
-                return match fs::rename(&backup, p) {
-                    Ok(()) => Err(replace_error).with_context(|| {
-                        format!(
-                            "replace {}; previous configuration was restored",
-                            p.display()
-                        )
-                    }),
-                    Err(restore_error) => Err(anyhow::anyhow!(
-                        "replace {} failed: {replace_error}; restoring the previous configuration failed: {restore_error}; backup remains at {}",
-                        p.display(),
-                        backup.display()
-                    )),
-                };
-            }
-            let _ = fs::remove_file(backup);
-        }
-        Err(error) => return Err(error.into()),
-    }
-    Ok(())
+    write_limited(
+        path,
+        toml::to_string_pretty(&document)?.as_bytes(),
+        MAX_PROFILE_FILE,
+    )
 }
 
-fn validate_persistable_connection(config: &ConnectionConfig) -> Result<()> {
+pub(super) fn validate_persistable_connection(config: &ConnectionConfig) -> Result<()> {
+    if let Some(ssh) = &config.ssh_tunnel {
+        ssh.check()?;
+        anyhow::ensure!(
+            !matches!(config.kind, DatabaseKind::Odbc | DatabaseKind::Sqlite),
+            "该连接不支持 SSH 隧道"
+        );
+        anyhow::ensure!(
+            config.uri_scheme.as_deref() != Some("mongodb+srv"),
+            "MongoDB SRV 发现无法通过单个 SSH 隧道连接"
+        );
+    }
+    if config.kind == DatabaseKind::Odbc {
+        validate_dsn(config.database.as_deref().unwrap_or(""))?;
+        anyhow::ensure!(
+            config.uri_options.is_none()
+                && config.ssh_tunnel.is_none()
+                && config.port.is_none()
+                && matches!(config.host.as_deref(), None | Some("localhost")),
+            "ODBC 数据源的网络和认证选项请在系统 DSN 中配置"
+        );
+    }
     if config.kind != DatabaseKind::MongoDb {
         return Ok(());
     }
     for (key, _) in
         url::form_urlencoded::parse(config.uri_options.as_deref().unwrap_or_default().as_bytes())
     {
-        if is_sensitive_uri_option(&key) {
+        if is_sensitive_uri_option(&key) || is_ssh_option(&key) {
             anyhow::bail!(
-                "Sensitive MongoDB URI query options cannot be stored in the connection file; use Keychain credentials instead"
+                "Sensitive MongoDB URI query options cannot be stored in the connection file; use \
+                 Keychain credentials instead"
             );
         }
     }
@@ -453,6 +546,7 @@ fn is_sensitive_uri_option(key: &str) -> bool {
     let key = key.to_ascii_lowercase();
     [
         "password",
+        "passphrase",
         "token",
         "secret",
         "credential",
@@ -466,11 +560,18 @@ pub fn load_connections() -> Result<Vec<ConnectionConfig>> {
     load_connections_from(&config_path()?)
 }
 pub fn load_connections_from(path: &std::path::Path) -> Result<Vec<ConnectionConfig>> {
-    let p = path;
-    if !p.exists() {
+    if !path.try_exists()? {
         return Ok(vec![]);
-    };
-    let document: ConnectionFile = toml::from_str(&fs::read_to_string(p)?)?;
+    }
+    let document: ConnectionFile = toml::from_str(&read_text(path, MAX_PROFILE_FILE)?)
+        .map_err(|_| anyhow::anyhow!("连接文件格式无效"))?;
+    anyhow::ensure!(
+        document.connections.len() <= MAX_CONNECTIONS,
+        "连接配置过多"
+    );
+    for item in &document.connections {
+        validate_persistable_connection(item)?;
+    }
     Ok(document.connections)
 }
 
@@ -479,10 +580,33 @@ mod tests {
     use super::{ConnectionConfig, DatabaseKind};
 
     #[test]
+    fn metadata_uses_the_engine_namespace() {
+        let mut config = ConnectionConfig::from_uri("local", ":memory:").unwrap();
+        for (kind, expected) in [
+            (DatabaseKind::Sqlite, "main"),
+            (DatabaseKind::Redis, "0"),
+            (DatabaseKind::MongoDb, "test"),
+            (DatabaseKind::SqlServer, "master"),
+            (DatabaseKind::Clickhouse, "default"),
+        ] {
+            config.kind = kind;
+            assert_eq!(config.catalog_namespace(), expected);
+        }
+        config.kind = DatabaseKind::Postgres;
+        config.database = Some("shop".into());
+        assert_eq!(config.catalog_namespace(), "");
+        config.schema = Some("catalog".into());
+        assert_eq!(config.catalog_namespace(), "catalog");
+        config.kind = DatabaseKind::Mysql;
+        assert_eq!(config.catalog_namespace(), "shop");
+    }
+
+    #[test]
     fn postgres_uri_decodes_connection_fields_and_tls_options() {
         let config = ConnectionConfig::from_uri(
             "staging",
-            "postgres://db%20user:p%40ss@db.example:5433/app%20db?sslmode=verify-full&sslrootcert=%2Ftmp%2Fca.pem",
+            "postgres://db%20user:p%40ss@db.example:5433/app%20db?sslmode=verify-full&\
+             sslrootcert=%2Ftmp%2Fca.pem",
         )
         .expect("valid PostgreSQL URI");
 
@@ -529,22 +653,16 @@ mod tests {
     fn persisted_connection_metadata_does_not_contain_uri_secrets() {
         let config = ConnectionConfig::from_uri(
             "private",
-            "postgres://user:database-secret@db.example/app?sshhost=bastion&sshauth=password&sshpassword=ssh-secret&sshpassphrase=key-secret",
+            "postgres://user:database-secret@db.example/app?sshhost=bastion&sshuser=web&\
+             sshauth=password&sshpassword=ssh-secret",
         )
         .expect("valid PostgreSQL URI");
-        let path = std::env::temp_dir().join(format!(
-            "tabula-connection-test-{}-{}.toml",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("profile.toml");
         super::save_connections_to(&path, &[config]).expect("save connection metadata");
-        let serialized = std::fs::read_to_string(&path).expect("read connection metadata");
+        let serialized =
+            super::read_text(&path, super::MAX_PROFILE_FILE).expect("read connection metadata");
         let loaded = super::load_connections_from(&path).expect("load connection metadata");
-        let _ = std::fs::remove_file(&path);
 
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].name, "private");

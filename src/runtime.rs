@@ -1,11 +1,12 @@
-use anyhow::{Context, Result};
 use std::future::Future;
+
+use anyhow::{Context, Result};
 use tokio::runtime::{Builder, Runtime};
 
 pub struct AppRuntime(Runtime);
 impl AppRuntime {
-    pub fn new() -> Self {
-        Self(
+    pub fn new() -> Result<Self> {
+        Ok(Self(
             Builder::new_multi_thread()
                 // A desktop client does not benefit from one Tokio worker per
                 // logical CPU at launch; keep enough workers for concurrent
@@ -13,8 +14,8 @@ impl AppRuntime {
                 .worker_threads(4)
                 .enable_all()
                 .build()
-                .expect("Tokio runtime"),
-        )
+                .context("无法初始化 Tokio 后台任务")?,
+        ))
     }
     pub fn spawn<F>(&self, future: F) -> tokio::task::JoinHandle<F::Output>
     where
@@ -28,11 +29,7 @@ impl AppRuntime {
         F: Future<Output = T> + Send + 'static,
         T: Send + 'static,
     {
-        let (sender, receiver) = tokio::sync::oneshot::channel();
-        self.spawn(async move {
-            let _ = sender.send(future.await);
-        });
-        receiver.await.context("background Tokio runtime stopped")
+        self.spawn(future).await.context("后台任务中断")
     }
 
     pub async fn run_blocking<F, T>(&self, operation: F) -> Result<T>

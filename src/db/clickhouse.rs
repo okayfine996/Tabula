@@ -1,19 +1,23 @@
+use std::{
+    net::SocketAddr,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+
+use anyhow::{Context, Result};
+use async_trait::async_trait;
+use parking_lot::Mutex;
+use secrecy::SecretString;
+use serde_json::Value;
+
 use super::{
     Column, DatabaseDriver, PageQueryRequest, QueryResultSet, ServerInfo,
     schema::{TableColumn, TableSchema},
     value::DbValue,
 };
-use crate::{config::connection::ConnectionConfig, state::RawQueryLogger};
-use anyhow::{Context, Result};
-use async_trait::async_trait;
-use serde_json::Value;
-use std::{
-    net::SocketAddr,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
-};
+use crate::{config::connection::ConnectionConfig, local_file::read_pem, state::RawQueryLogger};
 
 pub struct ClickHouseDriver {
     client: reqwest::Client,
@@ -28,7 +32,11 @@ pub struct ClickHouseDriver {
 }
 
 impl ClickHouseDriver {
-    pub async fn connect(config: &ConnectionConfig, password: Option<&str>) -> Result<Self> {
+    pub async fn connect(
+        config: &ConnectionConfig,
+        password: Option<&str>,
+        ssh_secret: Option<&SecretString>,
+    ) -> Result<Self> {
         let host = config.host.as_deref().context("missing ClickHouse host")?;
         let secure = matches!(
             config.ssl_mode.to_ascii_lowercase().as_str(),
@@ -51,7 +59,7 @@ impl ClickHouseDriver {
             Some(Arc::new(
                 tokio::time::timeout(
                     std::time::Duration::from_secs(5),
-                    super::ssh_tunnel::SshTunnel::open(ssh, &config.id, host, port),
+                    super::ssh_tunnel::SshTunnel::open(ssh, ssh_secret, host, port),
                 )
                 .await
                 .context("SSH tunnel connection timed out after 5 seconds")??,
@@ -80,17 +88,24 @@ impl ClickHouseDriver {
             );
         }
         if let Some(ca_path) = &config.ssl_ca {
-            let ca = std::fs::read(ca_path).context("read ClickHouse TLS CA certificate")?;
+            let ca = read_pem(ca_path)
+                .await
+                .context("read ClickHouse TLS CA certificate")?;
             client_builder = client_builder.add_root_certificate(
                 reqwest::Certificate::from_pem(&ca)
                     .context("parse ClickHouse TLS CA certificate")?,
             );
         }
         if let (Some(cert_path), Some(key_path)) = (&config.ssl_cert, &config.ssl_key) {
-            let mut identity =
-                std::fs::read(cert_path).context("read ClickHouse client certificate")?;
-            identity
-                .extend_from_slice(&std::fs::read(key_path).context("read ClickHouse client key")?);
+            let mut identity = read_pem(cert_path)
+                .await
+                .context("read ClickHouse client certificate")?;
+            identity.push(b'\n');
+            identity.extend_from_slice(
+                &read_pem(key_path)
+                    .await
+                    .context("read ClickHouse client key")?,
+            );
             client_builder = client_builder.identity(
                 reqwest::Identity::from_pem(&identity)
                     .context("parse ClickHouse client identity")?,
@@ -135,7 +150,7 @@ impl ClickHouseDriver {
 
     async fn request(&self, sql: &str, format_json: bool) -> Result<(String, u64)> {
         let query_id = self.query_id();
-        *self.active_query.lock().unwrap() = Some(query_id.clone());
+        *self.active_query.lock() = Some(query_id.clone());
         let query = if format_json && !has_format_clause(sql) {
             format!(
                 "{}\nFORMAT JSON",
@@ -185,7 +200,7 @@ impl ClickHouseDriver {
             Ok::<_, anyhow::Error>((body, written_rows))
         }
         .await;
-        let mut active = self.active_query.lock().unwrap();
+        let mut active = self.active_query.lock();
         if active.as_deref() == Some(query_id.as_str()) {
             *active = None;
         }
@@ -329,7 +344,8 @@ impl DatabaseDriver for ClickHouseDriver {
 
     async fn list_tables(&self, database: &str) -> Result<Vec<String>> {
         let sql = format!(
-            "SELECT name FROM system.tables WHERE database = '{}' AND engine NOT IN ('View', 'MaterializedView', 'LiveView', 'WindowView') ORDER BY name",
+            "SELECT name FROM system.tables WHERE database = '{}' AND engine NOT IN ('View', \
+             'MaterializedView', 'LiveView', 'WindowView') ORDER BY name",
             database.replace('\'', "''")
         );
         let result = self.query_result(&sql).await?;
@@ -342,7 +358,8 @@ impl DatabaseDriver for ClickHouseDriver {
 
     async fn list_views(&self, database: &str) -> Result<Vec<String>> {
         let sql = format!(
-            "SELECT name FROM system.tables WHERE database = '{}' AND engine IN ('View', 'MaterializedView', 'LiveView', 'WindowView') ORDER BY name",
+            "SELECT name FROM system.tables WHERE database = '{}' AND engine IN ('View', \
+             'MaterializedView', 'LiveView', 'WindowView') ORDER BY name",
             database.replace('\'', "''")
         );
         let result = self.query_result(&sql).await?;
@@ -355,7 +372,8 @@ impl DatabaseDriver for ClickHouseDriver {
 
     async fn list_indexes(&self, database: &str) -> Result<Vec<String>> {
         let sql = format!(
-            "SELECT concat(table, '.', name) AS index_name FROM system.data_skipping_indices WHERE database = '{}' ORDER BY table, name",
+            "SELECT concat(table, '.', name) AS index_name FROM system.data_skipping_indices \
+             WHERE database = '{}' ORDER BY table, name",
             database.replace('\'', "''")
         );
         let result = self.query_result(&sql).await?;
@@ -392,7 +410,8 @@ impl DatabaseDriver for ClickHouseDriver {
         let sql = format!("DESCRIBE TABLE {}", qualified(database, table));
         let description = self.query_result(&sql).await?;
         let primary_sql = format!(
-            "SELECT name FROM system.columns WHERE database = '{}' AND table = '{}' AND is_in_primary_key",
+            "SELECT name FROM system.columns WHERE database = '{}' AND table = '{}' AND \
+             is_in_primary_key",
             database.replace('\'', "''"),
             table.replace('\'', "''")
         );
@@ -418,7 +437,8 @@ impl DatabaseDriver for ClickHouseDriver {
             })
             .collect::<Vec<_>>();
         let indexes_sql = format!(
-            "SELECT name, type, expr FROM system.data_skipping_indices WHERE database = '{}' AND table = '{}' ORDER BY name",
+            "SELECT name, type, expr FROM system.data_skipping_indices WHERE database = '{}' AND \
+             table = '{}' ORDER BY name",
             database.replace('\'', "''"),
             table.replace('\'', "''")
         );
@@ -428,6 +448,7 @@ impl DatabaseDriver for ClickHouseDriver {
             .iter()
             .filter_map(|row| {
                 Some(super::schema::IndexSchema {
+                    simple: false,
                     name: row.first()?.display(),
                     index_type: row.get(1)?.display(),
                     columns: vec![row.get(2)?.display()],
@@ -566,7 +587,7 @@ impl DatabaseDriver for ClickHouseDriver {
     }
 
     async fn cancel_running_query(&self) -> Result<()> {
-        let query_id = self.active_query.lock().unwrap().clone();
+        let query_id = self.active_query.lock().clone();
         if let Some(query_id) = query_id {
             let sql = format!(
                 "KILL QUERY WHERE query_id = '{}' SYNC",
@@ -622,7 +643,7 @@ mod tests {
         });
         let config = ConnectionConfig::from_uri("ClickHouse integration test", &uri)
             .expect("valid ClickHouse connection configuration");
-        let driver = ClickHouseDriver::connect(&config, password.as_deref())
+        let driver = ClickHouseDriver::connect(&config, password.as_deref(), None)
             .await
             .expect("connect to ClickHouse");
         let server = driver.ping().await.expect("ping ClickHouse");
@@ -635,7 +656,8 @@ mod tests {
         let table = format!("tabula_it_{}_{}", std::process::id(), suffix);
         driver
             .execute_sql(&format!(
-                "CREATE TABLE {table} (id Int32, payload String) ENGINE = Memory; INSERT INTO {table} VALUES (1, 'alpha'), (2, 'beta')"
+                "CREATE TABLE {table} (id Int32, payload String) ENGINE = Memory; INSERT INTO \
+                 {table} VALUES (1, 'alpha'), (2, 'beta')"
             ))
             .await
             .expect("create and seed ClickHouse smoke table");

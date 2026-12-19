@@ -1,46 +1,80 @@
-use crate::config::connection::DatabaseKind;
+use std::{cell::RefCell, collections::BTreeMap, rc::Rc, sync::Arc};
+
 use anyhow::Result;
 use gpui_kit::{
     App, Task, Window,
-    component::input::{CompletionProvider, Rope},
+    component::input::{CompletionProvider, DefinitionProvider, EditorState, HoverProvider, Rope},
 };
 use lsp_types::{
     CompletionContext, CompletionItem, CompletionItemKind, CompletionResponse, CompletionTextEdit,
     Position, Range, TextEdit,
 };
-use std::{
-    collections::{BTreeMap, HashMap},
-    sync::{Arc, Mutex},
+use parking_lot::Mutex;
+
+use crate::{
+    config::connection::DatabaseKind,
+    db::{
+        schema::{TableColumn, TableSchema},
+        sql_tools::insight,
+    },
 };
 
 pub struct SqlCompletionProvider {
     tables: Arc<Mutex<Vec<String>>>,
-    schemas: Arc<Mutex<HashMap<String, Vec<String>>>>,
-    kind: Arc<Mutex<DatabaseKind>>,
+    schemas: RefCell<BTreeMap<String, Vec<TableColumn>>>,
+    kind: RefCell<DatabaseKind>,
 }
 
 impl SqlCompletionProvider {
     pub fn new(tables: Arc<Mutex<Vec<String>>>) -> Self {
         Self {
             tables,
-            schemas: Arc::new(Mutex::new(HashMap::new())),
-            kind: Arc::new(Mutex::new(DatabaseKind::Sqlite)),
+            schemas: RefCell::default(),
+            kind: RefCell::new(DatabaseKind::Sqlite),
         }
     }
 
     pub fn set_kind(&self, kind: DatabaseKind) {
-        *self.kind.lock().unwrap() = kind;
+        self.kind.replace(kind);
     }
 
-    pub fn cache_schema(&self, table: &str, columns: &[String]) {
+    pub fn cache_schema(&self, table: &TableSchema) {
         self.schemas
-            .lock()
-            .unwrap()
-            .insert(table.to_string(), columns.to_vec());
+            .borrow_mut()
+            .insert(table.name.clone(), table.columns.clone());
+    }
+    pub fn attach(self: &Rc<Self>, state: &mut EditorState) {
+        let lsp = state.lsp_mut();
+        lsp.completion_provider = Some(self.clone());
+        lsp.hover_provider = Some(self.clone());
+        lsp.definition_provider = Some(self.clone());
+    }
+    pub fn uncached(&self, sql: &str) -> Vec<String> {
+        let refs = table_references(&sql_tokens(sql));
+        let known = self.tables.lock();
+        let cached = self.schemas.borrow();
+        let mut out = vec![];
+        for (_, name) in refs {
+            let short = name.rsplit('.').next().unwrap_or(&name);
+            let table = known
+                .iter()
+                .find(|t| **t == name)
+                .or_else(|| known.iter().find(|t| t.eq_ignore_ascii_case(short)));
+            if let Some(table) = table
+                && !cached.contains_key(table)
+                && !out.contains(table)
+            {
+                out.push(table.clone());
+                if out.len() == 10 {
+                    break;
+                }
+            }
+        }
+        out
     }
 
     pub fn clear_schemas(&self) {
-        self.schemas.lock().unwrap().clear();
+        self.schemas.borrow_mut().clear();
     }
 }
 
@@ -80,16 +114,17 @@ impl CompletionProvider for SqlCompletionProvider {
         // and table-position detection local to the text before the cursor.
         let refs = table_references(&sql_tokens(statement));
         let mut choices = BTreeMap::new();
+        let mut detail = BTreeMap::new();
         if table_context {
-            for table in self.tables.lock().unwrap().iter() {
+            for table in self.tables.lock().iter() {
                 choices.insert(table.clone(), CompletionItemKind::CLASS);
             }
         } else {
-            let schemas = self.schemas.lock().unwrap();
+            let schemas = self.schemas.borrow();
             let matched_tables = if let Some(alias) = qualifier.as_ref() {
                 refs.iter()
                     .filter(|(name, table)| {
-                        name.eq_ignore_ascii_case(&alias) || table.eq_ignore_ascii_case(&alias)
+                        name.eq_ignore_ascii_case(alias) || table.eq_ignore_ascii_case(alias)
                     })
                     .map(|(_, table)| table.clone())
                     .collect::<Vec<_>>()
@@ -101,27 +136,32 @@ impl CompletionProvider for SqlCompletionProvider {
             if qualifier.is_none() {
                 for keyword in KEYWORDS
                     .iter()
-                    .chain(dialect_keywords(&self.kind.lock().unwrap()).iter())
+                    .chain(dialect_keywords(&self.kind.borrow()).iter())
                 {
                     choices.insert((*keyword).to_string(), CompletionItemKind::KEYWORD);
                 }
                 for function in FUNCTIONS
                     .iter()
-                    .chain(dialect_functions(&self.kind.lock().unwrap()).iter())
+                    .chain(dialect_functions(&self.kind.borrow()).iter())
                 {
                     choices.insert((*function).to_string(), CompletionItemKind::FUNCTION);
                 }
             }
             for table in matched_tables {
+                let short = table.rsplit('.').next().unwrap_or(&table);
                 let columns = schemas.get(&table).or_else(|| {
                     schemas
                         .iter()
-                        .find(|(name, _)| name.eq_ignore_ascii_case(&table))
+                        .find(|(name, _)| name.eq_ignore_ascii_case(short))
                         .map(|(_, columns)| columns)
                 });
                 if let Some(columns) = columns {
                     for column in columns {
-                        choices.insert(column.clone(), CompletionItemKind::FIELD);
+                        choices.insert(column.name.clone(), CompletionItemKind::FIELD);
+                        detail.insert(
+                            column.name.clone(),
+                            format!("{table} · {}", column.data_type),
+                        );
                     }
                 }
             }
@@ -153,6 +193,7 @@ impl CompletionProvider for SqlCompletionProvider {
             .map(|(label, kind)| CompletionItem {
                 label: label.clone(),
                 kind: Some(kind),
+                detail: detail.remove(&label),
                 text_edit: Some(CompletionTextEdit::Edit(TextEdit {
                     range,
                     new_text: label,
@@ -661,6 +702,107 @@ fn dialect_functions(kind: &DatabaseKind) -> &'static [&'static str] {
         ],
         DatabaseKind::Sqlite => &["IFNULL", "GROUP_CONCAT", "JSON_EXTRACT", "JULIANDAY"],
         _ => &[],
+    }
+}
+
+impl SqlCompletionProvider {
+    fn describe(&self, info: &insight::Symbol) -> String {
+        let schemas = self.schemas.borrow();
+        let schema = schemas.get(&info.table).or_else(|| {
+            schemas
+                .iter()
+                .find(|(t, _)| t.eq_ignore_ascii_case(&info.table))
+                .map(|(_, s)| s)
+        });
+        let field = info.column.as_ref().and_then(|name| {
+            schema.and_then(|c| c.iter().find(|v| v.name.eq_ignore_ascii_case(name)))
+        });
+        if let Some(c) = field {
+            let mut notes = vec![c.data_type.clone()];
+            if c.primary_key {
+                notes.push("主键".into());
+            }
+            notes.push(
+                if c.nullable && !c.primary_key {
+                    "可空"
+                } else {
+                    "非空"
+                }
+                .into(),
+            );
+            if let Some(comment) = &c.comment {
+                notes.push(comment.chars().take(140).collect());
+            }
+            format!(
+                "{}.{} · {} · {} 处引用",
+                info.table,
+                c.name,
+                notes.join(" · "),
+                info.occurrences.len()
+            )
+        } else {
+            let title = match &info.column {
+                Some(field) => format!("{}.{}", info.table, field),
+                None => info.alias.as_ref().map_or_else(
+                    || info.table.clone(),
+                    |alias| format!("{}  ·  别名 {alias}", info.table),
+                ),
+            };
+            let fields = schema
+                .map(|s| format!("{} 个字段 · ", s.len()))
+                .unwrap_or_default();
+            format!("{title} · {fields}出现 {} 次", info.occurrences.len())
+        }
+    }
+}
+impl HoverProvider for SqlCompletionProvider {
+    fn hover(
+        &self,
+        rope: &Rope,
+        offset: usize,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> Task<Result<Option<lsp_types::Hover>>> {
+        if rope.len() > 64 * 1024 {
+            return Task::ready(Ok(None));
+        }
+        let text = rope.to_string();
+        let result =
+            insight::symbol(&text, offset, &self.kind.borrow()).map(|info| lsp_types::Hover {
+                contents: lsp_types::HoverContents::Markup(lsp_types::MarkupContent {
+                    kind: lsp_types::MarkupKind::PlainText,
+                    value: self.describe(&info),
+                }),
+                range: Some(insight::lsp_range(&text, info.origin)),
+            });
+        Task::ready(Ok(result))
+    }
+}
+
+impl DefinitionProvider for SqlCompletionProvider {
+    fn definitions(
+        &self,
+        rope: &Rope,
+        offset: usize,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> Task<Result<Vec<lsp_types::LocationLink>>> {
+        if rope.len() > 64 * 1024 {
+            return Task::ready(Ok(vec![]));
+        }
+        let text = rope.to_string();
+        let result = insight::symbol(&text, offset, &self.kind.borrow())
+            .filter(|info| info.origin != info.definition)
+            .and_then(|info| {
+                let definition = insight::lsp_range(&text, info.definition);
+                Some(lsp_types::LocationLink {
+                    origin_selection_range: Some(insight::lsp_range(&text, info.origin)),
+                    target_uri: "tabula://editor/current".parse().ok()?,
+                    target_range: definition,
+                    target_selection_range: definition,
+                })
+            });
+        Task::ready(Ok(result.into_iter().collect()))
     }
 }
 

@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TableColumn {
     pub name: String,
     pub data_type: String,
@@ -11,14 +11,18 @@ pub struct TableColumn {
     #[serde(default)]
     pub comment: Option<String>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IndexSchema {
     pub name: String,
     pub columns: Vec<String>,
     pub unique: bool,
     pub index_type: String,
+    /// Only a live catalog can attest that this is a plain ascending index
+    /// without expressions, partial predicates, included fields or prefixes.
+    #[serde(skip)]
+    pub simple: bool,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ForeignKeySchema {
     pub name: String,
     pub column: String,
@@ -29,7 +33,7 @@ pub struct ForeignKeySchema {
     pub on_update: String,
     pub on_delete: String,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TableSchema {
     pub name: String,
     pub columns: Vec<TableColumn>,

@@ -10,6 +10,67 @@ enum State {
     BlockComment,
     Dollar,
 }
+
+/// PostgreSQL tags follow unquoted identifier rules. In particular, $1 and
+/// $2 are positional parameters, never the boundaries of a dollar quote.
+fn dollar_tag_end(bytes: &[u8], start: usize) -> Option<usize> {
+    if start > 0
+        && (bytes[start - 1].is_ascii_alphanumeric()
+            || matches!(bytes[start - 1], b'_' | b'$')
+            || bytes[start - 1] >= 0x80)
+    {
+        return None;
+    }
+    for (i, &ch) in bytes.iter().enumerate().skip(start + 1) {
+        if ch == b'$' {
+            return Some(i);
+        }
+        if !(ch == b'_'
+            || ch.is_ascii_alphabetic()
+            || ch >= 0x80
+            || i > start + 1 && ch.is_ascii_digit())
+        {
+            break;
+        }
+    }
+    None
+}
+
+fn parameter_end(sql: &str, start: usize) -> Option<usize> {
+    let b = sql.as_bytes();
+    if start > 0
+        && (matches!(b[start - 1], b':' | b'_' | b'$' | b'@' | b'\\')
+            || b[start - 1].is_ascii_alphanumeric()
+            || b[start - 1] >= 0x80)
+    {
+        return None;
+    }
+    let mut end = start + 1;
+    for c in sql[end..].chars() {
+        if !(c == '_' || c.is_alphabetic() || end > start + 1 && c.is_ascii_digit()) {
+            break;
+        }
+        end += c.len_utf8();
+    }
+    (end > start + 1).then_some(end)
+}
+
+pub(crate) fn named_parameters(
+    sql: &str,
+    kind: &crate::config::connection::DatabaseKind,
+) -> Vec<std::ops::Range<usize>> {
+    let mut found = vec![];
+    if sql.contains(':') {
+        visit_unquoted(sql, Some(kind), |i, c| {
+            if c == b':'
+                && let Some(end) = parameter_end(sql, i)
+            {
+                found.push(i..end);
+            }
+        });
+    }
+    found
+}
 fn hash_starts_operator(bytes: &[u8], index: usize) -> bool {
     bytes.get(index + 1).is_some_and(|next| {
         matches!(
@@ -78,10 +139,7 @@ pub fn validate_where_fragment(
                     state = State::Bracket;
                 } else if byte == b'$'
                     && kind == &crate::config::connection::DatabaseKind::Postgres
-                    && let Some(end) = bytes[index + 1..]
-                        .iter()
-                        .position(|candidate| *candidate == b'$')
-                        .map(|offset| index + 1 + offset)
+                    && let Some(end) = dollar_tag_end(bytes, index)
                 {
                     dollar = sql[index..=end].to_string();
                     state = State::Dollar;
@@ -147,26 +205,183 @@ fn split_sql(sql: &str) -> Vec<String> {
     split_sql_with_kind(sql, None)
 }
 
+/// SQLite triggers and MySQL stored programs may themselves contain a
+/// semicolon-delimited list. Track BEGIN and CASE only in CREATE statements
+/// that define program objects, never in transactions or SELECT expressions.
+fn program_depth(
+    tokens: &[(String, usize)],
+    kind: Option<&crate::config::connection::DatabaseKind>,
+    depth: usize,
+) -> usize {
+    use crate::config::connection::DatabaseKind::*;
+    if !matches!(kind, Some(Sqlite | Mysql)) {
+        return 0;
+    }
+    if depth == 0 {
+        if !tokens.first().is_some_and(|(w, _)| w == "CREATE") {
+            return 0;
+        }
+        let object = tokens.iter().find_map(|(w, d)| {
+            (*d == 0
+                && matches!(
+                    w.as_str(),
+                    "TRIGGER"
+                        | "FUNCTION"
+                        | "PROCEDURE"
+                        | "EVENT"
+                        | "VIEW"
+                        | "INDEX"
+                        | "TABLE"
+                        | "SCHEMA"
+                        | "DATABASE"
+                ))
+            .then_some(w.as_str())
+        });
+        if !matches!(
+            (kind, object),
+            (Some(Sqlite), Some("TRIGGER"))
+                | (
+                    Some(Mysql),
+                    Some("FUNCTION" | "PROCEDURE" | "TRIGGER" | "EVENT")
+                )
+        ) {
+            return 0;
+        }
+    }
+    let mut level = depth;
+    let mut iter = tokens.iter().peekable();
+    while let Some((word, _)) = iter.next() {
+        match word.as_str() {
+            "BEGIN" => level += 1,
+            "CASE" if level > 0 => level += 1,
+            "END" if level > 0 => {
+                match iter.peek().map(|(w, _)| w.as_str()) {
+                    Some("IF" | "LOOP" | "WHILE" | "REPEAT") => continue,
+                    Some("CASE") => {
+                        iter.next();
+                    }
+                    _ => {}
+                }
+                level -= 1;
+            }
+            _ => {}
+        }
+    }
+    level
+}
+
+fn split_statements(
+    sql: &str,
+    kind: Option<&crate::config::connection::DatabaseKind>,
+    complete: bool,
+) -> (Vec<String>, usize) {
+    use crate::config::connection::DatabaseKind;
+    let mysql = kind == Some(&DatabaseKind::Mysql);
+    let mut start = 0;
+    let mut fragment = 0;
+    let mut out = Vec::new();
+    let mut depth = 0;
+    let mut delimiter = ";";
+    // A streaming reader must retain the opening directive until DELIMITER ;
+    // arrives so the next chunk is scanned with the same delimiter.
+    let mut checkpoint = None;
+    visit_unquoted(sql, kind, |i, c| {
+        if i < fragment {
+            return;
+        }
+        if mysql
+            && matches!(c, b'D' | b'd')
+            && sql
+                .as_bytes()
+                .get(i..i + 9)
+                .is_some_and(|s| s.eq_ignore_ascii_case(b"DELIMITER"))
+            && matches!(sql.as_bytes().get(i + 9), Some(b' ' | b'\t'))
+            && sql[..i]
+                .rsplit('\n')
+                .next()
+                .is_none_or(|s| s.trim().is_empty())
+            && tokens_with_depth(&sql[start..i], kind).is_empty()
+        {
+            let end = sql[i..].find('\n').map_or(sql.len(), |n| i + n);
+            let d = sql[i + 9..end].trim();
+            if !d.is_empty()
+                && d.len() <= 16
+                && d.is_ascii()
+                && d.bytes()
+                    .all(|c| c.is_ascii_punctuation() && !matches!(c, b'\'' | b'"' | 0x60 | b'\\'))
+            {
+                if d != ";" {
+                    checkpoint.get_or_insert((start, out.len()));
+                } else {
+                    checkpoint = None;
+                }
+                delimiter = d;
+                start = end;
+                fragment = end;
+                return;
+            }
+        }
+        if c != delimiter.as_bytes()[0] || !sql.as_bytes()[i..].starts_with(delimiter.as_bytes()) {
+            return;
+        }
+        let tokens = tokens_with_depth(&sql[fragment..i], kind);
+        if delimiter == ";" {
+            depth = program_depth(&tokens, kind, depth);
+            if depth > 0 {
+                fragment = i + 1;
+                return;
+            }
+        }
+        let statement = sql[start..i].trim();
+        if !statement.is_empty() && (!tokens.is_empty() || fragment != start) {
+            if delimiter == ";" {
+                out.push(statement.to_owned())
+            } else {
+                out.extend(split_statements(statement, kind, true).0);
+            }
+        }
+        start = i + delimiter.len();
+        fragment = start;
+    });
+    if !complete && let Some((offset, count)) = checkpoint {
+        out.truncate(count);
+        return (out, offset);
+    }
+    if complete {
+        let tail = sql[start..].trim();
+        if !tail.is_empty() && !tokens_with_depth(tail, kind).is_empty() {
+            if delimiter == ";" {
+                out.push(tail.to_owned())
+            } else {
+                out.extend(split_statements(tail, kind, true).0)
+            }
+        }
+    }
+    (out, start)
+}
+
 pub fn split_sql_with_kind(
     sql: &str,
     kind: Option<&crate::config::connection::DatabaseKind>,
 ) -> Vec<String> {
-    let (mut out, consumed) = split_sql_prefix_with_kind(sql, kind);
-    let trailing = sql[consumed..].trim();
-    if !trailing.is_empty() && !tokens_with_depth(trailing, kind).is_empty() {
-        out.push(trailing.to_string());
-    }
-    out
+    split_statements(sql, kind, true).0
 }
 
-/// Split only statements terminated by a delimiter and return the consumed byte count.
+/// Split only statements terminated by a delimiter and return consumed bytes.
 pub fn split_sql_prefix_with_kind(
     sql: &str,
     kind: Option<&crate::config::connection::DatabaseKind>,
 ) -> (Vec<String>, usize) {
+    split_statements(sql, kind, false)
+}
+
+fn visit_unquoted(
+    sql: &str,
+    kind: Option<&crate::config::connection::DatabaseKind>,
+    mut visit: impl FnMut(usize, u8),
+) {
     let b = sql.as_bytes();
-    let (mut i, mut start) = (0, 0);
-    let mut out = Vec::new();
+    let mut i = 0;
     let mut state = State::Normal;
     let mut dollar = String::new();
     let mut block_depth = 0usize;
@@ -196,7 +411,12 @@ pub fn split_sql_prefix_with_kind(
                     double_backslash_escapes = kind.is_some_and(double_quote_backslash_escapes);
                 } else if c == b'`' {
                     state = State::Backtick
-                } else if c == b'[' {
+                } else if c == b'['
+                    && !matches!(
+                        kind,
+                        Some(crate::config::connection::DatabaseKind::Postgres)
+                    )
+                {
                     state = State::Bracket
                 } else if c == b'-' && b.get(i + 1) == Some(&b'-') {
                     state = State::LineComment;
@@ -215,21 +435,14 @@ pub fn split_sql_prefix_with_kind(
                         kind == &crate::config::connection::DatabaseKind::Postgres
                     })
                 {
-                    let end = b[i + 1..]
-                        .iter()
-                        .position(|x| *x == b'$')
-                        .map(|n| i + 1 + n);
+                    let end = dollar_tag_end(b, i);
                     if let Some(e) = end {
                         dollar = sql[i..=e].into();
                         state = State::Dollar;
                         i = e
                     }
-                } else if c == b';' {
-                    let s = sql[start..i].trim();
-                    if !s.is_empty() && !tokens_with_depth(s, kind).is_empty() {
-                        out.push(s.into())
-                    }
-                    start = i + 1
+                } else {
+                    visit(i, c);
                 }
             }
             State::Single if c == b'\\' && single_backslash_escapes => i += 1,
@@ -284,7 +497,6 @@ pub fn split_sql_prefix_with_kind(
         }
         i += 1
     }
-    (out, start)
 }
 #[cfg(test)]
 fn statement_at_cursor(sql: &str, cursor: usize) -> Option<String> {
@@ -297,16 +509,52 @@ pub fn statement_at_cursor_with_kind(
     kind: Option<&crate::config::connection::DatabaseKind>,
 ) -> Option<String> {
     let cursor = cursor.min(sql.len());
+    use crate::config::connection::DatabaseKind;
+    match kind {
+        Some(DatabaseKind::MongoDb) => return super::mongodb::at_cursor(sql, cursor),
+        Some(DatabaseKind::Redis) => {
+            let start = sql.get(..cursor)?.rfind('\n').map_or(0, |i| i + 1);
+            let line = sql[start..].lines().next()?.trim();
+            return (!line.is_empty() && !line.starts_with('#')).then(|| line.to_owned());
+        }
+        _ => (),
+    }
+    statement_range(sql, cursor, kind).map(|range| sql[range].to_owned())
+}
+
+pub fn statement_range(
+    sql: &str,
+    cursor: usize,
+    kind: Option<&crate::config::connection::DatabaseKind>,
+) -> Option<std::ops::Range<usize>> {
+    let cursor = cursor.min(sql.len());
     let mut from = 0;
+    let mut following_terminator = None;
     for statement in split_sql_with_kind(sql, kind) {
         let start = from + sql.get(from..)?.find(&statement)?;
         let end = start + statement.len();
         if (start..=end).contains(&cursor) {
-            return Some(statement);
+            return Some(start..end);
+        }
+        if cursor < start {
+            // Indentation belongs to the upcoming statement, but a blank
+            // line must never reach across to run an unrelated statement.
+            if following_terminator.is_none()
+                && sql.get(cursor..start)?.trim_matches([' ', '\t']).is_empty()
+            {
+                return Some(start..end);
+            }
+            break;
+        }
+        if sql
+            .get(end..cursor)
+            .is_some_and(|tail| matches!(tail.trim_matches([' ', '\t']), "" | ";"))
+        {
+            following_terminator = Some(start..end);
         }
         from = end;
     }
-    None
+    following_terminator
 }
 
 /// Reflow SQL without modifying string literals, quoted identifiers, or comments.
@@ -316,6 +564,13 @@ pub fn format_sql_with_options(
     lowercase_keywords: bool,
     indent_width: usize,
 ) -> String {
+    match kind {
+        Some(crate::config::connection::DatabaseKind::MongoDb) => {
+            return super::mongodb::format_commands(sql).unwrap_or_else(|_| sql.into());
+        }
+        Some(crate::config::connection::DatabaseKind::Redis) => return sql.to_owned(),
+        _ => (),
+    }
     let tokens = format_tokens(sql, kind);
     let indent = " ".repeat(indent_width.clamp(1, 8));
     let keywords = [
@@ -490,7 +745,13 @@ fn should_space(previous: &str, current: &str) -> bool {
             "IN" | "EXISTS" | "ANY" | "ALL" | "FROM" | "SELECT" | "VALUES"
         );
     }
-    if current == "." || previous == "." || current == ")" || previous == "(" {
+    if current == "."
+        || previous == "."
+        || current == ")"
+        || previous == "("
+        || current == "::"
+        || previous == "::"
+    {
         return false;
     }
     if matches!(current, "," | ";") || matches!(previous, ",") {
@@ -513,7 +774,13 @@ fn format_tokens(sql: &str, kind: Option<&crate::config::connection::DatabaseKin
             continue;
         }
         let start = index;
-        if byte == b'#'
+        if byte == b':' && bytes.get(index + 1) == Some(&b':') {
+            index += 2;
+        } else if byte == b':'
+            && let Some(end) = parameter_end(sql, index)
+        {
+            index = end;
+        } else if byte == b'#'
             && kind != Some(&crate::config::connection::DatabaseKind::SqlServer)
             && !hash_starts_operator(bytes, index)
         {
@@ -617,14 +884,10 @@ fn format_tokens(sql: &str, kind: Option<&crate::config::connection::DatabaseKin
                     index += 1;
                 }
             } else {
-                let delimiter_end = bytes[index + 1..]
-                    .iter()
-                    .position(|byte| *byte == b'$')
-                    .map(|offset| index + 1 + offset);
+                let delimiter_end = dollar_tag_end(bytes, index);
                 if let Some(delimiter_end) = delimiter_end {
                     let delimiter = &bytes[index..=delimiter_end];
-                    if let Some(body_end) = sql[delimiter_end + 1..]
-                        .as_bytes()
+                    if let Some(body_end) = bytes[delimiter_end + 1..]
                         .windows(delimiter.len())
                         .position(|window| window == delimiter)
                     {
@@ -749,11 +1012,7 @@ fn tokens_with_depth(
                         kind == &crate::config::connection::DatabaseKind::Postgres
                     })
                 {
-                    if let Some(end) = b[i + 1..]
-                        .iter()
-                        .position(|byte| *byte == b'$')
-                        .map(|offset| i + 1 + offset)
-                    {
+                    if let Some(end) = dollar_tag_end(b, i) {
                         dollar = sql[i..=end].to_owned();
                         state = State::Dollar;
                         i = end;
@@ -969,6 +1228,206 @@ fn contains_unquoted_byte(sql: &str, target: u8) -> bool {
 }
 
 #[cfg(test)]
+fn is_write_statement(sql: &str) -> bool {
+    is_write_statement_with_kind(sql, None)
+}
+
+pub fn is_write_statement_with_kind(
+    sql: &str,
+    kind: Option<&crate::config::connection::DatabaseKind>,
+) -> bool {
+    let tokens = tokens_with_depth(sql, kind);
+    let Some((first, _)) = tokens.first() else {
+        return false;
+    };
+    if kind == Some(&crate::config::connection::DatabaseKind::Postgres)
+        && tokens
+            .iter()
+            .any(|(word, _)| matches!(word.as_str(), "PG_CANCEL_BACKEND" | "PG_TERMINATE_BACKEND"))
+    {
+        return true;
+    }
+    if first == "PRAGMA" {
+        return sqlite_pragma_is_write(sql);
+    }
+    if kind == Some(&crate::config::connection::DatabaseKind::Mysql)
+        && tokens
+            .iter()
+            .any(|(word, _)| word == "MYSQL_EXECUTABLE_COMMENT")
+    {
+        return true;
+    }
+    if kind == Some(&crate::config::connection::DatabaseKind::Clickhouse)
+        && matches!(first.as_str(), "SYSTEM" | "EXCHANGE")
+    {
+        return true;
+    }
+    // PostgreSQL executes the wrapped statement when EXPLAIN ANALYZE is used.
+    // Do not let it bypass a read-only connection just because EXPLAIN is the
+    // outermost keyword. The option-list form (`EXPLAIN (ANALYZE TRUE) ...`)
+    // is covered as well. Be conservative for analyzed statements containing
+    // write keywords, including data-modifying CTEs.
+    let explain_analyze = first == "EXPLAIN"
+        && tokens.iter().enumerate().any(|(index, (word, _))| {
+            word == "ANALYZE"
+                && !tokens
+                    .get(index + 1)
+                    .is_some_and(|(next, _)| matches!(next.as_str(), "FALSE" | "OFF"))
+        });
+    if explain_analyze
+        && tokens
+            .iter()
+            .skip(1)
+            .any(|(word, _)| WRITES.contains(&word.as_str()) || word == "INTO")
+    {
+        return true;
+    }
+    if first == "ANALYZE"
+        || WRITES.contains(&first.as_str())
+        || first == "WITH"
+            && tokens
+                .iter()
+                .any(|(word, _)| WRITES.contains(&word.as_str()))
+    {
+        return true;
+    }
+
+    // SELECT INTO creates a table in PostgreSQL and can write files in MySQL.
+    // Only inspect depth zero so a nested SELECT or a CTE body does not turn an
+    // otherwise read-only outer query into a write.
+    (first == "SELECT" || first == "WITH")
+        && tokens
+            .iter()
+            .any(|(word, depth)| word == "INTO" && *depth == 0)
+}
+#[cfg(test)]
+fn is_unsafe_statement(sql: &str) -> bool {
+    is_unsafe_statement_with_kind(sql, None)
+}
+
+pub fn is_unsafe_statement_with_kind(
+    sql: &str,
+    kind: Option<&crate::config::connection::DatabaseKind>,
+) -> bool {
+    let tokens = tokens_with_depth(sql, kind);
+    if kind == Some(&crate::config::connection::DatabaseKind::Postgres)
+        && tokens
+            .iter()
+            .any(|(word, _)| matches!(word.as_str(), "PG_CANCEL_BACKEND" | "PG_TERMINATE_BACKEND"))
+    {
+        return true;
+    }
+    if tokens.first().is_some_and(|(word, _)| {
+        matches!(
+            word.as_str(),
+            "GRANT" | "REVOKE" | "DENY" | "REPAIR" | "REINDEX" | "VACUUM"
+        )
+    }) || tokens.first().is_some_and(|(word, _)| word == "ALTER")
+        && tokens
+            .get(1)
+            .is_some_and(|(word, _)| matches!(word.as_str(), "USER" | "ROLE" | "LOGIN"))
+    {
+        return true;
+    }
+    if kind == Some(&crate::config::connection::DatabaseKind::Clickhouse)
+        && tokens
+            .first()
+            .is_some_and(|(word, _)| matches!(word.as_str(), "SYSTEM" | "EXCHANGE" | "OPTIMIZE"))
+    {
+        return true;
+    }
+    if tokens.first().is_some_and(|(word, _)| word == "PRAGMA") && sqlite_pragma_is_write(sql) {
+        return true;
+    }
+    if kind == Some(&crate::config::connection::DatabaseKind::Mysql)
+        && tokens
+            .iter()
+            .any(|(word, _)| word == "MYSQL_EXECUTABLE_COMMENT")
+    {
+        return true;
+    }
+    if tokens.iter().any(|(word, _)| {
+        matches!(
+            word.as_str(),
+            "DROP"
+                | "TRUNCATE"
+                | "EXEC"
+                | "EXECUTE"
+                | "MERGE"
+                | "BULK"
+                | "RENAME"
+                | "BACKUP"
+                | "RESTORE"
+                | "KILL"
+                | "SHUTDOWN"
+        )
+    }) {
+        return true;
+    }
+    let table_ddl = tokens
+        .first()
+        .is_some_and(|(word, _)| matches!(word.as_str(), "CREATE" | "ALTER"))
+        && tokens.get(1).is_some_and(|(word, _)| word == "TABLE");
+    tokens.iter().enumerate().any(|(position, (word, depth))| {
+        if word != "UPDATE" && word != "DELETE" {
+            return false;
+        }
+        // In a foreign-key declaration these are actions, not DML verbs.
+        if table_ddl
+            && position > 0
+            && tokens[position - 1].0 == "ON"
+            && tokens[..position]
+                .iter()
+                .any(|(token, d)| token == "REFERENCES" && d == depth)
+            && tokens.get(position + 1).is_some_and(|(token, d)| {
+                d == depth && matches!(token.as_str(), "CASCADE" | "RESTRICT" | "SET" | "NO")
+            })
+        {
+            return false;
+        }
+        !tokens[position + 1..]
+            .iter()
+            .any(|(following, following_depth)| following == "WHERE" && following_depth == depth)
+    })
+}
+const WRITES: &[&str] = &[
+    "INSERT",
+    "UPDATE",
+    "DELETE",
+    "DROP",
+    "ALTER",
+    "TRUNCATE",
+    "REPLACE",
+    "CREATE",
+    "GRANT",
+    "REVOKE",
+    "VACUUM",
+    "ATTACH",
+    "DETACH",
+    "CALL",
+    "DO",
+    "COPY",
+    "LOAD",
+    "EXEC",
+    "EXECUTE",
+    "MERGE",
+    "BULK",
+    "RENAME",
+    "BACKUP",
+    "RESTORE",
+    "KILL",
+    "SHUTDOWN",
+    "OPTIMIZE",
+    "REINDEX",
+    "CLUSTER",
+    "REFRESH",
+    "COMMENT",
+    "REPAIR",
+    "DENY",
+    "CHECKPOINT",
+];
+
+#[cfg(test)]
 mod tests {
     use super::{
         is_unsafe_statement, is_unsafe_statement_with_kind, is_write_statement,
@@ -977,8 +1436,29 @@ mod tests {
     use crate::config::connection::DatabaseKind;
 
     #[test]
+    fn foreign_key_actions_are_ddl_and_unrestricted_dml_still_needs_confirmation() {
+        let kind = Some(&DatabaseKind::Postgres);
+        for sql in [
+            "CREATE TABLE cart (order_id INT REFERENCES orders(id) ON DELETE CASCADE)",
+            "ALTER TABLE cart ADD CONSTRAINT fk FOREIGN KEY (order_id) REFERENCES orders(id) ON \
+             UPDATE CASCADE ON DELETE RESTRICT",
+        ] {
+            assert!(is_write_statement_with_kind(sql, kind));
+            assert!(!is_unsafe_statement_with_kind(sql, kind));
+        }
+        for sql in [
+            "DELETE FROM cart",
+            "UPDATE cart SET order_id=0",
+            "ALTER TABLE cart DROP CONSTRAINT fk",
+        ] {
+            assert!(is_unsafe_statement_with_kind(sql, kind));
+        }
+    }
+
+    #[test]
     fn statement_separators_inside_quoted_text_and_comments_are_ignored() {
-        let sql = "SELECT 'a;b', \"c;d\", `e;f`, $$g;h$$; /* outer ; /* nested ; */ still ; */ SELECT 2; -- tail ;\nSELECT 3";
+        let sql = "SELECT 'a;b', \"c;d\", `e;f`, $$g;h$$; /* outer ; /* nested ; */ still ; */ \
+                   SELECT 2; -- tail ;\nSELECT 3";
 
         assert_eq!(
             split_sql(sql),
@@ -999,6 +1479,31 @@ mod tests {
             statement_at_cursor(sql, cursor).as_deref(),
             Some("UPDATE records SET name = 'x'")
         );
+    }
+
+    #[test]
+    fn run_current_after_a_terminator_stays_on_the_same_line() {
+        let sql = "SELECT '香港;上海';\n\n  SELECT 2;  ";
+        assert_eq!(
+            statement_at_cursor(sql, sql.len()).as_deref(),
+            Some("SELECT 2")
+        );
+        let first_end = sql.find('\n').unwrap();
+        assert_eq!(
+            statement_at_cursor(sql, first_end).as_deref(),
+            Some("SELECT '香港;上海'")
+        );
+        assert_eq!(statement_at_cursor(sql, first_end + 1), None);
+        assert_eq!(
+            statement_at_cursor(sql, first_end + 2).as_deref(),
+            Some("SELECT 2")
+        );
+        let adjacent = "SELECT 1;SELECT 2;";
+        assert_eq!(
+            statement_at_cursor(adjacent, 9).as_deref(),
+            Some("SELECT 2")
+        );
+        assert_eq!(statement_at_cursor("  ;", 3), None);
     }
 
     #[test]
@@ -1062,7 +1567,8 @@ mod tests {
         for sql in [
             "UPDATE records SET active = false",
             "DELETE FROM records",
-            "WITH selected AS (SELECT id FROM records WHERE archived = 1) DELETE FROM records USING selected",
+            "WITH selected AS (SELECT id FROM records WHERE archived = 1) DELETE FROM records \
+             USING selected",
         ] {
             assert!(is_unsafe_statement(sql), "expected unsafe SQL: {sql}");
         }
@@ -1108,127 +1614,54 @@ mod tests {
         );
     }
 }
-const WRITES: &[&str] = &[
-    "INSERT", "UPDATE", "DELETE", "DROP", "ALTER", "TRUNCATE", "REPLACE", "CREATE", "GRANT",
-    "REVOKE", "VACUUM", "ATTACH", "DETACH", "CALL", "DO", "COPY", "LOAD", "EXEC", "EXECUTE",
-    "MERGE", "BULK", "RENAME", "BACKUP", "RESTORE", "KILL", "SHUTDOWN", "OPTIMIZE",
-];
 #[cfg(test)]
-fn is_write_statement(sql: &str) -> bool {
-    is_write_statement_with_kind(sql, None)
-}
-
-pub fn is_write_statement_with_kind(
-    sql: &str,
-    kind: Option<&crate::config::connection::DatabaseKind>,
-) -> bool {
-    let tokens = tokens_with_depth(sql, kind);
-    let Some((first, _)) = tokens.first() else {
-        return false;
-    };
-    if first == "PRAGMA" {
-        return sqlite_pragma_is_write(sql);
+mod programs {
+    use super::*;
+    use crate::config::connection::DatabaseKind::*;
+    #[test]
+    fn sqlite_trigger_delimiters_ignore_embedded_cases_and_keep_next_statement() {
+        let sql = "BEGIN; CREATE TEMP TRIGGER tr AFTER INSERT ON demo BEGIN\nINSERT INTO audit \
+                   VALUES(CASE WHEN NEW.id>1 THEN 'ok;' ELSE 'end' END);\nUPDATE demo SET \
+                   x='end;' WHERE id=NEW.id;\nEND; COMMIT; SELECT 'end';";
+        let pieces = split_sql_with_kind(sql, Some(&Sqlite));
+        assert_eq!(pieces.len(), 4, "{pieces:?}");
+        assert!(pieces[1].ends_with(";\nEND"));
+        assert_eq!(
+            statement_at_cursor_with_kind(sql, sql.find("UPDATE").unwrap(), Some(&Sqlite)),
+            Some(pieces[1].clone())
+        );
+        let (before, consumed) =
+            split_sql_prefix_with_kind(&sql[..sql.find("UPDATE").unwrap()], Some(&Sqlite));
+        assert_eq!(before, ["BEGIN"]);
+        assert_eq!(consumed, "BEGIN;".len());
+        assert_eq!(
+            split_sql_with_kind(&sql[consumed..], Some(&Sqlite)),
+            pieces[1..]
+        );
     }
-    if kind == Some(&crate::config::connection::DatabaseKind::Mysql)
-        && tokens
-            .iter()
-            .any(|(word, _)| word == "MYSQL_EXECUTABLE_COMMENT")
-    {
-        return true;
+    #[test]
+    fn mysql_delimiters_and_body_survive_editor_and_incremental_restore() {
+        let sql = "USE shop;\nDELIMITER $$\nCREATE PROCEDURE \u{60}save\u{60}(n INT) BEGIN IF n>0 \
+                   THEN SELECT '$$'; END IF; BEGIN SELECT 2; END; END$$\nDELIMITER ;\nDROP VIEW \
+                   old;";
+        let pieces = split_sql_with_kind(sql, Some(&Mysql));
+        assert_eq!(pieces.len(), 3, "{pieces:?}");
+        assert!(pieces[1].ends_with("END; END"));
+        assert_eq!(split_sql_with_kind(&pieces[1], Some(&Mysql)), pieces[1..2]);
+        let (before, consumed) =
+            split_sql_prefix_with_kind(&sql[..sql.find("\nDELIMITER ;").unwrap()], Some(&Mysql));
+        assert_eq!(before, ["USE shop"]);
+        assert_eq!(
+            split_sql_prefix_with_kind(&sql[consumed..], Some(&Mysql)).0,
+            pieces[1..]
+        );
+        assert_eq!(
+            split_sql_with_kind("DELIMITER //\nSELECT 1; DELETE FROM t//", Some(&Mysql)),
+            ["SELECT 1", "DELETE FROM t"]
+        );
+        assert!(!is_write_statement_with_kind(
+            "EXPLAIN ANALYZE SELECT 1",
+            Some(&Postgres)
+        ));
     }
-    if kind == Some(&crate::config::connection::DatabaseKind::Clickhouse)
-        && matches!(first.as_str(), "SYSTEM" | "EXCHANGE")
-    {
-        return true;
-    }
-    // PostgreSQL executes the wrapped statement when EXPLAIN ANALYZE is used.
-    // Do not let it bypass a read-only connection just because EXPLAIN is the
-    // outermost keyword. The option-list form (`EXPLAIN (ANALYZE TRUE) ...`)
-    // is covered as well. Be conservative for analyzed statements containing
-    // write keywords, including data-modifying CTEs.
-    let explain_analyze = first == "EXPLAIN"
-        && tokens.iter().enumerate().any(|(index, (word, _))| {
-            word == "ANALYZE"
-                && !tokens
-                    .get(index + 1)
-                    .is_some_and(|(next, _)| matches!(next.as_str(), "FALSE" | "OFF"))
-        });
-    if explain_analyze
-        && tokens
-            .iter()
-            .skip(1)
-            .any(|(word, _)| WRITES.contains(&word.as_str()) || word == "INTO")
-    {
-        return true;
-    }
-    if WRITES.contains(&first.as_str())
-        || first == "WITH"
-            && tokens
-                .iter()
-                .any(|(word, _)| WRITES.contains(&word.as_str()))
-    {
-        return true;
-    }
-
-    // SELECT INTO creates a table in PostgreSQL and can write files in MySQL.
-    // Only inspect depth zero so a nested SELECT or a CTE body does not turn an
-    // otherwise read-only outer query into a write.
-    (first == "SELECT" || first == "WITH")
-        && tokens
-            .iter()
-            .any(|(word, depth)| word == "INTO" && *depth == 0)
-}
-#[cfg(test)]
-fn is_unsafe_statement(sql: &str) -> bool {
-    is_unsafe_statement_with_kind(sql, None)
-}
-
-pub fn is_unsafe_statement_with_kind(
-    sql: &str,
-    kind: Option<&crate::config::connection::DatabaseKind>,
-) -> bool {
-    let tokens = tokens_with_depth(sql, kind);
-    if kind == Some(&crate::config::connection::DatabaseKind::Clickhouse)
-        && tokens
-            .first()
-            .is_some_and(|(word, _)| matches!(word.as_str(), "SYSTEM" | "EXCHANGE" | "OPTIMIZE"))
-    {
-        return true;
-    }
-    if tokens.first().is_some_and(|(word, _)| word == "PRAGMA") && sqlite_pragma_is_write(sql) {
-        return true;
-    }
-    if kind == Some(&crate::config::connection::DatabaseKind::Mysql)
-        && tokens
-            .iter()
-            .any(|(word, _)| word == "MYSQL_EXECUTABLE_COMMENT")
-    {
-        return true;
-    }
-    if tokens.iter().any(|(word, _)| {
-        matches!(
-            word.as_str(),
-            "DROP"
-                | "TRUNCATE"
-                | "EXEC"
-                | "EXECUTE"
-                | "MERGE"
-                | "BULK"
-                | "RENAME"
-                | "BACKUP"
-                | "RESTORE"
-                | "KILL"
-                | "SHUTDOWN"
-        )
-    }) {
-        return true;
-    }
-    tokens.iter().enumerate().any(|(position, (word, depth))| {
-        if word != "UPDATE" && word != "DELETE" {
-            return false;
-        }
-        !tokens[position + 1..]
-            .iter()
-            .any(|(following, following_depth)| following == "WHERE" && following_depth == depth)
-    })
 }

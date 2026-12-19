@@ -1,0 +1,822 @@
+use super::*;
+
+#[derive(Clone, Copy)]
+pub(super) enum DataFileAction {
+    Import,
+    Create,
+    Restore,
+}
+
+pub(super) const OPERATORS: [&str; 10] = [
+    "=",
+    "!=",
+    ">",
+    "<",
+    ">=",
+    "<=",
+    "LIKE",
+    "IN",
+    "IS NULL",
+    "IS NOT NULL",
+];
+
+impl Workspace {
+    pub(super) fn pick_data_file(&self, action: DataFileAction, cx: &mut Context<Self>) {
+        if self.editor_transaction().is_open() {
+            self.warn_about_transaction(cx);
+            return;
+        }
+        let Some(active) = self.active.as_ref() else {
+            return;
+        };
+        let config = active.config.clone();
+        let table = self.selected_table.lock().clone();
+        let prompt = match action {
+            DataFileAction::Import => "导入到当前表",
+            DataFileAction::Create => "从文件推断表结构",
+            DataFileAction::Restore => "选择 SQL 文件",
+        };
+        let picker = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(prompt.into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let chosen = picker.await;
+            let _ = this.update(cx, |s, cx| {
+                let path = match chosen {
+                    Ok(Ok(Some(paths))) => paths.into_iter().next(),
+                    Ok(Err(e)) => {
+                        *s.notice.lock() = format!("无法打开文件 · {e}");
+                        cx.notify();
+                        None
+                    }
+                    _ => None,
+                };
+                let Some(path) = path else {
+                    return;
+                };
+                if !s.active.as_ref().is_some_and(|a| {
+                    a.config.id == config.id
+                        && a.config.schema == config.schema
+                        && a.config.database == config.database
+                        && !a.config.read_only
+                }) || (matches!(action, DataFileAction::Import)
+                    && (table != *s.selected_table.lock() || !s.is_grid_tab()))
+                {
+                    *s.notice.lock() = "目标已改变或处于只读状态，请重新选择".into();
+                    cx.notify();
+                    return;
+                }
+                match action {
+                    DataFileAction::Import => s.load_import_preview(path, cx),
+                    DataFileAction::Create => s.create_import_table(path, cx),
+                    DataFileAction::Restore => s.restore_sql_file(path, cx),
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn grid_locked(&self) -> bool {
+        self.is_running
+            || self.is_importing
+            || self.export_cancel.is_some()
+            || self.editing_cell.is_some()
+            || self.has_grid_drafts()
+    }
+
+    pub(super) fn database_file_menu(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let owner = cx.entity();
+        let ready = !self.grid_locked();
+        let writable = ready
+            && !self.editor_transaction().is_open()
+            && self.active.as_ref().is_some_and(|a| !a.config.read_only);
+        let create = writable
+            && self
+                .active
+                .as_ref()
+                .is_some_and(|a| a.driver.supports_transactions());
+        icon_btn("database-files", I::Ellipsis, "从文件创建表、备份与恢复").dropdown_menu(
+            move |m, _, _| {
+                let m = m.min_w(px(206.)).max_h(px(350.)).scrollable(true).item(
+                    item(&owner, "从文件创建表…", I::FileUp, |s, _, cx| {
+                        s.pick_data_file(DataFileAction::Create, cx)
+                    })
+                    .disabled(!create),
+                );
+                Self::backup_commands(m, &owner, ready, writable)
+            },
+        )
+    }
+
+    fn backup_commands(
+        mut menu: PopupMenu,
+        owner: &Entity<Self>,
+        ready: bool,
+        writable: bool,
+    ) -> PopupMenu {
+        menu = menu.separator().label("数据库备份");
+        for (name, mode) in [
+            ("结构和数据…", export::SqlDumpMode::StructureAndData),
+            ("仅结构…", export::SqlDumpMode::StructureOnly),
+            ("仅数据…", export::SqlDumpMode::DataOnly),
+        ] {
+            menu = menu.item(
+                item(owner, name, I::DatabaseBackup, move |s, _, cx| {
+                    s.sql_dump_mode = mode;
+                    s.export_database_dump(cx);
+                })
+                .disabled(!ready),
+            );
+        }
+        menu.separator().item(
+            item(owner, "运行 SQL 文件…", I::FilePlay, |s, _, cx| {
+                s.pick_data_file(DataFileAction::Restore, cx)
+            })
+            .disabled(!writable),
+        )
+    }
+
+    fn grid_file_menu(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let owner = cx.entity();
+        let ready = !self.grid_locked();
+        let writable = ready && !self.grid_is_read_only();
+        let relational = self
+            .active
+            .as_ref()
+            .is_some_and(|a| !matches!(a.config.kind, DatabaseKind::Redis | DatabaseKind::MongoDb));
+        let can_write_db = relational
+            && ready
+            && !self.editor_transaction().is_open()
+            && self.active.as_ref().is_some_and(|a| !a.config.read_only);
+        let create = can_write_db
+            && self
+                .active
+                .as_ref()
+                .is_some_and(|a| a.driver.supports_transactions());
+        let table = self.selected_table.lock().clone().unwrap_or_default();
+        let view = self.selected_table_is_view;
+        icon_btn("grid-more", I::Ellipsis, "整表导出、备份与管理").dropdown_menu_with_anchor(
+            Anchor::TopRight,
+            move |mut m, w, cx| {
+                if !relational
+                    && let Some(kind) = owner
+                        .read(cx)
+                        .active
+                        .as_ref()
+                        .map(|a| a.config.kind.clone())
+                {
+                    return Self::nosql_menu(m.min_w(px(200.)), &owner, &kind, &table, view);
+                }
+                let name = table.clone();
+                m = m
+                    .min_w(px(200.))
+                    .max_h(px(420.))
+                    .scrollable(true)
+                    .item(
+                        item(
+                            &owner,
+                            "查看表结构",
+                            I::TableProperties,
+                            move |s, w, cx| s.open_structure_tab(&name, view, w, cx),
+                        )
+                        .disabled(!ready),
+                    )
+                    .item(
+                        item(&owner, "从文件导入数据…", I::FileUp, |s, _, cx| {
+                            s.pick_data_file(DataFileAction::Import, cx)
+                        })
+                        .disabled(!writable),
+                    )
+                    .item(
+                        item(&owner, "从文件创建表…", I::Table2, |s, _, cx| {
+                            s.pick_data_file(DataFileAction::Create, cx)
+                        })
+                        .disabled(!create),
+                    )
+                    .separator()
+                    .submenu_with_icon(Some(glyph(I::Download, 15.)), "导出整表", w, cx, {
+                        let owner = owner.clone();
+                        let table = table.clone();
+                        move |menu, _, cx| Self::table_export_options(&owner, &table, menu, cx)
+                    });
+                if relational {
+                    m = Self::backup_commands(m, &owner, ready, can_write_db);
+                }
+                if writable && !view {
+                    m = m
+                        .separator()
+                        .item(
+                            item(&owner, "清空表…", I::Eraser, |s, _, cx| {
+                                s.execute_table_action(false, cx)
+                            })
+                            .danger(),
+                        )
+                        .item(
+                            item(&owner, "删除表…", I::Trash, |s, _, cx| {
+                                s.execute_table_action(true, cx)
+                            })
+                            .danger(),
+                        );
+                }
+                m
+            },
+        )
+    }
+
+    fn grid_actions(&self, width: f32, cx: &mut Context<Self>) -> Div {
+        let read_only = self.grid_is_read_only();
+        let busy = self.is_running || self.is_importing || self.export_cancel.is_some();
+        let locked = self.grid_locked();
+        let editing = self.editing_cell.is_some();
+        let editable = self.grid_query && !read_only && !busy && !editing;
+        let selected_row = self.selected_cell.is_some();
+        let table = self.selected_table.lock().clone().unwrap_or_default();
+        let view = self.selected_table_is_view;
+        let structure = if width > 560. {
+            tool("show-structure", I::TableProperties, "结构")
+        } else {
+            icon_btn("show-structure", I::TableProperties, "查看结构")
+        };
+        let insert = if width > 600. {
+            tool("insert-row", I::Plus, "新增行")
+        } else {
+            icon_btn("insert-row", I::Plus, "新增行")
+        };
+        let files = self.grid_file_menu(cx);
+        row()
+            .px_3()
+            .h(px(46.))
+            .flex_shrink_0()
+            .gap_1()
+            .border_b_1()
+            .border_color(hairline())
+            .overflow_hidden()
+            .child(
+                icon_btn("refresh-table", I::RefreshCw, "重新加载当前页")
+                    .disabled(locked)
+                    .on_click(cx.listener(|s, _, _, cx| s.apply_filter(cx))),
+            )
+            .child(structure.disabled(locked).on_click(
+                cx.listener(move |s, _, w, cx| s.open_structure_tab(&table, view, w, cx)),
+            ))
+            .child(separator())
+            .when(read_only, |r| {
+                r.child(
+                    row()
+                        .gap_1()
+                        .text_color(muted())
+                        .text_xs()
+                        .child(glyph(I::LockKeyhole, 14.))
+                        .child(if view { "只读视图" } else { "只读" }),
+                )
+            })
+            .when(!read_only, |r| {
+                r.child(
+                    insert
+                        .disabled(!editable)
+                        .on_click(cx.listener(|s, _, w, cx| s.add_grid_row(w, cx))),
+                )
+                .child(
+                    icon_btn("duplicate-row", I::CopyPlus, "复制为新行")
+                        .disabled(!editable || !selected_row)
+                        .on_click(cx.listener(|s, _, w, cx| s.duplicate_grid_row(w, cx))),
+                )
+                .child(
+                    icon_btn("delete-row", I::Trash, "标记删除行")
+                        .disabled(!editable || !selected_row)
+                        .on_click(cx.listener(|s, _, _, cx| s.stage_grid_row_delete(cx))),
+                )
+            })
+            .child(div().flex_1())
+            .when(width > 765. && !read_only, |r| {
+                r.child(
+                    tool("import-file", I::Upload, "导入")
+                        .disabled(locked)
+                        .on_click(
+                            cx.listener(|s, _, _, cx| s.pick_data_file(DataFileAction::Import, cx)),
+                        ),
+                )
+                .child(separator())
+            })
+            .when(width > 345., |r| {
+                r.child(self.result_tools(&self.query_tabs[self.active_tab_index], width, cx))
+            })
+            .child(files)
+    }
+
+    fn grid_filters(&self, width: f32, cx: &mut Context<Self>) -> Div {
+        let locked = self.grid_locked();
+        let filter = &self.fields.filter;
+        let expanded = self.grid_conditions_open;
+        let filtered = !self.visual_conditions.is_empty() || !filter.read(cx).value().is_empty();
+        let button = if width > 555. {
+            tool("toggle-filter", I::ListFilter, "条件筛选")
+        } else {
+            icon_btn("toggle-filter", I::ListFilter, "条件筛选")
+        };
+        let mut body = column()
+            .flex_shrink_0()
+            .px_3()
+            .gap_2()
+            .py_2()
+            .border_b_1()
+            .border_color(line())
+            .child(
+                row()
+                    .gap_2()
+                    .child(
+                        div().min_w_0().flex_1().child(
+                            Input::new(filter)
+                                .small()
+                                .h(px(30.))
+                                .disabled(locked)
+                                .aria_label("WHERE 条件")
+                                .prefix(
+                                    div()
+                                        .font_family(mono_font())
+                                        .text_size(px(12.))
+                                        .text_color(muted())
+                                        .child("WHERE"),
+                                ),
+                        ),
+                    )
+                    .when(filtered, |r| {
+                        r.child(
+                            icon_btn("clear-grid-filter", I::X, "清空全部筛选条件")
+                                .disabled(locked)
+                                .on_click(cx.listener(|s, _, w, cx| {
+                                    s.fields.filter.update(cx, |i, cx| i.set_value("", w, cx));
+                                    s.visual_conditions.clear();
+                                    s.page_offset = 0;
+                                    s.apply_filter(cx);
+                                })),
+                        )
+                    })
+                    .child(
+                        Button::new("run-filter")
+                            .small()
+                            .icon(glyph(I::Funnel, 14.))
+                            .label("筛选")
+                            .disabled(locked)
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                s.page_offset = 0;
+                                s.apply_filter(cx);
+                            })),
+                    )
+                    .child(
+                        button
+                            .when(expanded, |b| b.bg(selected()).text_color(accent()))
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                s.grid_conditions_open = !s.grid_conditions_open;
+                                cx.notify();
+                            })),
+                    ),
+            );
+        if expanded {
+            let fields = self
+                .results
+                .lock()
+                .get(self.selected_result)
+                .map(|result| {
+                    result
+                        .columns
+                        .iter()
+                        .map(|c| c.name.clone())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let field = self
+                .condition_column
+                .as_ref()
+                .filter(|n| fields.contains(n))
+                .or(fields.first())
+                .cloned()
+                .unwrap_or_else(|| "选择字段".into());
+            let owner = cx.entity();
+            let op_owner = owner.clone();
+            let op = self.condition_operator % OPERATORS.len();
+            let field_picker = Button::new("filter-column")
+                .small()
+                .max_w(px((width * 0.27).clamp(106., 230.)))
+                .label(field.clone())
+                .icon(glyph(I::ChevronDown, 13.))
+                .dropdown_menu(move |mut menu, _, _| {
+                    for name in &fields {
+                        let name = name.clone();
+                        let checked = name == field;
+                        menu = menu.item(
+                            item(&owner, name.clone(), I::Columns2, move |s, _, cx| {
+                                s.condition_column = Some(name.clone());
+                                cx.notify();
+                            })
+                            .checked(checked),
+                        );
+                    }
+                    menu
+                });
+            let op_picker = Button::new("filter-operator")
+                .small()
+                .label(OPERATORS[op])
+                .icon(glyph(I::ChevronDown, 13.))
+                .dropdown_menu(move |mut menu, _, _| {
+                    for (ix, name) in OPERATORS.into_iter().enumerate() {
+                        menu = menu.item(
+                            item(&op_owner, name, I::ListFilter, move |s, _, cx| {
+                                s.condition_operator = ix;
+                                cx.notify();
+                            })
+                            .checked(op == ix),
+                        );
+                    }
+                    menu
+                });
+            body = body.child(
+                row()
+                    .gap_2()
+                    .child(field_picker)
+                    .child(op_picker)
+                    .child(div().min_w_0().flex_1().when(op < 8, |r| {
+                        r.child(
+                            Input::new(&self.fields.condition_value)
+                                .small()
+                                .disabled(locked)
+                                .aria_label("比较值"),
+                        )
+                    }))
+                    .child(
+                        tool("add-condition", I::Plus, "添加条件")
+                            .disabled(locked)
+                            .on_click(cx.listener(|s, _, _, cx| s.add_visual_condition(cx))),
+                    ),
+            );
+        }
+        if !self.visual_conditions.is_empty() {
+            body =
+                body.child(
+                    row().gap_1().flex_wrap().children(
+                        self.visual_conditions
+                            .iter()
+                            .enumerate()
+                            .map(|(i, condition)| {
+                                chip(("remove-condition", i))
+                                    .bg(selected())
+                                    .text_color(accent())
+                                    .text_size(px(12.))
+                                    .h(px(24.))
+                                    .child(
+                                        div()
+                                            .max_w(px((width - 75.).max(80.)))
+                                            .truncate()
+                                            .child(condition.clone()),
+                                    )
+                                    .child(glyph(I::X, 13.))
+                                    .on_click(cx.listener(move |s, _, _, cx| {
+                                        if s.grid_locked() || i >= s.visual_conditions.len() {
+                                            return;
+                                        }
+                                        s.visual_conditions.remove(i);
+                                        s.page_offset = 0;
+                                        s.apply_filter(cx);
+                                    }))
+                            }),
+                    ),
+                );
+        }
+        body
+    }
+
+    fn grid_footer(&self, width: f32, cx: &mut Context<Self>) -> Div {
+        let owner = cx.entity();
+        let size = self.page_size;
+        let estimated = self.estimated_count;
+        let locked = self.grid_locked() || !self.grid_query;
+        let count = self
+            .results
+            .lock()
+            .get(self.selected_result)
+            .map_or(0, |r| r.rows.len()) as u64;
+        let selection = self.selected_grid_range.as_ref().and_then(|range| {
+            let rows = range.last.saturating_sub(range.first) + 1;
+            let cols = range.columns.len();
+            (rows * cols > 1).then(|| format!("已选 {rows} 行 × {cols} 列"))
+        });
+        let start = if count > 0 { self.page_offset + 1 } else { 0 };
+        let end = self.page_offset + count;
+        let total = match self.grid_total_rows {
+            Some(n) if estimated => format!("{start}–{end} / 约 {n} 行"),
+            Some(n) => format!("{start}–{end} / {n} 行"),
+            None if !self.grid_has_more => format!("{start}–{end} 行"),
+            _ => format!("{start}–{end} 行 · 还有更多"),
+        };
+        let pager = Button::new("page-size")
+            .ghost()
+            .small()
+            .label(format!("每页 {size} 行"))
+            .icon(glyph(I::ChevronDown, 13.))
+            .disabled(locked)
+            .dropdown_menu_with_anchor(Anchor::BottomRight, move |mut m, _, _| {
+                for n in [50, 100, 200, 500, 1000] {
+                    m = m.item(
+                        item(&owner, format!("{n} 行"), I::Table2, move |s, _, cx| {
+                            if !s.grid_locked() {
+                                s.page_size = n;
+                                s.page_offset = 0;
+                                s.apply_filter(cx);
+                            }
+                        })
+                        .checked(n == size),
+                    );
+                }
+                m.separator().item(
+                    item(&owner, "精确统计总数", I::Hash, |s, _, cx| {
+                        if !s.grid_locked() {
+                            s.estimated_count = !s.estimated_count;
+                            s.apply_filter(cx);
+                        }
+                    })
+                    .checked(!estimated),
+                )
+            });
+        row()
+            .flex_shrink_0()
+            .px_3()
+            .h(px(39.))
+            .gap_1()
+            .border_t_1()
+            .border_color(line())
+            .text_size(px(12.))
+            .text_color(muted())
+            .child(div().truncate().child(total))
+            .when(width > 610. && selection.is_some(), |r| {
+                r.child(separator()).child(
+                    div()
+                        .text_color(accent())
+                        .child(selection.clone().unwrap_or_default()),
+                )
+            })
+            .when(
+                selection.is_none()
+                    && width > 760.
+                    && !self.grid_is_read_only()
+                    && !self.has_grid_drafts()
+                    && self.editing_cell.is_none(),
+                |r| r.child(separator()).child("双击编辑 · 拖动或 Shift 连选"),
+            )
+            .child(div().flex_1())
+            .when(width > 390., |r| r.child(pager).child(separator()))
+            .child(
+                icon_btn("first-page", I::ChevronsLeft, "第一页")
+                    .disabled(locked || self.page_offset == 0)
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        s.page_offset = 0;
+                        s.apply_filter(cx);
+                    })),
+            )
+            .child(
+                icon_btn("prev-page", I::ChevronLeft, "上一页")
+                    .disabled(locked || self.page_offset == 0)
+                    .on_click(cx.listener(|s, _, _, cx| s.change_page(-1, cx))),
+            )
+            .child(
+                div()
+                    .min_w(px(24.))
+                    .text_center()
+                    .text_color(ink())
+                    .font_medium()
+                    .child((self.page_offset / (size.max(1) as u64) + 1).to_string()),
+            )
+            .child(
+                icon_btn("next-page", I::ChevronRight, "下一页")
+                    .disabled(locked || !self.grid_has_more)
+                    .on_click(cx.listener(|s, _, _, cx| s.change_page(1, cx))),
+            )
+    }
+
+    fn draft_bar(&self, cx: &mut Context<Self>) -> Div {
+        let editing = self.editing_cell.is_some();
+        let history = &self.query_tabs[self.active_tab_index].edit_history;
+        let changed = self.staged_row_edits.len()
+            + self.staged_row_inserts.len()
+            + self.staged_row_deletions.len();
+        let bar = row()
+            .flex_shrink_0()
+            .gap_1()
+            .px_3()
+            .h(px(44.))
+            .bg(selected())
+            .text_color(accent())
+            .text_size(px(13.));
+        if editing {
+            bar.child(glyph(I::Pencil, 15.))
+                .child(
+                    div()
+                        .flex_1()
+                        .truncate()
+                        .child("Tab 切换字段 · 输入 NULL 设为空值"),
+                )
+                .child(
+                    tool("restore-cell", I::RotateCcw, "还原")
+                        .on_click(cx.listener(|s, _, w, cx| s.restore_grid_cell_original(w, cx))),
+                )
+                .child(
+                    tool("cancel-edit", I::X, "取消").on_click(cx.listener(|s, _, w, cx| {
+                        s.cancel_grid_cell_edit(cx);
+                        s.focus_grid(w, cx);
+                    })),
+                )
+                .child(
+                    action_btn("stage-cell", I::Check, "暂存").on_click(cx.listener(
+                        |s, _, w, cx| {
+                            s.stage_grid_cell_edit(cx);
+                            s.focus_grid(w, cx);
+                        },
+                    )),
+                )
+        } else if changed == 0 {
+            bar.child(glyph(I::CircleCheck, 16.))
+                .child(div().flex_1().truncate().child("没有待提交的修改"))
+                .when(history.can_undo(), |r| {
+                    r.child(
+                        tool("undo-grid", I::Undo2, "撤销")
+                            .on_click(cx.listener(|s, _, w, cx| s.step_grid_history(false, w, cx))),
+                    )
+                })
+                .when(history.can_redo(), |r| {
+                    r.child(
+                        tool("redo-grid", I::Redo2, "重做")
+                            .on_click(cx.listener(|s, _, w, cx| s.step_grid_history(true, w, cx))),
+                    )
+                })
+                .child(
+                    icon_btn("forget-grid-history", I::X, "清空本页修改历史").on_click(
+                        cx.listener(|s, _, _, cx| {
+                            s.query_tabs[s.active_tab_index].edit_history.clear();
+                            cx.notify();
+                        }),
+                    ),
+                )
+        } else {
+            bar.child(glyph(I::CircleDot, 16.))
+                .child(
+                    div()
+                        .flex_1()
+                        .truncate()
+                        .child(format!("已暂存 {changed} 行修改")),
+                )
+                .child(
+                    icon_btn("undo-grid", I::Undo2, "撤销最近的修改")
+                        .disabled(!history.can_undo())
+                        .on_click(cx.listener(|s, _, w, cx| s.step_grid_history(false, w, cx))),
+                )
+                .child(
+                    icon_btn("redo-grid", I::Redo2, "重做修改")
+                        .disabled(!history.can_redo())
+                        .on_click(cx.listener(|s, _, w, cx| s.step_grid_history(true, w, cx))),
+                )
+                .child(
+                    tool("discard-grid", I::X, "放弃修改")
+                        .on_click(cx.listener(|s, _, _, cx| s.clear_grid_changes(cx))),
+                )
+                .child(
+                    action_btn("preview-grid", I::FileCode, "预览并提交")
+                        .on_click(cx.listener(|s, _, _, cx| s.preview_grid_changes(cx))),
+                )
+        }
+    }
+
+    pub(super) fn grid_preview_dialog(
+        &self,
+        sql: edits::preview::GridPreview,
+        h: f32,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let active = self.active.as_ref().map_or("", |a| a.config.name.as_str());
+        let table = self.selected_table.lock().clone().unwrap_or_default();
+        let summary = format!(
+            "{active}  /  {table}     ·     新增 {}    更新 {}    删除 {}",
+            self.staged_row_inserts.len(),
+            self.staged_row_edits.len(),
+            self.staged_row_deletions.len()
+        );
+        let copy = sql.clone();
+        let save = sql.clone();
+        column()
+            .w(px(680.))
+            .child(self.modal_header(I::FileCode, "确认数据修改", cx))
+            .child(
+                column()
+                    .p_5()
+                    .gap_3()
+                    .child(div().text_sm().font_medium().child(summary))
+                    .child(sql.body(h, cx))
+                    .child(
+                        div()
+                            .text_color(subtext())
+                            .text_xs()
+                            .max_h(px(60.))
+                            .overflow_y_scrollbar()
+                            .child(self.notice.lock().clone()),
+                    ),
+            )
+            .child(
+                row()
+                    .px_5()
+                    .pb_4()
+                    .gap_2()
+                    .child(
+                        tool("copy-grid-sql", I::Copy, "复制 SQL")
+                            .on_click(cx.listener(move |_, _, _, cx| copy.copy(cx))),
+                    )
+                    .child(
+                        tool("save-grid-sql", I::Download, "另存 SQL").on_click(
+                            cx.listener(move |s, _, _, cx| save.save(cx, s.runtime.clone())),
+                        ),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        Button::new("cancel-grid-preview")
+                            .ghost()
+                            .label("返回编辑")
+                            .disabled(self.is_importing)
+                            .on_click(cx.listener(|s, _, w, cx| s.dismiss_overlay(w, cx))),
+                    )
+                    .child(
+                        action_btn("commit-grid", I::Check, "提交事务")
+                            .disabled(self.is_importing)
+                            .on_click(cx.listener(|s, _, _, cx| s.commit_grid_changes(cx))),
+                    ),
+            )
+    }
+
+    pub(super) fn render_data_grid_dock(&self, width: f32, cx: &mut Context<Self>) -> Div {
+        column()
+            .size_full()
+            .bg(paper())
+            .overflow_hidden()
+            .child(self.grid_actions(width, cx))
+            .child(self.grid_filters(width, cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .child(self.render_results(&self.query_tabs[self.active_tab_index], width, cx)),
+            )
+            .when(
+                self.editing_cell.is_some()
+                    || self.has_grid_drafts()
+                    || self.query_tabs[self.active_tab_index]
+                        .edit_history
+                        .can_redo(),
+                |c| c.child(self.draft_bar(cx)),
+            )
+            .child(self.grid_footer(width, cx))
+    }
+    pub(super) fn selected_rows_for_copy(&self) -> Option<(Vec<String>, Vec<Vec<DbValue>>)> {
+        let range = self.selected_grid_range.as_ref()?;
+        let results = self.results.lock();
+        let result = results.get(self.selected_result)?;
+        let offset = if self.grid_query {
+            self.page_offset as usize
+        } else {
+            0
+        };
+        let columns = range
+            .columns
+            .iter()
+            .map(|&i| result.columns.get(i).map(|c| c.name.clone()))
+            .collect::<Option<Vec<_>>>()?;
+        if columns.is_empty() {
+            return None;
+        }
+        let rows = (range.first..=range.last)
+            .filter_map(|index| {
+                if self.grid_query && self.staged_row_deletions.contains_key(&index) {
+                    return None;
+                }
+                let local = index.checked_sub(offset)?;
+                let row = if self.grid_query && local >= result.rows.len() {
+                    self.staged_row_inserts
+                        .get(local - result.rows.len())?
+                        .values
+                        .as_ref()
+                } else if self.grid_query
+                    && let Some(edit) = self.staged_row_edits.get(&index)
+                {
+                    edit.updated.as_ref()
+                } else {
+                    result.rows.get(local)?
+                };
+                range
+                    .columns
+                    .iter()
+                    .map(|&i| row.get(i).cloned())
+                    .collect::<Option<Vec<_>>>()
+            })
+            .collect::<Vec<_>>();
+        (!rows.is_empty()).then_some((columns, rows))
+    }
+}

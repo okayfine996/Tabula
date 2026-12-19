@@ -1,5 +1,51 @@
 # Performance validation
 
+## 2026-12-14 · 原生工作区验证
+
+本次在 24 GB 内存的 Apple Silicon Mac 上验证，系统为 macOS 26.6.2，工具链为 Rust 1.98.0-nightly。每个场景使用独立的本地数据目录和临时数据库。下方 12 月 13 日的内容保留作历史记录。
+
+### 构建和数据库
+
+- `cargo fmt --all -- --check`、`git diff --check`、`cargo check --locked --all-targets`、`cargo build --locked` 和 `cargo build --release --locked` 通过。`cargo clippy --locked --all-targets --no-deps` 通过，仍有已有警告。
+- `cargo test --locked --all-targets` 通过 92 项，10 项需要临时服务器的测试默认跳过。另行在本机临时启动的独立数据库上执行其中 9 项，全部通过。SQL Server 未做服务端联调。
+- PostgreSQL 17.7、MySQL 8.4.13、MariaDB 11.4.14 分别完成连接、查询、分页和转储还原。覆盖带引号标识符、结构设计、手动事务、控制台与对象浏览会话隔离、复合外键、序列或自增字段等案例。Redis 7.4.2、MongoDB 8.0.5 和 ClickHouse 26.12 完成连接、命令或查询及分页测试。
+- 复现外部测试时，先准备一次性数据库，设置对应的 `TABULA_TEST_<引擎>_URI` 再按引擎名过滤测试。例如 `cargo test --locked postgres_driver_live_connection -- --ignored` 使用 `TABULA_TEST_POSTGRES_URI`。三种转储往返测试需要另外设置 `TABULA_TEST_POSTGRES_DUMP_URI`、`TABULA_TEST_MYSQL_DUMP_URI` 或 `TABULA_TEST_MARIADB_DUMP_URI`。这些地址必须指向可丢弃的空测试库，测试会创建、修改和删除对象。Redis、MongoDB 与 ClickHouse 的引擎名分别为 `REDIS`、`MONGODB`、`CLICKHOUSE`。
+- `cargo check --locked --all-targets --target <triple>` 通过 `x86_64-apple-darwin`、`x86_64-pc-windows-gnu`、`aarch64-pc-windows-gnullvm`、`aarch64-unknown-linux-gnu` 和 `x86_64-unknown-linux-gnu`。这些目标只检查编译。运行时验证和安装包仅覆盖 macOS ARM64。
+
+### 操作验证
+
+- 新建示例库后添加 492 张表。494 条 SQL 只显示一份可滚动的执行记录，滚到最后一项可见 `COMMIT`。对象树共 500 张表，输入 `co0492` 找到 `customer_order_0492`。验证了收起侧栏后 ⌘ P、上下选择、回车、Shift 加回车和 Esc。另用优化编译的筛选函数单独测量 500 张表、2 个视图和 100 个索引。预热 50 次后轮换 6 个搜索词测 3,000 次，中位数 44.71 微秒，P95 为 47.25 微秒。该测量不含键盘事件、GPUI 布局和绘制。
+- 一批 7 条语句中，首个空 SELECT 保留列头，3 个表格合计返回 4 行，变更影响 3 行。第 5 条执行记录跳转到第 2 个表格，导出 CSV 和选区 TSV 的 3 行 2 列均与预期一致。另一批 47 个 SELECT 在窄窗口中跳到最后一项，导出值为 47。失败脚本显示第 2 条出错和原始 SQLite 错误。
+- 在两个 SQL 标签间使用同一 SQLite 手动事务修改订单。分别验证回滚恢复原值、从表格底栏提交后可以查到新值、事务内禁止网格写回和退出前提醒。验证 900 × 600 下的表结构设计、字段与索引修改和失败后的重试。
+- 导入文件、选区粘贴及部分导出验证直接将测试路径或测试文本传入应用回调，配合界面检查、SQL 回读与文件内容比对。系统文件选择器、系统剪贴板与输入法候选窗口未做完整自动化。用于注入测试动作的临时代码已移除，正常构建和发布包均未包含该工具。
+
+
+### 发布构建实测
+
+以下是单机观测值。查询时间来自本地查询历史，包含驱动生成结果的时间，未包含最终画面刷新。物理占用使用 `footprint -p` 采集，包含归属应用的图形资源，与 `ps` 的 RSS 口径不同。
+
+| 场景 | 结果 |
+| --- | --- |
+| 新建进程，旧会话仅保留欢迎页，无连接 | 启动 10 秒时物理占用 79 MB |
+| 首次进入自带示例，50 行查询结果可见 | 启动 6 秒时物理占用 201 MB，含 115 MB 图形内存 |
+| SQLite 递归查询 10,000 行 × 20 列 | 1 列整数、19 列 `printf` 文本，16 ms，进程物理占用 213 MB |
+| SQLite 递归查询 100,000 行 × 50 列 | 全部为整数，98 ms，结果可见，物理占用 404 MB |
+| 关闭上述大表标签，保留第二个 SQL 标签 | 操作后约 0.2 秒为 291 MB，2.3 秒为 263 MB，5 秒为 263 MB，后续样本为 203 MB。三秒内可观察到回落，尚不能保证完全回收，RSS 仍然较高 |
+| 取消四次交叉连接的 SQLite 聚合查询 | 三次分别为 74.4、67.5、80.8 ms。测量从启动 ⌘ . 辅助按键进程到历史库出现 `cancelled`，仅覆盖 SQLite |
+| 100,000 行 × 50 列自动滚动 | 1 秒预热后 15 秒内请求 1,770 次更新。截图确认可见首行从第 1 行推进到第 600、1,324 和 1,771 行。关闭后原草稿 SHA-256 相同，未写入新布局 |
+
+应用进程启动到观察到窗口的三次时间分别为 996.4、372.3、288.9 ms。每次都在独立数据目录中启动复制到测试应用包的发布二进制，通过原生按键 ⌘ K 打开命令面板，截图均显示已响应。第一次包含新复制二进制的首次加载。这个检查没有测量从 Finder 双击到可交互的精确时间，不能据此认定冷启动小于 800 ms。
+
+滚动场景可用 `TABULA_PERF_SCROLL=1 TABULA_PERF_SCROLL_SECONDS=15 target/release/tabula` 重现。滚动请求使用当前测试面板自己的滚动句柄和重绘通知。请求次数不能换算为实际显示帧率，本次未确认持续 60 或 120 FPS。
+
+### macOS 安装包
+
+在 macOS ARM64 使用 cargo-packager 0.11.8 生成应用和 DMG。通过 `plutil -lint`、`codesign --verify --deep --strict`、`hdiutil verify` 和 SHA-256 校验。只读挂载 DMG 后，核对了二进制、图标和 Applications 链接。从挂载卷直接启动应用，确认示例查询返回 50 行并能用 ⌘ K 打开命令面板。当前包使用 ad hoc 本地签名，未使用 Developer ID，未公证。
+
+---
+
+## 2026-12-13 · 历史记录
+
 Measurements below were collected on 2026-12-13 from the macOS ARM64 release build on a MacBook Pro with 24 GB RAM, running macOS 26.6.2. These are local measurements, not cross-platform guarantees.
 
 ## Startup and idle memory
@@ -11,7 +57,7 @@ Measurements below were collected on 2026-12-13 from the macOS ARM64 release bui
 - A fresh App Launch capture of the current packaged executable, launched from a temporary bundle with a unique identifier, did not produce an exportable trace: Instruments reported `Document Missing Template Error`. The dedicated verifier process and recorder were stopped; no new startup measurement is inferred from this attempt.
 - At 6 seconds after launching the release binary, macOS `footprint -p` reported 76 MB physical footprint. `ps` reported RSS of 111,264 KiB for that same process. The PRD's idle-memory target is met by the macOS physical-footprint measure; RSS is above 100 MB.
 - A later observation of the currently running release process, after 4 h 22 min of uptime, reported 52 MB physical footprint and 14,992 KiB RSS. A second sample 3 seconds later remained at 52 MB and 14,992 KiB, with 0.0% CPU. Its recorded peak footprint was 205 MB. The accessibility service could not attach to this process, so its exact visible UI state is unknown; this is evidence that the long-running process can settle below 100 MB, not a controlled welcome-screen idle or post-query-close measurement.
-- A subsequent sample of `/Users/fine/workspace/Tabula/target/release/tabula` after 5 h 32 min uptime reported a 67 MB physical footprint and 17,664 KiB RSS; 8 seconds later it remained at 67 MB and 18,288 KiB RSS with 0.0% CPU. This process also had no confirmed visible UI state, so the observation does not establish the controlled idle or post-query-close target.
+- A subsequent sample of `./target/release/tabula` after 5 h 32 min uptime reported a 67 MB physical footprint and 17,664 KiB RSS; 8 seconds later it remained at 67 MB and 18,288 KiB RSS with 0.0% CPU. This process also had no confirmed visible UI state, so the observation does not establish the controlled idle or post-query-close target.
 - On 2026-12-13, two long-running release processes were present. At 12 h 57 min uptime one reported 195 MB physical footprint, 37,024 KiB RSS, and 0.1% CPU; at 5 h 41 min another reported 67 MB physical footprint, 19,440 KiB RSS, and 0.0% CPU. The desktop accessibility bridge timed out before either window's state could be identified, so these samples cannot be classified as idle or query-loaded. They reinforce that an explicit UI-state-controlled memory measurement is still needed.
 
 ## Query-result materialization
@@ -143,7 +189,7 @@ Measurements below were collected on 2026-12-13 from the macOS ARM64 release bui
 - A 20-second Animation Hitches recording attached to the same harness process did not finalize at its requested time limit. The recorder continued writing until stopped, and its temporary trace reached 9.8 GB; that incomplete trace was removed and is not usable frame-time or FPS evidence.
 - A 10-second Game Performance recording attached to the harness also continued writing after its requested time limit and reached 1.6 GB without finalizing. The incomplete trace was removed. This template is not a usable capture path in the current environment.
 
-## PRD acceptance evidence status
+## PRD acceptance evidence status as of 2026-12-13
 
 | PRD target | Current evidence | Status |
 | --- | --- | --- |

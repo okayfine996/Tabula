@@ -1,0 +1,926 @@
+use gpui_kit::component::TitleBar;
+
+use super::*;
+
+fn brand(size: f32) -> Svg {
+    svg()
+        .path("tabula-mark.svg")
+        .flex_shrink_0()
+        .size(px(size))
+        .text_color(accent())
+}
+
+impl SqlEditorDockPanel {
+    pub(super) fn tab_caption(&self) -> Div {
+        let (icon, title) = if let Some(grid) = &self.grid_context {
+            (I::Table2, grid.source.qualified_title(&grid.table))
+        } else if let Some(schema) = &self.structure_context {
+            (
+                I::Columns3,
+                format!("{} · 结构", schema.source.qualified_title(&schema.table)),
+            )
+        } else if let Some(name) = self.script_path.as_ref().and_then(|p| p.file_name()) {
+            (I::FileCode, name.to_string_lossy().into_owned())
+        } else if self.title == "Welcome" {
+            (I::House, "开始".into())
+        } else {
+            (I::SquareTerminal, self.title.replace("Query ", "查询 "))
+        };
+        let owner = self.workspace.clone();
+        let id = self.editor.entity_id();
+        row()
+            .gap(px(7.))
+            .px(px(3.))
+            .h(px(28.))
+            .max_w(px(240.))
+            .text_size(px(13.))
+            .font_medium()
+            .child(
+                glyph(icon, 15.).text_color(if self.structure_context.is_some() {
+                    info()
+                } else {
+                    accent()
+                }),
+            )
+            .child(div().min_w_0().truncate().child(title))
+            .when(self.title != "Welcome", |tab| {
+                tab.child(
+                    row()
+                        .id(("close-editor", id))
+                        .ml_1()
+                        .size(px(18.))
+                        .flex_shrink_0()
+                        .justify_center()
+                        .rounded(px(4.))
+                        .text_color(soft_icon())
+                        .hover(|s| s.bg(hover()).text_color(ink()))
+                        .cursor_pointer()
+                        .child(glyph(I::X, 12.))
+                        .on_mouse_down(MouseButton::Left, |_, _, app| app.stop_propagation())
+                        .on_click(move |_, window, app| {
+                            app.stop_propagation();
+                            let _ = owner.update(app, |this, cx| {
+                                if let Some(ix) = this
+                                    .query_tabs
+                                    .iter()
+                                    .position(|tab| tab.state.entity_id() == id)
+                                {
+                                    this.close_query_tab(ix, window, cx);
+                                }
+                            });
+                        }),
+                )
+            })
+    }
+}
+
+impl Workspace {
+    /// Never restore a stale panel ID as a second copy of another editor.
+    pub(super) fn layout_matches_tabs(&self, saved: &DockAreaState) -> bool {
+        fn collect(panel: &PanelState, names: &mut BTreeSet<String>) {
+            if panel.panel_name == "sql_editor"
+                && let PanelInfo::Panel(info) = &panel.info
+                && let Some(name) = info.get("title").and_then(|v| v.as_str())
+            {
+                names.insert(name.to_owned());
+            }
+            for child in &panel.children {
+                collect(child, names);
+            }
+        }
+        let mut names = BTreeSet::new();
+        collect(&saved.center, &mut names);
+        for dock in [&saved.left_dock, &saved.right_dock, &saved.bottom_dock]
+            .into_iter()
+            .flatten()
+        {
+            collect(dock.panel(), &mut names);
+        }
+        names.len() == self.query_tabs.len()
+            && self.query_tabs.iter().all(|tab| names.contains(&tab.title))
+    }
+
+    pub(super) fn select_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.query_tabs.get(index) else {
+            return;
+        };
+        let id = PanelId::from(tab.panel.entity_id());
+        let edit = !tab.is_welcome && tab.grid_context.is_none() && tab.structure_context.is_none();
+        let editor = tab.state.clone();
+        self.activate_dock_tab(index, window, cx);
+        if self.active_tab_index != index {
+            return;
+        }
+        if let Some(area) = self.dock_area.clone() {
+            area.update(cx, |area, cx| area.select_panel(id, window, cx));
+        }
+        if edit {
+            window.focus(editor.read(cx).presentation().focus_handle(), cx);
+        }
+        cx.notify();
+    }
+
+    /// Focus is temporary. Keep the saved docks intact but persist changes
+    /// to tabs and splits made while working in the center.
+    pub(super) fn persisted_layout(&self, mut current: DockAreaState) -> DockAreaState {
+        if let Some(saved) = &self.focus_layout {
+            current.left_dock = saved.left_dock.clone();
+            current.right_dock = saved.right_dock.clone();
+            current.bottom_dock = saved.bottom_dock.clone();
+        }
+        current
+    }
+    pub(super) fn toggle_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dock) = self.dock_area.clone() else {
+            return;
+        };
+        let before = self.focus_layout.take();
+        if before.is_none() {
+            self.focus_layout = Some(dock.read(cx).dump(cx));
+        }
+        dock.update(cx, |area, cx| {
+            for (position, desired) in [
+                (
+                    DockPlacement::Left,
+                    before.as_ref().and_then(|s| s.left_dock.as_ref()),
+                ),
+                (
+                    DockPlacement::Right,
+                    before.as_ref().and_then(|s| s.right_dock.as_ref()),
+                ),
+                (
+                    DockPlacement::Bottom,
+                    before.as_ref().and_then(|s| s.bottom_dock.as_ref()),
+                ),
+            ] {
+                if area.is_dock_open(position) != desired.is_some_and(|p| p.open()) {
+                    area.toggle_dock(position, window, cx);
+                }
+            }
+        });
+        if self
+            .query_tabs
+            .get(self.active_tab_index)
+            .is_some_and(QueryTab::is_sql)
+            && let Some(input) = &self.input
+        {
+            window.focus(input.read(cx).presentation().focus_handle(), cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn toggle_panel(
+        &mut self,
+        position: DockPlacement,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(dock) = &self.dock_area {
+            dock.update(cx, |area, cx| area.toggle_dock(position, window, cx));
+        }
+        cx.notify();
+    }
+
+    pub(super) fn is_open(&self, position: DockPlacement, cx: &App) -> bool {
+        self.dock_area
+            .as_ref()
+            .is_some_and(|dock| dock.read(cx).is_dock_open(position))
+    }
+
+    pub(super) fn open_demo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_running
+            || self.editing_cell.is_some()
+            || self.has_grid_drafts()
+            || self.is_importing
+            || self.export_cancel.is_some()
+        {
+            *self.notice.lock() = "请先完成当前操作，或处理暂存的修改".into();
+            cx.notify();
+            return;
+        }
+        if let Some(index) = self
+            .query_tabs
+            .iter()
+            .position(|tab| tab.state.read(cx).value() == crate::db::demo::STARTER_SQL)
+        {
+            self.select_tab(index, window, cx);
+        } else {
+            self.new_query_tab(window, cx);
+            let Some(input) = &self.input else {
+                return;
+            };
+            input.update(cx, |state, cx| {
+                state.set_value(crate::db::demo::STARTER_SQL, window, cx)
+            });
+            self.persist_query_drafts(cx);
+        }
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|active| active.config.is_demo)
+        {
+            self.run_query(
+                cx,
+                crate::db::demo::STARTER_SQL.to_owned(),
+                QueryIntent::Editor,
+                false,
+            );
+        } else {
+            self.connect(0, cx);
+        }
+    }
+
+    fn titlebar(&self, window: &Window, cx: &mut Context<Self>) -> TitleBar {
+        let compact = window.viewport_size().width < px(1070.);
+        let owner = cx.entity();
+        let db_owner = owner.clone();
+        let active = self.active.as_ref().map(|a| &a.config);
+        let left = self.is_open(DockPlacement::Left, cx);
+        let right = self.is_open(DockPlacement::Right, cx);
+        let bottom = self.is_open(DockPlacement::Bottom, cx);
+        let focus = self.focus_layout.is_some();
+        let connection = row()
+            .gap(px(4.))
+            .child(
+                chip("switch-connection")
+                    .max_w(px(if compact { 150. } else { 215. }))
+                    .h(px(32.))
+                    .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                    .child(dot(active
+                        .map(|c| environment_color(&c.environment))
+                        .unwrap_or_else(soft_icon)))
+                    .child(
+                        div().truncate().child(
+                            active
+                                .map(|c| c.name.clone())
+                                .unwrap_or_else(|| "选择连接".into()),
+                        ),
+                    )
+                    .child(glyph(I::ChevronsUpDown, 13.).text_color(muted()))
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.open_palette(true, window, cx)),
+                    ),
+            )
+            .when_some(active, |bar, config| {
+                let label = database_name(config).to_owned();
+                let dbs = self.databases.clone();
+                let schemas = self.schemas.clone();
+                let schema = self.active_schema.clone();
+                let name = if config.kind == DatabaseKind::Redis {
+                    format!("DB {label}")
+                } else if let Some(schema) = &schema
+                    && !schema.is_empty()
+                    && schema != &label
+                {
+                    format!("{label} / {schema}")
+                } else {
+                    label.clone()
+                };
+                bar.child(glyph(I::ChevronRight, 13.).text_color(soft_icon()))
+                    .child(
+                        Button::new("database-switch")
+                            .ghost()
+                            .small()
+                            .h(px(30.))
+                            .max_w(px(if compact { 117. } else { 210. }))
+                            .icon(glyph(I::Database, 15.).text_color(muted()))
+                            .label(name)
+                            .dropdown_caret(true)
+                            .dropdown_menu(move |menu, _, _| {
+                                let mut menu = menu
+                                    .min_w(px(190.))
+                                    .max_h(px(400.))
+                                    .scrollable(true)
+                                    .label("数据库");
+                                for db in &dbs {
+                                    let target = db.clone();
+                                    menu = menu.item(
+                                        item(
+                                            &db_owner,
+                                            db.clone(),
+                                            I::Database,
+                                            move |this, _, cx| this.select_database(&target, cx),
+                                        )
+                                        .checked(db == &label),
+                                    );
+                                }
+                                if !schemas.is_empty() {
+                                    menu = menu.separator().label("Schema");
+                                    for sch in &schemas {
+                                        let target = sch.clone();
+                                        menu = menu.item(
+                                            item(
+                                                &db_owner,
+                                                sch.clone(),
+                                                I::Layers,
+                                                move |this, _, cx| this.select_schema(&target, cx),
+                                            )
+                                            .checked(schema.as_ref() == Some(sch)),
+                                        );
+                                    }
+                                }
+                                menu.separator().item(item(
+                                    &db_owner,
+                                    "刷新对象",
+                                    I::RefreshCw,
+                                    |this, _, cx| this.refresh_objects(cx),
+                                ))
+                            }),
+                    )
+            });
+
+        let actions = row()
+            .gap(px(4.))
+            .flex_shrink_0()
+            .pr(px(12.))
+            .child(
+                chip("palette-toggle")
+                    .h(px(28.))
+                    .mr(px(6.))
+                    .px(px(9.))
+                    .border_1()
+                    .border_color(line())
+                    .bg(paper())
+                    .text_color(muted())
+                    .text_size(px(12.))
+                    .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                    .child(glyph(I::Search, 14.))
+                    .when(!compact, |b| b.child("搜索命令").child(div().w(px(34.))))
+                    .child(
+                        div()
+                            .font_medium()
+                            .text_size(px(11.))
+                            .child(self.shortcut_hint("command_palette", cx)),
+                    )
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.open_palette(false, window, cx)),
+                    ),
+            )
+            .when_some(
+                active.and_then(|c| studio::Page::first(&c.kind)),
+                |bar, page| {
+                    bar.child(
+                        (if compact {
+                            icon_btn("studio", I::LayoutGrid, "数据库工具")
+                        } else {
+                            tool("studio", I::LayoutGrid, "工具")
+                        })
+                        .on_click(cx.listener(move |s, _, w, cx| s.show_tool(page, None, w, cx))),
+                    )
+                },
+            )
+            .child(
+                tool("workspace-new-query", I::Plus, "新建查询")
+                    .tooltip(format!("新建查询  {}", self.shortcut_hint("new_query", cx)))
+                    .on_click(cx.listener(|this, _, window, cx| this.new_query_tab(window, cx))),
+            )
+            .child(separator())
+            .when(!focus, |bar| {
+                bar.children(
+                    [
+                        (
+                            "left-dock",
+                            I::PanelLeft,
+                            "数据库与历史",
+                            DockPlacement::Left,
+                            left,
+                        ),
+                        (
+                            "bottom-dock",
+                            I::PanelBottom,
+                            "查询日志",
+                            DockPlacement::Bottom,
+                            bottom,
+                        ),
+                        (
+                            "right-dock",
+                            I::PanelRight,
+                            "单元格检查器",
+                            DockPlacement::Right,
+                            right,
+                        ),
+                    ]
+                    .into_iter()
+                    .map(|(id, icon, label, pos, open)| {
+                        let owner = owner.clone();
+                        icon_btn(id, icon, label)
+                            .when(open, |b| b.text_color(accent()).bg(selected()))
+                            .on_click(move |_, w, app| {
+                                owner.update(app, |this, cx| this.toggle_panel(pos, w, cx))
+                            })
+                    }),
+                )
+            })
+            .child(
+                (if focus {
+                    tool("focus-window", I::Minimize2, "退出专注")
+                } else {
+                    icon_btn("focus-window", I::Maximize2, "专注模式")
+                })
+                .tooltip(format!(
+                    "切换专注模式  {}",
+                    self.shortcut_hint("focus_mode", cx)
+                ))
+                .when(focus, |b| b.text_color(accent()).bg(selected()))
+                .on_click(cx.listener(|s, _, w, cx| s.toggle_focus(w, cx))),
+            )
+            .child(separator())
+            .child(
+                icon_btn("preferences", I::Settings2, "设置")
+                    .on_click(cx.listener(|this, _, window, cx| this.preferences(0, window, cx))),
+            );
+        TitleBar::new()
+            .h(px(48.))
+            .bg(panel())
+            .border_color(line())
+            .on_close_window(cx.listener(|s, _, w, cx| {
+                if s.request_close(w, cx) {
+                    w.remove_window();
+                }
+            }))
+            .child(
+                row()
+                    .gap(px(8.))
+                    .pl(px(8.))
+                    .child(brand(24.))
+                    .child(div().text_size(px(16.)).font_semibold().child("Tabula"))
+                    .child(separator().mx(px(9.)))
+                    .child(connection),
+            )
+            .child(actions)
+    }
+
+    fn status_bar(&self, cx: &mut Context<Self>) -> Div {
+        let config = self.active.as_ref().map(|a| &a.config);
+        let status = self.notice.lock().clone();
+        let running = self
+            .query_started_at
+            .map(|start| start.elapsed().as_millis());
+        let exporting = self.export_cancel.is_some();
+        let metrics = self.output.lock().clone();
+        let caption = match status.as_str() {
+            "未连接" | "查询完成" => String::new(),
+            s if s.starts_with("已连接 · ") => String::new(),
+            s if s.starts_with("正在连接 ") => "正在连接…".to_owned(),
+            other => other.to_owned(),
+        };
+        let read_only = config.is_some_and(|c| c.read_only);
+        let safe = config.is_some_and(|c| c.safe_mode);
+        row()
+            .h(px(28.))
+            .px_3()
+            .gap_2()
+            .flex_shrink_0()
+            .bg(panel())
+            .border_t_1()
+            .border_color(line())
+            .text_color(muted())
+            .text_size(px(12.))
+            .whitespace_nowrap()
+            .child(dot(if config.is_some() {
+                good()
+            } else {
+                soft_icon()
+            }))
+            .when(config.is_none(), |bar| bar.child("未连接"))
+            .when_some(config, |bar, c| {
+                let is_prod = production(&c.environment);
+                let env = if c.is_demo {
+                    "内存示例".to_owned()
+                } else {
+                    c.environment.clone()
+                };
+                let engine = engine_name(&c.kind);
+                let version = self
+                    .connection_server_version
+                    .as_deref()
+                    .unwrap_or_default();
+                let version = version
+                    .strip_prefix(engine)
+                    .unwrap_or(version)
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("");
+                bar.child(
+                    div()
+                        .max_w(px(175.))
+                        .truncate()
+                        .child(format!("{engine} {version}")),
+                )
+                .child(
+                    div()
+                        .rounded(px(4.))
+                        .px(px(6.))
+                        .text_size(px(11.))
+                        .font_medium()
+                        .bg(if is_prod { rgb(0xb42e2b) } else { hover() })
+                        .text_color(if is_prod { rgb(0xffffff) } else { subtext() })
+                        .child(env),
+                )
+                .when(!c.is_demo, |bar| {
+                    bar.child(duration_label(self.connection_latency_ms.unwrap_or(0)))
+                })
+            })
+            .when(self.editor_transaction().is_open(), |bar| {
+                bar.child(self.transaction_menu("transaction-status", cx))
+            })
+            .when(caption.is_empty(), |bar| bar.child(div().flex_1()))
+            .when(!caption.is_empty(), |bar| {
+                bar.child(separator()).child(
+                    row()
+                        .id("status-detail")
+                        .min_w_0()
+                        .flex_1()
+                        .h(px(22.))
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(hover()))
+                        .text_color(
+                            if ["fail", "失败", "无效", "未粘贴", "中止", "无法", "错误"]
+                                .iter()
+                                .any(|term| caption.contains(term))
+                            {
+                                danger()
+                            } else {
+                                subtext()
+                            },
+                        )
+                        .child(div().truncate().min_w_0().child(caption.clone()))
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            s.status_detail = Some(caption.clone());
+                            cx.notify();
+                        })),
+                )
+            })
+            .when_some(
+                self.last_export
+                    .clone()
+                    .filter(|_| status.starts_with("已导出")),
+                |bar, path| {
+                    bar.child(
+                        chip("reveal-export")
+                            .h(px(22.))
+                            .text_color(accent())
+                            .child(glyph(I::FolderOpen, 14.))
+                            .child("显示文件")
+                            .on_click(move |_, _, cx| cx.reveal_path(&path)),
+                    )
+                },
+            )
+            .when_some(running, |bar, ms| bar.child(format!("正在执行  {ms} ms")))
+            .when(exporting, |bar| {
+                bar.child(format!(
+                    "已处理 {} 行",
+                    self.export_progress.load(Ordering::Relaxed)
+                ))
+            })
+            .when(exporting || self.restore_cancel.is_some(), |bar| {
+                bar.child(
+                    chip("cancel-job")
+                        .text_color(danger())
+                        .h(px(21.))
+                        .child("取消")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.cancel_query();
+                            cx.notify();
+                        })),
+                )
+            })
+            .when(
+                !metrics.is_empty() && running.is_none() && self.grid_query,
+                |bar| bar.child(div().max_w(px(225.)).truncate().child(metrics)),
+            )
+            .when(self.job_hub.active() > 0, |bar| self.active_jobs(bar, cx))
+            .when(config.is_some(), |bar| {
+                bar.child(
+                    chip("toggle-safe")
+                        .h(px(22.))
+                        .text_size(px(12.))
+                        .text_color(if safe { muted() } else { warning() })
+                        .child(glyph(if safe { I::ShieldCheck } else { I::ShieldOff }, 14.))
+                        .child(if safe {
+                            "安全模式"
+                        } else {
+                            "安全模式已关"
+                        })
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.set_active_safe_mode(!safe, cx)),
+                        ),
+                )
+                .child(separator())
+                .child(
+                    chip("toggle-readonly")
+                        .h(px(22.))
+                        .text_size(px(12.))
+                        .text_color(if read_only { accent() } else { muted() })
+                        .child(glyph(
+                            if read_only {
+                                I::LockKeyhole
+                            } else {
+                                I::LockKeyholeOpen
+                            },
+                            13.,
+                        ))
+                        .child(if read_only { "只读" } else { "可读写" })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_active_read_only(!read_only, cx)
+                        })),
+                )
+            })
+    }
+
+    pub(super) fn desktop(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        column()
+            .relative()
+            .size_full()
+            .overflow_hidden()
+            .bg(paper())
+            .text_color(ink())
+            .text_size(px(13.))
+            .child(self.titlebar(window, cx))
+            .when(
+                self.active
+                    .as_ref()
+                    .is_some_and(|a| production(&a.config.environment)),
+                |root| root.child(div().flex_shrink_0().w_full().h(px(3.)).bg(danger())),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .children(self.dock_area.clone()),
+            )
+            .child(self.status_bar(cx))
+            .when(self.has_overlay(), |root| {
+                root.child(self.overlay(window, cx))
+            })
+    }
+
+    pub(super) fn render_welcome(&self, cx: &mut Context<Self>) -> Div {
+        if let Some(active) = &self.active {
+            let config = &active.config;
+            let writable = !config.read_only && active.driver.supports_transactions();
+            let count = self.objects.lock().len();
+            let detail = if self.object_catalog_loading {
+                "正在读取对象…".into()
+            } else if count == 0 {
+                if writable {
+                    "数据库中还没有表。可以新建表，或从 Excel、CSV、JSON 等文件导入。".into()
+                } else {
+                    "当前数据库中没有可浏览的对象。".into()
+                }
+            } else {
+                format!("共 {count} 个数据对象，在侧栏选择对象即可浏览数据。")
+            };
+            let mut content = column()
+                .max_w(px(490.))
+                .w_full()
+                .px_6()
+                .gap_3()
+                .child(
+                    row()
+                        .gap_2()
+                        .text_color(good())
+                        .child(dot(good()))
+                        .child(format!("已连接 · {}", engine_name(&config.kind))),
+                )
+                .child(
+                    row().gap_3().child(brand(34.)).child(
+                        div()
+                            .truncate()
+                            .text_size(px(24.))
+                            .font_semibold()
+                            .child(config.name.clone()),
+                    ),
+                )
+                .child(div().text_sm().text_color(muted()).child(detail))
+                .child(
+                    row()
+                        .flex_wrap()
+                        .gap_2()
+                        .mt_2()
+                        .child(
+                            action_btn("start-query", I::SquareTerminal, "新建查询")
+                                .on_click(cx.listener(|s, _, w, cx| s.new_query_tab(w, cx))),
+                        )
+                        .child(
+                            tool("open-script", I::FolderOpen, "打开脚本")
+                                .on_click(cx.listener(|s, _, w, cx| s.open_script(w, cx))),
+                        )
+                        .when(writable, |r| {
+                            r.child(tool("start-table", I::Table2, "新建表").on_click(
+                                cx.listener(|s, _, w, cx| s.open_ddl_designer(true, w, cx)),
+                            ))
+                            .child(
+                                tool("start-import", I::FileUp, "导入建表").on_click(cx.listener(
+                                    |s, _, _, cx| {
+                                        s.pick_data_file(grid::DataFileAction::Create, cx)
+                                    },
+                                )),
+                            )
+                        }),
+                );
+            if count > 0 {
+                content = content
+                    .child(rule().mt_2())
+                    .child(div().text_xs().text_color(muted()).child("快速打开"));
+                for (i, name) in self.objects.lock().iter().take(4).enumerate() {
+                    let table = name.clone();
+                    content = content.child(
+                        chip(("quick-object", i))
+                            .h(px(30.))
+                            .w_full()
+                            .child(glyph(I::Table2, 15.))
+                            .child(div().truncate().flex_1().child(name.clone()))
+                            .child(glyph(I::ArrowRight, 14.))
+                            .on_click(
+                                cx.listener(move |s, _, w, cx| s.open_sidebar_table(&table, w, cx)),
+                            ),
+                    );
+                }
+            }
+            return column()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .bg(paper())
+                .child(content);
+        }
+        let mut recent = Vec::new();
+        for entry in &self.history_entries {
+            if let Some(index) = self
+                .configs
+                .iter()
+                .position(|c| !c.is_demo && c.name == entry.connection)
+                && !recent.contains(&index)
+            {
+                recent.push(index);
+            }
+        }
+        for (i, config) in self.configs.iter().enumerate() {
+            if !config.is_demo && !recent.contains(&i) {
+                recent.push(i);
+            }
+        }
+        let content = column()
+            .w_full()
+            .max_w(px(470.))
+            .gap(px(12.))
+            .px_5()
+            .child(
+                row()
+                    .gap_3()
+                    .child(brand(36.))
+                    .child(div().text_size(px(25.)).font_semibold().child("Tabula")),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(muted())
+                    .child("打开数据库，或从一个新的 SQL 查询开始。"),
+            )
+            .child(
+                row()
+                    .gap_2()
+                    .mt_2()
+                    .child(
+                        action_btn("welcome-connect", I::DatabasePlus, "新建连接")
+                            .on_click(cx.listener(|s, _, w, cx| s.new_connection(w, cx))),
+                    )
+                    .child(
+                        tool("welcome-new-query", I::SquareTerminal, "新建查询")
+                            .on_click(cx.listener(|s, _, w, cx| s.new_query_tab(w, cx))),
+                    )
+                    .child(
+                        tool("welcome-open-query", I::FolderOpen, "打开脚本")
+                            .on_click(cx.listener(|s, _, w, cx| s.open_script(w, cx))),
+                    ),
+            )
+            .child(rule().mt_2())
+            .when(!recent.is_empty(), |c| {
+                c.child(
+                    div()
+                        .text_xs()
+                        .font_medium()
+                        .text_color(muted())
+                        .child("最近的连接"),
+                )
+            })
+            .children(recent.into_iter().take(4).map(|i| {
+                let config = &self.configs[i];
+                chip(("welcome", i))
+                    .w_full()
+                    .h(px(32.))
+                    .child(engine_icon(&config.kind))
+                    .child(div().truncate().flex_1().child(config.name.clone()))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted())
+                            .child(engine_name(&config.kind)),
+                    )
+                    .child(glyph(I::ArrowRight, 14.))
+                    .on_click(cx.listener(move |s, _, _, cx| s.connect(i, cx)))
+            }))
+            .child(
+                chip("welcome-demo")
+                    .h(px(36.))
+                    .text_color(accent())
+                    .child(glyph(I::Database, 16.))
+                    .child("打开示例商店")
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted())
+                            .child("SQLite · 仅保存在内存中"),
+                    )
+                    .child(glyph(I::ArrowRight, 14.))
+                    .on_click(cx.listener(|s, _, w, cx| s.open_demo(w, cx))),
+            );
+        column()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .bg(paper())
+            .child(content)
+    }
+}
+
+impl Workspace {
+    pub(super) fn reconnect_object(
+        &self,
+        source: &TabSource,
+        table: &str,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let config = self.configs.iter().find(|c| c.id == source.connection_id);
+        let target = config.and_then(|config| source.reconnect_config(config));
+        let status = self.notice.lock().clone();
+        let connecting = status.starts_with("正在连接 ");
+        let name = config.map_or("原连接已移除", |c| c.name.as_str());
+        let catalog = source.breadcrumb();
+        let label = [name, &catalog, table]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("   /   ");
+        let prompt = if status.contains("连接失败") {
+            status
+        } else if connecting {
+            "正在连接数据库…".into()
+        } else if config.is_none() {
+            "关闭此标签或选择其他连接".into()
+        } else if target.is_none() {
+            "连接地址已更改，请从侧栏重新打开对象".into()
+        } else {
+            "连接后重新加载该对象".into()
+        };
+        column()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .px_4()
+            .child(glyph(I::Unplug, 26.).text_color(muted()))
+            .child(
+                div()
+                    .max_w_full()
+                    .truncate()
+                    .text_size(px(16.))
+                    .font_semibold()
+                    .child(label),
+            )
+            .child(
+                div()
+                    .max_w(px(440.))
+                    .text_sm()
+                    .text_color(muted())
+                    .child(prompt),
+            )
+            .when(target.is_none(), |r| {
+                r.child(
+                    tool("choose-other", I::Database, "选择连接")
+                        .on_click(cx.listener(|s, _, w, cx| s.open_palette(true, w, cx))),
+                )
+            })
+            .when_some(target, |r, config| {
+                r.child(
+                    action_btn("resume-object", I::Plug, "重新连接")
+                        .disabled(connecting)
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            if s.active.as_ref().is_some_and(|a| a.config.id == config.id) {
+                                s.switch_catalog(
+                                    config.database.clone(),
+                                    config.schema.clone(),
+                                    cx,
+                                );
+                            } else {
+                                s.connect_config(config.clone(), cx);
+                            }
+                        })),
+                )
+            })
+    }
+}

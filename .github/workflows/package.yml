@@ -16,12 +16,13 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@nightly
-        with:
-          components: rustfmt
+      - name: Install pinned Rust
+        run: rustup show active-toolchain
+      - name: Install nightly rustfmt
+        run: rustup toolchain install nightly --profile minimal --component rustfmt --no-self-update
       - uses: Swatinem/rust-cache@v2
       - name: Check formatting
-        run: cargo fmt --all -- --check
+        run: cargo +nightly fmt --all -- --check
       - name: Run acceptance tests
         run: cargo test --locked --all-targets
 
@@ -48,9 +49,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@nightly
-        with:
-          components: rustfmt
+      - name: Install pinned Rust
+        run: rustup show active-toolchain
       - uses: Swatinem/rust-cache@v2
       - name: Install Linux packaging dependencies
         if: runner.os == 'Linux'

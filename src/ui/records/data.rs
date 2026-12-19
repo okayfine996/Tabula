@@ -1,0 +1,312 @@
+use std::borrow::Cow;
+
+use anyhow::{Result, ensure};
+use regex::{Regex, RegexBuilder};
+
+use super::*;
+use crate::db::schema::{ForeignKeySchema, TableColumn};
+
+pub(super) type Changes = BTreeMap<(usize, usize), String>;
+
+pub(super) struct Page {
+    pub set: QueryResultSet,
+    pub schema: Option<TableSchema>,
+    pub names: Arc<Vec<String>>,
+    pub order: Arc<Vec<usize>>,
+    pub offset: usize,
+    pub drafts: GridDraftSnapshot,
+    pub writable: bool,
+    pub kind: DatabaseKind,
+}
+
+impl Page {
+    pub fn len(&self) -> usize {
+        self.set.rows.len() + self.drafts.inserts.len()
+    }
+    pub fn field(&self, col: usize) -> Option<&TableColumn> {
+        self.schema
+            .as_ref()?
+            .columns
+            .iter()
+            .find(|c| self.names[col] == c.name)
+    }
+    pub fn fk(&self, col: usize) -> Option<&ForeignKeySchema> {
+        let keys = &self.schema.as_ref()?.foreign_keys;
+        let fk = keys.iter().find(|fk| fk.column == self.names[col])?;
+        // Composite references must be changed together, never one component
+        // at a time through a single-field picker.
+        (keys.iter().filter(|k| k.name == fk.name).count() == 1).then_some(fk)
+    }
+    pub fn writable(&self, row: usize, col: usize) -> bool {
+        self.writable
+            && !self.drafts.deletions.contains_key(&(row + self.offset))
+            && self
+                .field(col)
+                .is_some_and(|f| !import::is_non_importable_column(&self.kind, f))
+    }
+    pub fn values(&self, row: usize) -> &[DbValue] {
+        if let Some(i) = row.checked_sub(self.set.rows.len()) {
+            &self.drafts.inserts[i].values
+        } else if let Some(edit) = self.drafts.edits.get(&(self.offset + row)) {
+            &edit.updated
+        } else {
+            &self.set.rows[row]
+        }
+    }
+    pub fn implicit(&self, row: usize, col: usize) -> bool {
+        row.checked_sub(self.set.rows.len())
+            .and_then(|i| self.drafts.inserts.get(i))
+            .is_some_and(|insert| {
+                !insert.explicit_values[col]
+                    && self.field(col).is_some_and(|c| {
+                        c.default_value.is_some()
+                            || self
+                                .schema
+                                .as_ref()
+                                .is_some_and(|schema| edits::automatic_value(&self.kind, schema, c))
+                    })
+            })
+    }
+    pub fn text(&self, row: usize, col: usize) -> String {
+        if self.implicit(row, col) {
+            "DEFAULT".into()
+        } else {
+            grid_edit_text(&self.values(row)[col])
+        }
+    }
+    pub fn stage(&self, changes: &Changes) -> Result<GridDraftSnapshot> {
+        let mut staged = self.drafts.clone();
+        let mut changes = changes.iter().peekable();
+        while let Some(&(&(row, _), _)) = changes.peek() {
+            ensure!(row < self.len(), "记录不在当前页");
+            let mut values = self.values(row).to_vec();
+            let insert = row.checked_sub(self.set.rows.len());
+            let global = self.offset + row;
+            while let Some((&(_, col), text)) = changes.next_if(|item| item.0.0 == row) {
+                ensure!(
+                    col < values.len() && self.writable(row, col),
+                    "第 {} 行包含不可编辑的字段",
+                    global + 1
+                );
+                let field = self.field(col).context("字段不存在")?;
+                let value = parse_grid_input(text, &values[col], &self.kind, Some(field))
+                    .with_context(|| format!("第 {} 行 · {}", global + 1, field.name))?;
+                ensure!(
+                    field.nullable || !matches!(value, DbValue::Null),
+                    "第 {} 行 · {} 不能为空",
+                    global + 1,
+                    field.name
+                );
+                values[col] = value;
+                if let Some(index) = insert {
+                    staged.inserts[index].explicit_values[col] = true;
+                }
+            }
+            let updated = Arc::new(values);
+            if let Some(i) = insert {
+                staged.inserts[i].values = updated;
+            } else {
+                let original = GridRowSelection::Query {
+                    rows: self.set.rows.clone(),
+                    index: row,
+                };
+                if updated.as_ref() == original.values() {
+                    staged.edits.remove(&global);
+                } else {
+                    let schema = self.schema.as_ref().context("没有可用的表结构")?;
+                    import::build_update_row_statement(
+                        &self.kind,
+                        &schema.name,
+                        &self.names,
+                        original.values(),
+                        &updated,
+                        schema,
+                    )?;
+                    staged.edits.insert(
+                        global,
+                        StagedRowEdit {
+                            original,
+                            updated,
+                            columns: self.names.clone(),
+                        },
+                    );
+                }
+            }
+        }
+        Ok(staged)
+    }
+}
+
+pub(super) struct Match {
+    pub row: usize,
+    pub col: usize,
+    pub label: String,
+    pub replaceable: bool,
+}
+pub(super) struct Matches {
+    pub hits: Vec<Match>,
+    pub truncated: bool,
+    regex: Regex,
+}
+fn searchable(value: &DbValue) -> Option<Cow<'_, str>> {
+    match value {
+        DbValue::Bytes(_) => None,
+        DbValue::Text(s) | DbValue::Json(s) | DbValue::DateTime(s) => Some(Cow::Borrowed(s)),
+        _ => Some(Cow::Owned(value.display())),
+    }
+}
+impl Matches {
+    pub fn find(
+        page: &Page,
+        changes: &Changes,
+        needle: &str,
+        column: Option<usize>,
+        exact: bool,
+        case: bool,
+    ) -> Result<Self> {
+        ensure!(!needle.is_empty(), "请填写查找内容");
+        let mut pattern = regex::escape(needle);
+        if exact {
+            pattern = format!(r"\A{pattern}\z");
+        }
+        let regex = RegexBuilder::new(&pattern)
+            .case_insensitive(!case)
+            .build()?;
+        let mut hits = vec![];
+        for row in 0..page.len() {
+            let values = page.values(row);
+            if page.drafts.deletions.contains_key(&(page.offset + row)) {
+                continue;
+            }
+            for &col in page
+                .order
+                .iter()
+                .filter(|&&i| column.is_none_or(|j| j == i))
+            {
+                let Some(v) = values.get(col) else { continue };
+                let pending = changes.get(&(row, col));
+                if page.implicit(row, col) && pending.is_none() {
+                    continue;
+                }
+                let text = match pending {
+                    Some(text) => Cow::Borrowed(text.as_str()),
+                    None => {
+                        let Some(text) = searchable(v) else {
+                            continue;
+                        };
+                        text
+                    }
+                };
+                if regex.is_match(text.as_ref()) {
+                    if hits.len() == 10_000 {
+                        return Ok(Self {
+                            hits,
+                            truncated: true,
+                            regex,
+                        });
+                    }
+                    hits.push(Match {
+                        row,
+                        col,
+                        label: text.chars().take(180).collect(),
+                        replaceable: matches!(v, DbValue::Text(_))
+                            && page.writable(row, col)
+                            && pending.is_none(),
+                    });
+                }
+            }
+        }
+        Ok(Self {
+            hits,
+            truncated: false,
+            regex,
+        })
+    }
+    pub fn replace(
+        &self,
+        page: &Page,
+        changes: &mut Changes,
+        with: &str,
+        one: Option<usize>,
+    ) -> Result<usize> {
+        ensure!(!self.truncated || one.is_some(), "匹配数量较多，请缩小范围");
+        let mut patch = Changes::new();
+        let mut total = 0usize;
+        for (i, hit) in self.hits.iter().enumerate() {
+            if one.is_some_and(|j| i != j) || !hit.replaceable {
+                continue;
+            }
+            let DbValue::Text(text) = &page.values(hit.row)[hit.col] else {
+                continue;
+            };
+            for _ in self.regex.find_iter(text) {
+                total = total.saturating_add(with.len());
+                ensure!(total <= 16 * 1024 * 1024, "新增文本超过 16 MiB，请缩小范围");
+            }
+            let new = self.regex.replace_all(text, regex::NoExpand(with));
+            if &*new != text {
+                let key = (hit.row, hit.col);
+                ensure!(!changes.contains_key(&key), "字段已修改，请重新查找");
+                patch.insert(key, grid_edit_text(&DbValue::Text(new.into_owned())));
+            }
+        }
+        let count = patch.len();
+        changes.extend(patch);
+        Ok(count)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    async fn page() -> Result<Page> {
+        let db = crate::db::demo::open().await?;
+        let schema = db.describe_table("main", "customers").await?;
+        let set = db
+            .execute_sql("SELECT * FROM customers ORDER BY id LIMIT 5")
+            .await?
+            .remove(0);
+        let names = Arc::new(set.columns.iter().map(|c| c.name.clone()).collect());
+        let order = Arc::new((0..set.columns.len()).collect());
+        Ok(Page {
+            set,
+            schema: Some(schema),
+            names,
+            order,
+            offset: 10,
+            drafts: GridDraftSnapshot::default(),
+            writable: true,
+            kind: DatabaseKind::Sqlite,
+        })
+    }
+    #[tokio::test]
+    async fn row_edits_validate_together_and_preserve_saved_rows() -> Result<()> {
+        let page = page().await?;
+        let mut edits = Changes::new();
+        edits.insert((0, 1), "new".into());
+        edits.insert((1, 1), "NULL".into());
+        assert!(page.stage(&edits).is_err());
+        edits.insert((1, 1), "changed".into());
+        let staged = page.stage(&edits)?;
+        assert_eq!(staged.edits.len(), 2);
+        assert_eq!(staged.edits[&10].updated[1].display(), "new");
+        assert_ne!(page.values(1)[1].display(), "changed");
+        Ok(())
+    }
+    #[tokio::test]
+    async fn replace_uses_literal_strings_and_excludes_existing_drafts() -> Result<()> {
+        let mut page = page().await?;
+        let rows = Arc::make_mut(&mut page.set.rows);
+        for row in rows {
+            row[1] = DbValue::Text("A.+".into());
+        }
+        let mut edits = Changes::from([((0, 1), "A.+".into())]);
+        let hits = Matches::find(&page, &edits, "a.+", Some(1), true, false)?;
+        assert_eq!(hits.hits.len(), 5);
+        assert_eq!(hits.replace(&page, &mut edits, "NULL", None)?, 4);
+        let staged = page.stage(&edits)?;
+        assert_eq!(staged.edits.len(), 4);
+        assert_eq!(staged.edits[&11].updated[1], DbValue::Text("NULL".into()));
+        Ok(())
+    }
+}

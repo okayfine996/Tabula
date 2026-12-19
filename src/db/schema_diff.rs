@@ -1,8 +1,9 @@
+use std::collections::{BTreeMap, BTreeSet};
+
 use crate::{
     config::connection::DatabaseKind,
     db::schema::{TableColumn, TableSchema},
 };
-use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone)]
 pub struct SchemaDiff {
@@ -25,11 +26,11 @@ pub fn compare_table_schemas(
     let table_sql = qualified_table(kind, target_schema, &source.name);
 
     let Some(target) = target else {
-        changes.push(format!("Table {} is missing", source.name));
+        changes.push(format!("目标缺少表 {}", source.name));
         if let Some(ddl) = create_table_for_schema(kind, source, source_schema, target_schema) {
             statements.push(ddl);
         } else {
-            changes.push("Could not safely rewrite the source CREATE TABLE statement".into());
+            changes.push("无法自动转换建表语句，请手动核对".into());
         }
         return finish(
             source_schema,
@@ -54,14 +55,14 @@ pub fn compare_table_schemas(
     for column in &source.columns {
         match target_columns.get(column.name.as_str()) {
             None => {
-                changes.push(format!("Column {} is missing", column.name));
+                changes.push(format!("目标缺少字段 {}", column.name));
                 statements.push(format!(
                     "ALTER TABLE {table_sql} ADD COLUMN {};",
                     column_definition(kind, column, false)
                 ));
                 if column.primary_key {
                     changes.push(format!(
-                        "Column {} is part of the source primary key; key changes need manual review",
+                        "字段 {} 属于源表主键，请手动核对主键变化",
                         column.name
                     ));
                 }
@@ -79,7 +80,7 @@ pub fn compare_table_schemas(
     for column in &target.columns {
         if !source_columns.contains_key(column.name.as_str()) {
             changes.push(format!(
-                "Target-only column {} is retained; no data-destructive DROP was generated",
+                "保留目标表独有的字段 {}，不会生成删除语句",
                 column.name
             ));
         }
@@ -98,11 +99,11 @@ pub fn compare_table_schemas(
     for index in &source.indexes {
         match target_indexes.get(index.name.as_str()) {
             None => {
-                changes.push(format!("Index {} is missing", index.name));
+                changes.push(format!("目标缺少索引 {}", index.name));
                 let normalized_method = index.index_type.to_ascii_lowercase();
                 let Some(method) = index_method(kind, &normalized_method) else {
                     changes.push(format!(
-                        "Index {} uses unsupported {} semantics and needs a manual CREATE statement",
+                        "索引 {} 使用的 {} 类型需要手动建索引",
                         index.name, index.index_type
                     ));
                     continue;
@@ -117,7 +118,7 @@ pub fn compare_table_schemas(
                         .eq_ignore_ascii_case(&target_index.index_type) =>
             {
                 changes.push(format!(
-                    "Index {} differs (source: {} {}; target: {} {})",
+                    "索引 {} 不同（源表 {} {}，目标表 {} {}）",
                     index.name,
                     if index.unique { "UNIQUE" } else { "INDEX" },
                     index.columns.join(", "),
@@ -145,7 +146,7 @@ pub fn compare_table_schemas(
                     statements.push(create_index_sql(kind, &table_sql, index, method));
                 } else {
                     changes.push(format!(
-                        "Index {} uses unsupported {} semantics; review its replacement manually",
+                        "索引 {} 使用的 {} 类型需要手动替换",
                         index.name, index.index_type
                     ));
                 }
@@ -156,7 +157,7 @@ pub fn compare_table_schemas(
     for index in &target.indexes {
         if !source_indexes.contains_key(index.name.as_str()) {
             changes.push(format!(
-                "Target-only index {} is retained; no DROP was generated",
+                "保留目标表独有的索引 {}，不会生成删除语句",
                 index.name
             ));
         }
@@ -176,7 +177,7 @@ pub fn compare_table_schemas(
         match target_foreign_keys.get(key.name.as_str()) {
             None => {
                 changes.push(format!(
-                    "Foreign key {} is missing ({} → {}.{}); generated an ADD CONSTRAINT statement",
+                    "目标缺少外键 {}（{} → {}.{}），已生成 ADD CONSTRAINT 语句",
                     key.name, key.column, key.referenced_table, key.referenced_column
                 ));
                 if let (Some(on_update), Some(on_delete)) = (
@@ -197,16 +198,14 @@ pub fn compare_table_schemas(
                     let referenced_table =
                         qualified_table(kind, referenced_schema, &key.referenced_table);
                     statements.push(format!(
-                        "ALTER TABLE {table_sql} ADD CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {referenced_table} ({}) ON UPDATE {on_update} ON DELETE {on_delete};",
+                        "ALTER TABLE {table_sql} ADD CONSTRAINT {} FOREIGN KEY ({}) REFERENCES \
+                         {referenced_table} ({}) ON UPDATE {on_update} ON DELETE {on_delete};",
                         quote_identifier(kind, &key.name),
                         quote_identifier(kind, &key.column),
                         quote_identifier(kind, &key.referenced_column),
                     ));
                 } else {
-                    changes.push(format!(
-                        "Foreign key {} has an unsupported referential action; review it manually",
-                        key.name
-                    ));
+                    changes.push(format!("外键 {} 的引用操作需要手动核对", key.name));
                 }
             }
             Some(target_key)
@@ -217,7 +216,7 @@ pub fn compare_table_schemas(
                     || key.on_update != target_key.on_update
                     || key.on_delete != target_key.on_delete =>
             {
-                changes.push(format!("Foreign key {} differs", key.name));
+                changes.push(format!("外键 {} 不同", key.name));
             }
             Some(_) => {}
         }
@@ -225,7 +224,7 @@ pub fn compare_table_schemas(
     for key in &target.foreign_keys {
         if !source_foreign_keys.contains_key(key.name.as_str()) {
             changes.push(format!(
-                "Target-only foreign key {} is retained; no DROP was generated",
+                "保留目标表独有的外键 {}，不会生成删除语句",
                 key.name
             ));
         }
@@ -244,11 +243,11 @@ pub fn compare_table_schemas(
         .map(|column| column.name.as_str())
         .collect::<BTreeSet<_>>();
     if source_primary != target_primary {
-        changes.push("Primary key differs; constraint changes need manual review".into());
+        changes.push("主键不同，请手动核对约束变化".into());
     }
 
     if changes.is_empty() {
-        changes.push("Schemas match".into());
+        changes.push("表结构一致".into());
     }
     finish(
         source_schema,
@@ -274,13 +273,13 @@ fn compare_column(
     let attributes_changed = source.extra != target.extra || source.comment != target.comment;
     if type_changed {
         changes.push(format!(
-            "Column {} type differs ({} → {})",
+            "字段 {} 的类型不同（{} → {}）",
             source.name, target.data_type, source.data_type
         ));
     }
     if nullability_changed {
         changes.push(format!(
-            "Column {} nullability differs (source: {}, target: {})",
+            "字段 {} 的空值约束不同（源表 {}，目标表 {}）",
             source.name,
             if source.nullable {
                 "nullable"
@@ -296,7 +295,7 @@ fn compare_column(
     }
     if default_changed {
         changes.push(format!(
-            "Column {} default differs (source: {}; target: {})",
+            "字段 {} 的默认值不同（源表 {}，目标表 {}）",
             source.name,
             source.default_value.as_deref().unwrap_or("none"),
             target.default_value.as_deref().unwrap_or("none")
@@ -337,15 +336,15 @@ fn compare_column(
     }
     if source.primary_key != target.primary_key {
         changes.push(format!(
-            "Column {} primary-key membership differs; constraint changes need manual review",
+            "字段 {} 的主键设置不同，请手动核对约束",
             source.name
         ));
     }
     if source.extra != target.extra {
-        changes.push(format!("Column {} extra attributes differ", source.name));
+        changes.push(format!("字段 {} 的附加属性不同", source.name));
     }
     if source.comment != target.comment {
-        changes.push(format!("Column {} comment differs", source.name));
+        changes.push(format!("字段 {} 的注释不同", source.name));
     }
 }
 
@@ -406,7 +405,8 @@ fn create_table_for_schema(
     let create = ddl.find("CREATE TABLE ")?;
     let open = ddl[create..].find('(')? + create;
     Some(format!(
-        "{}-- Source schema: {source_schema}; sync target: {target_schema}\nCREATE TABLE IF NOT EXISTS {} {}",
+        "{}-- Source schema: {source_schema}; sync target: {target_schema}\nCREATE TABLE IF NOT \
+         EXISTS {} {}",
         &ddl[..create],
         table_sql,
         &ddl[open..]
@@ -459,6 +459,7 @@ fn index_method(kind: &DatabaseKind, method: &str) -> Option<&'static str> {
         | DatabaseKind::Clickhouse
         | DatabaseKind::Redis
         | DatabaseKind::SqlServer
+        | DatabaseKind::Odbc
         | DatabaseKind::MongoDb => None,
     }
 }
@@ -533,6 +534,7 @@ mod tests {
                 column("display\"name", "TEXT", false),
             ],
             indexes: vec![IndexSchema {
+                simple: false,
                 name: "idx_users_display".into(),
                 columns: vec!["display\"name".into()],
                 unique: true,
@@ -557,7 +559,10 @@ mod tests {
             diff.sync_sql
                 .contains("ALTER TABLE \"archive\".\"users\" ADD COLUMN \"display\"\"name\" TEXT;")
         );
-        assert!(diff.sync_sql.contains("CREATE UNIQUE INDEX \"idx_users_display\" ON \"archive\".\"users\" (\"display\"\"name\");"));
+        assert!(diff.sync_sql.contains(
+            "CREATE UNIQUE INDEX \"idx_users_display\" ON \"archive\".\"users\" \
+             (\"display\"\"name\");"
+        ));
         assert!(!diff.sync_sql.contains("DROP COLUMN"));
     }
 
@@ -594,6 +599,7 @@ mod tests {
         let mut target = table("users");
         target.columns.push(column("local_note", "TEXT", false));
         target.indexes.push(IndexSchema {
+            simple: false,
             name: "idx_local".into(),
             columns: vec!["local_note".into()],
             unique: false,
@@ -610,12 +616,12 @@ mod tests {
         assert!(
             diff.changes
                 .iter()
-                .any(|change| change.contains("Target-only column local_note is retained"))
+                .any(|change| change.contains("保留目标表独有的字段 local_note"))
         );
         assert!(
             diff.changes
                 .iter()
-                .any(|change| change.contains("Target-only index idx_local is retained"))
+                .any(|change| change.contains("保留目标表独有的索引 idx_local"))
         );
         assert!(diff.sync_sql.is_empty());
     }

@@ -1,29 +1,41 @@
+//! SQLite table browsing, scripts and atomic staged edits on a dedicated connection.
+pub mod snapshot;
+mod worker;
+use anyhow::{Context, Result};
+use async_trait::async_trait;
+use rusqlite::{Connection, types::Value};
+use worker::Worker;
+
 use super::{
     Column, DatabaseDriver, PageQueryRequest, QueryResultSet, ServerInfo,
     schema::{ForeignKeySchema, IndexSchema, TableColumn, TableSchema},
     value::DbValue,
 };
 use crate::state::RawQueryLogger;
-use anyhow::{Context, Result};
-use async_trait::async_trait;
-use rusqlite::{Connection, InterruptHandle, types::Value};
-use std::sync::{Arc, Mutex};
 pub struct SqliteDriver {
-    conn: Arc<Mutex<Connection>>,
-    interrupt: InterruptHandle,
+    worker: Worker,
     logger: Option<RawQueryLogger>,
 }
 impl SqliteDriver {
     pub fn open(path: &str) -> Result<Self> {
+        Self::open_with_access(path, false)
+    }
+
+    pub fn open_with_access(path: &str, read_only: bool) -> Result<Self> {
         let conn = if path == ":memory:" {
             Connection::open_in_memory()?
+        } else if read_only {
+            use rusqlite::OpenFlags as Flags;
+            Connection::open_with_flags(
+                path,
+                Flags::SQLITE_OPEN_READ_ONLY | Flags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .context("无法以只读方式打开 SQLite 文件，请检查路径与读取权限")?
         } else {
             Connection::open(path)?
         };
-        let interrupt = conn.get_interrupt_handle();
         Ok(Self {
-            conn: Arc::new(Mutex::new(conn)),
-            interrupt,
+            worker: Worker::start(conn)?,
             logger: None,
         })
     }
@@ -71,16 +83,33 @@ fn log_sql_result<E: ToString>(
 }
 #[async_trait]
 impl DatabaseDriver for SqliteDriver {
+    fn editor_transaction(&self) -> super::Transaction {
+        if self.worker.transaction_open() {
+            super::Transaction::Open
+        } else {
+            super::Transaction::Idle
+        }
+    }
+    fn ensure_can_reopen(&self) -> Result<()> {
+        self.worker.check_idle()
+    }
+
+    async fn snapshot_sqlite(
+        &self,
+        destination: std::path::PathBuf,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Result<u64> {
+        self.worker
+            .exclusive(move |db| snapshot::save(db, &destination, &cancel))
+            .await
+    }
     async fn ping(&self) -> Result<ServerInfo> {
         let started = std::time::Instant::now();
-        let conn = self.conn.clone();
-        let result = tokio::task::spawn_blocking(move || {
-            let c = conn.lock().unwrap();
-            c.query_row("select sqlite_version()", [], |r| r.get(0))
-        })
-        .await?
-        .map(|version| ServerInfo { version })
-        .map_err(Into::into);
+        let result = self
+            .worker
+            .call(move |c| Ok(c.query_row("select sqlite_version()", [], |r| r.get(0))?))
+            .await
+            .map(|version| ServerInfo { version });
         self.log_query("select sqlite_version()", started, 1, &result);
         result
     }
@@ -89,39 +118,45 @@ impl DatabaseDriver for SqliteDriver {
     }
     async fn list_tables(&self, _: &str) -> Result<Vec<String>> {
         let started = std::time::Instant::now();
-        let conn = self.conn.clone();
-        let result = tokio::task::spawn_blocking(move || {
-            let c = conn.lock().unwrap();
-            let mut s = c.prepare(
-                "select name from sqlite_master where type='table' and name not like 'sqlite_%' order by name",
-            )?;
-            Ok::<_, anyhow::Error>(
-                s.query_map([], |r| r.get(0))?
-                    .collect::<rusqlite::Result<Vec<_>>>()?,
-            )
-        })
-        .await?
-        .map_err(Into::into);
-        self.log_query("select name from sqlite_master where type='table' and name not like 'sqlite_%' order by name", started, result.as_ref().map_or(0, |rows| rows.len() as u64), &result);
+        let result = self
+            .worker
+            .call(move |c| {
+                let mut s = c.prepare(
+                    "select name from main.sqlite_master where type='table' and name not like \
+                     'sqlite_%' order by name",
+                )?;
+                Ok::<_, anyhow::Error>(
+                    s.query_map([], |r| r.get(0))?
+                        .collect::<rusqlite::Result<Vec<_>>>()?,
+                )
+            })
+            .await;
+        self.log_query(
+            "select name from main.sqlite_master where type='table' and name not like 'sqlite_%' \
+             order by name",
+            started,
+            result.as_ref().map_or(0, |rows| rows.len() as u64),
+            &result,
+        );
         result
     }
     async fn list_views(&self, _: &str) -> Result<Vec<String>> {
         let started = std::time::Instant::now();
-        let conn = self.conn.clone();
-        let result = tokio::task::spawn_blocking(move || {
-            let c = conn.lock().unwrap();
-            let mut statement =
-                c.prepare("select name from sqlite_master where type='view' order by name")?;
-            Ok::<_, anyhow::Error>(
-                statement
-                    .query_map([], |row| row.get(0))?
-                    .collect::<rusqlite::Result<Vec<_>>>()?,
-            )
-        })
-        .await?
-        .map_err(Into::into);
+        let result = self
+            .worker
+            .call(move |c| {
+                let mut statement = c.prepare(
+                    "select name from main.sqlite_master where type='view' order by name",
+                )?;
+                Ok::<_, anyhow::Error>(
+                    statement
+                        .query_map([], |row| row.get(0))?
+                        .collect::<rusqlite::Result<Vec<_>>>()?,
+                )
+            })
+            .await;
         self.log_query(
-            "select name from sqlite_master where type='view' order by name",
+            "select name from main.sqlite_master where type='view' order by name",
             started,
             result.as_ref().map_or(0, |rows| rows.len() as u64),
             &result,
@@ -130,20 +165,20 @@ impl DatabaseDriver for SqliteDriver {
     }
     async fn describe_view(&self, _: &str, view: &str) -> Result<String> {
         let started = std::time::Instant::now();
-        let conn = self.conn.clone();
         let view = view.to_owned();
-        let result = tokio::task::spawn_blocking(move || {
-            let c = conn.lock().unwrap();
-            c.query_row(
-                "select sql from sqlite_master where type='view' and name=?1",
-                [view],
-                |row| row.get::<_, String>(0),
-            )
-            .map_err(Into::into)
-        })
-        .await?;
+        let result = self
+            .worker
+            .call(move |c| {
+                c.query_row(
+                    "select sql from main.sqlite_master where type='view' and name=?1",
+                    [view],
+                    |row| row.get::<_, String>(0),
+                )
+                .map_err(Into::into)
+            })
+            .await;
         self.log_query(
-            "select sql from sqlite_master where type='view' and name=?1",
+            "select sql from main.sqlite_master where type='view' and name=?1",
             started,
             u64::from(result.is_ok()),
             &result,
@@ -152,14 +187,23 @@ impl DatabaseDriver for SqliteDriver {
     }
     async fn list_indexes(&self, _: &str) -> Result<Vec<String>> {
         let started = std::time::Instant::now();
-        let conn = self.conn.clone();
-        let result = tokio::task::spawn_blocking(move || {
-            let c = conn.lock().unwrap();
-            let mut statement = c.prepare("select name from sqlite_master where type='index' and sql is not null order by name")?;
-            Ok::<_, anyhow::Error>(statement.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?)
-        }).await?;
+        let result = self
+            .worker
+            .call(move |c| {
+                let mut statement = c.prepare(
+                    "select name from main.sqlite_master where type='index' and sql is not null \
+                     order by name",
+                )?;
+                Ok::<_, anyhow::Error>(
+                    statement
+                        .query_map([], |row| row.get(0))?
+                        .collect::<rusqlite::Result<Vec<_>>>()?,
+                )
+            })
+            .await;
         self.log_query(
-            "select name from sqlite_master where type='index' and sql is not null order by name",
+            "select name from main.sqlite_master where type='index' and sql is not null order by \
+             name",
             started,
             result.as_ref().map_or(0, |rows| rows.len() as u64),
             &result,
@@ -167,23 +211,25 @@ impl DatabaseDriver for SqliteDriver {
         result
     }
     async fn describe_table(&self, _: &str, table: &str) -> Result<TableSchema> {
-        let conn = self.conn.clone();
         let logger = self.logger.clone();
         let table = table.to_owned();
-        tokio::task::spawn_blocking(move || {
-            let c = conn.lock().unwrap();
-            let safe = table.replace('\'', "\'\'");
-            let ddl_sql = "select sql from sqlite_master where name=?1";
+        self.worker.call(move |c| {
+            let ddl_sql = "select sql from main.sqlite_master where type in ('table','view') and name=?1";
             let started = std::time::Instant::now();
             let ddl_result = c.query_row(ddl_sql, [table.as_str()], |r| r.get::<_, String>(0));
             log_sql_result(logger.as_ref(), ddl_sql, started, u64::from(ddl_result.is_ok()), ddl_result.as_ref().err());
+            // sqlite_master strips the final separator. Keep every statement
+            // independently executable when appending indexes or copying DDL.
             let mut ddl = ddl_result?;
+            if !ddl.trim_end().ends_with(';') {
+                ddl.push(';');
+            }
 
-            let columns_sql = format!("pragma table_xinfo('{safe}')");
+            let columns_sql = "SELECT * FROM pragma_table_xinfo(?1, 'main') ORDER BY cid";
             let started = std::time::Instant::now();
             let columns_result = (|| -> rusqlite::Result<Vec<TableColumn>> {
-                let mut stmt = c.prepare(&columns_sql)?;
-                stmt.query_map([], |r| {
+                let mut stmt = c.prepare(columns_sql)?;
+                stmt.query_map([&table], |r| {
                     Ok(TableColumn {
                         name: r.get(1)?,
                         data_type: r.get(2)?,
@@ -201,47 +247,60 @@ impl DatabaseDriver for SqliteDriver {
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()
             })();
-            log_sql_result(logger.as_ref(), &columns_sql, started, columns_result.as_ref().map_or(0, |rows| rows.len() as u64), columns_result.as_ref().err());
+            log_sql_result(logger.as_ref(), columns_sql, started, columns_result.as_ref().map_or(0, |rows| rows.len() as u64), columns_result.as_ref().err());
             let columns = columns_result?;
 
             let mut indexes = Vec::new();
-            let indexes_sql = format!("pragma index_list('{safe}')");
+            let indexes_sql = "SELECT * FROM pragma_index_list(?1, 'main') ORDER BY seq";
             let started = std::time::Instant::now();
-            let index_rows_result = (|| -> rusqlite::Result<Vec<(String, bool, String)>> {
-                let mut list = c.prepare(&indexes_sql)?;
-                list.query_map([], |r| {
+            let index_rows_result = (|| -> rusqlite::Result<Vec<(String, bool, bool)>> {
+                let mut list = c.prepare(indexes_sql)?;
+                list.query_map([&table], |r| {
                     Ok((
                         r.get::<_, String>(1)?,
                         r.get::<_, i64>(2)? != 0,
-                        r.get::<_, String>(3).unwrap_or_default(),
+                        r.get::<_, i64>(4)? == 0,
                     ))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()
             })();
-            log_sql_result(logger.as_ref(), &indexes_sql, started, index_rows_result.as_ref().map_or(0, |rows| rows.len() as u64), index_rows_result.as_ref().err());
+            log_sql_result(logger.as_ref(), indexes_sql, started, index_rows_result.as_ref().map_or(0, |rows| rows.len() as u64), index_rows_result.as_ref().err());
             let index_rows = index_rows_result?;
-            for (name, unique, _origin) in index_rows {
-                let info_sql = format!("pragma index_info('{}')", name.replace('\'', "\'\'"));
+            for (name, unique, mut simple) in index_rows {
+                let info_sql = "SELECT * FROM pragma_index_xinfo(?1, 'main') ORDER BY seqno";
                 let started = std::time::Instant::now();
                 let info_result = (|| -> rusqlite::Result<Vec<String>> {
-                    let mut info = c.prepare(&info_sql)?;
-                    info.query_map([], |r| r.get::<_, String>(2))?
-                        .collect::<rusqlite::Result<Vec<_>>>()
+                    let mut info = c.prepare(info_sql)?;
+                    let mut rows=info.query([&name])?;
+                    let mut cols = Vec::new();
+                    while let Some(r)=rows.next()? {
+                        if !r.get::<_,bool>(5)? {continue;}
+                        let column = r.get::<_, Option<String>>(2)?;
+                        let ordinal = r.get::<_, i64>(0)?.saturating_add(1);
+                        simple &= column.is_some() && !r.get::<_,bool>(3)? && r.get::<_,Option<String>>(4)?.is_some_and(|v|v.eq_ignore_ascii_case("binary"));
+                        cols.push(column.unwrap_or_else(|| format!("表达式 {ordinal}")));
+                    }
+                    Ok(cols)
                 })();
-                log_sql_result(logger.as_ref(), &info_sql, started, info_result.as_ref().map_or(0, |rows| rows.len() as u64), info_result.as_ref().err());
+                log_sql_result(logger.as_ref(), info_sql, started, info_result.as_ref().map_or(0, |rows| rows.len() as u64), info_result.as_ref().err());
                 let cols = info_result?;
                 indexes.push(IndexSchema {
                     name,
                     columns: cols,
                     unique,
                     index_type: "BTREE".into(),
+                    simple,
                 });
             }
-            let foreign_keys_sql = format!("pragma foreign_key_list('{safe}')");
+            // REFERENCES parent without an explicit column list refers to
+            // the parent primary key, in declared key order (not table order).
+            let foreign_keys_sql=r#"SELECT f.id,f.seq,f."table",f."from",
+                COALESCE(f."to",(SELECT name FROM pragma_table_info(f."table",'main') AS p WHERE p.pk=f.seq+1),'主键'),
+                f.on_update,f.on_delete FROM pragma_foreign_key_list(?1,'main') AS f ORDER BY f.id,f.seq"#;
             let started = std::time::Instant::now();
             let foreign_keys_result = (|| -> rusqlite::Result<Vec<ForeignKeySchema>> {
-                let mut fk_stmt = c.prepare(&foreign_keys_sql)?;
-                fk_stmt.query_map([], |r| {
+                let mut fk_stmt = c.prepare(foreign_keys_sql)?;
+                fk_stmt.query_map([table.as_str()], |r| {
                     Ok(ForeignKeySchema {
                         name: format!("fk_{}_{}", table, r.get::<_, i64>(0)?),
                         referenced_table: r.get(2)?,
@@ -254,10 +313,10 @@ impl DatabaseDriver for SqliteDriver {
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()
             })();
-            log_sql_result(logger.as_ref(), &foreign_keys_sql, started, foreign_keys_result.as_ref().map_or(0, |rows| rows.len() as u64), foreign_keys_result.as_ref().err());
+            log_sql_result(logger.as_ref(), foreign_keys_sql, started, foreign_keys_result.as_ref().map_or(0, |rows| rows.len() as u64), foreign_keys_result.as_ref().err());
             let foreign_keys = foreign_keys_result?;
 
-            let index_ddl_sql = "select sql from sqlite_master where type='index' and tbl_name=?1 and sql is not null order by name";
+            let index_ddl_sql = "select sql from main.sqlite_master where type='index' and tbl_name=?1 and sql is not null order by name";
             let started = std::time::Instant::now();
             let index_definitions_result = (|| -> rusqlite::Result<Vec<String>> {
                 let mut index_ddl = c.prepare(index_ddl_sql)?;
@@ -273,150 +332,163 @@ impl DatabaseDriver for SqliteDriver {
                 ddl.push(';');
             }
             Ok::<_, anyhow::Error>(TableSchema {
-                name: table.into(),
+                name: table,
                 columns,
                 indexes,
                 foreign_keys,
                 ddl,
             })
         })
-        .await?
+        .await
     }
     async fn execute_sql(&self, sql: &str) -> Result<Vec<QueryResultSet>> {
-        let conn = self.conn.clone();
         let logger = self.logger.clone();
         let sql = sql.to_owned();
-        tokio::task::spawn_blocking(move || {
-            let c = conn.lock().unwrap();
-            let mut out = Vec::new();
-            for statement in super::sql_splitter::split_sql_with_kind(
-                &sql,
-                Some(&crate::config::connection::DatabaseKind::Sqlite),
-            ) {
-                let started = std::time::Instant::now();
-                let result = (|| -> Result<QueryResultSet> {
-                    let mut stmt = c.prepare(&statement)?;
-                    let cols = stmt
-                        .column_names()
-                        .iter()
-                        .map(|n| Column {
-                            name: n.to_string(),
-                        })
-                        .collect::<Vec<_>>();
-                    let mut rows = Vec::new();
-                    let affected = if !cols.is_empty() {
-                        let mut q = stmt.query([])?;
-                        while let Some(row) = q.next()? {
-                            let mut r = Vec::new();
-                            for i in 0..cols.len() {
-                                r.push(convert(row.get(i)?));
+        self.worker
+            .call(move |c| {
+                let mut out = Vec::new();
+                let statements = super::sql_splitter::split_sql_with_kind(
+                    &sql,
+                    Some(&crate::config::connection::DatabaseKind::Sqlite),
+                );
+                let total = statements.len();
+                for (index, statement) in statements.into_iter().enumerate() {
+                    let started = std::time::Instant::now();
+                    let result = (|| -> Result<QueryResultSet> {
+                        let mut stmt = c.prepare(&statement)?;
+                        let cols = stmt
+                            .column_names()
+                            .map(|n| Column {
+                                name: n.to_string(),
+                            })
+                            .collect::<Vec<_>>();
+                        let mut rows = Vec::new();
+                        let affected = if !cols.is_empty() {
+                            let mut q = stmt.query([])?;
+                            while let Some(row) = q.next()? {
+                                let mut r = Vec::new();
+                                for i in 0..cols.len() {
+                                    r.push(convert(row.get(i)?));
+                                }
+                                rows.push(r)
                             }
-                            rows.push(r)
-                        }
-                        0
-                    } else {
-                        stmt.execute([])? as u64
-                    };
-                    Ok(QueryResultSet {
-                        columns: cols,
-                        rows: std::sync::Arc::new(rows),
-                        affected_rows: affected,
-                    })
-                })();
-                if let Some(logger) = &logger {
-                    let rows = result.as_ref().map_or(0, |result| {
-                        (result.rows.len() as u64).max(result.affected_rows)
-                    });
-                    logger.record(
-                        &statement,
-                        started.elapsed().as_millis() as u64,
-                        rows,
-                        result.as_ref().err().map(ToString::to_string),
-                    );
+                            0
+                        } else {
+                            // sqlite3_changes() retains the preceding DML count across
+                            // schema changes and transaction control statements.
+                            let before = c.total_changes();
+                            let rows = stmt.execute([])?;
+                            if c.total_changes() == before {
+                                0
+                            } else {
+                                rows as u64
+                            }
+                        };
+                        Ok(QueryResultSet {
+                            columns: cols,
+                            rows: std::sync::Arc::new(rows),
+                            affected_rows: affected,
+                        })
+                    })();
+                    if let Some(logger) = &logger {
+                        let rows = result.as_ref().map_or(0, |result| {
+                            (result.rows.len() as u64).max(result.affected_rows)
+                        });
+                        logger.record(
+                            &statement,
+                            started.elapsed().as_millis() as u64,
+                            rows,
+                            result.as_ref().err().map(ToString::to_string),
+                        );
+                    }
+                    out.push(super::batch_step(result, index, total)?);
                 }
-                out.push(result?);
-            }
-            Ok::<_, anyhow::Error>(out)
-        })
-        .await?
+                Ok::<_, anyhow::Error>(out)
+            })
+            .await
     }
     async fn execute_transaction(&self, statements: &[String]) -> Result<u64> {
-        let conn = self.conn.clone();
         let logger = self.logger.clone();
         let statements = statements.to_vec();
-        Ok(tokio::task::spawn_blocking(move || {
-            let mut conn = conn.lock().unwrap();
-            let begin_started = std::time::Instant::now();
-            let begin_result = conn.transaction();
-            if let Some(logger) = &logger {
-                logger.record(
-                    "BEGIN",
-                    begin_started.elapsed().as_millis() as u64,
-                    0,
-                    begin_result.as_ref().err().map(ToString::to_string),
-                );
-            }
-            let transaction = begin_result?;
-            let mut affected = 0_u64;
-            let mut failure = None;
-            for (index, statement) in statements.iter().enumerate() {
-                let started = std::time::Instant::now();
-                let result = transaction
-                    .execute(statement, [])
-                    .map_err(anyhow::Error::from)
-                    .and_then(|rows| {
-                        super::ensure_staged_row_was_affected(statement, rows as u64)?;
-                        Ok(rows)
-                    });
+        self.worker
+            .call(move |conn| {
+                let begin_started = std::time::Instant::now();
+                let begin_result = conn.transaction();
                 if let Some(logger) = &logger {
                     logger.record(
-                        statement,
-                        started.elapsed().as_millis() as u64,
-                        result.as_ref().copied().unwrap_or(0) as u64,
-                        result.as_ref().err().map(ToString::to_string),
+                        "BEGIN",
+                        begin_started.elapsed().as_millis() as u64,
+                        0,
+                        begin_result.as_ref().err().map(ToString::to_string),
                     );
                 }
-                match result {
-                    Ok(rows) => affected += rows as u64,
-                    Err(error) => {
-                        failure = Some(error.context(format!("IMPORT_ROW_INDEX={index}")));
-                        break;
+                let transaction = begin_result?;
+                let mut affected = 0_u64;
+                let mut failure = None;
+                for (index, statement) in statements.iter().enumerate() {
+                    let started = std::time::Instant::now();
+                    let before = transaction.total_changes();
+                    let result = transaction
+                        .execute(statement, [])
+                        .map_err(anyhow::Error::from)
+                        .and_then(|rows| {
+                            let rows = if transaction.total_changes() == before {
+                                0
+                            } else {
+                                rows
+                            };
+                            super::ensure_staged_row_was_affected(statement, rows as u64)?;
+                            Ok(rows)
+                        });
+                    if let Some(logger) = &logger {
+                        logger.record(
+                            statement,
+                            started.elapsed().as_millis() as u64,
+                            result.as_ref().copied().unwrap_or(0) as u64,
+                            result.as_ref().err().map(ToString::to_string),
+                        );
+                    }
+                    match result {
+                        Ok(rows) => affected += rows as u64,
+                        Err(error) => {
+                            failure = Some(error.context(format!("IMPORT_ROW_INDEX={index}")));
+                            break;
+                        }
                     }
                 }
-            }
-            if let Some(error) = failure {
-                let rollback_started = std::time::Instant::now();
-                let rollback = transaction.rollback();
+                if let Some(error) = failure {
+                    let rollback_started = std::time::Instant::now();
+                    let rollback = transaction.rollback();
+                    if let Some(logger) = &logger {
+                        logger.record(
+                            "ROLLBACK",
+                            rollback_started.elapsed().as_millis() as u64,
+                            0,
+                            rollback.as_ref().err().map(ToString::to_string),
+                        );
+                    }
+                    return match rollback {
+                        Ok(()) => Err(error),
+                        Err(rollback_error) => Err(error.context(format!(
+                            "transaction rollback also failed: {rollback_error}"
+                        ))),
+                    };
+                }
+                let commit_started = std::time::Instant::now();
+                let commit_result = transaction.commit();
                 if let Some(logger) = &logger {
                     logger.record(
-                        "ROLLBACK",
-                        rollback_started.elapsed().as_millis() as u64,
+                        "COMMIT",
+                        commit_started.elapsed().as_millis() as u64,
                         0,
-                        rollback.as_ref().err().map(ToString::to_string),
+                        commit_result.as_ref().err().map(ToString::to_string),
                     );
                 }
-                return match rollback {
-                    Ok(()) => Err(error),
-                    Err(rollback_error) => Err(error.context(format!(
-                        "transaction rollback also failed: {rollback_error}"
-                    ))),
-                };
-            }
-            let commit_started = std::time::Instant::now();
-            let commit_result = transaction.commit();
-            if let Some(logger) = &logger {
-                logger.record(
-                    "COMMIT",
-                    commit_started.elapsed().as_millis() as u64,
-                    0,
-                    commit_result.as_ref().err().map(ToString::to_string),
-                );
-            }
-            commit_result
-                .context("transaction commit failed; database outcome may be uncertain")?;
-            Ok::<_, anyhow::Error>(affected)
-        })
-        .await??)
+                commit_result
+                    .context("transaction commit failed; database outcome may be uncertain")?;
+                Ok::<_, anyhow::Error>(affected)
+            })
+            .await
     }
     async fn query_page(&self, req: PageQueryRequest) -> Result<QueryResultSet> {
         self.execute_sql(&super::page_query_sql(
@@ -424,7 +496,7 @@ impl DatabaseDriver for SqliteDriver {
             &req,
         ))
         .await
-        .map(|mut x| x.remove(0))
+        .and_then(|sets| sets.into_iter().next().context("SQLite 未返回分页结果"))
     }
     async fn count_rows(&self, table: &str, where_clause: Option<&str>) -> Result<u64> {
         let sql = super::count_query_sql(
@@ -444,7 +516,7 @@ impl DatabaseDriver for SqliteDriver {
         }
     }
     async fn cancel_running_query(&self) -> Result<()> {
-        self.interrupt.interrupt();
+        self.worker.interrupt();
         Ok(())
     }
 }
@@ -455,6 +527,108 @@ mod tests {
     use crate::db::{DatabaseDriver, PageQueryRequest, value::DbValue};
 
     #[tokio::test]
+    async fn read_only_open_does_not_create_a_file_or_allow_writes() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("只读测试.sqlite");
+        let path = file.to_str().unwrap();
+        assert!(SqliteDriver::open_with_access(path, true).is_err());
+        assert!(!file.exists());
+        let writer = SqliteDriver::open(path).unwrap();
+        writer
+            .execute_sql("CREATE TABLE test(n); INSERT INTO test VALUES (3); BEGIN;")
+            .await
+            .unwrap();
+        assert!(writer.ensure_can_reopen().is_err());
+        writer.execute_sql("ROLLBACK;").await.unwrap();
+        writer.ensure_can_reopen().unwrap();
+        drop(writer);
+        let reader = SqliteDriver::open_with_access(path, true).unwrap();
+        assert!(reader.execute_sql("DROP TABLE test").await.is_err());
+        assert_eq!(
+            reader.execute_sql("SELECT n FROM test").await.unwrap()[0].rows[0][0],
+            DbValue::Int(3)
+        );
+    }
+
+    #[tokio::test]
+    async fn manual_transaction_keeps_the_session_until_commit_or_rollback() {
+        let db = SqliteDriver::open(":memory:").unwrap();
+        db.execute_sql("CREATE TABLE test(id INTEGER);BEGIN;INSERT INTO test VALUES(1)")
+            .await
+            .unwrap();
+        assert!(db.editor_transaction().is_open());
+        assert!(db.ensure_can_reopen().is_err());
+        db.execute_sql("ROLLBACK").await.unwrap();
+        assert!(!db.editor_transaction().is_open());
+        assert!(
+            db.execute_sql("SELECT * FROM test").await.unwrap()[0]
+                .rows
+                .is_empty()
+        );
+        db.execute_sql("SAVEPOINT s; INSERT INTO test VALUES(2)")
+            .await
+            .unwrap();
+        assert!(db.editor_transaction().is_open());
+        db.execute_sql("RELEASE s").await.unwrap();
+        db.ensure_can_reopen().unwrap();
+        assert_eq!(
+            db.execute_sql("SELECT * FROM test").await.unwrap()[0].rows[0][0],
+            DbValue::Int(2)
+        );
+    }
+    #[tokio::test]
+    async fn script_failure_includes_statement_number_and_original_error() {
+        let db = SqliteDriver::open(":memory:").unwrap();
+        let error = db
+            .execute_sql(
+                "CREATE TABLE t(x); INSERT INTO t VALUES (';'); SELECT * FROM missing; INSERT \
+                 INTO t VALUES (42)",
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("第 3 条语句执行失败（共 4 条）"));
+        assert!(format!("{error:#}").contains("no such table: missing"));
+        assert_eq!(
+            db.execute_sql("SELECT * FROM t").await.unwrap()[0]
+                .rows
+                .len(),
+            1
+        );
+        let single = db.execute_sql("SELECT * FROM missing").await.unwrap_err();
+        assert!(single.to_string().contains("no such table: missing"));
+    }
+
+    #[tokio::test]
+    async fn ddl_does_not_report_previous_writes() {
+        let driver = SqliteDriver::open(":memory:").unwrap();
+        let results = driver
+            .execute_sql(
+                "CREATE TABLE orders (id INTEGER PRIMARY KEY);
+             INSERT INTO orders VALUES (1), (2);
+             CREATE INDEX by_id ON orders(id);
+             ALTER TABLE orders ADD COLUMN note TEXT;
+             BEGIN; COMMIT;
+             UPDATE orders SET note = 'done' WHERE id = 2;
+             DROP INDEX by_id;
+             DELETE FROM orders WHERE id = 3;",
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            results.iter().map(|r| r.affected_rows).collect::<Vec<_>>(),
+            [0, 2, 0, 0, 0, 0, 1, 0, 0]
+        );
+        let count = driver
+            .execute_transaction(&[
+                "INSERT INTO orders (id) VALUES (3)".into(),
+                "CREATE INDEX by_note ON orders(note)".into(),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
+    }
+
+    #[tokio::test]
     async fn sqlite_driver_supports_crud_paging_and_atomic_rollback() {
         let state = crate::state::AppState::default();
         let driver = SqliteDriver::open(":memory:")
@@ -462,7 +636,8 @@ mod tests {
             .with_query_logger(state.raw_query_logger("SQLite test"));
         driver
             .execute_sql(
-                "CREATE TABLE records (id INTEGER PRIMARY KEY, name TEXT NOT NULL); INSERT INTO records (name) VALUES ('alpha'), ('beta');",
+                "CREATE TABLE records (id INTEGER PRIMARY KEY, name TEXT NOT NULL); INSERT INTO \
+                 records (name) VALUES ('alpha'), ('beta');",
             )
             .await
             .expect("create and seed records");
@@ -504,7 +679,10 @@ mod tests {
         );
 
         driver
-            .execute_sql("UPDATE records SET name = 'updated' WHERE id = 1; DELETE FROM records WHERE id = 2;")
+            .execute_sql(
+                "UPDATE records SET name = 'updated' WHERE id = 1; DELETE FROM records WHERE id = \
+                 2;",
+            )
             .await
             .expect("update and delete records");
         let updated = driver
@@ -535,11 +713,104 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn grid_and_import_target_main_even_when_console_has_a_temporary_table()
+    -> anyhow::Result<()> {
+        use crate::{config::connection::DatabaseKind, import};
+        let db = SqliteDriver::open(":memory:")?;
+        db.execute_sql(
+            "CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT);
+           INSERT INTO items VALUES(1,'stored');
+           CREATE TEMP TABLE items(id INTEGER PRIMARY KEY, name TEXT, session_only TEXT);
+           INSERT INTO items VALUES(1,'temp',NULL),(2,'extra',NULL)",
+        )
+        .await?;
+        let schema = db.describe_table("main", "items").await?;
+        assert_eq!(schema.columns.len(), 2);
+        assert_eq!(db.count_rows("items", None).await?, 1);
+        let page = db
+            .query_page(PageQueryRequest {
+                table: "items".into(),
+                schema: None,
+                limit: 10,
+                offset: 0,
+                order_by: vec![],
+                where_clause: None,
+            })
+            .await?;
+        assert_eq!(page.rows[0][1], DbValue::Text("stored".into()));
+        let kind = DatabaseKind::Sqlite;
+        let columns = vec!["id".into(), "name".into()];
+        let update = import::build_update_row_statement(
+            &kind,
+            "items",
+            &columns,
+            &page.rows[0],
+            &[DbValue::Int(1), DbValue::Text("changed".into())],
+            &schema,
+        )?;
+        let insert = import::build_insert_statements(
+            &kind,
+            "items",
+            &columns,
+            &[vec![DbValue::Int(2), DbValue::Text("new".into())]],
+            &schema,
+            import::ConflictStrategy::Abort,
+        )?;
+        db.execute_transaction(&[update, insert[0].clone()]).await?;
+        let delete =
+            import::build_delete_row_statement(&kind, "items", &columns, &page.rows[0], &schema)?;
+        let stale = db.execute_transaction(&[delete]).await.unwrap_err();
+        assert!(stale.is::<super::super::StaleRow>());
+        let delete = import::build_delete_row_statement(
+            &kind,
+            "items",
+            &columns,
+            &[DbValue::Int(1), DbValue::Text("changed".into())],
+            &schema,
+        )?;
+        db.execute_transaction(&[delete]).await?;
+        assert_eq!(db.count_rows("items", Some("name='new'")).await?, 1);
+        assert_eq!(
+            db.execute_sql("SELECT name FROM items ORDER BY id").await?[0]
+                .rows
+                .as_slice(),
+            &[
+                vec![DbValue::Text("temp".into())],
+                vec![DbValue::Text("extra".into())]
+            ]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn implicit_parent_keys_and_expression_indexes_do_not_hide_a_table() -> anyhow::Result<()>
+    {
+        let db = SqliteDriver::open(":memory:")?;
+        db.execute_sql(
+            "CREATE TABLE parent(a INTEGER,b TEXT,PRIMARY KEY(b,a));
+            CREATE TABLE child(c TEXT,d INTEGER, FOREIGN KEY(c,d) REFERENCES parent);
+            CREATE INDEX by_lower_name ON child(lower(c),d) WHERE d IS NOT NULL;",
+        )
+        .await?;
+        let schema = db.describe_table("main", "child").await?;
+        assert_eq!(schema.foreign_keys.len(), 2);
+        assert_eq!(schema.foreign_keys[0].referenced_column, "b");
+        assert_eq!(schema.foreign_keys[1].referenced_column, "a");
+        assert_eq!(schema.indexes[0].columns, ["表达式 1", "d"]);
+        assert!(schema.ddl.contains("lower(c),d"));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn sqlite_describes_columns_indexes_foreign_keys_and_full_ddl() {
         let driver = SqliteDriver::open(":memory:").expect("open in-memory database");
         driver
             .execute_sql(
-                "CREATE TABLE parents (code TEXT PRIMARY KEY); CREATE TABLE children (id INTEGER PRIMARY KEY, parent_code TEXT NOT NULL, note TEXT DEFAULT 'default', generated_value INTEGER GENERATED ALWAYS AS (length(note)) STORED, FOREIGN KEY(parent_code) REFERENCES parents(code) ON UPDATE CASCADE ON DELETE RESTRICT); CREATE INDEX idx_children_note ON children(note);",
+                "CREATE TABLE parents (code TEXT PRIMARY KEY); CREATE TABLE children (id INTEGER \
+                 PRIMARY KEY, parent_code TEXT NOT NULL, note TEXT DEFAULT 'default', \
+                 generated_value INTEGER GENERATED ALWAYS AS (length(note)) STORED, FOREIGN \
+                 KEY(parent_code) REFERENCES parents(code) ON UPDATE CASCADE ON DELETE RESTRICT); \
+                 CREATE INDEX idx_children_note ON children(note);",
             )
             .await
             .expect("create schema fixture");
@@ -617,7 +888,8 @@ mod tests {
         }
         driver
             .execute_sql(&format!(
-                "WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 10000) INSERT INTO grid_data ({}) SELECT {} FROM seq",
+                "WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < \
+                 10000) INSERT INTO grid_data ({}) SELECT {} FROM seq",
                 names.join(","),
                 values.join(",")
             ))
@@ -660,7 +932,8 @@ mod tests {
         }
         driver
             .execute_sql(&format!(
-                "WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 100000) INSERT INTO grid_data ({}) SELECT {} FROM seq",
+                "WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < \
+                 100000) INSERT INTO grid_data ({}) SELECT {} FROM seq",
                 names.join(","),
                 values.join(",")
             ))
@@ -692,7 +965,8 @@ mod tests {
         let query = tokio::spawn(async move {
             query_driver
                 .execute_sql(
-                    "WITH RECURSIVE counter(value) AS (SELECT 0 UNION ALL SELECT value + 1 FROM counter WHERE value < 1000000000) SELECT SUM(value) FROM counter",
+                    "WITH RECURSIVE counter(value) AS (SELECT 0 UNION ALL SELECT value + 1 FROM \
+                     counter WHERE value < 1000000000) SELECT SUM(value) FROM counter",
                 )
                 .await
         });

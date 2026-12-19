@@ -6,12 +6,19 @@ description = "A cross-platform database client"
 category = "DeveloperTool"
 out-dir = "dist"
 binaries-dir = "target/release"
+resources = ["docs/odbc.md", "docs/licenses/unixODBC-LGPL-2.1.txt"]
+deep-link-protocols = [{ schemes = ["tabula"], name = "Tabula Object" }]
 binaries = [{ path = "tabula", main = true }]
-icons = ["icons/tabula.png", "icons/tabula.ico"]
+icons = ["icons/tabula.png", "icons/tabula.ico", "icons/tabula.icns"]
 
 # Use each host platform's supported default installer format. Release CI
 # packages each supported OS independently to avoid cross-platform installers.
 formats = ["all"]
+
+[macos]
+# Sign the assembled app and its resources locally. Public releases need
+# a Developer ID identity and notarization.
+signing-identity = "-"
 
 [nsis]
 installer-icon = "icons/tabula.ico"

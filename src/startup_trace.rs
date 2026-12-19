@@ -1,8 +1,12 @@
-use std::sync::{
-    OnceLock,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Instant,
 };
-use std::time::Instant;
+
+use tracing::info;
 
 static STARTED_AT: OnceLock<Option<Instant>> = OnceLock::new();
 static REPORTED: AtomicBool = AtomicBool::new(false);
@@ -16,7 +20,7 @@ pub fn render_tree_ready() {
         return;
     };
     if !REPORTED.swap(true, Ordering::Relaxed) {
-        eprintln!(
+        info!(
             "TABULA_STARTUP_RENDER_TREE_READY_MS={:.1}",
             started_at.elapsed().as_secs_f64() * 1000.0
         );

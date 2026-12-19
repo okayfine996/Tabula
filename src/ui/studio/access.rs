@@ -1,0 +1,438 @@
+use dbtools::{
+    access::{self, Action, Principal, Principals},
+    monitor::Report,
+};
+
+use super::*;
+pub(super) struct Access {
+    people: Option<Principals>,
+    index: Option<usize>,
+    report: Option<Report>,
+    filter: Entity<InputState>,
+    role: Entity<InputState>,
+    action: Action,
+    table: String,
+    rights: BTreeSet<String>,
+    offset: usize,
+    report_page: usize,
+}
+impl Access {
+    pub fn new(w: &mut Window, cx: &mut Context<Studio>) -> Self {
+        let filter = text_input("筛选用户或角色", "", w, cx);
+        cx.subscribe(&filter, |s, _, e: &InputEvent, cx| {
+            if matches!(e, InputEvent::Change) {
+                s.access.offset = 0;
+                cx.notify()
+            }
+        })
+        .detach();
+        Self {
+            people: None,
+            index: None,
+            report: None,
+            filter,
+            role: text_input("角色名称", "", w, cx),
+            action: Action::Grants,
+            table: String::new(),
+            rights: BTreeSet::new(),
+            offset: 0,
+            report_page: 0,
+        }
+    }
+    fn person(&self) -> Option<&Principal> {
+        self.people.as_ref()?.entries.get(self.index?)
+    }
+}
+impl Studio {
+    pub(super) fn init_access(&mut self, cx: &mut Context<Self>) {
+        if self.access.people.is_none() {
+            self.load_accounts(cx)
+        }
+    }
+    fn load_accounts(&mut self, cx: &mut Context<Self>) {
+        if self.busy.is_some() {
+            return;
+        }
+        let account = self.access.person().map(|p| p.label());
+        let user = self.active.config.username.clone().unwrap_or_default();
+        let db = self.source();
+        self.access.people = None;
+        self.access.report = None;
+        self.access.index = None;
+        self.access.table = self.table.clone();
+        self.access.action = Action::Grants;
+        self.run(
+            "读取账户目录",
+            move |cancel| async move {
+                let users = access::list(&db).await?;
+                dbtools::check_cancel(&cancel)?;
+                Ok(users)
+            },
+            move |s, users, cx| {
+                let current = users
+                    .entries
+                    .iter()
+                    .position(|p| Some(p.label()) == account)
+                    .or_else(|| users.entries.iter().position(|p| p.name == user))
+                    .or_else(|| (!users.entries.is_empty()).then_some(0));
+                if users.limited {
+                    s.message = Some("当前权限仅可读取登录账户".into())
+                }
+                s.access.people = Some(users);
+                if let Some(i) = current {
+                    s.access.offset = i / 50 * 50;
+                    s.load_grants(i, cx)
+                }
+            },
+            cx,
+        )
+    }
+    fn load_grants(&mut self, i: usize, cx: &mut Context<Self>) {
+        if self.busy.is_some() {
+            return;
+        }
+        let db = self.source();
+        let a = &mut self.access;
+        a.report = None;
+        a.index = Some(i);
+        a.action = Action::Grants;
+        a.report_page = 0;
+        a.rights.clear();
+        let Some(principal) = a.person().cloned() else {
+            return;
+        };
+        self.run(
+            "读取账户权限",
+            move |cancel| async move {
+                let permissions = principal.grants(&db).await?;
+                dbtools::check_cancel(&cancel)?;
+                Ok(permissions)
+            },
+            |s, r, _| {
+                if s.access.people.as_ref().is_some_and(|p| p.limited) {
+                    s.message = Some("账户目录不可用，仅显示当前登录账户".into());
+                }
+                s.access.report = Some(r)
+            },
+            cx,
+        )
+    }
+    fn principals(&self, compact: bool, cx: &Context<Self>) -> Div {
+        let a = &self.access;
+        let needle = a.filter.read(cx).value().to_lowercase();
+        let visible = a
+            .people
+            .iter()
+            .flat_map(|p| p.entries.iter())
+            .enumerate()
+            .filter(|(_, u)| needle.is_empty() || u.label().to_lowercase().contains(&needle))
+            .collect::<Vec<_>>();
+        let n = visible.len();
+        let offset = a.offset.min(n.saturating_sub(1) / 50 * 50);
+        let mut body = column().p_2().gap_1();
+        for &(i, user) in visible.iter().skip(offset).take(50) {
+            body = body.child(
+                chip(("grant-person", i))
+                    .w_full()
+                    .h(px(34.))
+                    .gap_2()
+                    .when(a.index == Some(i), |r| {
+                        r.bg(selected()).text_color(accent())
+                    })
+                    .child(glyph(
+                        if user.category == "角色" {
+                            I::ShieldCheck
+                        } else {
+                            I::User
+                        },
+                        15.,
+                    ))
+                    .child(cell(0., user.label()))
+                    .on_click(cx.listener(move |s, _, _, cx| s.load_grants(i, cx))),
+            );
+        }
+        column()
+            .w(px(if compact { 186. } else { 231. }))
+            .bg(panel())
+            .h_full()
+            .flex_shrink_0()
+            .border_r_1()
+            .border_color(line())
+            .child(
+                div()
+                    .p_2()
+                    .child(Input::new(&a.filter).small().aria_label("筛选用户或角色")),
+            )
+            .child(scroll_body(body))
+            .child(
+                row()
+                    .px_3()
+                    .h(px(40.))
+                    .flex_shrink_0()
+                    .border_t_1()
+                    .border_color(line())
+                    .child(caption(format!("{n} 项")))
+                    .child(div().flex_1())
+                    .when(n > 50, |r| {
+                        r.child(
+                            icon_btn("account-prev", I::ChevronLeft, "上页")
+                                .disabled(offset == 0)
+                                .on_click(cx.listener(move |s, _, _, cx| {
+                                    s.access.offset = offset.saturating_sub(50);
+                                    cx.notify()
+                                })),
+                        )
+                        .child(
+                            icon_btn("account-next", I::ChevronRight, "下页")
+                                .disabled(offset + 50 >= n)
+                                .on_click(cx.listener(move |s, _, _, cx| {
+                                    s.access.offset = offset + 50;
+                                    cx.notify()
+                                })),
+                        )
+                    }),
+            )
+    }
+    fn grants(&self, cx: &Context<Self>) -> Div {
+        let a = &self.access;
+        let Some(report) = &a.report else {
+            return blank(
+                I::ShieldCheck,
+                "用户与权限",
+                "请选择账户。读取服务器目录需要相应的系统权限。",
+            );
+        };
+        let n = report.rows.len();
+        let offset = a.report_page * 50;
+        let mut lines = column();
+        for (i, row) in report.rows.iter().enumerate().skip(offset).take(50) {
+            let value = row.join("  ·  ");
+            let copy = value.clone();
+            lines = lines.child(row_item(i, value, copy, cx));
+        }
+        let foot = row()
+            .px_3()
+            .h(px(39.))
+            .flex_shrink_0()
+            .border_t_1()
+            .border_color(line())
+            .child(caption(format!("{n} 条可见授权 · 不含全部继承权限")))
+            .child(div().flex_1())
+            .when(n > 50, |r| {
+                r.child(
+                    icon_btn("grant-prev", I::ChevronLeft, "上页")
+                        .disabled(offset == 0)
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            s.access.report_page = s.access.report_page.saturating_sub(1);
+                            cx.notify()
+                        })),
+                )
+                .child(caption(format!("{} / {}", offset / 50 + 1, n.div_ceil(50))))
+                .child(
+                    icon_btn("grant-next", I::ChevronRight, "下页")
+                        .disabled(offset + 50 >= n)
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            s.access.report_page += 1;
+                            cx.notify()
+                        })),
+                )
+            })
+            .child(
+                tool("access-csv", I::Download, "CSV")
+                    .disabled(n == 0)
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        if let Some(data) = s.access.report.as_ref().map(Report::csv) {
+                            match data {
+                                Ok(data) => s.save_text("grants.csv", data, cx),
+                                Err(e) => {
+                                    s.error = Some(e.to_string());
+                                    cx.notify()
+                                }
+                            }
+                        }
+                    })),
+            );
+        column()
+            .flex_1()
+            .overflow_hidden()
+            .child(if n == 0 {
+                blank(
+                    I::ShieldCheck,
+                    "没有可见的直接授权",
+                    "可见范围受当前登录账户权限限制。",
+                )
+            } else {
+                scroll_body(lines)
+            })
+            .child(foot)
+    }
+    pub(super) fn access_body(
+        &mut self,
+        compact: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let a = &self.access;
+        let actions = Action::available(self.kind());
+        let who = if a.action == Action::CreateRole {
+            heading(I::ShieldCheck, "创建角色")
+        } else if let Some(user) = a.person() {
+            row()
+                .gap_2()
+                .flex_1()
+                .min_w_0()
+                .child(heading(I::User, user.label()).truncate())
+                .child(caption(user.detail.clone()).truncate())
+        } else {
+            caption("请选择用户")
+        };
+        let top = toolbar()
+            .child(choice(
+                "grant-verb",
+                if compact { 151. } else { 185. },
+                a.action.label(),
+                actions.iter().map(|a| a.label().into()).collect(),
+                cx,
+                move |s, i, w, cx| {
+                    s.error = None;
+                    s.access.action = actions[i];
+                    s.access.role.update(cx, |t, cx| t.set_value("", w, cx));
+                    s.access.rights.clear();
+                },
+            ))
+            .child(who)
+            .child(div().flex_1())
+            .child(
+                icon_btn("refresh-users", I::RefreshCw, "刷新账户目录")
+                    .disabled(self.busy.is_some())
+                    .on_click(cx.listener(|s, _, _, cx| s.load_accounts(cx))),
+            );
+        let list = self.principals(compact, cx);
+        let mut root = column().flex_1().overflow_hidden().child(top);
+        if a.action == Action::Grants {
+            return root.child(
+                row()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .child(list)
+                    .child(self.grants(cx)),
+            );
+        }
+        let mut controls = section().flex_shrink_0();
+        match a.action {
+            Action::Grant | Action::Revoke => {
+                let names = self.objects.clone();
+                let mut perms = row().gap_1().flex_wrap();
+                for (i, &right) in access::rights(self.kind()).iter().enumerate() {
+                    perms = perms.child(
+                        switch(("grant-right", i), right, a.rights.contains(right)).on_click(
+                            cx.listener(move |s, _, _, cx| {
+                                if !s.access.rights.remove(right) {
+                                    s.access.rights.insert(right.into());
+                                }
+                                cx.notify()
+                            }),
+                        ),
+                    );
+                }
+                controls = controls
+                    .child(row().gap_2().child(caption("表或视图")).child(choice(
+                        "perm-table",
+                        210.,
+                        a.table.clone(),
+                        names.clone(),
+                        cx,
+                        move |s, i, _, _| s.access.table = names[i].clone(),
+                    )))
+                    .child(perms);
+            }
+            Action::AddMember | Action::RemoveMember | Action::CreateRole => {
+                let options = a
+                    .people
+                    .iter()
+                    .flat_map(|p| &p.entries)
+                    .filter(|p| p.category == "角色")
+                    .map(|p| p.name.clone())
+                    .collect::<Vec<_>>();
+                controls = controls.child(
+                    row()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .child(Input::new(&a.role).small().aria_label("角色名称")),
+                        )
+                        .when(a.action != Action::CreateRole && !options.is_empty(), |r| {
+                            r.child(choice(
+                                "member-role",
+                                142.,
+                                "选择角色",
+                                options.clone(),
+                                cx,
+                                move |s, i, w, cx| {
+                                    s.access
+                                        .role
+                                        .update(cx, |t, cx| t.set_value(options[i].clone(), w, cx));
+                                },
+                            ))
+                        }),
+                );
+            }
+            _ => {
+                controls = controls.child(caption(
+                    "请核对目标账户及依赖该账户的应用，确保仍有可用的管理账户。",
+                ))
+            }
+        }
+        let generated = access::sql(
+            &self.source(),
+            a.action,
+            a.person(),
+            &a.table,
+            &a.rights,
+            &a.role.read(cx).value(),
+        );
+        let preview = match &generated {
+            Ok(sql) => self.sql_preview(sql, w, cx),
+            Err(err) => blank(I::ShieldCheck, "权限变更预览", &err.to_string()),
+        };
+        root = root.child(
+            row()
+                .flex_1()
+                .min_h_0()
+                .overflow_hidden()
+                .child(list)
+                .child(
+                    column()
+                        .h_full()
+                        .flex_1()
+                        .min_w_0()
+                        .child(controls)
+                        .child(preview),
+                ),
+        );
+        root.child(self.sql_actions(generated.ok(), "access.sql", cx))
+    }
+}
+fn row_item(i: usize, value: String, copy: String, cx: &Context<Studio>) -> Div {
+    row()
+        .w_full()
+        .px_3()
+        .py_2()
+        .gap_2()
+        .border_b_1()
+        .border_color(hairline())
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .font_family(mono_font())
+                .child(value),
+        )
+        .child(
+            icon_btn(("copy-grant", i), I::Copy, "复制授权").on_click(
+                cx.listener(move |_, _, _, cx| cx.write_to_clipboard(copy.clone().into())),
+            ),
+        )
+}

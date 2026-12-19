@@ -1,26 +1,50 @@
+use anyhow::{Context, Result};
+use async_trait::async_trait;
+use redis::{ClientTlsConfig, TlsCertificates, Value, aio::ConnectionManager};
+use secrecy::SecretString;
+
 use super::{
     Column, DatabaseDriver, PageQueryRequest, QueryResultSet, ServerInfo,
     schema::{TableColumn, TableSchema},
     value::DbValue,
 };
-use crate::{config::connection::ConnectionConfig, state::RawQueryLogger};
-use anyhow::{Context, Result};
-use async_trait::async_trait;
-use redis::{ClientTlsConfig, TlsCertificates, Value, aio::ConnectionManager};
+use crate::{
+    config::{
+        connection::ConnectionConfig,
+        redis::{Mode, Options},
+    },
+    local_file::read_pem,
+    state::RawQueryLogger,
+};
+mod session;
+pub use session::{contains_credentials, draft_has_credentials};
+mod topology;
 use std::{collections::BTreeSet, sync::Arc};
+
+pub(crate) use topology::Primaries;
+use topology::Topology;
 
 const MAX_CATALOG_KEYS: usize = 5_000;
 
 pub struct RedisDriver {
-    connection: ConnectionManager,
+    topology: Topology,
     database: u8,
     _ssh_tunnel: Option<Arc<super::ssh_tunnel::SshTunnel>>,
     logger: Option<RawQueryLogger>,
 }
 
 impl RedisDriver {
-    pub async fn connect(config: &ConnectionConfig, password: Option<&str>) -> Result<Self> {
+    pub async fn connect(
+        config: &ConnectionConfig,
+        password: Option<&str>,
+        ssh_secret: Option<&SecretString>,
+    ) -> Result<Self> {
         let host = config.host.as_deref().context("missing Redis host")?;
+        let options = Options::parse(config.uri_options.as_deref())?;
+        options.validate(
+            config.database.as_deref().unwrap_or_default(),
+            config.ssh_tunnel.is_some(),
+        )?;
         let database = config
             .database
             .as_deref()
@@ -56,7 +80,7 @@ impl RedisDriver {
                     std::time::Duration::from_secs(5),
                     super::ssh_tunnel::SshTunnel::open(
                         ssh,
-                        &config.id,
+                        ssh_secret,
                         host,
                         config.port.unwrap_or(6379),
                     ),
@@ -98,19 +122,28 @@ impl RedisDriver {
         let custom_tls =
             config.ssl_ca.is_some() || config.ssl_cert.is_some() || config.ssl_key.is_some();
         let client = if secure && (custom_tls || ssh_tunnel.is_some()) {
-            let root_cert = config
-                .ssl_ca
-                .as_ref()
-                .map(std::fs::read)
-                .transpose()
-                .context("read Redis TLS CA certificate")?;
+            let root_cert = match &config.ssl_ca {
+                Some(path) => Some(
+                    read_pem(path)
+                        .await
+                        .context("read Redis TLS CA certificate")?
+                        .to_vec(),
+                ),
+                None => None,
+            };
             let client_tls = match (&config.ssl_cert, &config.ssl_key) {
                 (Some(cert_path), Some(key_path)) => Some(ClientTlsConfig {
-                    client_cert: std::fs::read(cert_path)
-                        .context("read Redis TLS client certificate")?,
-                    client_key: std::fs::read(key_path).context("read Redis TLS client key")?,
+                    client_cert: read_pem(cert_path)
+                        .await
+                        .context("read Redis TLS client certificate")?
+                        .to_vec(),
+                    client_key: read_pem(key_path)
+                        .await
+                        .context("read Redis TLS client key")?
+                        .to_vec(),
                 }),
-                _ => None,
+                (None, None) => None,
+                _ => anyhow::bail!("Redis 客户端证书与私钥必须同时指定"),
             };
             let certificates = TlsCertificates {
                 client_tls,
@@ -126,43 +159,27 @@ impl RedisDriver {
         } else {
             redis::Client::open(url.as_str()).context("parse Redis connection URL")?
         };
-        let connection = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            ConnectionManager::new(client),
-        )
-        .await
-        .context("Redis connection timed out after 5 seconds")??;
+        let topology = Topology::open(client, options).await?;
         Ok(Self {
-            connection,
+            topology,
             database,
             _ssh_tunnel: ssh_tunnel,
             logger: None,
         })
     }
 
+    pub(crate) async fn primaries(&self) -> Result<Arc<Primaries>> {
+        self.topology.current(false).await
+    }
+    pub(crate) async fn connection(&self) -> Result<ConnectionManager> {
+        Ok(self.primaries().await?.primary().connection.clone())
+    }
+    pub(crate) fn is_cluster(&self) -> bool {
+        self.topology.mode == Mode::Cluster
+    }
     pub fn with_query_logger(mut self, logger: RawQueryLogger) -> Self {
         self.logger = Some(logger);
         self
-    }
-
-    async fn command_typed<T: redis::FromRedisValue>(&self, parts: &[String]) -> Result<T> {
-        let Some(name) = parts.first() else {
-            anyhow::bail!("Redis command is empty");
-        };
-        let mut connection = self.connection.clone();
-        let started = std::time::Instant::now();
-        let mut command = redis::cmd(name);
-        command.arg(&parts[1..]);
-        let result = command.query_async(&mut connection).await;
-        if let Some(logger) = &self.logger {
-            logger.record(
-                &parts.join(" "),
-                started.elapsed().as_millis() as u64,
-                0,
-                result.as_ref().err().map(ToString::to_string),
-            );
-        }
-        result.context("execute Redis command")
     }
 
     async fn command(&self, parts: &[String]) -> Result<Value> {
@@ -174,68 +191,93 @@ impl RedisDriver {
         Ok(value_text(value))
     }
 
-    async fn scan_pairs(
+    async fn scan_page(
         &self,
-        command: &str,
         key: &str,
-        cursor: u64,
-        count: u32,
-    ) -> Result<(u64, Vec<(String, String)>)> {
-        let parts = vec![
-            command.to_owned(),
-            key.to_owned(),
-            cursor.to_string(),
-            "COUNT".into(),
-            count.to_string(),
-        ];
-        let value = self.command(&parts).await?;
-        let Value::Array(mut response) = value else {
-            anyhow::bail!("Unexpected Redis {command} response")
-        };
-        if response.len() != 2 {
-            anyhow::bail!("Unexpected Redis {command} response")
-        }
-        let items = response.pop().unwrap_or(Value::Nil);
-        let next = value_text(response.pop().unwrap_or(Value::Nil))
-            .parse::<u64>()
-            .context("parse Redis scan cursor")?;
-        let values = match items {
-            Value::Array(values) => values,
-            _ => Vec::new(),
-        };
-        let pairs = values
-            .chunks_exact(2)
-            .map(|pair| (value_text(pair[0].clone()), value_text(pair[1].clone())))
-            .collect();
-        Ok((next, pairs))
-    }
-
-    async fn scan_keys(&self) -> Result<Vec<String>> {
+        hash: bool,
+        mut offset: u64,
+        limit: u32,
+    ) -> Result<QueryResultSet> {
+        let command = if hash { "HSCAN" } else { "SSCAN" };
         let mut cursor = 0_u64;
-        let mut keys = BTreeSet::new();
-        loop {
-            let parts = vec![
-                "SCAN".into(),
-                cursor.to_string(),
-                "COUNT".into(),
-                "500".into(),
-            ];
-            let (next, batch): (u64, Vec<String>) = self
-                .command_typed(&parts)
-                .await
-                .context("scan Redis keys")?;
-            keys.extend(batch);
-            if next == 0 || keys.len() >= MAX_CATALOG_KEYS {
+        let mut rows = Vec::new();
+        // SSCAN returns one value per member. HSCAN returns field/value
+        // pairs. Keep the server's count hint constant across all pages.
+        while rows.len() < limit as usize {
+            let (next, values): (u64, Vec<Vec<u8>>) = self
+                .command_typed(&[
+                    command.into(),
+                    key.into(),
+                    cursor.to_string(),
+                    "COUNT".into(),
+                    "256".into(),
+                ])
+                .await?;
+            if hash {
+                anyhow::ensure!(values.len() % 2 == 0, "无效的 HSCAN 响应");
+            }
+            let mut iter = values.into_iter();
+            while let Some(value) = iter.next() {
+                let other = if hash { iter.next() } else { None };
+                if offset > 0 {
+                    offset -= 1;
+                    continue;
+                }
+                let mut row = vec![value_cell(Value::BulkString(value))];
+                if let Some(v) = other {
+                    row.push(value_cell(Value::BulkString(v)))
+                }
+                rows.push(row);
+                if rows.len() == limit as usize {
+                    break;
+                }
+            }
+            if next == 0 {
                 break;
             }
             cursor = next;
         }
+        Ok(result_set(
+            if hash {
+                &["Field", "Value"]
+            } else {
+                &["Member"]
+            },
+            rows,
+        ))
+    }
+    async fn scan_keys(&self) -> Result<Vec<String>> {
+        let mut keys = BTreeSet::new();
+        for node in &self.primaries().await?.nodes {
+            let mut connection = node.connection.clone();
+            let mut cursor = 0_u64;
+            loop {
+                let (next, batch): (u64, Vec<Vec<u8>>) = redis::cmd("SCAN")
+                    .arg(cursor)
+                    .arg("COUNT")
+                    .arg(500)
+                    .query_async(&mut connection)
+                    .await
+                    .context("scan Redis keys")?;
+                keys.extend(
+                    batch
+                        .into_iter()
+                        .filter_map(|key| String::from_utf8(key).ok()),
+                );
+                if next == 0 || keys.len() >= MAX_CATALOG_KEYS {
+                    break;
+                }
+                cursor = next;
+            }
+            if keys.len() >= MAX_CATALOG_KEYS {
+                break;
+            }
+        }
         Ok(keys.into_iter().take(MAX_CATALOG_KEYS).collect())
     }
 
-    async fn execute_command(&self, parts: &[String]) -> Result<QueryResultSet> {
+    fn convert_result(parts: &[String], value: Value) -> Result<QueryResultSet> {
         let command = parts[0].to_ascii_uppercase();
-        let value = self.command(parts).await?;
         match command.as_str() {
             "HGETALL" => Ok(pair_result(value, "Field", "Value")),
             "LRANGE" | "SMEMBERS" | "ZRANGE" | "ZREVRANGE" | "KEYS" | "SCAN" => {
@@ -261,46 +303,73 @@ pub fn parse_commands(input: &str) -> Result<Vec<Vec<String>>> {
 
 fn tokenize_command(line: &str) -> Result<Vec<String>> {
     let mut parts = Vec::new();
-    let mut current = String::new();
-    let mut quote = None;
-    let mut escaped = false;
-    for character in line.chars() {
-        if escaped {
-            current.push(character);
-            escaped = false;
-            continue;
-        }
-        if character == '\\' {
-            escaped = true;
-            continue;
-        }
-        if let Some(delimiter) = quote {
-            if character == delimiter {
-                quote = None;
-            } else {
-                current.push(character);
+    let mut buf = Vec::new();
+    let mut delimiter = None;
+    let mut started = false;
+    let mut it = line.as_bytes().iter().copied().peekable();
+    let finish = |bytes: &mut Vec<u8>| {
+        String::from_utf8(std::mem::take(bytes))
+            .context("命令中的值不是 UTF-8，请使用键编辑器的十六进制模式")
+    };
+    while let Some(c) = it.next() {
+        if delimiter.is_none() && c.is_ascii_whitespace() {
+            if started {
+                parts.push(finish(&mut buf)?);
+                started = false;
             }
             continue;
         }
-        if matches!(character, '\'' | '"') {
-            quote = Some(character);
-        } else if character.is_whitespace() {
-            if !current.is_empty() {
-                parts.push(std::mem::take(&mut current));
-            }
+        started = true;
+        if Some(c) == delimiter {
+            delimiter = None;
+            continue;
+        }
+        if delimiter.is_none() && matches!(c, b'\'' | b'"') {
+            delimiter = Some(c);
+            continue;
+        }
+        if c != b'\\' {
+            buf.push(c);
+            continue;
+        }
+        let Some(next) = it.next() else {
+            buf.push(b'\\');
+            break;
+        };
+        if delimiter == Some(b'\'') && !matches!(next, b'\'' | b'\\') {
+            buf.extend([c, next]);
+        } else if delimiter == Some(b'"') {
+            buf.push(match next {
+                b'n' => b'\n',
+                b'r' => b'\r',
+                b't' => b'\t',
+                b'b' => 8,
+                b'a' => 7,
+                b'x' => {
+                    let high = it
+                        .next()
+                        .and_then(|n| (n as char).to_digit(16))
+                        .context("需要两位十六进制数")?;
+                    let low = it
+                        .next()
+                        .and_then(|n| (n as char).to_digit(16))
+                        .context("需要两位十六进制数")?;
+                    (high * 16 + low) as u8
+                }
+                v => v,
+            });
         } else {
-            current.push(character);
+            buf.push(next)
         }
     }
-    if escaped {
-        current.push('\\');
+    anyhow::ensure!(delimiter.is_none(), "Redis 参数引号未闭合");
+    if started {
+        parts.push(finish(&mut buf)?);
     }
-    if quote.is_some() {
-        anyhow::bail!("Redis command contains an unclosed quote");
-    }
-    if !current.is_empty() {
-        parts.push(current);
-    }
+    anyhow::ensure!(
+        parts.first().is_none_or(|s| !s.is_empty()),
+        "Redis 命令名不能为空"
+    );
     Ok(parts)
 }
 
@@ -371,6 +440,18 @@ pub fn is_write_command(parts: &[String]) -> bool {
             | "XREVRANGE"
             | "XLEN"
             | "COMMAND"
+            | "PUBSUB"
+            | "HSTRLEN"
+            | "HRANDFIELD"
+            | "ZRANDMEMBER"
+            | "GEOHASH"
+            | "GEODIST"
+            | "GEOPOS"
+            | "GEOSEARCH"
+            | "EXPIRETIME"
+            | "PEXPIRETIME"
+            | "XREAD"
+            | "XPENDING"
     ) && !(command == "MEMORY" && subcommand == "USAGE")
 }
 
@@ -384,6 +465,13 @@ pub fn is_unsafe_command(parts: &[String]) -> bool {
                 | "FLUSHALL"
                 | "DEL"
                 | "UNLINK"
+                | "GETDEL"
+                | "XDEL"
+                | "XTRIM"
+                | "LTRIM"
+                | "ZREMRANGEBYRANK"
+                | "ZREMRANGEBYSCORE"
+                | "HDEL"
                 | "SHUTDOWN"
                 | "SWAPDB"
                 | "MIGRATE"
@@ -484,8 +572,10 @@ fn pair_result(value: Value, left: &str, right: &str) -> QueryResultSet {
     let pairs = match value {
         Value::Map(pairs) => pairs,
         Value::Array(items) => items
-            .chunks_exact(2)
-            .map(|pair| (pair[0].clone(), pair[1].clone()))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|[key, value]| (key.clone(), value.clone()))
             .collect(),
         _ => Vec::new(),
     };
@@ -500,6 +590,9 @@ fn pair_result(value: Value, left: &str, right: &str) -> QueryResultSet {
 
 #[async_trait]
 impl DatabaseDriver for RedisDriver {
+    fn redis(&self) -> Option<&RedisDriver> {
+        Some(self)
+    }
     async fn ping(&self) -> Result<ServerInfo> {
         let ping = self.command(&["PING".into()]).await?;
         let info = self.command(&["INFO".into(), "server".into()]).await.ok();
@@ -516,17 +609,27 @@ impl DatabaseDriver for RedisDriver {
         if value_text(ping) != "PONG" {
             anyhow::bail!("Redis did not return PONG");
         }
+        let version = match &self.topology.mode {
+            Mode::Direct => version,
+            Mode::Cluster => format!(
+                "{version} · Cluster · {} 主节点",
+                self.primaries().await?.nodes.len()
+            ),
+            Mode::Sentinel { service, .. } => format!("{version} · Sentinel · {service}"),
+        };
         Ok(ServerInfo { version })
     }
 
     async fn list_databases(&self) -> Result<Vec<String>> {
-        if let Ok(info) = self.command(&["INFO".into(), "cluster".into()]).await {
-            if value_text(info)
+        if self.is_cluster() {
+            return Ok(vec!["0".into()]);
+        }
+        if let Ok(info) = self.command(&["INFO".into(), "cluster".into()]).await
+            && value_text(info)
                 .lines()
                 .any(|line| line.trim() == "cluster_enabled:1")
-            {
-                return Ok(vec!["0".into()]);
-            }
+        {
+            return Ok(vec!["0".into()]);
         }
         let value = self
             .command(&["CONFIG".into(), "GET".into(), "databases".into()])
@@ -591,15 +694,11 @@ impl DatabaseDriver for RedisDriver {
 
     async fn execute_sql(&self, input: &str) -> Result<Vec<QueryResultSet>> {
         let commands = parse_commands(input)?;
-        let mut results = Vec::with_capacity(commands.len());
-        for command in commands {
-            results.push(self.execute_command(&command).await?);
-        }
-        Ok(results)
+        self.execute_batch(&commands).await
     }
 
     async fn execute_transaction(&self, _statements: &[String]) -> Result<u64> {
-        anyhow::bail!("Redis grid edits and generic file imports are not supported")
+        anyhow::bail!("请在 Redis 键管理中编辑数据或使用命令文件")
     }
 
     fn supports_transactions(&self) -> bool {
@@ -629,30 +728,12 @@ impl DatabaseDriver for RedisDriver {
                     ]],
                 ))
             }
-            "hash" => {
-                let mut cursor = 0_u64;
-                let mut pairs = Vec::new();
-                while (pairs.len() as u64) < start.saturating_add(request.limit as u64) {
-                    let (next, batch) = self
-                        .scan_pairs("HSCAN", &key, cursor, request.limit.max(100))
-                        .await
-                        .context("read Redis hash page")?;
-                    pairs.extend(batch);
-                    if next == 0 || pairs.len() >= 20_000 {
-                        break;
-                    }
-                    cursor = next;
-                }
-                let rows = pairs
-                    .into_iter()
-                    .skip(start as usize)
-                    .take(request.limit as usize)
-                    .map(|(field, value)| vec![DbValue::Text(field), DbValue::Text(value)])
-                    .collect();
-                Ok(result_set(&["Field", "Value"], rows))
+            "hash" | "set" => {
+                self.scan_page(&key, key_type == "hash", start, request.limit)
+                    .await
             }
             "list" => {
-                let values: Vec<String> = self
+                let values: Vec<Vec<u8>> = self
                     .command_typed(&[
                         "LRANGE".into(),
                         key.clone(),
@@ -669,33 +750,9 @@ impl DatabaseDriver for RedisDriver {
                         .map(|(index, value)| {
                             vec![
                                 DbValue::Int(start as i64 + index as i64),
-                                DbValue::Text(value),
+                                value_cell(Value::BulkString(value)),
                             ]
                         })
-                        .collect(),
-                ))
-            }
-            "set" => {
-                let mut cursor = 0_u64;
-                let mut values = Vec::new();
-                while (values.len() as u64) < start.saturating_add(request.limit as u64) {
-                    let (next, batch) = self
-                        .scan_pairs("SSCAN", &key, cursor, request.limit.max(100))
-                        .await
-                        .context("read Redis set page")?;
-                    values.extend(batch.into_iter().map(|(member, _)| member));
-                    if next == 0 || values.len() >= 20_000 {
-                        break;
-                    }
-                    cursor = next;
-                }
-                Ok(result_set(
-                    &["Member"],
-                    values
-                        .into_iter()
-                        .skip(start as usize)
-                        .take(request.limit as usize)
-                        .map(|value| vec![DbValue::Text(value)])
                         .collect(),
                 ))
             }
@@ -718,15 +775,14 @@ impl DatabaseDriver for RedisDriver {
                 Ok(result_set(
                     &["Member", "Score"],
                     values
-                        .chunks_exact(2)
-                        .map(|pair| {
-                            let score = value_text(pair[1].clone())
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|[member, raw_score]| {
+                            let score = value_text(raw_score.clone())
                                 .parse::<f64>()
                                 .unwrap_or_default();
-                            vec![
-                                DbValue::Text(value_text(pair[0].clone())),
-                                DbValue::Float(score),
-                            ]
+                            vec![value_cell(member.clone()), DbValue::Float(score)]
                         })
                         .collect(),
                 ))
@@ -822,7 +878,7 @@ mod tests {
         });
         let config = ConnectionConfig::from_uri("Redis integration test", &uri)
             .expect("valid Redis connection configuration");
-        let driver = RedisDriver::connect(&config, password.as_deref())
+        let driver = RedisDriver::connect(&config, password.as_deref(), None)
             .await
             .expect("connect to Redis");
         let server = driver.ping().await.expect("ping Redis");
@@ -870,3 +926,5 @@ mod tests {
         cleanup.expect("delete Redis smoke key");
     }
 }
+#[cfg(test)]
+mod regression;

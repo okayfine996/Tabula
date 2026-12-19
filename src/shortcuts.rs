@@ -1,0 +1,326 @@
+//! Settings, displayed shortcut hints, and GPUI bindings share this registry.
+use std::collections::{BTreeMap, HashSet};
+
+use gpui_kit::{Action, App, KeyBinding, Keystroke, OperatingSystem};
+
+use crate::ui;
+
+pub type Overrides = BTreeMap<String, String>;
+
+pub struct Shortcut {
+    pub id: &'static str,
+    pub label: &'static str,
+    defaults: &'static [&'static str],
+    action: fn() -> Box<dyn Action>,
+}
+
+macro_rules! binding {
+    ($id:literal, $label:literal, $action:ident, $($key:literal),+) => {
+        Shortcut { id: $id, label: $label, defaults: &[$($key),+], action: || Box::new(ui::$action) }
+    };
+}
+
+pub const SHORTCUTS: &[Shortcut] = &[
+    binding!(
+        "command_palette",
+        "命令面板",
+        ToggleCommandPalette,
+        "cmd-k",
+        "ctrl-k"
+    ),
+    binding!(
+        "preferences",
+        "打开设置",
+        OpenPreferences,
+        "cmd-,",
+        "ctrl-,"
+    ),
+    binding!(
+        "new_connection",
+        "新建连接",
+        NewConnection,
+        "cmd-shift-n",
+        "ctrl-shift-n"
+    ),
+    binding!(
+        "toggle_log",
+        "显示或隐藏查询日志",
+        ToggleQueryLog,
+        "cmd-shift-j",
+        "ctrl-shift-j"
+    ),
+    binding!(
+        "open_script",
+        "打开 SQL 脚本",
+        OpenScript,
+        "cmd-o",
+        "ctrl-o"
+    ),
+    binding!("new_query", "新建查询", NewQuery, "cmd-n", "ctrl-n"),
+    binding!("close_tab", "关闭标签", CloseQueryTab, "cmd-w", "ctrl-w"),
+    binding!(
+        "reopen_query",
+        "重新打开已关闭的查询",
+        ReopenQuery,
+        "cmd-shift-t",
+        "ctrl-shift-t"
+    ),
+    binding!(
+        "search_objects",
+        "搜索数据库对象",
+        SearchObjects,
+        "cmd-p",
+        "ctrl-p"
+    ),
+    binding!(
+        "focus_mode",
+        "切换专注模式",
+        ToggleFocus,
+        "cmd-shift-1",
+        "ctrl-shift-1"
+    ),
+    binding!(
+        "toggle_sidebar",
+        "显示或隐藏侧栏",
+        ToggleSidebar,
+        "cmd-b",
+        "ctrl-b"
+    ),
+    binding!(
+        "toggle_inspector",
+        "显示或隐藏检查器",
+        ToggleInspector,
+        "cmd-shift-i",
+        "ctrl-shift-i"
+    ),
+    binding!(
+        "execute_query",
+        "执行当前语句或选区",
+        ExecuteQuery,
+        "cmd-enter",
+        "ctrl-enter"
+    ),
+    binding!(
+        "execute_all",
+        "执行全部语句",
+        ExecuteAllQuery,
+        "cmd-shift-enter",
+        "ctrl-shift-enter"
+    ),
+    binding!(
+        "commit_grid",
+        "保存脚本或预览修改",
+        CommitGridChanges,
+        "cmd-s",
+        "ctrl-s"
+    ),
+    binding!(
+        "refresh_objects",
+        "刷新数据库对象",
+        RefreshObjects,
+        "cmd-r",
+        "ctrl-r",
+        "f5"
+    ),
+    binding!(
+        "stop_query",
+        "停止查询",
+        StopQuery,
+        "cmd-.",
+        "ctrl-.",
+        "escape"
+    ),
+];
+
+impl Shortcut {
+    fn keys<'a>(&'a self, overrides: &'a Overrides) -> impl Iterator<Item = &'a str> {
+        let custom = overrides.get(self.id);
+        custom.map(String::as_str).into_iter().chain(
+            self.defaults
+                .iter()
+                .copied()
+                .filter(move |_| custom.is_none()),
+        )
+    }
+
+    pub fn hint(&self, overrides: &Overrides, os: OperatingSystem) -> String {
+        let primary = if os == OperatingSystem::Mac { 0 } else { 1 };
+        let key = overrides
+            .get(self.id)
+            .map_or(self.defaults[primary], String::as_str);
+        let label = Keystroke::parse_with_os(key, os)
+            .map(|stroke| stroke.display(os).to_string())
+            .unwrap_or_default();
+        if os == OperatingSystem::Mac {
+            label
+                .replace("enter", "↵")
+                .replace("space", "空格")
+                .replace("backspace", "⌫")
+        } else {
+            label.replace("enter", "Enter")
+        }
+    }
+}
+
+fn parse(key: &str) -> Result<Keystroke, String> {
+    // Settings always spell the platform modifier as 'cmd', even if recorded
+    // on Windows or Linux. No multi-stroke or unmodified text bindings.
+    let unsupported = || "请使用组合键或 F1 到 F24 功能键".to_owned();
+    if key.split_whitespace().count() != 1 || key.trim() != key {
+        return Err(unsupported());
+    }
+    let stroke = Keystroke::parse_with_os(key, OperatingSystem::Mac).map_err(|_| unsupported())?;
+    let name = stroke.key.as_str();
+    let function_key = name
+        .strip_prefix('f')
+        .and_then(|n| n.parse::<u8>().ok())
+        .is_some_and(|n| (1..=24).contains(&n));
+    let m = stroke.modifiers;
+    let valid_key = name.len() == 1 && name.is_ascii()
+        || matches!(
+            name,
+            "space"
+                | "enter"
+                | "tab"
+                | "backspace"
+                | "delete"
+                | "up"
+                | "down"
+                | "left"
+                | "right"
+                | "home"
+                | "end"
+                | "pageup"
+                | "pagedown"
+        );
+    if !function_key && (!(m.platform || m.alt || m.control) || !valid_key) {
+        return Err(unsupported());
+    }
+    Ok(stroke)
+}
+
+pub fn validate(overrides: &Overrides) -> Result<(), String> {
+    if overrides
+        .keys()
+        .any(|key| !SHORTCUTS.iter().any(|entry| entry.id == key))
+    {
+        return Err("快捷键配置包含未知操作".into());
+    }
+    let mut used = BTreeMap::new();
+    for key in [
+        "cmd-c",
+        "ctrl-c",
+        "cmd-v",
+        "ctrl-v",
+        "cmd-a",
+        "ctrl-a",
+        "cmd-x",
+        "ctrl-x",
+        "cmd-z",
+        "ctrl-z",
+        "ctrl-y",
+        "cmd-shift-z",
+        "ctrl-shift-z",
+        "cmd-q",
+        "cmd-h",
+        "cmd-alt-h",
+        "cmd-m",
+        "cmd-ctrl-f",
+        "ctrl-space",
+        "cmd-f",
+        "ctrl-f",
+    ] {
+        used.insert(key.to_owned(), "系统与编辑器");
+    }
+    for entry in SHORTCUTS {
+        for key in entry.keys(overrides) {
+            if key == "escape" && entry.id == "stop_query" {
+                continue;
+            }
+            let normalized = parse(key)?.unparse(OperatingSystem::Mac);
+            if let Some(previous) = used.insert(normalized, entry.label) {
+                return Err(format!("「{}」与「{}」的快捷键冲突", entry.label, previous));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Replace only the global Tabula shortcuts. Keep GPUI Kit editor bindings,
+/// component contexts and any plugin keymaps registered since startup.
+pub fn install(overrides: &Overrides, cx: &mut App) -> anyhow::Result<()> {
+    validate(overrides).map_err(anyhow::Error::msg)?;
+    let mut ours = HashSet::new();
+    let mut bindings = Vec::new();
+    for entry in SHORTCUTS {
+        ours.insert((entry.action)().as_any().type_id());
+        for key in entry.keys(overrides) {
+            bindings.push(KeyBinding::load(
+                key,
+                (entry.action)(),
+                None,
+                false,
+                None,
+                cx,
+            )?);
+        }
+    }
+    let inherited = cx
+        .key_bindings()
+        .borrow()
+        .bindings()
+        .filter(|b| b.predicate().is_some() || !ours.contains(&b.action().as_any().type_id()))
+        .cloned()
+        .collect::<Vec<_>>();
+    cx.clear_key_bindings();
+    cx.bind_keys(inherited.into_iter().chain(bindings));
+    #[cfg(target_os = "macos")]
+    crate::app_menu::refresh(cx);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Overrides, SHORTCUTS, validate};
+    #[test]
+    fn actions_use_unique_keys_including_fallbacks() {
+        assert!(validate(&Overrides::new()).is_ok());
+        for candidate in [
+            "cmd-k",
+            "cmd-p",
+            "ctrl-s",
+            "f5",
+            "ctrl-space",
+            "cmd-shift-enter",
+            "cmd-shift-1",
+            "ctrl-shift-1",
+            "shift-ctrl-i",
+            "cmd-c",
+            "ctrl-shift-z",
+        ] {
+            let map = Overrides::from([("new_query".into(), candidate.into())]);
+            assert!(validate(&map).is_err(), "{candidate}");
+        }
+        assert_eq!(SHORTCUTS.len(), 17);
+    }
+    #[test]
+    fn never_capture_plain_typing_or_invalid_bindings() {
+        for candidate in [
+            "n",
+            "shift-x",
+            "cmd-n ctrl-x",
+            "unknown-1",
+            "escape",
+            "cmd-malformed",
+            "f90",
+        ] {
+            assert!(
+                validate(&Overrides::from([("open_script".into(), candidate.into())])).is_err(),
+                "{candidate}"
+            );
+        }
+        for candidate in ["cmd-shift-o", "ctrl-alt-4", "f12"] {
+            assert!(validate(&Overrides::from([("open_script".into(), candidate.into())])).is_ok());
+        }
+    }
+}

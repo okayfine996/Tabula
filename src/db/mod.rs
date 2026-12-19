@@ -1,23 +1,31 @@
 pub mod clickhouse;
+pub mod ddl;
+pub mod demo;
 pub mod erd;
 pub mod explain;
 pub mod mongodb;
 pub mod network;
+pub mod odbc;
 pub mod redis;
 pub mod schema;
 pub mod schema_diff;
 pub mod sql_splitter;
+pub mod sql_tools;
 pub mod sqlite;
 pub mod sqlserver;
 pub mod ssh_tunnel;
+pub mod transaction;
 pub mod value;
+use std::sync::Arc;
 
 use anyhow::Result;
 use async_trait::async_trait;
 use schema::TableSchema;
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+pub use transaction::Transaction;
 use value::DbValue;
+
+use crate::config::connection::DatabaseKind;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerInfo {
@@ -33,6 +41,34 @@ pub struct QueryResultSet {
     pub rows: Arc<Vec<Vec<DbValue>>>,
     pub affected_rows: u64,
 }
+impl QueryResultSet {
+    /// Some drivers also count returned records as affected rows.
+    pub fn reported_rows(&self) -> u64 {
+        if self.columns.is_empty() {
+            self.affected_rows
+        } else {
+            self.rows.len() as u64
+        }
+    }
+}
+
+fn batch_step(
+    result: Result<QueryResultSet>,
+    index: usize,
+    total: usize,
+) -> Result<QueryResultSet> {
+    if total > 1 {
+        result.map_err(|error| {
+            error.context(format!(
+                "第 {} 条语句执行失败（共 {total} 条），先前的语句可能已生效",
+                index + 1
+            ))
+        })
+    } else {
+        result
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PageQueryRequest {
     pub table: String,
@@ -42,34 +78,37 @@ pub struct PageQueryRequest {
     pub order_by: Vec<(String, bool)>,
     pub where_clause: Option<String>,
 }
-pub fn page_query_sql(
-    kind: &crate::config::connection::DatabaseKind,
-    request: &PageQueryRequest,
-) -> String {
-    let quote = |identifier: &str| match kind {
-        crate::config::connection::DatabaseKind::Mysql => {
-            format!("`{}`", identifier.replace('`', "``"))
-        }
-        crate::config::connection::DatabaseKind::SqlServer => {
-            format!("[{}]", identifier.replace(']', "]]"))
-        }
-        _ => format!("\"{}\"", identifier.replace('"', "\"\"")),
-    };
-    let table = if *kind == crate::config::connection::DatabaseKind::Postgres {
-        request
-            .schema
-            .as_deref()
-            .map(|schema| format!("{}.{}", quote(schema), quote(&request.table)))
-            .unwrap_or_else(|| quote(&request.table))
-    } else if *kind == crate::config::connection::DatabaseKind::SqlServer {
-        request
-            .table
+/// Quote one identifier. Column and index names may contain literal dots.
+pub(crate) fn quote_identifier(kind: &DatabaseKind, name: &str) -> String {
+    match kind {
+        DatabaseKind::Mysql => format!("`{}`", name.replace('`', "``")),
+        DatabaseKind::SqlServer => format!("[{}]", name.replace(']', "]]")),
+        _ => format!("\"{}\"", name.replace('"', "\"\"")),
+    }
+}
+
+/// The explorer lists permanent objects. In a SQLite session a temporary table
+/// can hide a permanent table with the same name in an unqualified statement.
+pub(crate) fn table_identifier(kind: &DatabaseKind, table: &str) -> String {
+    match kind {
+        DatabaseKind::Sqlite => format!("main.{}", quote_identifier(kind, table)),
+        DatabaseKind::SqlServer => table
             .split('.')
-            .map(quote)
+            .map(|part| quote_identifier(kind, part))
             .collect::<Vec<_>>()
-            .join(".")
+            .join("."),
+        _ => quote_identifier(kind, table),
+    }
+}
+
+pub fn page_query_sql(kind: &DatabaseKind, request: &PageQueryRequest) -> String {
+    let quote = |name: &str| quote_identifier(kind, name);
+    let table = if *kind == DatabaseKind::Postgres
+        && let Some(schema) = request.schema.as_deref()
+    {
+        format!("{}.{}", quote(schema), quote(&request.table))
     } else {
-        quote(&request.table)
+        table_identifier(kind, &request.table)
     };
     let filter = request
         .where_clause
@@ -109,38 +148,28 @@ pub fn page_query_sql(
         table, request.limit, request.offset
     )
 }
-pub fn count_query_sql(
-    kind: &crate::config::connection::DatabaseKind,
-    table: &str,
-    where_clause: Option<&str>,
-) -> String {
-    if *kind == crate::config::connection::DatabaseKind::SqlServer {
-        let table = table
-            .split('.')
-            .map(|part| format!("[{}]", part.replace(']', "]]")))
-            .collect::<Vec<_>>()
-            .join(".");
-        let filter = where_clause
-            .filter(|clause| !clause.trim().is_empty())
-            .map(|clause| format!(" WHERE {clause}"))
-            .unwrap_or_default();
-        return format!("SELECT COUNT_BIG(*) FROM {table}{filter}");
-    }
-    let quote = match kind {
-        crate::config::connection::DatabaseKind::Mysql => '`',
-        _ => '"',
-    };
-    let escaped = if quote == '`' {
-        table.replace('`', "``")
+pub fn count_query_sql(kind: &DatabaseKind, table: &str, where_clause: Option<&str>) -> String {
+    let table = table_identifier(kind, table);
+    let count = if *kind == DatabaseKind::SqlServer {
+        "COUNT_BIG"
     } else {
-        table.replace('"', "\"\"")
+        "COUNT"
     };
     let filter = where_clause
-        .filter(|clause| !clause.trim().is_empty())
-        .map(|clause| format!(" WHERE {clause}"))
+        .filter(|c| !c.trim().is_empty())
+        .map(|c| format!(" WHERE {c}"))
         .unwrap_or_default();
-    format!("SELECT COUNT(*) FROM {quote}{escaped}{quote}{filter}")
+    format!("SELECT {count}(*) FROM {table}{filter}")
 }
+
+#[derive(Debug)]
+pub(crate) struct StaleRow;
+impl std::fmt::Display for StaleRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("没有匹配的行，记录可能已被修改或删除，请刷新后确认")
+    }
+}
+impl std::error::Error for StaleRow {}
 
 pub(crate) fn ensure_staged_row_was_affected(sql: &str, affected: u64) -> Result<()> {
     let operation = sql
@@ -148,16 +177,54 @@ pub(crate) fn ensure_staged_row_was_affected(sql: &str, affected: u64) -> Result
         .next()
         .unwrap_or_default()
         .to_ascii_uppercase();
-    if affected == 0 && matches!(operation.as_str(), "UPDATE" | "DELETE") {
-        anyhow::bail!(
-            "No rows matched the staged update or delete; the row may have changed or been removed"
-        );
+    // The grid emits one UPDATE/DELETE per selected record. Reject unexpected
+    // row counts while the transaction is still open. Bulk SQL in the editor
+    // and import conflict policies (INSERT / MERGE) use separate semantics.
+    if matches!(operation.as_str(), "UPDATE" | "DELETE") {
+        match affected {
+            1 => {}
+            0 => return Err(StaleRow.into()),
+            _ => anyhow::bail!("单行修改匹配了 {affected} 行，已中止提交，请检查主键和表结构"),
+        }
     }
     Ok(())
 }
 
 #[async_trait]
 pub trait DatabaseDriver: Send + Sync {
+    /// A bridge may report a known SQL dialect even when the profile uses a generic driver.
+    fn sql_dialect(&self) -> Option<&DatabaseKind> {
+        None
+    }
+    /// A cloned handle retains the authenticated connection and its tunnel.
+    /// Typed operations avoid a round trip through display-only grid values.
+    fn postgres_pool(&self) -> Option<&sqlx::PgPool> {
+        None
+    }
+    fn mongo_database(&self) -> Option<::mongodb::Database> {
+        None
+    }
+    fn redis(&self) -> Option<&redis::RedisDriver> {
+        None
+    }
+    fn editor_transaction(&self) -> Transaction {
+        Transaction::Idle
+    }
+    /// Guard against losing work on disconnect, reconnect or catalog changes.
+    fn ensure_can_reopen(&self) -> Result<()> {
+        anyhow::ensure!(
+            !self.editor_transaction().is_open(),
+            "请先提交或回滚当前 SQL 事务"
+        );
+        Ok(())
+    }
+    async fn snapshot_sqlite(
+        &self,
+        _destination: std::path::PathBuf,
+        _cancel: tokio_util::sync::CancellationToken,
+    ) -> Result<u64> {
+        anyhow::bail!("当前驱动不支持 SQLite 文件快照")
+    }
     async fn ping(&self) -> Result<ServerInfo>;
     async fn list_databases(&self) -> Result<Vec<String>>;
     async fn list_schemas(&self) -> Result<Vec<String>> {
@@ -177,10 +244,24 @@ pub trait DatabaseDriver: Send + Sync {
         Ok(Vec::new())
     }
     async fn describe_table(&self, database: &str, table: &str) -> Result<TableSchema>;
+    /// Some constraints must be applied after all objects and data exist.
+    async fn describe_for_dump(
+        &self,
+        namespace: &str,
+        table: &str,
+        _include_data: bool,
+    ) -> Result<(TableSchema, Vec<String>)> {
+        Ok((self.describe_table(namespace, table).await?, Vec::new()))
+    }
     async fn describe_view(&self, _database: &str, _view: &str) -> Result<String> {
         anyhow::bail!("View DDL is not supported by this database driver")
     }
     async fn execute_sql(&self, sql: &str) -> Result<Vec<QueryResultSet>>;
+    /// Run SQL generated by the object browser in its configured database,
+    /// independent of any temporary objects the user created in the editor.
+    async fn execute_object_sql(&self, sql: &str) -> Result<Vec<QueryResultSet>> {
+        self.execute_sql(sql).await
+    }
     async fn explain_query(
         &self,
         kind: &crate::config::connection::DatabaseKind,

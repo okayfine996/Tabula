@@ -1,12 +1,45 @@
-use anyhow::{Context, Result};
-use rusqlite::{Connection, params};
 use std::{
     path::PathBuf,
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
 };
+
+use anyhow::{Context, Result};
+use parking_lot::Mutex;
+use rusqlite::{Connection, params};
+
+use crate::{ai::contains_credential, local_file::ensure_folder, runtime::AppRuntime};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum QueryOutcome {
+    Success(u64),
+    Failed,
+    Cancelled,
+}
+
+impl QueryOutcome {
+    fn fields(self) -> (&'static str, u64) {
+        match self {
+            Self::Success(rows) => ("success", rows),
+            Self::Failed => ("error", 0),
+            Self::Cancelled => ("cancelled", 0),
+        }
+    }
+}
+
+const SENSITIVE: &str = "-- 语句可能含有凭据，未保存原文";
+
+fn log_text(sql: &str, limit: usize) -> String {
+    if sql.len() > limit {
+        format!("-- SQL 超过日志上限 · {} 字节，未保留原文", sql.len())
+    } else if contains_credential(sql) {
+        SENSITIVE.to_owned()
+    } else {
+        sql.to_owned()
+    }
+}
 
 static HISTORY_DATABASE_INIT_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
@@ -33,14 +66,24 @@ pub struct RawQueryLogger {
 }
 impl RawQueryLogger {
     pub fn record(&self, sql: &str, elapsed_ms: u64, rows: u64, error: Option<String>) {
-        let mut entries = self.entries.lock().unwrap();
+        let sql = log_text(sql, 64 * 1024);
+        let sensitive = sql == SENSITIVE;
+        let mut entries = self.entries.lock();
         entries.push(RawLogEntry {
             connection: self.connection.clone(),
-            sql: sql.to_owned(),
+            sql,
             elapsed_ms,
             rows,
             status: if error.is_some() { "error" } else { "success" }.into(),
-            detail: error,
+            detail: error.map(|message| {
+                if sensitive || contains_credential(&message) {
+                    "已隐藏可能含凭据的错误信息".into()
+                } else if message.len() > 8192 {
+                    format!("{}…", &message[..message.floor_char_boundary(8192)])
+                } else {
+                    message
+                }
+            }),
         });
         if entries.len() > 200 {
             entries.remove(0);
@@ -102,10 +145,9 @@ impl AppState {
     fn open_history_database(&self) -> Result<Connection> {
         let _guard = HISTORY_DATABASE_INIT_LOCK
             .get_or_init(|| Mutex::new(()))
-            .lock()
-            .unwrap();
+            .lock();
         if let Some(parent) = self.database.parent() {
-            std::fs::create_dir_all(parent).context("create history directory")?;
+            ensure_folder(parent).context("create history directory")?;
         }
         let connection = Connection::open(&self.database).context("open query history")?;
         connection.execute_batch(
@@ -141,72 +183,54 @@ impl AppState {
         Ok(connection)
     }
 
-    pub async fn record_query_with_database_async(
+    pub(crate) async fn record_query(
         &self,
-        runtime: &crate::runtime::AppRuntime,
+        runtime: &AppRuntime,
         connection: &str,
         database: &str,
         sql: &str,
         elapsed_ms: u64,
-        rows: u64,
-        status: &str,
-    ) -> Result<()> {
-        self.record_query_detail_with_database_async(
-            runtime, connection, database, sql, elapsed_ms, rows, status, None,
-        )
-        .await
-    }
-
-    pub async fn record_query_detail_with_database_async(
-        &self,
-        runtime: &crate::runtime::AppRuntime,
-        connection: &str,
-        database: &str,
-        sql: &str,
-        elapsed_ms: u64,
-        rows: u64,
-        status: &str,
-        detail: Option<&str>,
+        outcome: QueryOutcome,
     ) -> Result<()> {
         let state = self.clone();
         let connection = connection.to_owned();
         let database = database.to_owned();
-        let sql = sql.to_owned();
-        let status = status.to_owned();
-        let detail = detail.map(str::to_owned);
+        // Bound the clone on GPUI's thread. Error details are transient and
+        // must never be written to the history database.
+        let sql = if sql.len() > 1024 * 1024 {
+            log_text(sql, 1024 * 1024)
+        } else {
+            sql.to_owned()
+        };
         runtime
             .run_blocking(move || {
-                state.record_query_detail(
-                    &connection,
-                    &database,
-                    &sql,
-                    elapsed_ms,
-                    rows,
-                    &status,
-                    detail.as_deref(),
-                )
+                let (status, rows) = outcome.fields();
+                let sql = if contains_credential(&sql) {
+                    SENSITIVE
+                } else {
+                    &sql
+                };
+                let c = state.open_history_database()?;
+                c.execute(
+                    "INSERT INTO \
+                     query_history(connection,sql,elapsed_ms,row_count,status,database_name) \
+                     VALUES(?1,?2,?3,?4,?5,?6)",
+                    params![
+                        connection,
+                        sql,
+                        i64::try_from(elapsed_ms)?,
+                        i64::try_from(rows)?,
+                        status,
+                        database
+                    ],
+                )?;
+                Ok(())
             })
             .await
-    }
-
-    pub fn record_query_detail(
-        &self,
-        connection: &str,
-        database: &str,
-        sql: &str,
-        elapsed_ms: u64,
-        rows: u64,
-        status: &str,
-        _detail: Option<&str>,
-    ) -> Result<()> {
-        let c = self.open_history_database()?;
-        c.execute("INSERT INTO query_history(connection,sql,elapsed_ms,row_count,status,database_name) VALUES(?1,?2,?3,?4,?5,?6)",params![connection,sql,elapsed_ms as i64,rows as i64,status,database])?;
-        Ok(())
     }
     pub fn recent_raw_log(&self, limit: usize) -> Vec<RawLogEntry> {
         self.raw_log
             .lock()
-            .unwrap()
             .iter()
             .rev()
             .take(limit)
@@ -215,14 +239,22 @@ impl AppState {
     }
     pub fn favorites(&self, limit: u32) -> Result<Vec<HistoryEntry>> {
         let c = self.open_history_database()?;
-        let mut stmt = c.prepare("SELECT id,connection,sql,elapsed_ms,row_count,status,created_at,favorite,database_name FROM query_history WHERE favorite=1 ORDER BY id DESC LIMIT ?1")?;
+        let mut stmt = c.prepare(
+            "SELECT id,connection,sql,elapsed_ms,row_count,status,created_at,favorite,\
+             database_name FROM query_history WHERE favorite=1 ORDER BY id DESC LIMIT ?1",
+        )?;
         Ok(stmt
             .query_map([limit], history_entry)?
             .collect::<rusqlite::Result<Vec<_>>>()?)
     }
     pub fn search_history(&self, query: &str, limit: u32) -> Result<Vec<HistoryEntry>> {
         let c = self.open_history_database()?;
-        let mut stmt = c.prepare("SELECT id,connection,sql,elapsed_ms,row_count,status,created_at,favorite,database_name FROM query_history WHERE ?1='' OR instr(lower(sql),lower(?1))>0 OR instr(lower(connection),lower(?1))>0 OR instr(lower(database_name),lower(?1))>0 ORDER BY id DESC LIMIT ?2")?;
+        let mut stmt = c.prepare(
+            "SELECT id,connection,sql,elapsed_ms,row_count,status,created_at,favorite,\
+             database_name FROM query_history WHERE ?1='' OR instr(lower(sql),lower(?1))>0 OR \
+             instr(lower(connection),lower(?1))>0 OR instr(lower(database_name),lower(?1))>0 \
+             ORDER BY id DESC LIMIT ?2",
+        )?;
         Ok(stmt
             .query_map(params![query, limit], history_entry)?
             .collect::<rusqlite::Result<Vec<_>>>()?)
@@ -239,7 +271,9 @@ impl AppState {
     pub fn search_snippets(&self, query: &str, limit: u32) -> Result<Vec<SqlSnippet>> {
         let c = self.open_history_database()?;
         let mut stmt = c.prepare(
-            "SELECT name,sql,updated_at FROM sql_snippets WHERE ?1='' OR instr(lower(name),lower(?1))>0 OR instr(lower(sql),lower(?1))>0 ORDER BY name COLLATE NOCASE LIMIT ?2",
+            "SELECT name,sql,updated_at FROM sql_snippets WHERE ?1='' OR \
+             instr(lower(name),lower(?1))>0 OR instr(lower(sql),lower(?1))>0 ORDER BY name \
+             COLLATE NOCASE LIMIT ?2",
         )?;
         Ok(stmt
             .query_map(params![query, limit], |row| {
@@ -262,7 +296,8 @@ impl AppState {
         }
         let c = self.open_history_database()?;
         c.execute(
-            "INSERT INTO sql_snippets(name,sql,updated_at) VALUES(?1,?2,CURRENT_TIMESTAMP) ON CONFLICT(name) DO UPDATE SET sql=excluded.sql,updated_at=CURRENT_TIMESTAMP",
+            "INSERT INTO sql_snippets(name,sql,updated_at) VALUES(?1,?2,CURRENT_TIMESTAMP) ON \
+             CONFLICT(name) DO UPDATE SET sql=excluded.sql,updated_at=CURRENT_TIMESTAMP",
             params![name, sql],
         )?;
         Ok(())
@@ -272,5 +307,73 @@ impl AppState {
         let c = self.open_history_database()?;
         c.execute("DELETE FROM sql_snippets WHERE name=?1", [name])?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use anyhow::Result;
+
+    use super::{AppState, QueryOutcome, SENSITIVE};
+    use crate::runtime::AppRuntime;
+
+    #[test]
+    fn test_should_hide_sensitive_text_in_both_logs() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let state = AppState {
+            database: dir.path().join("history.sqlite"),
+            ..AppState::default()
+        };
+        let runtime = AppRuntime::new()?;
+        let executor = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let sql = "ALTER ROLE test PASSWORD 'local-fixture'";
+        state
+            .raw_query_logger("local")
+            .record(sql, 1, 0, Some("local-fixture".into()));
+        let entries = state.recent_raw_log(1);
+        let entry = entries.first().unwrap();
+        assert_eq!(entry.sql, SENSITIVE);
+        assert!(!entry.detail.as_deref().unwrap().contains("local-fixture"));
+        executor.block_on(state.record_query(
+            &runtime,
+            "local",
+            "sample",
+            sql,
+            4,
+            QueryOutcome::Failed,
+        ))?;
+        executor.block_on(state.record_query(
+            &runtime,
+            "local",
+            "sample",
+            "SELECT 3",
+            7,
+            QueryOutcome::Success(3),
+        ))?;
+        let stored = state.search_history("", 4)?;
+        assert_eq!(stored.len(), 2);
+        assert_eq!(stored[0].sql, "SELECT 3");
+        assert_eq!(stored[0].rows, 3);
+        assert_eq!(stored[1].sql, SENSITIVE);
+        assert_eq!(stored[1].status, "error");
+        assert_eq!(stored[1].database, "sample");
+        Ok(())
+    }
+
+    #[test]
+    fn raw_logs_bound_oversized_payloads_without_returning_partial_sql() {
+        let state = AppState::default();
+        let log = state.raw_query_logger("local");
+        log.record("SELECT 1", 0, 1, None);
+        let sql = format!("UPDATE tbl SET secret='{}'", "敏感".repeat(12800));
+        log.record(&sql, 1, 0, Some("😺错".repeat(5600)));
+        let records = state.recent_raw_log(2);
+        assert!(records.iter().any(|e| e.sql == "SELECT 1"));
+        let large = records.iter().find(|e| e.detail.is_some()).unwrap();
+        assert!(large.sql.starts_with("-- "));
+        assert!(!large.sql.contains("secret") && !large.sql.contains("敏感"));
+        assert!(large.detail.as_ref().unwrap().len() <= 8195);
     }
 }

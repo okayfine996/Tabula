@@ -1,0 +1,1947 @@
+use gpui_kit::component::input as input_action;
+
+use super::{preferences::colors::Family, *};
+
+const GUTTER: f32 = 46.;
+const HEADER: f32 = 34.;
+
+// Result sets may have repeated aliases (e.g. SELECT a.id, b.id). Only
+// decorate a shallow UI copy. SQL, exports and clipboard headers retain the
+// original names. Never steal an existing alias such as "id (2)".
+pub(super) fn for_display(mut data: QueryResultSet) -> QueryResultSet {
+    let mut taken = data
+        .columns
+        .iter()
+        .map(|col| col.name.as_str())
+        .collect::<std::collections::HashSet<_>>();
+    if taken.len() == data.columns.len() {
+        return data;
+    }
+    let mut used = taken
+        .drain()
+        .map(str::to_owned)
+        .collect::<std::collections::HashSet<_>>();
+    let mut occurrences = HashMap::new();
+    for col in &mut data.columns {
+        let suffix = occurrences.entry(col.name.clone()).or_insert(0usize);
+        *suffix += 1;
+        if *suffix == 1 {
+            continue;
+        }
+        loop {
+            let candidate = format!("{} ({})", col.name, *suffix);
+            if used.insert(candidate.clone()) {
+                col.name = candidate;
+                break;
+            }
+            *suffix += 1;
+        }
+    }
+    data
+}
+
+pub(super) fn column_order(
+    columns: &[crate::db::Column],
+    hidden: &BTreeSet<String>,
+    pinned: &BTreeSet<String>,
+) -> Vec<usize> {
+    let (mut first, rest): (Vec<_>, Vec<_>) = (0..columns.len())
+        .filter(|&i| !hidden.contains(&columns[i].name))
+        .partition(|&i| pinned.contains(&columns[i].name));
+    first.extend(rest);
+    first
+}
+
+#[derive(Clone)]
+pub(super) struct GridRange {
+    pub(super) first: usize,
+    pub(super) last: usize,
+    pub(super) columns: Vec<usize>,
+}
+impl GridRange {
+    fn between(anchor: (usize, usize), end: (usize, usize), order: &[usize]) -> Self {
+        let a = order.iter().position(|ix| *ix == anchor.1);
+        let b = order.iter().position(|ix| *ix == end.1);
+        let columns = match (a, b) {
+            (Some(a), Some(b)) => order[a.min(b)..=a.max(b)].to_vec(),
+            _ => vec![end.1],
+        };
+        Self {
+            first: anchor.0.min(end.0),
+            last: anchor.0.max(end.0),
+            columns,
+        }
+    }
+}
+
+fn reveal_column(start: f32, width: f32, offset: f32, visible: f32) -> f32 {
+    if start < offset || width >= visible {
+        start
+    } else {
+        offset.max(start + width - visible)
+    }
+}
+
+// Sampling bounds the work done on re-layout, including for large BLOBs and text fields.
+// Reserve a little more space for wide glyphs, and preserve explicit widths on resize.
+fn label_width(value: &str) -> f32 {
+    value
+        .chars()
+        .take(44)
+        .map(|ch| if ch.is_ascii() { 7.5 } else { 14. })
+        .sum()
+}
+
+fn display_width(value: &DbValue) -> f32 {
+    match value {
+        DbValue::Text(text) | DbValue::Json(text) | DbValue::DateTime(text) => label_width(text),
+        DbValue::Bytes(_) => 110.,
+        _ => label_width(&value.display()),
+    }
+}
+
+fn column_widths(
+    result: &QueryResultSet,
+    overrides: &BTreeMap<String, f32>,
+    hidden: &BTreeSet<String>,
+    viewport: f32,
+) -> BTreeMap<String, f32> {
+    let mut widths = BTreeMap::new();
+    let mut natural_width = GUTTER;
+    let mut stretch = 0;
+    for (index, col) in result.columns.iter().enumerate() {
+        if hidden.contains(&col.name) {
+            continue;
+        }
+        let width = overrides.get(&col.name).copied().unwrap_or_else(|| {
+            stretch += 1;
+            let data = result
+                .rows
+                .iter()
+                .take(24)
+                .filter_map(|row| row.get(index))
+                .map(display_width)
+                .fold(0f32, f32::max);
+            (label_width(&col.name) + 47.)
+                .max(data + 29.)
+                .clamp(92., 310.)
+                .ceil()
+        });
+        widths.insert(col.name.clone(), width);
+        natural_width += width;
+    }
+    if stretch > 0 && viewport > natural_width {
+        let extra = ((viewport - natural_width) / stretch as f32).min(140.);
+        for (name, width) in &mut widths {
+            if !overrides.contains_key(name) {
+                *width += extra;
+            }
+        }
+    }
+    widths
+}
+
+fn header_icon(result: &QueryResultSet, index: usize) -> I {
+    let value = result
+        .rows
+        .iter()
+        .take(24)
+        .filter_map(|row| row.get(index))
+        .find(|value| !matches!(value, DbValue::Null));
+    match value {
+        Some(DbValue::Int(_) | DbValue::Float(_)) => I::Hash,
+        Some(DbValue::Bool(_)) => I::SquareCheck,
+        Some(DbValue::Json(_)) => I::Braces,
+        Some(DbValue::DateTime(_)) => I::CalendarDays,
+        Some(DbValue::Bytes(_)) => I::Binary,
+        Some(DbValue::Text(v))
+            if v.as_bytes().get(4) == Some(&b'-')
+                && v.as_bytes().get(7) == Some(&b'-')
+                && v.get(..4).is_some_and(|v| v.parse::<u16>().is_ok()) =>
+        {
+            I::CalendarDays
+        }
+        _ => I::Type,
+    }
+}
+
+pub(super) fn value_kind(value: &DbValue) -> &'static str {
+    match value {
+        DbValue::Null => "NULL",
+        DbValue::Bool(_) => "Boolean",
+        DbValue::Int(_) => "Integer",
+        DbValue::Float(_) => "Float",
+        DbValue::Text(_) => "Text",
+        DbValue::Json(_) => "JSON",
+        DbValue::Bytes(_) => "Binary",
+        DbValue::DateTime(_) => "Date/time",
+    }
+}
+
+fn status_color(value: &str) -> Option<Rgba> {
+    Some(match value {
+        "已完成" | "已付款" | "已支付" | "completed" | "paid" | "active" | "success" => {
+            good()
+        }
+        "已发货" | "运输中" | "shipped" | "processing" => info(),
+        "待付款" | "待支付" | "pending" => warning(),
+        "已取消" | "已退款" | "failed" | "refunded" | "cancelled" => danger(),
+        _ => return None,
+    })
+}
+
+pub(super) fn result_switch(
+    id: impl Into<ElementId>,
+    active: bool,
+    icon: I,
+    title: impl Into<SharedString>,
+) -> Stateful<Div> {
+    row()
+        .id(id)
+        .h_full()
+        .flex_shrink_0()
+        .gap(px(6.))
+        .px(px(9.))
+        .text_size(px(13.))
+        .font_medium()
+        .cursor_pointer()
+        .border_b_2()
+        .border_color(if active { accent() } else { paper() })
+        .text_color(if active { accent() } else { muted() })
+        .hover(|s| s.text_color(ink()).bg(panel()))
+        .child(glyph(icon, 15.))
+        .child(title.into())
+}
+
+impl Workspace {
+    pub(super) fn is_grid_tab(&self) -> bool {
+        self.query_tabs
+            .get(self.active_tab_index)
+            .is_some_and(|tab| tab.grid_context.is_some())
+    }
+
+    pub(super) fn open_messages(&mut self, cx: &mut Context<Self>) {
+        self.show_messages = true;
+        self.clear_cell_selection();
+        cx.notify();
+    }
+
+    pub(super) fn result_tab(
+        index: usize,
+        label: String,
+        count: u64,
+        active: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        result_switch(("result", index), active, I::Table2, label)
+            .child(
+                div()
+                    .rounded(px(4.))
+                    .px(px(5.))
+                    .bg(if active { selected() } else { panel() })
+                    .text_size(px(11.))
+                    .child(count.to_string()),
+            )
+            .on_click(cx.listener(move |s, _, _, cx| s.select_result(index, cx)))
+    }
+
+    pub(super) fn select_result(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.show_messages = false;
+        if self.selected_result != index {
+            self.selected_result = index;
+            if let Some(tab) = self.query_tabs.get_mut(self.active_tab_index) {
+                tab.selected_result = index;
+            }
+            self.clear_grid_inspector_selection();
+            self.hidden_columns.clear();
+            self.grid_horizontal_scroll
+                .set_offset(point(px(0.), px(0.)));
+            self.grid_vertical_scroll
+                .scroll_to_item(0, ScrollStrategy::Top);
+            self.invalidate_plugin_rows();
+        }
+        cx.notify();
+    }
+
+    fn copy_selection(&self, format: &str, cx: &mut Context<Self>) {
+        let Some((columns, rows)) = self.selected_rows_for_copy() else {
+            *self.notice.lock() = "请先选择要复制的单元格".into();
+            cx.notify();
+            return;
+        };
+        let kind = self
+            .active
+            .as_ref()
+            .map(|a| a.config.kind.clone())
+            .unwrap_or(DatabaseKind::Sqlite);
+        let copied = if format == "value" && rows.len() == 1 && rows[0].len() == 1 {
+            Ok(rows[0][0].display())
+        } else if format == "value" {
+            Ok(rows
+                .iter()
+                .map(|r| r.iter().map(tsv_field).collect::<Vec<_>>().join("\t"))
+                .collect::<Vec<_>>()
+                .join("\n"))
+        } else if self.grid_query {
+            let name = self
+                .selected_table
+                .lock()
+                .clone()
+                .unwrap_or_else(|| "exported_data".into());
+            let namespace = self
+                .active
+                .as_ref()
+                .and_then(|a| a.config.schema.as_deref())
+                .filter(|_| kind == DatabaseKind::Postgres);
+            format_rows_copy_into_with_schema(
+                format,
+                &columns,
+                &rows,
+                &kind,
+                &name,
+                namespace,
+                self.schema.lock().as_ref(),
+            )
+        } else {
+            format_rows_copy(format, &columns, &rows, &kind)
+        };
+        *self.notice.lock() = match copied {
+            Ok(text) => {
+                cx.write_to_clipboard(text.into());
+                format!("已复制 {} 个单元格", rows.len() * columns.len())
+            }
+            Err(error) => format!("复制失败 · {error}"),
+        };
+        cx.notify();
+    }
+
+    fn copy_menu(mut menu: PopupMenu, owner: &Entity<Self>) -> PopupMenu {
+        menu = menu
+            .item(item(owner, "复制选中值", I::Copy, |s, _, cx| {
+                s.copy_selection("value", cx)
+            }))
+            .separator();
+        for (label, format, icon) in [
+            ("复制为 TSV", "tsv", I::Table2),
+            ("复制为 CSV", "csv", I::Sheet),
+            ("复制为 JSON", "json", I::Braces),
+            ("复制为 Markdown", "markdown", I::FileText),
+            ("复制为 INSERT", "sql", I::SquareTerminal),
+        ] {
+            menu = menu.item(item(owner, label, icon, move |s, _, cx| {
+                s.copy_selection(format, cx)
+            }));
+        }
+        menu
+    }
+
+    pub(super) fn result_tools(&self, tab: &QueryTab, width: f32, cx: &mut Context<Self>) -> Div {
+        let owner = cx.entity();
+        let copy_owner = owner.clone();
+        let focused = self.input.as_ref() == Some(&tab.state);
+        let has_selection = focused && self.selected_grid_range.is_some();
+        let busy = self.export_cancel.is_some();
+        let selected = tab
+            .results
+            .lock()
+            .get(tab.selected_result)
+            .cloned()
+            .map(for_display);
+        let hidden = if focused {
+            self.hidden_columns.clone()
+        } else {
+            tab.presentation.hidden.clone()
+        };
+        let columns_owner = owner.clone();
+        let forms = owner.clone();
+        let has_rows = selected.as_ref().is_some_and(|r| !r.rows.is_empty())
+            || self.grid_query && !self.staged_row_inserts.is_empty();
+        let picker = icon_btn("result-columns", I::Columns3Cog, "设置可见列和列宽")
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |mut m, _, _| {
+                m = m
+                    .max_h(px(335.))
+                    .scrollable(true)
+                    .item(item(
+                        &columns_owner,
+                        "重置列布局",
+                        I::RotateCcw,
+                        |s, _, cx| {
+                            s.hidden_columns.clear();
+                            s.frozen_columns.clear();
+                            s.column_widths.clear();
+                            s.grid_horizontal_scroll.set_offset(point(px(0.), px(0.)));
+                            cx.notify();
+                        },
+                    ))
+                    .separator();
+                if let Some(result) = &selected {
+                    for col in &result.columns {
+                        let name = col.name.clone();
+                        let visible = !hidden.contains(&name);
+                        m = m.item(
+                            item(
+                                &columns_owner,
+                                name.clone(),
+                                I::Columns2,
+                                move |s, _, cx| s.toggle_column(&name, cx),
+                            )
+                            .checked(visible),
+                        );
+                    }
+                }
+                m
+            });
+        let export = (if width > 510. {
+            tool(
+                "result-export",
+                I::Download,
+                if tab.grid_context.is_some() {
+                    "导出当前页"
+                } else {
+                    "导出"
+                },
+            )
+        } else {
+            icon_btn("result-export", I::Download, "导出当前结果")
+        })
+        .disabled(busy)
+        .dropdown_menu_with_anchor(Anchor::TopRight, move |mut m, _, _| {
+            m = m.max_h(px(398.)).scrollable(true).item(item(
+                &owner,
+                "Excel 工作簿",
+                I::FileSpreadsheet,
+                |s, _, cx| s.export_current("xlsx", cx),
+            ));
+            for format in export::StreamFormat::ALL {
+                use export::StreamFormat::*;
+                if matches!(format, Json | Parquet | Html) {
+                    m = m.separator()
+                }
+                let icon = match format {
+                    Json => I::Braces,
+                    Ndjson => I::List,
+                    Sql => I::SquareTerminal,
+                    Csv | Tsv | Dbf | Parquet => I::Sheet,
+                    _ => I::FileText,
+                };
+                m = m.item(item(&owner, format.label(), icon, move |s, _, cx| {
+                    s.export_current(format.extension(), cx)
+                }));
+            }
+            m
+        });
+        row()
+            .gap_1()
+            .flex_shrink_0()
+            .when(width > 465., |r| {
+                r.child(
+                    icon_btn("record-tools", I::PanelTopOpen, "记录表单、查找与分析")
+                        .disabled(!has_rows || !focused)
+                        .dropdown_menu_with_anchor(Anchor::TopRight, move |m, _, _| {
+                            m.item(item(&forms, "记录表单", I::PanelTopOpen, |s, w, cx| {
+                                s.show_records(false, w, cx)
+                            }))
+                            .item(item(&forms, "查找与替换", I::Replace, |s, w, cx| {
+                                s.show_records(true, w, cx)
+                            }))
+                            .separator()
+                            .item(item(&forms, "数据剖析", I::ScanLine, |s, w, cx| {
+                                s.show_tool(studio::Page::Profile, None, w, cx)
+                            }))
+                            .item(item(
+                                &forms,
+                                "图表分析",
+                                I::ChartColumn,
+                                |s, w, cx| s.show_tool(studio::Page::Charts, None, w, cx),
+                            ))
+                        }),
+                )
+            })
+            .child(picker)
+            .child(
+                icon_btn("copy-cell", I::Copy, "复制选区")
+                    .disabled(!has_selection)
+                    .dropdown_menu_with_anchor(Anchor::TopRight, move |m, _, _| {
+                        Self::copy_menu(m, &copy_owner)
+                    }),
+            )
+            .child(export)
+    }
+
+    pub(super) fn toggle_column(&mut self, name: &str, cx: &mut Context<Self>) {
+        if self.editing_cell.is_some()
+            && self
+                .selected_cell
+                .as_ref()
+                .is_some_and(|p| p.columns[p.col] == name)
+        {
+            *self.notice.lock() = "请先完成当前单元格编辑".into();
+            cx.notify();
+            return;
+        }
+        if !self.hidden_columns.remove(name) {
+            let can_hide = self
+                .results
+                .lock()
+                .get(self.selected_result)
+                .is_some_and(|r| {
+                    for_display(r.clone())
+                        .columns
+                        .iter()
+                        .any(|c| c.name != name && !self.hidden_columns.contains(&c.name))
+                });
+            if can_hide {
+                self.hidden_columns.insert(name.to_owned());
+                self.frozen_columns.remove(name);
+                let index = self.results.lock().get(self.selected_result).and_then(|r| {
+                    for_display(r.clone())
+                        .columns
+                        .iter()
+                        .position(|col| col.name == name)
+                });
+                if let Some(ix) = index
+                    && let Some(range) = &mut self.selected_grid_range
+                {
+                    range.columns.retain(|&i| i != ix);
+                    if range.columns.is_empty() {
+                        self.selected_grid_range = None;
+                    }
+                }
+            } else {
+                *self.notice.lock() = "请至少保留一列".into();
+            }
+        }
+        cx.notify();
+    }
+
+    fn sort_grid(&mut self, column: &str, multiple: bool, cx: &mut Context<Self>) {
+        if !self.grid_query
+            || self.is_running
+            || self.is_importing
+            || self.export_cancel.is_some()
+            || self.has_grid_drafts()
+            || self.editing_cell.is_some()
+        {
+            *self.notice.lock() = "请先完成当前操作，再对数据排序".into();
+            cx.notify();
+            return;
+        }
+        let previous = self.order_by.iter().position(|(name, _)| name == column);
+        if !multiple && (previous.is_none() || self.order_by.len() != 1) {
+            self.order_by = vec![(column.to_owned(), false)];
+        } else if let Some(i) = previous {
+            if self.order_by[i].1 {
+                self.order_by.remove(i);
+            } else {
+                self.order_by[i].1 = true;
+            }
+        } else {
+            self.order_by.push((column.to_owned(), false));
+        }
+        self.page_offset = 0;
+        self.apply_filter(cx);
+    }
+
+    fn result_header(
+        &self,
+        tab: &QueryTab,
+        selected: &QueryResultSet,
+        index: usize,
+        width: f32,
+        frozen: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let name = selected.columns[index].name.clone();
+        let owner = cx.entity();
+        let sort_name = name.clone();
+        let resize_name = name.clone();
+        let copy_name = tab
+            .results
+            .lock()
+            .get(tab.selected_result)
+            .and_then(|r| r.columns.get(index))
+            .map(|col| col.name.clone())
+            .unwrap_or_else(|| name.clone());
+        let hide_name = name.clone();
+        let pin_name = name.clone();
+        let reset_name = name.clone();
+        let focused = self.input.as_ref() == Some(&tab.state);
+        let grid = focused && self.grid_query;
+        let icon = if frozen {
+            I::Pin
+        } else if grid {
+            self.schema
+                .lock()
+                .as_ref()
+                .and_then(|s| s.columns.iter().find(|c| c.name == name))
+                .map(|c| structure::field_icon(&c.data_type))
+                .unwrap_or_else(|| header_icon(selected, index))
+        } else {
+            header_icon(selected, index)
+        };
+        let sort = self
+            .order_by
+            .iter()
+            .enumerate()
+            .find(|(_, (field, _))| grid && field == &name);
+        let resize = div()
+            .id(("resize-column", index))
+            .w(px(7.))
+            .h_full()
+            .flex_shrink_0()
+            .cursor_col_resize()
+            .hover(|s| s.bg(tone(0xb0dfd8, 0x25524c)))
+            .on_drag(
+                ColumnResizeDrag {
+                    column: resize_name,
+                    initial_width: width,
+                    start_x: Arc::new(Mutex::new(None)),
+                    local_offset_x: Arc::new(Mutex::new(None)),
+                },
+                |drag, offset, _, cx| {
+                    *drag.local_offset_x.lock() = Some(f32::from(offset.x));
+                    cx.new(|_| Empty)
+                },
+            )
+            .on_drag_move(
+                cx.listener(move |s, event: &DragMoveEvent<ColumnResizeDrag>, _, cx| {
+                    let drag = event.drag(cx);
+                    let start = *drag.start_x.lock().get_or_insert_with(|| {
+                        f32::from(event.bounds.origin.x) + drag.local_offset_x.lock().unwrap_or(0.)
+                    });
+                    let width = (drag.initial_width + f32::from(event.event.position.x) - start)
+                        .clamp(60., 1000.);
+                    s.column_widths.insert(drag.column.clone(), width);
+                    cx.notify();
+                }),
+            )
+            .on_click(|_, _, cx| cx.stop_propagation());
+        row()
+            .id(("result-header", index))
+            .h(px(HEADER))
+            .w(px(width))
+            .pl(px(11.))
+            .gap_1()
+            .flex_shrink_0()
+            .border_r_1()
+            .border_b_1()
+            .border_color(line())
+            .bg(panel())
+            .text_color(subtext())
+            .font_semibold()
+            .text_size(px(12.))
+            .child(glyph(icon, 13.).text_color(if frozen { accent() } else { soft_icon() }))
+            .child(div().flex_1().truncate().child(name))
+            .when_some(sort, |h, (i, (_, desc))| {
+                h.child(
+                    glyph(if *desc { I::ArrowDown } else { I::ArrowUp }, 13.).text_color(accent()),
+                )
+                .when(self.order_by.len() > 1, |h| h.child((i + 1).to_string()))
+            })
+            .when(grid, |h| {
+                h.cursor_pointer()
+                    .hover(|s| s.bg(hover()))
+                    .on_click(cx.listener(move |s, e: &ClickEvent, _, cx| {
+                        s.sort_grid(&sort_name, e.modifiers().shift, cx)
+                    }))
+            })
+            .child(resize)
+            .context_menu(move |m, _, _| {
+                let copy_name = copy_name.clone();
+                let pin = pin_name.clone();
+                let hide = hide_name.clone();
+                let reset = reset_name.clone();
+                m.item(item(&owner, "复制列名", I::Copy, move |_, _, cx| {
+                    cx.write_to_clipboard(copy_name.clone().into())
+                }))
+                .item(item(
+                    &owner,
+                    if frozen {
+                        "取消固定"
+                    } else {
+                        "固定到左侧"
+                    },
+                    if frozen { I::PinOff } else { I::Pin },
+                    move |s, _, cx| {
+                        if !s.frozen_columns.remove(&pin) {
+                            s.frozen_columns.insert(pin.clone());
+                        }
+                        cx.notify();
+                    },
+                ))
+                .item(item(&owner, "隐藏列", I::EyeOff, move |s, _, cx| {
+                    s.toggle_column(&hide, cx)
+                }))
+                .item(item(
+                    &owner,
+                    "自动调整列宽",
+                    I::ArrowLeftRight,
+                    move |s, _, cx| {
+                        s.column_widths.remove(&reset);
+                        cx.notify();
+                    },
+                ))
+            })
+    }
+
+    fn result_message(
+        &self,
+        icon: I,
+        color: Rgba,
+        title: &str,
+        text: String,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let copy = text.clone();
+        column().flex_1().overflow_hidden().child(
+            column()
+                .p_4()
+                .gap_2()
+                .overflow_y_scrollbar()
+                .child(
+                    row()
+                        .gap_2()
+                        .text_color(color)
+                        .text_size(px(13.))
+                        .font_semibold()
+                        .child(glyph(icon, 16.))
+                        .child(title.to_owned())
+                        .child(div().flex_1())
+                        .when(!text.is_empty(), |r| {
+                            r.child(icon_btn("copy-message", I::Copy, "复制消息").on_click(
+                                cx.listener(move |_, _, _, cx| {
+                                    cx.write_to_clipboard(copy.clone().into())
+                                }),
+                            ))
+                        }),
+                )
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .font_family(mono_font())
+                        .text_color(subtext())
+                        .child(text),
+                ),
+        )
+    }
+
+    pub(super) fn render_results(
+        &self,
+        tab: &QueryTab,
+        viewport_width: f32,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let grid = tab.grid_context.is_some();
+        let focused = self.input.as_ref() == Some(&tab.state);
+        let running = self.running_editor == Some(tab.state.entity_id());
+        if !grid && let Some(detail) = self.render_plan(tab, viewport_width, cx) {
+            return detail;
+        }
+        let output = tab.output.lock().clone();
+        let results = tab.results.lock();
+        let selected_index = tab.selected_result.min(results.len().saturating_sub(1));
+        let current = results.get(selected_index).cloned().map(for_display);
+        let live = results.len().saturating_sub(tab.presentation.pins.len());
+        let pinned = selected_index >= live && current.is_some();
+        let empty = live == 0;
+        let batch = tab.presentation.batch.as_ref().filter(|_| live > 1);
+        let message = !grid
+            && (!pinned && batch.is_some_and(|b| b.first_table().is_none())
+                || if focused {
+                    self.show_messages
+                } else {
+                    tab.presentation.messages
+                });
+        let mut top = row()
+            .h(px(40.))
+            .px_2()
+            .gap_1()
+            .flex_shrink_0()
+            .border_b_1()
+            .border_color(line())
+            .overflow_hidden();
+        if !grid {
+            let strip = if let Some(batch) = batch {
+                batch.switches(selected_index, message, viewport_width - 85., cx)
+            } else {
+                let result = if let Some(r) = results.first().filter(|_| live > 0) {
+                    Self::result_tab(0, "结果".into(), r.reported_rows(), !message && !pinned, cx)
+                } else {
+                    result_switch("empty", !message, I::Table2, "结果")
+                        .on_click(cx.listener(|s, _, _, cx| s.select_result(0, cx)))
+                };
+                row()
+                    .h_full()
+                    .flex_1()
+                    .gap_1()
+                    .overflow_hidden()
+                    .when(!empty || !pinned, |r| r.child(result))
+                    .child(
+                        result_switch("messages", message, I::SquareTerminal, "消息")
+                            .on_click(cx.listener(|s, _, _, cx| s.open_messages(cx))),
+                    )
+            };
+            top = top.child(strip);
+            if !empty
+                && (!message || batch.is_some())
+                && !running
+                && !pinned
+                && viewport_width > 642.
+                && let Some((_, time)) = output.rsplit_once(" · ")
+                && time.ends_with(" ms")
+            {
+                top = top.child(
+                    row()
+                        .gap_1()
+                        .mr_2()
+                        .text_size(px(12.))
+                        .text_color(muted())
+                        .child(glyph(I::Clock, 13.))
+                        .child(time.to_owned()),
+                );
+            }
+        }
+        drop(results);
+        let mut body = column().size_full().bg(paper()).overflow_hidden();
+        if !grid {
+            if !tab.presentation.pins.is_empty()
+                || !message && current.as_ref().is_some_and(|r| !r.columns.is_empty())
+            {
+                top = top.child(self.pin_menu(tab, live, message, viewport_width < 570., cx));
+            }
+            if current.as_ref().is_some_and(|r| !r.columns.is_empty()) && !message {
+                top = top.child(self.result_tools(tab, viewport_width, cx));
+            }
+            body = body.child(top);
+        }
+        if message {
+            if let Some(batch) = batch {
+                return body.child(batch.render(cx));
+            }
+            let cancelled = output.starts_with("已取消");
+            let (icon, color, title) = if empty && !output.is_empty() && !cancelled {
+                (I::CircleAlert, danger(), "查询失败")
+            } else if empty {
+                (I::SquareTerminal, muted(), "执行消息")
+            } else {
+                (I::CircleCheck, good(), "执行完成")
+            };
+            return body.child(self.result_message(
+                icon,
+                color,
+                title,
+                if output.is_empty() {
+                    "尚未执行查询".into()
+                } else {
+                    output
+                },
+                cx,
+            ));
+        }
+        let Some(result) = current else {
+            if grid && !output.is_empty() {
+                return body.child(self.result_message(
+                    I::CircleAlert,
+                    danger(),
+                    "无法读取数据",
+                    output,
+                    cx,
+                ));
+            }
+            let (icon, title, description) = if grid || running {
+                (I::Loader, "正在读取数据…", String::new())
+            } else if self.active.is_none() {
+                (
+                    I::Unplug,
+                    "尚未连接数据库",
+                    "选择左侧连接，或打开示例商店".into(),
+                )
+            } else {
+                (
+                    I::Table2,
+                    "暂无查询结果",
+                    format!(
+                        "按 {} 运行当前语句或选区",
+                        self.shortcut_hint("execute_query", cx)
+                    ),
+                )
+            };
+            return body.child(
+                column()
+                    .flex_1()
+                    .justify_center()
+                    .items_center()
+                    .gap_2()
+                    .child(glyph(icon, 24.).text_color(soft_icon()))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_medium()
+                            .text_color(subtext())
+                            .child(title),
+                    )
+                    .when(!description.is_empty(), |c| {
+                        c.child(div().text_xs().text_color(muted()).child(description))
+                    }),
+            );
+        };
+        if result.columns.is_empty() {
+            return body.child(self.result_message(
+                I::CircleCheck,
+                good(),
+                "执行成功",
+                format!("影响了 {} 行", result.affected_rows),
+                cx,
+            ));
+        }
+        body.child(self.result_grid(tab, &result, selected_index, viewport_width, cx))
+    }
+
+    fn result_grid(
+        &self,
+        tab: &QueryTab,
+        result: &QueryResultSet,
+        selected_index: usize,
+        viewport_width: f32,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let entity = cx.entity();
+        let view = &tab.presentation;
+        let focused = self.input.as_ref() == Some(&tab.state);
+        let grid_focus_handle = view.focus.clone();
+        let (overrides, hidden, pins) = if focused {
+            (
+                &self.column_widths,
+                &self.hidden_columns,
+                &self.frozen_columns,
+            )
+        } else {
+            (&view.widths, &view.hidden, &view.frozen)
+        };
+        let widths = column_widths(result, overrides, hidden, viewport_width);
+        let h_offset = -f32::from(view.horizontal.offset().x);
+        let (visible, leading, trailing) = visible_grid_columns(
+            &result.columns,
+            hidden,
+            &widths,
+            pins,
+            h_offset,
+            viewport_width,
+        );
+        let grid_content_width = GUTTER
+            + result
+                .columns
+                .iter()
+                .filter_map(|c| widths.get(&c.name))
+                .sum::<f32>();
+        let cell_formatters = self.plugin_formatters.lock().clone();
+        let mut scrolling = Vec::new();
+        let mut pinned = Vec::new();
+        let mut frozen_width = GUTTER;
+        let mut rendered_columns = Vec::new();
+        for (index, col) in result.columns.iter().enumerate() {
+            let Some(&width) = widths.get(&col.name) else {
+                continue;
+            };
+            let frozen = pins.contains(&col.name);
+            if !frozen && !visible.contains(&index) {
+                continue;
+            }
+            let header = self.result_header(tab, result, index, width, frozen, cx);
+            if frozen {
+                pinned.push(
+                    div()
+                        .absolute()
+                        .left(px(h_offset + frozen_width))
+                        .top_0()
+                        .child(header),
+                );
+                frozen_width += width;
+            } else {
+                scrolling.push(header);
+            }
+            let formatter = cell_formatters
+                .iter()
+                .rposition(|f| f.column.as_deref().is_none_or(|name| name == col.name));
+            let status = matches!(
+                col.name.to_ascii_lowercase().as_str(),
+                "status" | "state" | "状态"
+            );
+            rendered_columns.push((index, frozen, width, formatter, status));
+        }
+        let headers = row()
+            .relative()
+            .h(px(HEADER))
+            .w(px(grid_content_width))
+            .flex_shrink_0()
+            .child(div().w(px(frozen_width + leading)).flex_shrink_0())
+            .children(scrolling)
+            .child(div().w(px(trailing)).flex_shrink_0())
+            .children(pinned)
+            .child(
+                row()
+                    .absolute()
+                    .top_0()
+                    .left(px(h_offset))
+                    .h(px(HEADER))
+                    .w(px(GUTTER))
+                    .justify_center()
+                    .bg(panel())
+                    .border_r_1()
+                    .border_b_1()
+                    .border_color(line())
+                    .text_color(soft_icon())
+                    .text_xs()
+                    .child("#"),
+            );
+        let grid_query = tab.grid_context.is_some()
+            && (focused && self.grid_query
+                || !focused
+                    && self.selected_table.lock().as_deref()
+                        == tab.grid_context.as_ref().map(|g| g.table.as_str()));
+        let read_only = self.grid_is_read_only();
+        let row_data = result.rows.clone();
+        let database_row_count = row_data.len();
+        let staged_row_inserts = if grid_query {
+            self.staged_row_inserts.clone()
+        } else {
+            vec![]
+        };
+        let count = database_row_count + staged_row_inserts.len();
+        let colors = self.settings_snapshot.cell_colors;
+        let declared = if grid_query {
+            self.schema
+                .lock()
+                .as_ref()
+                .map(|schema| {
+                    let mapping = schema
+                        .columns
+                        .iter()
+                        .filter_map(|field| {
+                            Family::declared(&field.data_type).map(|f| (field.name.as_str(), f))
+                        })
+                        .collect::<HashMap<_, _>>();
+                    result
+                        .columns
+                        .iter()
+                        .map(|column| mapping.get(column.name.as_str()).copied())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let mut hints = HashMap::new();
+        if !staged_row_inserts.is_empty()
+            && let Some(active) = &self.active
+            && let Some(schema) = self.schema.lock().as_ref()
+        {
+            for (i, name) in result.columns.iter().enumerate() {
+                if let Some(field) = schema.columns.iter().find(|c| c.name == name.name) {
+                    if field.default_value.is_some()
+                        || edits::automatic_value(&active.config.kind, schema, field)
+                    {
+                        hints.insert(i, "DEFAULT");
+                    } else if !field.nullable {
+                        hints.insert(i, "必填");
+                    }
+                }
+            }
+        }
+        let staged_row_edits = if grid_query {
+            self.staged_row_edits.clone()
+        } else {
+            Default::default()
+        };
+        let staged_row_deletions = self
+            .staged_row_deletions
+            .keys()
+            .filter(|_| grid_query)
+            .copied()
+            .collect::<BTreeSet<_>>();
+        let row_offset = tab.grid_context.as_ref().map_or(0, |g| {
+            if focused {
+                self.page_offset
+            } else {
+                g.session.page_offset
+            }
+        }) as usize;
+        let selected_columns = Arc::new(
+            result
+                .columns
+                .iter()
+                .map(|column| column.name.clone())
+                .collect::<Vec<_>>(),
+        );
+        let order = Arc::new(column_order(&result.columns, hidden, pins));
+        let selected_range = if focused {
+            self.selected_grid_range.clone()
+        } else {
+            None
+        };
+        let current_row = if focused {
+            self.selected_cell.as_ref().map(|p| p.row)
+        } else {
+            None
+        };
+        let editing_cell = if focused { self.editing_cell } else { None };
+        let grid_edit_input = self.fields.grid_edit.clone();
+        let grid_row_height = self.grid_row_height;
+        let tab_id = tab.state.entity_id();
+        let row_entity = entity.clone();
+        let row_focus_handle = grid_focus_handle.clone();
+        let rows = uniform_list("result-row-list", count, move |visible_range, _, _| {
+            visible_range
+                .map(|row_index| {
+                    let (
+                        absolute_row,
+                        row_selection,
+                        row_is_deleted,
+                        row_is_inserted,
+                        changed_columns,
+                    ) = if row_index < database_row_count {
+                        let key = row_offset.saturating_add(row_index);
+                        let staged = staged_row_edits.get(&key);
+                        let changed_columns = staged
+                            .map(|staged| {
+                                staged
+                                    .original
+                                    .values()
+                                    .iter()
+                                    .zip(staged.updated.iter())
+                                    .enumerate()
+                                    .filter_map(|(index, (original, updated))| {
+                                        (original != updated).then_some(index)
+                                    })
+                                    .collect::<std::collections::HashSet<_>>()
+                            })
+                            .unwrap_or_default();
+                        (
+                            key,
+                            staged.map_or_else(
+                                || GridRowSelection::Query {
+                                    rows: row_data.clone(),
+                                    index: row_index,
+                                },
+                                |staged| GridRowSelection::Owned(staged.updated.clone()),
+                            ),
+                            staged_row_deletions.contains(&key),
+                            false,
+                            changed_columns,
+                        )
+                    } else {
+                        let insert_index = row_index - database_row_count;
+                        (
+                            row_offset + row_index,
+                            GridRowSelection::Owned(
+                                staged_row_inserts[insert_index].values.clone(),
+                            ),
+                            false,
+                            true,
+                            std::collections::HashSet::new(),
+                        )
+                    };
+                    let base = if row_index % 2 == 0 {
+                        paper()
+                    } else {
+                        stripe()
+                    };
+                    let mut scrollable_cells = Vec::new();
+                    let mut frozen_cells = Vec::new();
+                    let row_values = row_selection.values();
+                    for (col_index, is_frozen, column_width, formatter, status) in
+                        rendered_columns.iter().copied()
+                    {
+                        let Some(value) = row_values.get(col_index) else {
+                            continue;
+                        };
+                        let hint = if row_is_inserted
+                            && !staged_row_inserts[row_index - database_row_count].explicit_values
+                                [col_index]
+                        {
+                            hints.get(&col_index).copied()
+                        } else {
+                            None
+                        };
+                        let label = hint.map(str::to_owned).unwrap_or_else(|| {
+                            formatter
+                                .and_then(|index| cell_formatters.get(index))
+                                .map(|formatter| {
+                                    crate::plugin_api::format_grid_cell_with_formatter(
+                                        value, formatter,
+                                    )
+                                })
+                                .unwrap_or_else(|| grid_cell_label(value))
+                        });
+                        let is_editing = editing_cell == Some((absolute_row, col_index));
+                        let chosen = selected_range.as_ref().is_some_and(|range| {
+                            (range.first..=range.last).contains(&absolute_row)
+                                && range.columns.contains(&col_index)
+                        });
+                        let cell_color = if row_is_deleted {
+                            Some(faint_danger())
+                        } else if changed_columns.contains(&col_index) {
+                            Some(tone(0xfff3d2, 0x493b23))
+                        } else if row_is_inserted {
+                            Some(tone(0xe0f5ec, 0x163c30))
+                        } else if chosen {
+                            Some(selected())
+                        } else {
+                            None
+                        };
+                        let family = Family::of(value, declared.get(col_index).copied().flatten());
+                        let numeric = matches!(family, Family::Integer | Family::Decimal);
+                        let tag_color = if status { status_color(&label) } else { None };
+                        let color = if hint == Some("必填") {
+                            warning()
+                        } else {
+                            family.color(colors, tag_color)
+                        };
+                        let cell_focus = row_focus_handle.clone();
+                        let selection = GridPick {
+                            order: order.clone(),
+                            columns: selected_columns.clone(),
+                            values: row_selection.clone(),
+                            row: absolute_row,
+                            col: col_index,
+                        };
+                        let right_selection = selection.clone();
+                        let drag_selection = selection.clone();
+                        let drag_owner = row_entity.clone();
+                        let owner = row_entity.clone();
+                        let context_owner = owner.clone();
+                        let allow_edit = grid_query && !read_only && !row_is_deleted;
+                        let cell = row()
+                            .id(format!("cell-{selected_index}-{absolute_row}-{col_index}"))
+                            .w(px(column_width))
+                            .h(px(grid_row_height as f32))
+                            .flex_shrink_0()
+                            .overflow_hidden()
+                            .border_r_1()
+                            .border_b_1()
+                            .border_color(hairline())
+                            .when(is_frozen, |c| c.bg(base).border_color(line()))
+                            .when_some(cell_color, |c, bg| c.bg(bg))
+                            .when(chosen, |c| {
+                                c.border_1().border_color(tone(0x58ab9f, 0x3b978b))
+                            })
+                            .when(row_is_deleted, |c| {
+                                c.line_through().text_decoration_color(danger())
+                            })
+                            .when(!is_editing, |c| c.px(px(11.)))
+                            .text_size(px(13.))
+                            .text_color(color)
+                            .whitespace_nowrap()
+                            .when(numeric, |c| c.justify_end())
+                            .when(!is_editing, |c| {
+                                c.when_some(tag_color, |c, color| c.child(dot(color).mr(px(6.))))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .when(
+                                                numeric || matches!(value, DbValue::DateTime(_)),
+                                                |t| t.font_family(mono_font()).text_size(px(12.5)),
+                                            )
+                                            .when(matches!(value, DbValue::Null), |t| {
+                                                t.italic().text_size(px(12.))
+                                            })
+                                            .child(label),
+                                    )
+                                    .on_mouse_down(MouseButton::Right, move |_, _, app| {
+                                        if !chosen {
+                                            context_owner.update(app, |s, cx| {
+                                                if s.editing_cell.is_none()
+                                                    && s.input
+                                                        .as_ref()
+                                                        .is_some_and(|i| i.entity_id() == tab_id)
+                                                {
+                                                    s.pick_cell(&right_selection, false, cx);
+                                                }
+                                            });
+                                        }
+                                    })
+                                    .on_mouse_down(MouseButton::Left, move |event, window, app| {
+                                        owner.update(app, |s, cx| {
+                                            if s.has_overlay()
+                                                || s.input
+                                                    .as_ref()
+                                                    .is_none_or(|i| i.entity_id() != tab_id)
+                                            {
+                                                return;
+                                            }
+                                            if s.editing_cell.is_some() {
+                                                s.stage_grid_cell_edit(cx);
+                                                if s.editing_cell.is_some() {
+                                                    return;
+                                                }
+                                            }
+                                            s.pick_cell(&selection, event.modifiers.shift, cx);
+                                            if event.click_count >= 2 {
+                                                if allow_edit {
+                                                    s.begin_cell_edit(
+                                                        absolute_row,
+                                                        col_index,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                } else if !s.is_open(DockPlacement::Right, cx) {
+                                                    s.toggle_panel(
+                                                        DockPlacement::Right,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }
+                                            } else {
+                                                s.grid_drag = Some(tab_id);
+                                                window.focus(&cell_focus, cx);
+                                            }
+                                        });
+                                    })
+                                    .on_mouse_move(move |event, _, app| {
+                                        if event.pressed_button != Some(MouseButton::Left) {
+                                            return;
+                                        }
+                                        let current = drag_owner.read(app);
+                                        if current.grid_drag == Some(tab_id)
+                                            && !current.has_overlay()
+                                            && current.selected_cell.as_ref().is_none_or(|p| {
+                                                (p.row, p.col) != (absolute_row, col_index)
+                                            })
+                                        {
+                                            drag_owner.update(app, |s, cx| {
+                                                s.pick_cell(&drag_selection, true, cx)
+                                            });
+                                        }
+                                    })
+                            })
+                            .when(is_editing, |c| {
+                                c.bg(paper()).child(
+                                    Input::new(&grid_edit_input)
+                                        .small()
+                                        .aria_label("编辑单元格"),
+                                )
+                            });
+                        if is_frozen {
+                            frozen_cells.push((column_width, cell));
+                        } else {
+                            scrollable_cells.push(cell);
+                        }
+                    }
+                    let mut row = row()
+                        .h(px(grid_row_height as f32))
+                        .w(px(grid_content_width))
+                        .relative()
+                        .bg(base)
+                        .hover(|s| s.bg(hover()))
+                        .child(div().w(px(frozen_width + leading)).flex_shrink_0())
+                        .children(scrollable_cells)
+                        .child(div().w(px(trailing)).flex_shrink_0());
+                    let mut left = h_offset + GUTTER;
+                    for (width, cell) in frozen_cells {
+                        row = row.child(cell.absolute().top_0().left(px(left)));
+                        left += width;
+                    }
+                    let row_selected = current_row == Some(absolute_row);
+                    let selection = GridPick {
+                        order: order.clone(),
+                        columns: selected_columns.clone(),
+                        values: row_selection.clone(),
+                        row: absolute_row,
+                        col: order.first().copied().unwrap_or(0),
+                    };
+                    let focus = row_focus_handle.clone();
+                    let owner = row_entity.clone();
+                    row.child(
+                        div()
+                            .id(("row-number", row_index))
+                            .absolute()
+                            .top_0()
+                            .left(px(h_offset))
+                            .h(px(grid_row_height as f32))
+                            .w(px(GUTTER))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(11.))
+                            .font_family(mono_font())
+                            .bg(if row_selected { selected() } else { panel() })
+                            .text_color(if row_selected { accent() } else { muted() })
+                            .border_b_1()
+                            .border_r_1()
+                            .border_color(line())
+                            .cursor_pointer()
+                            .child(if row_is_inserted {
+                                "+".to_owned()
+                            } else {
+                                (absolute_row + 1).to_string()
+                            })
+                            .on_click(move |_, w, cx| {
+                                owner.update(cx, |s, cx| {
+                                    if s.editing_cell.is_some() {
+                                        return;
+                                    }
+                                    s.pick_cell(&selection, false, cx);
+                                    s.selected_grid_range = Some(GridRange {
+                                        first: absolute_row,
+                                        last: absolute_row,
+                                        columns: selection.order.as_ref().clone(),
+                                    });
+                                    w.focus(&focus, cx);
+                                })
+                            }),
+                    )
+                })
+                .collect()
+        })
+        .flex_grow_1()
+        .w(px(grid_content_width))
+        .min_h_0()
+        .with_sizing_behavior(ListSizingBehavior::Infer)
+        .track_scroll(&view.vertical);
+        let scroll = column()
+            .id("result-grid-scroll")
+            .size_full()
+            .track_focus(&grid_focus_handle)
+            .overflow_x_scroll()
+            .track_scroll(&view.horizontal)
+            .on_scroll(cx.listener(|_, event: &ScrollEvent, _, cx| {
+                if f32::from(event.delta.pixel_delta(px(1.)).x).abs() > f32::EPSILON {
+                    cx.notify();
+                }
+            }))
+            .key_context(if editing_cell.is_some() {
+                "TabulaCellInput"
+            } else {
+                "TabulaResultGrid"
+            })
+            .on_action(cx.listener(|s, _: &EditNextCell, w, cx| s.move_grid_edit(false, w, cx)))
+            .on_action(cx.listener(|s, _: &EditPreviousCell, w, cx| s.move_grid_edit(true, w, cx)))
+            .on_action(cx.listener(|s, _: &CancelGridEdit, w, cx| {
+                s.cancel_grid_cell_edit(cx);
+                if let Some(tab) = s.query_tabs.get(s.active_tab_index) {
+                    w.focus(&tab.presentation.focus, cx);
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|s, _, _, _| s.grid_drag = None),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(move |s, _, _, _| {
+                    if s.grid_drag == Some(tab_id) {
+                        s.grid_drag = None;
+                    }
+                }),
+            )
+            .when(editing_cell.is_none(), |grid| {
+                grid.on_action(
+                    cx.listener(|s, _: &input_action::SelectAll, _, cx| s.select_grid_all(cx)),
+                )
+                .on_action(
+                    cx.listener(|s, _: &input_action::Copy, _, cx| s.copy_selection("value", cx)),
+                )
+                .when(grid_query && !read_only, |g| {
+                    g.on_action(
+                        cx.listener(|s, _: &input_action::Paste, w, cx| s.paste_grid(w, cx)),
+                    )
+                    .on_action(cx.listener(|s, _: &input_action::Undo, w, cx| {
+                        s.step_grid_history(false, w, cx)
+                    }))
+                    .on_action(cx.listener(
+                        |s, _: &input_action::Redo, w, cx| s.step_grid_history(true, w, cx),
+                    ))
+                })
+            })
+            .on_key_down(cx.listener(Self::result_key))
+            .child(headers)
+            .when(count > 0, |c| {
+                c.child(
+                    row()
+                        .items_start()
+                        .id("result-grid-body")
+                        .flex_1()
+                        .w(px(grid_content_width))
+                        .min_h_0()
+                        .child(rows),
+                )
+            })
+            .when(count == 0, |c| {
+                c.child(
+                    row()
+                        .px_4()
+                        .h(px(55.))
+                        .gap_2()
+                        .text_sm()
+                        .text_color(muted())
+                        .child(glyph(I::Table2, 16.))
+                        .child(if tab.grid_context.is_none() {
+                            "查询返回了 0 行"
+                        } else if self.visual_conditions.is_empty()
+                            && self.fields.filter.read(cx).value().trim().is_empty()
+                            && self.page_offset == 0
+                        {
+                            "此表暂无数据"
+                        } else {
+                            "没有符合条件的记录"
+                        }),
+                )
+            })
+            .context_menu(move |m, _, _| {
+                let m = Self::copy_menu(m, &entity);
+                m.separator()
+                    .item(item(
+                        &entity,
+                        "记录表单",
+                        I::PanelTopOpen,
+                        |s, w, cx| s.show_records(false, w, cx),
+                    ))
+                    .item(item(&entity, "查找与替换", I::Replace, |s, w, cx| {
+                        s.show_records(true, w, cx)
+                    }))
+                    .item(item(
+                        &entity,
+                        "展开单元格",
+                        I::Maximize2,
+                        |s, w, cx| s.show_cell_detail(0, w, cx),
+                    ))
+                    .item(item(
+                        &entity,
+                        "在检查器中查看",
+                        I::PanelRightOpen,
+                        |s, w, cx| {
+                            if !s.is_open(DockPlacement::Right, cx) {
+                                s.toggle_panel(DockPlacement::Right, w, cx);
+                            }
+                        },
+                    ))
+                    .when(grid_query && !read_only, |m| {
+                        m.item(item(
+                            &entity,
+                            "粘贴到选区",
+                            I::ClipboardPaste,
+                            |s, w, cx| s.paste_grid(w, cx),
+                        ))
+                        .item(item(&entity, "复制为新行", I::CopyPlus, |s, w, cx| {
+                            s.duplicate_grid_row(w, cx)
+                        }))
+                        .item(
+                            item(&entity, "标记删除行", I::Trash, |s, _, cx| {
+                                s.stage_grid_row_delete(cx)
+                            })
+                            .danger(),
+                        )
+                    })
+            });
+        let handle = view.horizontal.clone();
+        let owner = cx.weak_entity();
+        column()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .overflow_hidden()
+            .child(scroll)
+            .horizontal_scrollbar(&view.horizontal)
+            .when(count > 0, |c| {
+                c.child(
+                    div()
+                        .absolute()
+                        .top(px(HEADER))
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
+                        .vertical_scrollbar(&view.vertical),
+                )
+            })
+            .on_children_prepainted(move |_, window, cx| {
+                // Dragging the scrollbar thumb and programmatic scrolling do
+                // not dispatch a wheel event. Update pinned columns as well.
+                if (-f32::from(handle.offset().x) - h_offset).abs() > 0.1 {
+                    let owner = owner.clone();
+                    window.defer(cx, move |_, cx| {
+                        let _ = owner.update(cx, |_, cx| cx.notify());
+                    });
+                }
+            })
+    }
+
+    pub(super) fn pick_cell(&mut self, pick: &GridPick, extend: bool, cx: &mut Context<Self>) {
+        // A click can finish the previous editor and select another field in
+        // the same row before GPUI renders the just-staged values. Resolve
+        // from the current drafts now, never from the old event closure.
+        let mut pick = pick.clone();
+        if self.grid_query {
+            let Some(local) = pick.row.checked_sub(self.page_offset as usize) else {
+                return;
+            };
+            let results = self.results.lock();
+            let Some(set) = results.get(self.selected_result) else {
+                return;
+            };
+            if set.columns.get(pick.col).map(|c| &c.name) != pick.columns.get(pick.col) {
+                return;
+            }
+            pick.values = if let Some(edit) = self.staged_row_edits.get(&pick.row) {
+                GridRowSelection::Owned(edit.updated.clone())
+            } else if local < set.rows.len() {
+                GridRowSelection::Query {
+                    rows: set.rows.clone(),
+                    index: local,
+                }
+            } else if let Some(insert) = self.staged_row_inserts.get(local - set.rows.len()) {
+                GridRowSelection::Owned(insert.values.clone())
+            } else {
+                return;
+            };
+        }
+        if pick.col >= pick.values.values().len() {
+            return;
+        }
+        self.selected_cell = Some(pick.clone());
+        self.selection_revision = self.selection_revision.wrapping_add(1);
+        if !extend {
+            self.selected_grid_anchor = None;
+        }
+        let end = (pick.row, pick.col);
+        let anchor = *self.selected_grid_anchor.get_or_insert(end);
+        self.selected_grid_range = Some(GridRange::between(anchor, end, &pick.order));
+        cx.notify();
+    }
+
+    pub(super) fn begin_cell_edit(
+        &mut self,
+        row: usize,
+        col: usize,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.grid_query
+            || self.grid_is_read_only()
+            || self.staged_row_deletions.contains_key(&row)
+        {
+            return;
+        }
+        let Some(cell) = self
+            .selected_cell
+            .as_ref()
+            .filter(|cell| cell.row == row && cell.col == col)
+        else {
+            return;
+        };
+        let Some(value) = cell.values.values().get(col) else {
+            return;
+        };
+        let Some(field) = cell.columns.get(col) else {
+            return;
+        };
+        if self.hidden_columns.contains(field) {
+            return;
+        }
+        if self.active.as_ref().is_some_and(|a| {
+            self.schema
+                .lock()
+                .as_ref()
+                .and_then(|s| s.columns.iter().find(|c| c.name == *field))
+                .is_some_and(|column| import::is_non_importable_column(&a.config.kind, column))
+        }) {
+            *self.notice.lock() = "该字段由数据库生成，不能直接修改".into();
+            cx.notify();
+            return;
+        }
+        if matches!(value,DbValue::Bytes(data) if data.len()>1024)
+            || matches!(value,DbValue::Text(s)|DbValue::Json(s) if s.len()>8192 || s.contains(['\r','\n']))
+        {
+            self.show_cell_detail(0, w, cx);
+            return;
+        }
+        self.editing_cell = Some((row, col));
+        let input = &self.fields.grid_edit;
+        let edit = if self.cell_uses_default(cell) {
+            "DEFAULT".into()
+        } else {
+            grid_edit_text(value)
+        };
+        input.update(cx, |input, cx| {
+            input.set_value(edit, w, cx);
+            input.select_all(w, cx);
+        });
+        w.focus(&input.read(cx).focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    pub(super) fn reveal_grid_column(&self, result: &QueryResultSet, order: &[usize], ci: usize) {
+        let viewport = f32::from(self.grid_horizontal_scroll.bounds().size.width);
+        if viewport <= GUTTER || self.frozen_columns.contains(&result.columns[ci].name) {
+            return;
+        }
+        let widths = column_widths(result, &self.column_widths, &self.hidden_columns, viewport);
+        let mut pinned = GUTTER;
+        let mut start = 0.;
+        for &index in order {
+            if index == ci {
+                break;
+            }
+            let name = &result.columns[index].name;
+            if self.frozen_columns.contains(name) {
+                pinned += widths[name];
+            } else {
+                start += widths[name];
+            }
+        }
+        if let Some(&width) = widths.get(&result.columns[ci].name) {
+            let old = self.grid_horizontal_scroll.offset();
+            let next = reveal_column(start, width, -f32::from(old.x), viewport - pinned);
+            self.grid_horizontal_scroll
+                .set_offset(point(px(-next), old.y));
+        }
+    }
+
+    fn move_grid_edit(&mut self, backward: bool, w: &mut Window, cx: &mut Context<Self>) {
+        if self.has_overlay() || self.editing_cell.is_none() {
+            return;
+        }
+        self.stage_grid_cell_edit(cx);
+        if self.editing_cell.is_some() {
+            return;
+        }
+        let Some(mut pick) = self.selected_cell.clone() else {
+            return;
+        };
+        let Some(result) = self.results.lock().get(self.selected_result).cloned() else {
+            return;
+        };
+        let mut order = column_order(&result.columns, &self.hidden_columns, &self.frozen_columns);
+        if let Some(active) = self.active.as_ref()
+            && let Some(schema) = self.schema.lock().as_ref()
+        {
+            order.retain(|&i| {
+                !schema.columns.iter().any(|c| {
+                    c.name == pick.columns[i]
+                        && import::is_non_importable_column(&active.config.kind, c)
+                })
+            });
+        }
+        let next = order
+            .iter()
+            .position(|&i| i == pick.col)
+            .and_then(|i| {
+                if backward {
+                    i.checked_sub(1)
+                } else {
+                    Some(i + 1)
+                }
+            })
+            .and_then(|i| order.get(i))
+            .copied();
+        if let Some(col) = next {
+            pick.order = Arc::new(column_order(
+                &result.columns,
+                &self.hidden_columns,
+                &self.frozen_columns,
+            ));
+            pick.col = col;
+            self.reveal_grid_column(&result, &pick.order, col);
+            self.pick_cell(&pick, false, cx);
+            self.begin_cell_edit(pick.row, col, w, cx);
+        } else if let Some(tab) = self.query_tabs.get(self.active_tab_index) {
+            w.focus(&tab.presentation.focus, cx);
+        }
+    }
+
+    fn select_grid_all(&mut self, cx: &mut Context<Self>) {
+        if self.has_overlay() || self.editing_cell.is_some() {
+            return;
+        }
+        let Some(result) = self
+            .results
+            .lock()
+            .get(self.selected_result)
+            .cloned()
+            .map(for_display)
+        else {
+            return;
+        };
+        let count = result.rows.len()
+            + if self.grid_query {
+                self.staged_row_inserts.len()
+            } else {
+                0
+            };
+        let first = if self.grid_query {
+            self.page_offset as usize
+        } else {
+            0
+        };
+        let columns = column_order(&result.columns, &self.hidden_columns, &self.frozen_columns);
+        if count == 0 || columns.is_empty() {
+            return;
+        }
+        self.selected_grid_range = Some(GridRange {
+            first,
+            last: first + count - 1,
+            columns,
+        });
+        cx.notify();
+    }
+
+    fn result_key(&mut self, event: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
+        if self.editing_cell.is_some() {
+            return;
+        }
+        let modifiers = event.keystroke.modifiers;
+        let key = event.keystroke.key.as_str();
+        if modifiers.platform || modifiers.control {
+            return;
+        }
+        let Some(result) = self
+            .results
+            .lock()
+            .get(self.selected_result)
+            .cloned()
+            .map(for_display)
+        else {
+            return;
+        };
+        let order = column_order(&result.columns, &self.hidden_columns, &self.frozen_columns);
+        let offset = if self.grid_query {
+            self.page_offset as usize
+        } else {
+            0
+        };
+        let row_count = result.rows.len()
+            + if self.grid_query {
+                self.staged_row_inserts.len()
+            } else {
+                0
+            };
+        let Some((r, c)) = self.selected_cell.as_ref().map(|p| (p.row, p.col)) else {
+            return;
+        };
+        let mut ri = r.saturating_sub(offset);
+        let mut ci = c;
+        match key {
+            "enter" | "f2" => {
+                self.begin_cell_edit(r, c, w, cx);
+                cx.stop_propagation();
+                return;
+            }
+            "space" if modifiers.shift => {
+                self.show_cell_detail(0, w, cx);
+                cx.stop_propagation();
+                return;
+            }
+            "space" => {
+                self.toggle_panel(DockPlacement::Right, w, cx);
+                cx.stop_propagation();
+                return;
+            }
+            "left" | "right" => {
+                ci = match order.iter().position(|&i| i == c) {
+                    Some(ix) if key == "left" => order[ix.saturating_sub(1)],
+                    Some(ix) => order.get(ix + 1).copied().unwrap_or(c),
+                    None => order.first().copied().unwrap_or(c),
+                };
+            }
+            "home" => ci = order.first().copied().unwrap_or(c),
+            "end" => ci = order.last().copied().unwrap_or(c),
+            "up" => ri = ri.saturating_sub(1),
+            "down" => ri = ri.saturating_add(1).min(row_count.saturating_sub(1)),
+            _ => return,
+        }
+        if ri >= row_count || ci >= result.columns.len() {
+            return;
+        }
+        self.reveal_grid_column(&result, &order, ci);
+        let values = if ri >= result.rows.len() {
+            GridRowSelection::Owned(
+                self.staged_row_inserts[ri - result.rows.len()]
+                    .values
+                    .clone(),
+            )
+        } else {
+            self.staged_row_edits
+                .get(&(ri + offset))
+                .filter(|_| self.grid_query)
+                .map(|row| GridRowSelection::Owned(row.updated.clone()))
+                .unwrap_or_else(|| GridRowSelection::Query {
+                    rows: result.rows,
+                    index: ri,
+                })
+        };
+        self.pick_cell(
+            &GridPick {
+                order: Arc::new(order),
+                columns: Arc::new(result.columns.iter().map(|c| c.name.clone()).collect()),
+                values,
+                row: ri + offset,
+                col: ci,
+            },
+            modifiers.shift,
+            cx,
+        );
+        self.grid_vertical_scroll
+            .scroll_to_item(ri, ScrollStrategy::Nearest);
+        cx.stop_propagation();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::{
+        GridRange, column_order, for_display, grid_cell_label, inspector::inspector_value,
+        reveal_column,
+    };
+    use crate::db::{Column, QueryResultSet, value::DbValue};
+
+    #[test]
+    fn aliases_use_independent_layout_keys_without_changing_export() {
+        let original = QueryResultSet {
+            columns: ["id", "id", "id (2)", "id", "name"]
+                .into_iter()
+                .map(|s| Column { name: s.into() })
+                .collect(),
+            rows: Arc::new(vec![]),
+            affected_rows: 0,
+        };
+        let display = for_display(original.clone());
+        assert_eq!(
+            display
+                .columns
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect::<Vec<_>>(),
+            ["id", "id (3)", "id (2)", "id (4)", "name"]
+        );
+        assert_eq!(original.columns[1].name, "id");
+        assert!(Arc::ptr_eq(&original.rows, &display.rows));
+        let order = column_order(
+            &display.columns,
+            &["id (3)".into()].into(),
+            &["id (4)".into()].into(),
+        );
+        assert_eq!(order, [3, 0, 2, 4]);
+        let range = GridRange::between((8, 2), (2, 3), &order);
+        assert_eq!((range.first, range.last), (2, 8));
+        assert_eq!(range.columns, [3, 0, 2]);
+    }
+    #[test]
+    fn horizontal_navigation_keeps_the_selection_in_view() {
+        assert_eq!(reveal_column(540., 90., 0., 470.), 160.);
+        assert_eq!(reveal_column(90., 90., 160., 470.), 90.);
+        assert_eq!(reveal_column(200., 90., 160., 470.), 160.);
+        assert_eq!(reveal_column(90., 520., 0., 470.), 90.);
+    }
+    #[test]
+    fn cell_preview_is_bounded_but_inspector_remains_complete() {
+        let raw = "测试🦀".repeat(1600);
+        let value = DbValue::Text(raw.clone());
+        let label = grid_cell_label(&value);
+        assert_eq!(label.chars().count(), 193);
+        assert!(label.ends_with('…'));
+        assert_eq!(inspector_value(&value, 0), raw);
+        assert!(grid_cell_label(&DbValue::Bytes(vec![0; 1024])).starts_with("1024 B"));
+    }
+}

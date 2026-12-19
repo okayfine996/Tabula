@@ -1,0 +1,874 @@
+use super::*;
+
+#[derive(Clone)]
+enum Command {
+    Connect(usize),
+    Table(String),
+    ObjectLink(crate::studio::collections::ObjectLink),
+    OpenSql(String),
+    OpenScript,
+    SaveScript,
+    ReopenQuery,
+    Query,
+    Connection,
+    Refresh,
+    SearchObjects,
+    NewTable,
+    Export,
+    Panel(DockPlacement),
+    Focus,
+    Theme,
+    SystemTheme,
+    Preferences,
+    Tool(studio::Page),
+    ReadOnly,
+    Safe,
+    Demo,
+}
+struct Choice {
+    icon: I,
+    name: String,
+    detail: String,
+    command: Command,
+}
+
+impl Workspace {
+    pub(super) fn has_overlay(&self) -> bool {
+        self.close_warning.is_some()
+            || self.studio.is_some()
+            || self.param_prompt.is_some()
+            || self.records.is_some()
+            || self.cell_detail.is_some()
+            || self.palette_open
+            || self.connection_form_open
+            || self.workspace_tools_open
+            || self.status_detail.is_some()
+            || self.login_request.is_some()
+            || self.danger_pending
+            || self.remove_connection_id.is_some()
+            || self.ddl_draft_open
+            || self.import_proposal.is_some()
+            || self.import_preview.is_some()
+            || self.grid_sql_preview.is_some()
+    }
+    pub(super) fn dismiss_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(warning) = self.close_warning.take() {
+            if let Some(focus) = warning.previous_focus {
+                // Retain the exact insertion point on return. The ordinary
+                // modal close path would otherwise focus the active tab.
+                self.overlay_was_open = self.has_overlay();
+                window.focus(&focus, cx);
+            }
+            cx.notify();
+            return;
+        }
+        if let Some(detail) = &self.cell_detail {
+            if detail.update(cx, |s, cx| s.may_close(cx)) {
+                self.cell_detail = None;
+            }
+            cx.notify();
+            return;
+        }
+        if let Some(records) = &self.records {
+            if records.update(cx, |r, cx| r.may_close(cx)) {
+                self.records = None;
+            }
+            cx.notify();
+            return;
+        }
+        if self.param_prompt.take().is_some() {
+            cx.notify();
+            return;
+        }
+        if let Some(tool) = &self.studio {
+            if tool.read(cx).may_close() {
+                self.studio = None;
+                cx.notify();
+            }
+            return;
+        }
+        if self.login_request.take().is_some() {
+            self.fields
+                .connection_password
+                .update(cx, |input, cx| input.set_value("", window, cx));
+            *self.notice.lock() = "已取消连接".into();
+            cx.notify();
+            return;
+        }
+        if self.status_detail.take().is_some() {
+            cx.notify();
+            return;
+        }
+        if self.grid_sql_preview.is_some() {
+            if !self.is_importing {
+                self.grid_conflict = None;
+                self.grid_sql_preview = None;
+            }
+            cx.notify();
+            return;
+        }
+        if self.danger_pending {
+            self.danger_pending = false;
+            self.pending_restore_path = None;
+            if self
+                .pending_sql
+                .take()
+                .is_some_and(|(_, intent)| intent.is_designer_action())
+                && self.import_proposal.is_none()
+            {
+                self.ddl_draft_open = true;
+            }
+            *self.notice.lock() = "已取消操作".into();
+        } else if self.remove_connection_id.take().is_none() {
+            if self.connection_form_open {
+                self.clear_connection_secrets(window, cx);
+                self.form_revision += 1;
+                self.form_test = None;
+            }
+            self.palette_open = false;
+            self.workspace_tools_open = false;
+            self.connection_form_open = false;
+            self.shortcut_capture = None;
+            self.editing_connection_id = None;
+            self.overlay_feedback = None;
+            self.ddl_draft_open = false;
+            if !self.is_importing && !self.is_running {
+                self.import_preview = None;
+                self.import_proposal = None;
+            }
+        }
+        if let Some(handle) = &self.workspace_focus {
+            window.focus(handle, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn open_palette(
+        &mut self,
+        connections: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.has_overlay() {
+            return;
+        }
+        self.palette_open = true;
+        self.palette_index = 0;
+        self.palette_connections = connections;
+        self.palette_scroll.set_offset(point(px(0.), px(0.)));
+        {
+            let input = &self.fields.palette;
+            input.update(cx, |s, cx| {
+                s.set_value("", w, cx);
+                w.focus(s.presentation().focus_handle(), cx);
+            });
+        }
+        cx.notify();
+    }
+
+    fn choices(&self, cx: &App) -> Vec<Choice> {
+        let q = self.fields.palette.read(cx).value().trim().to_owned();
+        if let Some(link) = crate::studio::collections::ObjectLink::parse(&q) {
+            let active = self
+                .active
+                .as_ref()
+                .is_some_and(|a| link.matches(&a.config));
+            let (label, detail) = if let Some(profile) = self.link_profile(&link) {
+                (
+                    if active {
+                        "打开对象"
+                    } else {
+                        "连接并打开"
+                    },
+                    format!("{} · {}", profile.name, database_name(profile)),
+                )
+            } else {
+                ("找不到对应的数据库", "请核对已保存的连接及当前架构".into())
+            };
+            return vec![Choice {
+                icon: I::Link2,
+                name: format!("{label} · {}", link.name),
+                detail,
+                command: Command::ObjectLink(link),
+            }];
+        }
+        let mut choices = Vec::new();
+        let mut add = |icon: I, name: String, detail: String, command: Command, keywords: &str| {
+            if fuzzy_match(&q, &name)
+                || (!q.is_empty() && (fuzzy_match(&q, keywords) || fuzzy_match(&q, &detail)))
+            {
+                choices.push(Choice {
+                    icon,
+                    name,
+                    detail,
+                    command,
+                });
+            }
+        };
+        if !self.palette_connections {
+            add(
+                I::SquareTerminal,
+                "新建 SQL 查询".into(),
+                self.shortcut_hint("new_query", cx),
+                Command::Query,
+                "new query sql",
+            );
+        }
+        add(
+            I::DatabasePlus,
+            "新建连接".into(),
+            self.shortcut_hint("new_connection", cx),
+            Command::Connection,
+            "new add connection",
+        );
+        for (i, c) in self.configs.iter().enumerate() {
+            add(
+                I::Database,
+                c.name.clone(),
+                format!(
+                    "{} · {}",
+                    engine_name(&c.kind),
+                    if c.is_demo {
+                        "内存示例"
+                    } else {
+                        &c.environment
+                    }
+                ),
+                if c.is_demo {
+                    Command::Demo
+                } else {
+                    Command::Connect(i)
+                },
+                "connect database",
+            );
+        }
+        if self.palette_connections {
+            return choices;
+        }
+        if !self.closed_queries.is_empty() {
+            add(
+                I::FolderClock,
+                "重新打开已关闭的查询".into(),
+                self.shortcut_hint("reopen_query", cx),
+                Command::ReopenQuery,
+                "reopen closed query",
+            );
+        }
+        add(
+            I::FolderOpen,
+            "打开 SQL 脚本…".into(),
+            self.shortcut_hint("open_script", cx),
+            Command::OpenScript,
+            "open sql file",
+        );
+        if self
+            .query_tabs
+            .get(self.active_tab_index)
+            .is_some_and(QueryTab::is_sql)
+        {
+            add(
+                I::Save,
+                "另存 SQL 脚本…".into(),
+                self.shortcut_hint("commit_grid", cx),
+                Command::SaveScript,
+                "save sql file",
+            );
+        }
+        if let Some(a) = &self.active {
+            for &page in studio::Page::ALL {
+                if page.supported(&a.config.kind) {
+                    let (title, icon, keywords) = page.info();
+                    add(
+                        icon,
+                        title.into(),
+                        "数据库工具".into(),
+                        Command::Tool(page),
+                        keywords,
+                    );
+                }
+            }
+            add(
+                I::Search,
+                "搜索数据库对象".into(),
+                self.shortcut_hint("search_objects", cx),
+                Command::SearchObjects,
+                "search tables views",
+            );
+            add(
+                I::RefreshCw,
+                "刷新数据库对象".into(),
+                self.shortcut_hint("refresh_objects", cx),
+                Command::Refresh,
+                "refresh",
+            );
+            add(
+                I::Table2,
+                "新建数据表".into(),
+                String::new(),
+                Command::NewTable,
+                "create table",
+            );
+            if self
+                .results
+                .lock()
+                .get(self.selected_result)
+                .is_some_and(|r| !r.columns.is_empty())
+            {
+                add(
+                    I::FileDown,
+                    "导出当前结果为 CSV".into(),
+                    String::new(),
+                    Command::Export,
+                    "export csv",
+                );
+            }
+            add(
+                I::LockKeyhole,
+                if a.config.read_only {
+                    "允许写入"
+                } else {
+                    "开启只读模式"
+                }
+                .into(),
+                String::new(),
+                Command::ReadOnly,
+                "read only",
+            );
+            add(
+                I::ShieldCheck,
+                if a.config.safe_mode {
+                    "关闭安全模式"
+                } else {
+                    "开启安全模式"
+                }
+                .into(),
+                String::new(),
+                Command::Safe,
+                "safe mode",
+            );
+        }
+        add(
+            I::Maximize2,
+            if self.focus_layout.is_some() {
+                "退出专注模式"
+            } else {
+                "进入专注模式"
+            }
+            .into(),
+            self.shortcut_hint("focus_mode", cx),
+            Command::Focus,
+            "focus mode 专注",
+        );
+        for (icon, name, key, p) in [
+            (I::PanelLeft, "切换侧栏", "sidebar", DockPlacement::Left),
+            (
+                I::PanelRight,
+                "切换单元格检查器",
+                "inspector",
+                DockPlacement::Right,
+            ),
+            (
+                I::PanelBottom,
+                "切换查询日志",
+                "query log",
+                DockPlacement::Bottom,
+            ),
+        ] {
+            add(icon, name.into(), String::new(), Command::Panel(p), key);
+        }
+        add(
+            I::SunMoon,
+            "切换深浅主题".into(),
+            String::new(),
+            Command::Theme,
+            "change theme dark light",
+        );
+        add(
+            I::Monitor,
+            "外观跟随系统".into(),
+            String::new(),
+            Command::SystemTheme,
+            "follow system",
+        );
+        add(
+            I::Settings2,
+            "设置".into(),
+            self.shortcut_hint("preferences", cx),
+            Command::Preferences,
+            "preferences settings",
+        );
+        let views = self.object_views.lock();
+        for name in self.objects.lock().iter() {
+            add(
+                if self.collections.saved.data.stars.contains(name) {
+                    I::Star
+                } else {
+                    I::Table2
+                },
+                name.to_owned(),
+                if views.contains(name) {
+                    "视图"
+                } else {
+                    "表"
+                }
+                .into(),
+                Command::Table(name.to_owned()),
+                "table view",
+            );
+        }
+        for snippet in &self.snippet_entries {
+            add(
+                I::Bookmark,
+                snippet.name.clone(),
+                "SQL 片段".into(),
+                Command::OpenSql(snippet.sql.clone()),
+                &snippet.sql,
+            );
+        }
+        for entry in &self.favorite_entries {
+            add(
+                I::Star,
+                entry.sql.split_whitespace().collect::<Vec<_>>().join(" "),
+                "已收藏".into(),
+                Command::OpenSql(entry.sql.clone()),
+                "favorite",
+            );
+        }
+        choices
+    }
+    fn execute_command(&mut self, command: &Command, w: &mut Window, cx: &mut Context<Self>) {
+        self.dismiss_overlay(w, cx);
+        match command {
+            Command::Connect(i) => {
+                if self
+                    .configs
+                    .get(*i)
+                    .is_some_and(|c| self.active.as_ref().is_none_or(|a| c.id != a.config.id))
+                {
+                    self.connect(*i, cx)
+                }
+            }
+            Command::Table(name) => self.open_sidebar_table(name, w, cx),
+            Command::ObjectLink(link) => self.open_link(link, w, cx),
+            Command::ReopenQuery => self.reopen_query(w, cx),
+            Command::OpenScript => self.open_script(w, cx),
+            Command::SaveScript => self.save_script_as(cx),
+            Command::Query => self.new_query_tab(w, cx),
+            Command::Connection => self.new_connection(w, cx),
+            Command::Demo => self.open_demo(w, cx),
+            Command::Refresh => self.refresh_objects(cx),
+            Command::SearchObjects => self.search_objects(w, cx),
+            Command::Tool(page) => self.show_tool(*page, None, w, cx),
+            Command::NewTable => self.open_ddl_designer(true, w, cx),
+            Command::OpenSql(sql) => self.open_sql_copy(sql, w, cx),
+            Command::Export => self.export_current("csv", cx),
+            Command::Panel(p) => self.toggle_panel(*p, w, cx),
+            Command::Focus => self.toggle_focus(w, cx),
+            Command::Theme => self.toggle_theme(cx),
+            Command::SystemTheme => self.use_system_theme(cx),
+            Command::Preferences => self.preferences(0, w, cx),
+            Command::ReadOnly => self.set_active_read_only(
+                !self.active.as_ref().is_some_and(|a| a.config.read_only),
+                cx,
+            ),
+            Command::Safe => self.set_active_safe_mode(
+                !self.active.as_ref().is_some_and(|a| a.config.safe_mode),
+                cx,
+            ),
+        }
+    }
+
+    fn palette(&self, cx: &mut Context<Self>) -> Div {
+        let choices = self.choices(cx);
+        let count = choices.len();
+        let selected_index = self.palette_index.min(count.saturating_sub(1));
+        let list = column()
+            .id("command-list")
+            .max_h(px(312.))
+            .p_2()
+            .overflow_y_scroll()
+            .track_scroll(&self.palette_scroll)
+            .when(count == 0, |list| {
+                list.child(div().p_4().text_color(muted()).child("没有匹配项"))
+            })
+            .children(
+                choices
+                    .into_iter()
+                    .enumerate()
+                    .take(300)
+                    .map(|(ix, choice)| {
+                        let selected_row = ix == selected_index;
+                        row()
+                            .id(("command", ix))
+                            .flex_shrink_0()
+                            .h(px(38.))
+                            .gap_2()
+                            .px_3()
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .when(selected_row, |r| r.bg(selected()).text_color(accent()))
+                            .when(!selected_row, |r| r.hover(|s| s.bg(hover())))
+                            .child(glyph(choice.icon, 16.))
+                            .child(div().truncate().flex_1().child(choice.name))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(muted())
+                                    .child(choice.detail),
+                            )
+                            .when(selected_row, |r| r.child(glyph(I::CornerDownLeft, 14.)))
+                            .on_click(cx.listener(move |s, _, w, cx| {
+                                s.execute_command(&choice.command, w, cx)
+                            }))
+                    }),
+            );
+        column()
+            .w(px(540.))
+            .child(
+                row()
+                    .p_3()
+                    .gap_2()
+                    .child(glyph(I::Search, 18.).text_color(muted()))
+                    .child(
+                        div().flex_1().child(
+                            Input::new(&self.fields.palette)
+                                .appearance(false)
+                                .bordered(false)
+                                .aria_label("搜索命令"),
+                        ),
+                    )
+                    .child(
+                        chip("dismiss-palette")
+                            .h(px(22.))
+                            .bg(panel())
+                            .text_size(px(11.))
+                            .child("Esc")
+                            .on_click(cx.listener(|s, _, w, cx| s.dismiss_overlay(w, cx))),
+                    ),
+            )
+            .child(rule())
+            .child(list)
+            .child(
+                row()
+                    .px_4()
+                    .h(px(36.))
+                    .text_color(muted())
+                    .text_size(px(12.))
+                    .bg(panel())
+                    .gap_2()
+                    .child(if self.palette_connections {
+                        "切换连接"
+                    } else {
+                        "命令面板"
+                    })
+                    .child(div().flex_1())
+                    .child(glyph(I::ArrowUpDown, 13.))
+                    .child("选择")
+                    .child(glyph(I::CornerDownLeft, 13.))
+                    .child("确认"),
+            )
+    }
+
+    pub(super) fn overlay_key(
+        &mut self,
+        event: &KeyDownEvent,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.has_overlay() {
+            return;
+        }
+        let key = event.keystroke.key.as_str();
+        if key == "escape" {
+            self.dismiss_overlay(w, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if self.close_warning.is_some() {
+            return;
+        }
+        if key == "enter" && self.login_request.is_some() {
+            self.confirm_login(w, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if !self.palette_open || !matches!(key, "up" | "down" | "enter") {
+            return;
+        }
+        cx.stop_propagation();
+        let choices = self.choices(cx);
+        let n = choices.len().min(300);
+        if n == 0 {
+            return;
+        }
+        let ix = self.palette_index.min(n - 1);
+        match key {
+            "enter" => {
+                self.execute_command(&choices[ix].command, w, cx);
+                return;
+            }
+            "up" => self.palette_index = (ix + n - 1) % n,
+            _ => self.palette_index = (ix + 1) % n,
+        }
+        self.palette_scroll.scroll_to_item(self.palette_index);
+        cx.notify();
+    }
+
+    pub(super) fn modal_header(&self, icon: I, title: &'static str, cx: &mut Context<Self>) -> Div {
+        row()
+            .px_5()
+            .h(px(55.))
+            .gap_2()
+            .border_b_1()
+            .border_color(line())
+            .flex_shrink_0()
+            .child(glyph(icon, 18.).text_color(accent()))
+            .child(
+                div()
+                    .flex_1()
+                    .text_size(px(16.))
+                    .font_semibold()
+                    .child(title),
+            )
+            .child(
+                icon_btn("close-dialog", I::X, "关闭  Esc")
+                    .on_click(cx.listener(|s, _, w, cx| s.dismiss_overlay(w, cx))),
+            )
+    }
+
+    fn confirm_dialog(&self, cx: &mut Context<Self>) -> Div {
+        let transaction = self
+            .pending_sql
+            .as_ref()
+            .and_then(|(_, intent)| match intent {
+                QueryIntent::Transaction(action) => Some(*action),
+                _ => None,
+            });
+        let remove = self
+            .remove_connection_id
+            .as_ref()
+            .and_then(|id| self.configs.iter().find(|c| &c.id == id));
+        let target = remove
+            .map(|c| c.name.clone())
+            .or_else(|| {
+                self.active
+                    .as_ref()
+                    .map(|a| format!("{} · {}", a.config.name, database_name(&a.config)))
+            })
+            .unwrap_or_default();
+        let text = if remove.is_some() {
+            "将移除此连接配置及其本机凭据。数据库文件和远程数据会保留。".to_string()
+        } else if let Some(action) = transaction {
+            action.confirmation().to_string()
+        } else if let Some(path) = &self.pending_restore_path {
+            format!("即将执行 SQL 文件，可能覆盖原有数据。\n{}", path.display())
+        } else {
+            self.pending_sql
+                .as_ref()
+                .map(|(sql, _)| sql.clone())
+                .unwrap_or_default()
+        };
+        let is_removing = remove.is_some();
+        column()
+            .w(px(510.))
+            .child(self.modal_header(
+                I::TriangleAlert,
+                if is_removing {
+                    "移除连接"
+                } else if let Some(action) = transaction {
+                    action.title()
+                } else {
+                    "确认高风险操作"
+                },
+                cx,
+            ))
+            .child(
+                column()
+                    .p_5()
+                    .gap_3()
+                    .child(
+                        row()
+                            .gap_2()
+                            .child(glyph(I::Database, 16.))
+                            .child(div().font_semibold().child(target)),
+                    )
+                    .child(
+                        div().max_h(px(230.)).overflow_y_scrollbar().child(
+                            div()
+                                .p_3()
+                                .bg(faint_danger())
+                                .text_color(danger())
+                                .child(text),
+                        ),
+                    ),
+            )
+            .child(
+                row()
+                    .px_5()
+                    .pb_4()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        Button::new("cancel-risk")
+                            .ghost()
+                            .label("取消")
+                            .on_click(cx.listener(|s, _, w, cx| s.dismiss_overlay(w, cx))),
+                    )
+                    .child(
+                        Button::new("confirm-risk")
+                            .danger()
+                            .label(if is_removing {
+                                "移除连接"
+                            } else if let Some(action) = transaction {
+                                action.title()
+                            } else {
+                                "确认执行"
+                            })
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                if is_removing {
+                                    s.remove_connection(cx);
+                                } else if transaction == Some(TransactionAction::Disconnect) {
+                                    s.danger_pending = false;
+                                    s.pending_sql = None;
+                                    s.close_connection(cx);
+                                } else if let Some(path) = s.pending_restore_path.clone() {
+                                    s.start_restore_sql_file(path, true, cx);
+                                } else if let Some((sql, intent)) = s.pending_sql.clone() {
+                                    s.run_query(cx, sql, intent, true);
+                                }
+                            })),
+                    ),
+            )
+    }
+
+    pub(super) fn overlay(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let h = f32::from(window.viewport_size().height);
+        let dialog =
+            if let Some(warning) = &self.close_warning {
+                self.close_dialog(warning, cx)
+            } else if let Some(detail) = &self.cell_detail {
+                div().child(detail.clone())
+            } else if let Some(records) = &self.records {
+                div().child(records.clone())
+            } else if let Some(p) = &self.param_prompt {
+                self.parameter_dialog(p, h, cx)
+            } else if let Some(tool) = &self.studio {
+                div().child(tool.clone())
+            } else if let Some(login) = &self.login_request {
+                self.login_dialog(login, cx)
+            } else if let Some(detail) = self.status_detail.clone() {
+                column()
+                    .w(px(540.))
+                    .child(self.modal_header(I::Info, "操作详情", cx))
+                    .child(
+                        div()
+                            .max_h(px(h - 220.))
+                            .overflow_y_scrollbar()
+                            .child(div().p_5().text_sm().child(detail.clone())),
+                    )
+                    .child(
+                        row()
+                            .px_5()
+                            .pb_4()
+                            .justify_end()
+                            .gap_2()
+                            .child(tool("copy-status", I::Copy, "复制详情").on_click(
+                                move |_, _, cx| cx.write_to_clipboard(detail.clone().into()),
+                            ))
+                            .child(
+                                Button::new("dismiss-status")
+                                    .primary()
+                                    .small()
+                                    .label("关闭")
+                                    .on_click(cx.listener(|s, _, w, cx| s.dismiss_overlay(w, cx))),
+                            ),
+                    )
+            } else if self.danger_pending || self.remove_connection_id.is_some() {
+                self.confirm_dialog(cx)
+            } else if let Some(conflict) = &self.grid_conflict {
+                self.grid_conflict_dialog(conflict, h, cx)
+            } else if let Some(sql) = &self.grid_sql_preview {
+                self.grid_preview_dialog(sql.clone(), h, cx)
+            } else if self.palette_open {
+                self.palette(cx)
+            } else if self.connection_form_open {
+                self.connection_dialog(h, cx)
+            } else if self.workspace_tools_open {
+                self.settings_dialog(h, cx)
+            } else {
+                let (title, body) = if let Some(proposal) = &self.import_proposal {
+                    (
+                        if proposal.file.format == import::Format::Odbc {
+                            "从 ODBC 创建表"
+                        } else {
+                            "从文件创建表"
+                        },
+                        self.proposal_dialog(proposal, cx),
+                    )
+                } else if self.ddl_draft_open {
+                    (
+                        if self.ddl_new_table {
+                            "新建表"
+                        } else {
+                            "修改表结构"
+                        },
+                        self.render_ddl_designer_dock(h, cx),
+                    )
+                } else {
+                    (
+                        "导入预览",
+                        self.render_import_preview_dock(cx).unwrap_or_else(div),
+                    )
+                };
+                column()
+                    .w(px(730.))
+                    .child(self.modal_header(I::TableProperties, title, cx))
+                    .child(if self.ddl_draft_open && self.import_proposal.is_none() {
+                        div().p_4().child(body).into_any_element()
+                    } else {
+                        div()
+                            .max_h(px(h - 190.))
+                            .overflow_y_scrollbar()
+                            .child(div().p_4().child(body))
+                            .into_any_element()
+                    })
+                    .child(
+                        div()
+                            .bg(panel())
+                            .py_2()
+                            .px_5()
+                            .text_xs()
+                            .text_color(muted())
+                            .child(
+                                div()
+                                    .max_h(px(40.))
+                                    .overflow_y_scrollbar()
+                                    .child(self.notice.lock().clone()),
+                            ),
+                    )
+            };
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .occlude()
+            .bg(rgba(if self.light_theme {
+                0x14233745
+            } else {
+                0x060a1188
+            }))
+            .child(
+                div()
+                    .rounded(px(13.))
+                    .max_h(px(h - 42.))
+                    .shadow_xl()
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(line())
+                    .bg(paper())
+                    .child(dialog),
+            )
+    }
+}

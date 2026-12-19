@@ -1,0 +1,695 @@
+//! Inspect one cell at a time. A page of binary or long UTF-8 text is rendered
+//! on demand. Copy and Save always read the original value, never the preview.
+use super::*;
+use crate::local_file::write_atomic;
+mod content;
+pub(super) mod detail;
+mod files;
+pub(super) mod picture;
+use std::{borrow::Cow, path::Path};
+
+const BYTES_PER_PAGE: usize = 1024;
+const TEXT_PER_PAGE: usize = 8192;
+
+fn page(value: &DbValue, index: usize) -> (Cow<'_, DbValue>, usize, usize) {
+    match value {
+        DbValue::Bytes(bytes) => {
+            let pages = bytes.len().div_ceil(BYTES_PER_PAGE).max(1);
+            let start = index.min(pages - 1) * BYTES_PER_PAGE;
+            let end = (start + BYTES_PER_PAGE).min(bytes.len());
+            let current = if pages == 1 {
+                Cow::Borrowed(value)
+            } else {
+                Cow::Owned(DbValue::Bytes(bytes[start..end].to_vec()))
+            };
+            (current, bytes.len(), pages)
+        }
+        DbValue::Text(raw) | DbValue::Json(raw) | DbValue::DateTime(raw) => {
+            let pages = raw.len().div_ceil(TEXT_PER_PAGE).max(1);
+            let offset = index.min(pages - 1) * TEXT_PER_PAGE;
+            let start = raw.floor_char_boundary(offset);
+            let end = raw.floor_char_boundary((offset + TEXT_PER_PAGE).min(raw.len()));
+            let current = if pages == 1 {
+                Cow::Borrowed(value)
+            } else {
+                Cow::Owned(DbValue::Text(raw[start..end].into()))
+            };
+            (current, raw.len(), pages)
+        }
+        _ => (Cow::Borrowed(value), value.display().len(), 1),
+    }
+}
+
+fn write_cell(path: &Path, value: &DbValue) -> anyhow::Result<()> {
+    match value {
+        DbValue::Bytes(bytes) => write_atomic(path, bytes),
+        DbValue::Text(s) | DbValue::Json(s) | DbValue::DateTime(s) => {
+            write_atomic(path, s.as_bytes())
+        }
+        other => write_atomic(path, other.display().as_bytes()),
+    }
+}
+
+impl Workspace {
+    fn save_selected_cell(&self, cx: &mut Context<Self>) {
+        let Some(pick) = self.selected_cell.clone() else {
+            return;
+        };
+        let file = match &pick.values.values()[pick.col] {
+            DbValue::Json(_) => "value.json",
+            DbValue::Bytes(v) if v.starts_with(b"\x89PNG\r\n\x1a\n") => "image.png",
+            DbValue::Bytes(v) if v.starts_with(b"\xff\xd8\xff") => "image.jpg",
+            DbValue::Bytes(_) => "value.bin",
+            _ => "value.txt",
+        };
+        let choice = cx.prompt_for_new_path(Path::new("."), Some(file));
+        let runtime = self.runtime.clone();
+        cx.spawn(async move |this, cx| {
+            let result = async {
+                let Some(path) = choice.await?? else {
+                    return Ok(None);
+                };
+                let destination = path.clone();
+                runtime
+                    .run_blocking(move || write_cell(&destination, &pick.values.values()[pick.col]))
+                    .await?;
+                Ok::<_, anyhow::Error>(Some(path))
+            }
+            .await;
+            let _ = this.update(cx, |s, cx| {
+                *s.notice.lock() = match result {
+                    Ok(Some(path)) => format!("已保存单元格 · {}", path.display()),
+                    Ok(None) => return,
+                    Err(e) => format!("保存失败 · {e:#}"),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+}
+
+impl DockBasePanel for CellInspectorDockPanel {
+    fn panel_name(&self) -> &'static str {
+        "cell_inspector"
+    }
+    fn closable(&self, _: &App) -> bool {
+        false
+    }
+    fn dump(&self, _: &App) -> PanelState {
+        PanelState::new(self.panel_name())
+    }
+}
+impl DockPanel for CellInspectorDockPanel {
+    fn tab_name(&self, _: &App) -> Option<SharedString> {
+        Some("检查器".into())
+    }
+    fn title(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        row()
+            .gap_2()
+            .px_1()
+            .font_medium()
+            .text_size(px(13.))
+            .child(glyph(I::PanelRight, 14.).text_color(accent()))
+            .child("单元格检查器")
+    }
+    fn title_bar(&self, _: &App) -> bool {
+        true
+    }
+    fn inner_padding(&self, _: &App) -> bool {
+        false
+    }
+    fn zoom_control(&self, _: &App) -> Option<gpui_kit::component::dock::PanelControl> {
+        None
+    }
+}
+impl EventEmitter<PanelEvent> for CellInspectorDockPanel {}
+impl Focusable for CellInspectorDockPanel {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+impl Render for CellInspectorDockPanel {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let pick = self
+            .workspace
+            .read_with(cx, |s, _| {
+                let cell = s.selected_cell.as_ref()?;
+                let field = cell.columns.get(cell.col)?;
+                let editable = s.grid_query
+                    && !s.grid_is_read_only()
+                    && !s.staged_row_deletions.contains_key(&cell.row)
+                    && !s.is_importing
+                    && !s.is_running
+                    && s.editing_cell.is_none()
+                    && s.active.as_ref().is_some_and(|active| {
+                        s.schema
+                            .lock()
+                            .as_ref()
+                            .and_then(|table| table.columns.iter().find(|c| c.name == *field))
+                            .is_some_and(|col| {
+                                !import::is_non_importable_column(&active.config.kind, col)
+                            })
+                    });
+                let format = if editable {
+                    let kind = &s.active.as_ref()?.config.kind;
+                    s.schema
+                        .lock()
+                        .as_ref()?
+                        .columns
+                        .iter()
+                        .find(|c| c.name == *field)
+                        .and_then(|col| {
+                            files::Format::detect(kind, col, cell.values.values().get(cell.col)?)
+                        })
+                } else {
+                    None
+                };
+                Some((
+                    cell.clone(),
+                    s.selection_revision,
+                    s.hidden_columns.contains(field),
+                    editable,
+                    s.cell_uses_default(cell),
+                    format,
+                ))
+            })
+            .ok()
+            .flatten();
+        let Some((cell, revision, hidden, editable, implicit, format)) = pick else {
+            self.last_cell = None;
+            self.change_thumbnail(None, window, cx);
+            return column()
+                .size_full()
+                .p_4()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .text_color(muted())
+                .child(glyph(I::PanelRight, 24.).text_color(soft_icon()))
+                .child(div().text_sm().child("选择一个单元格"))
+                .child(div().text_xs().child("在这里查看完整内容"));
+        };
+        let name = cell.columns[cell.col].clone();
+        let value = &cell.values.values()[cell.col];
+        if self.last_cell != Some(revision) {
+            self.last_cell = Some(revision);
+            self.page = 0;
+            self.show_raw = false;
+            self.collapsed_json.clear();
+            self.change_thumbnail(Some(&cell), window, cx);
+            let text = if implicit {
+                "DEFAULT".into()
+            } else if page(value, 0).2 == 1 {
+                grid_edit_text(value)
+            } else {
+                String::new()
+            };
+            self.edit_input
+                .update(cx, |input, cx| input.set_value(text, window, cx));
+        }
+        let (part, bytes, pages) = page(value, self.page);
+        let raw = part.display();
+        let weak = cx.weak_entity();
+        let display = if implicit {
+            div().text_color(muted()).child("写入时使用数据库默认值")
+        } else if self.show_raw {
+            div().child(raw)
+        } else if pages == 1
+            && let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw)
+            && (json.is_object() || json.is_array())
+        {
+            render_json_inspector(&json, None, String::new(), 0, &self.collapsed_json, weak)
+        } else if pages > 1 && !matches!(value, DbValue::Bytes(_)) {
+            div().child(raw)
+        } else {
+            div().child(inspector_value(&part, self.page * BYTES_PER_PAGE))
+        };
+        let right_owner = self.workspace.clone();
+        let input = self.edit_input.clone();
+        let owner = self.workspace.clone();
+        let enlarge = owner.clone();
+        let page_index = self.page;
+        let save = owner.clone();
+        let load = owner.clone();
+        let copy = owner.clone();
+        let value_type = if implicit {
+            "DEFAULT"
+        } else {
+            results::value_kind(value)
+        };
+        column()
+            .size_full()
+            .overflow_hidden()
+            .bg(paper())
+            .child(
+                row()
+                    .px_3()
+                    .h(px(44.))
+                    .gap_1()
+                    .flex_shrink_0()
+                    .child(glyph(I::Columns2, 15.).text_color(soft_icon()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .truncate()
+                            .font_semibold()
+                            .text_sm()
+                            .child(name.clone()),
+                    )
+                    .when(
+                        format.is_some()
+                            || matches!(
+                                value,
+                                DbValue::Bytes(_)
+                                    | DbValue::Json(_)
+                                    | DbValue::Text(_)
+                                    | DbValue::DateTime(_)
+                            ),
+                        |bar| {
+                            bar.child(
+                                icon_btn("inspector-expand", I::Maximize2, "展开查看与编辑")
+                                    .on_click(move |_, w, app| {
+                                        let _ = enlarge.update(app, |s, cx| {
+                                            s.show_cell_detail(page_index, w, cx)
+                                        });
+                                    }),
+                            )
+                        },
+                    )
+                    .child(
+                        icon_btn(
+                            "inspector-hidden",
+                            if hidden { I::Eye } else { I::EyeOff },
+                            if hidden {
+                                "显示此列"
+                            } else {
+                                "隐藏此列"
+                            },
+                        )
+                        .on_click(move |_, _, app| {
+                            let _ = right_owner.update(app, |s, cx| s.toggle_column(&name, cx));
+                        }),
+                    )
+                    .child(
+                        icon_btn("inspector-save", I::Download, "另存完整原值…")
+                            .disabled(implicit)
+                            .on_click(move |_, _, app| {
+                                let _ = save.update(app, |s, cx| s.save_selected_cell(cx));
+                            }),
+                    )
+                    .child(
+                        icon_btn("inspector-copy", I::Copy, "复制完整原值")
+                            .disabled(implicit)
+                            .on_click(move |_, _, app| {
+                                let _ = copy.update(app, |s, cx| {
+                                    if let Some(pick) = &s.selected_cell {
+                                        cx.write_to_clipboard(
+                                            pick.values.values()[pick.col].display().into(),
+                                        );
+                                        *s.notice.lock() = "已复制完整原值".into();
+                                        cx.notify();
+                                    }
+                                });
+                            }),
+                    ),
+            )
+            .child(
+                row()
+                    .gap_1()
+                    .px_3()
+                    .pb_2()
+                    .text_xs()
+                    .text_color(muted())
+                    .child(div().flex_1().truncate().child(if implicit {
+                        "DEFAULT".into()
+                    } else {
+                        if matches!(value, DbValue::Null) {
+                            "NULL".into()
+                        } else {
+                            format!("{value_type}  ·  {bytes} B")
+                        }
+                    }))
+                    .when(!implicit, |r| {
+                        r.child(
+                            chip("show-raw")
+                                .text_size(px(12.))
+                                .text_color(accent())
+                                .h(px(23.))
+                                .child(if self.show_raw {
+                                    "格式化"
+                                } else {
+                                    "查看原值"
+                                })
+                                .on_click(cx.listener(|p, _, _, cx| {
+                                    p.show_raw = !p.show_raw;
+                                    cx.notify();
+                                })),
+                        )
+                    }),
+            )
+            .child(rule())
+            .child(
+                column().flex_1().overflow_hidden().bg(stripe()).child(
+                    column()
+                        .w_full()
+                        .p_3()
+                        .gap_3()
+                        .overflow_y_scrollbar()
+                        .id(("cell-value", self.page))
+                        .when_some(
+                            self.thumbnail
+                                .as_ref()
+                                .map(|v| v.data.clone())
+                                .filter(|_| self.page == 0 && !self.show_raw),
+                            |r, image| r.child(img(image).max_w(px(245.)).max_h(px(200.))),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .whitespace_normal()
+                                .flex_shrink_0()
+                                .font_family(mono_font())
+                                .text_size(px(if matches!(value, DbValue::Bytes(_)) {
+                                    10.8
+                                } else {
+                                    13.
+                                }))
+                                .line_height(relative(1.6))
+                                .child(display),
+                        ),
+                ),
+            )
+            .when(pages > 1, |panel| {
+                panel.child(rule()).child(
+                    row()
+                        .p_2()
+                        .gap_2()
+                        .justify_center()
+                        .text_xs()
+                        .text_color(muted())
+                        .child(
+                            icon_btn("inspector-first", I::ChevronsLeft, "第一页")
+                                .disabled(self.page == 0)
+                                .on_click(cx.listener(|s, _, _, cx| {
+                                    s.page = 0;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            icon_btn("inspector-back", I::ChevronLeft, "上一页")
+                                .disabled(self.page == 0)
+                                .on_click(cx.listener(|s, _, _, cx| {
+                                    s.page = s.page.saturating_sub(1);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(format!("第 {} / {pages} 页", self.page + 1))
+                        .child(
+                            icon_btn("inspector-next", I::ChevronRight, "下一页")
+                                .disabled(self.page + 1 >= pages)
+                                .on_click(cx.listener(move |s, _, _, cx| {
+                                    s.page = (s.page + 1).min(pages - 1);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            icon_btn("inspector-last", I::ChevronsRight, "最后一页")
+                                .disabled(self.page + 1 >= pages)
+                                .on_click(cx.listener(move |s, _, _, cx| {
+                                    s.page = pages - 1;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
+            .when_some(format, |panel, format| {
+                panel.child(rule()).child(
+                    row()
+                        .px_2()
+                        .py_1()
+                        .gap_1()
+                        .flex_shrink_0()
+                        .child(
+                            tool("inspector-upload", I::FileUp, format.label()).on_click(
+                                move |_, _, app| {
+                                    let _ =
+                                        load.update(app, |s, cx| s.choose_cell_file(revision, cx));
+                                },
+                            ),
+                        )
+                        .child(div().flex_1())
+                        .child(div().text_color(muted()).text_xs().child("16 MiB")),
+                )
+            })
+            .when(editable && pages == 1, |panel| {
+                panel.child(rule()).child(
+                    column()
+                        .p_3()
+                        .gap_2()
+                        .flex_shrink_0()
+                        .child(div().font_medium().text_size(px(13.)).child("编辑值"))
+                        .child(
+                            Textarea::new(&self.edit_input)
+                                .h(px(94.))
+                                .aria_label("编辑原始值")
+                                .small(),
+                        )
+                        .child(
+                            row()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .flex_1()
+                                        .text_xs()
+                                        .text_color(muted())
+                                        .child(if matches!(value, DbValue::Bytes(_)) {
+                                            "十六进制字节"
+                                        } else {
+                                            "NULL 表示空值"
+                                        }),
+                                )
+                                .child(action_btn("stage-value", I::Check, "暂存").on_click(
+                                    move |_, _, app| {
+                                        let value = input.read(app).value().to_string();
+                                        let _ = owner.update(app, |s, cx| {
+                                            if !s.grid_query
+                                                || s.grid_is_read_only()
+                                                || s.selection_revision != revision
+                                            {
+                                                return;
+                                            }
+                                            let Some(pick) = s.selected_cell.as_ref() else {
+                                                return;
+                                            };
+                                            s.editing_cell = Some((pick.row, pick.col));
+                                            s.stage_grid_value(&value, cx);
+                                            s.editing_cell = None;
+                                        });
+                                    },
+                                )),
+                        ),
+                )
+            })
+    }
+}
+
+fn format_inspector_datetime(raw: &str) -> Option<String> {
+    if let Ok(value) = chrono::DateTime::parse_from_rfc3339(raw) {
+        return Some(value.format("%Y-%m-%d %H:%M:%S%.3f %:z").to_string());
+    }
+    ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%dT%H:%M:%S%.f"]
+        .into_iter()
+        .find_map(|format| chrono::NaiveDateTime::parse_from_str(raw, format).ok())
+        .map(|value| format!("{}（未指定时区）", value.format("%Y-%m-%d %H:%M:%S%.3f")))
+}
+
+pub(super) fn inspector_value(value: &DbValue, offset: usize) -> String {
+    match value {
+        DbValue::Json(raw) => serde_json::from_str::<serde_json::Value>(raw)
+            .ok()
+            .and_then(|v| serde_json::to_string_pretty(&v).ok())
+            .unwrap_or_else(|| raw.clone()),
+        DbValue::Text(raw) => {
+            if let Ok(json) = serde_json::from_str::<serde_json::Value>(raw) {
+                serde_json::to_string_pretty(&json).unwrap_or_else(|_| raw.clone())
+            } else {
+                format_inspector_datetime(raw).unwrap_or_else(|| raw.clone())
+            }
+        }
+        DbValue::Bytes(bytes) => bytes
+            .chunks(8)
+            .enumerate()
+            .map(|(line, chunk)| {
+                let hex = chunk
+                    .chunks(2)
+                    .map(crate::db::value::hex_bytes)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let ascii = chunk
+                    .iter()
+                    .map(|byte| {
+                        if (0x20..=0x7e).contains(byte) {
+                            *byte as char
+                        } else {
+                            '.'
+                        }
+                    })
+                    .collect::<String>();
+                format!("{:08x}  {:<19}  {}", offset + line * 8, hex, ascii)
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        DbValue::DateTime(raw) => format_inspector_datetime(raw).unwrap_or_else(|| raw.clone()),
+        _ => value.display(),
+    }
+}
+
+fn render_json_inspector(
+    value: &serde_json::Value,
+    label: Option<String>,
+    path: String,
+    depth: usize,
+    collapsed: &BTreeSet<String>,
+    panel: WeakEntity<CellInspectorDockPanel>,
+) -> Div {
+    let left = px(4. + depth.min(9) as f32 * 12.);
+    let is_object = value.is_object();
+    if !is_object && !value.is_array() {
+        let (formatted, color) = match value {
+            serde_json::Value::String(value) => (
+                serde_json::to_string(value).unwrap_or_else(|_| format!("\"{value}\"")),
+                good(),
+            ),
+            serde_json::Value::Number(_) => (value.to_string(), warning()),
+            serde_json::Value::Bool(_) => (value.to_string(), tone(0x7547a5, 0xc6a0f6)),
+            serde_json::Value::Null => ("null".into(), muted()),
+            _ => (value.to_string(), subtext()),
+        };
+        return div()
+            .flex()
+            .min_w_0()
+            .gap_1()
+            .pl(left)
+            .when_some(label, |r, label| {
+                r.child(div().min_w_0().text_color(info()).child(label))
+            })
+            .child(div().min_w_0().text_color(color).child(formatted));
+    }
+
+    let open = if is_object { "{" } else { "[" };
+    let close = if is_object { "}" } else { "]" };
+    let is_collapsed = collapsed.contains(&path);
+    let marker = if is_collapsed {
+        I::ChevronRight
+    } else {
+        I::ChevronDown
+    };
+    let summary = if is_object {
+        format!("{{ … }}  {} 个键", value.as_object().map_or(0, |v| v.len()))
+    } else {
+        format!("[ … ]  {} 项", value.as_array().map_or(0, |v| v.len()))
+    };
+    let toggle_panel = panel.clone();
+    let toggle_path = path.clone();
+    let mut container = div().flex().flex_col();
+    let mut header = div()
+        .flex()
+        .gap_1()
+        .pl(left)
+        .cursor_pointer()
+        .id(format!("inspector-json-fold-{path}"))
+        .on_click(move |_: &ClickEvent, _: &mut Window, app: &mut App| {
+            let path = toggle_path.clone();
+            let _ = toggle_panel.update(app, |panel, cx| {
+                if !panel.collapsed_json.remove(&path) {
+                    panel.collapsed_json.insert(path);
+                }
+                cx.notify();
+            });
+        })
+        .child(
+            div()
+                .pt(px(3.))
+                .child(glyph(marker, 13.).text_color(muted())),
+        );
+    if let Some(label) = label {
+        header = header.child(div().text_color(info()).child(label));
+    }
+    header = header.child(div().text_color(subtext()).child(if is_collapsed {
+        summary
+    } else {
+        open.into()
+    }));
+    container = container.child(header);
+    if !is_collapsed {
+        match value {
+            serde_json::Value::Object(map) => {
+                for (key, child) in map {
+                    // Escape only the JSON pointer. The reader sees the original key.
+                    let escaped = key.replace('~', "~0").replace('/', "~1");
+                    let child_path = format!("{path}/{escaped}");
+                    let label = format!("{}:", serde_json::to_string(key).unwrap_or_default());
+                    container = container.child(render_json_inspector(
+                        child,
+                        Some(label),
+                        child_path,
+                        depth + 1,
+                        collapsed,
+                        panel.clone(),
+                    ));
+                }
+            }
+            serde_json::Value::Array(list) => {
+                for (index, child) in list.iter().enumerate() {
+                    container = container.child(render_json_inspector(
+                        child,
+                        Some(format!("[{index}]")),
+                        format!("{path}/{index}"),
+                        depth + 1,
+                        collapsed,
+                        panel.clone(),
+                    ));
+                }
+            }
+            _ => unreachable!(),
+        }
+        container = container.child(div().pl(left).text_color(subtext()).child(close));
+    }
+    container
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BYTES_PER_PAGE, DbValue, TEXT_PER_PAGE, inspector_value, page, write_cell};
+
+    #[test]
+    fn text_pages_preserve_multibyte_characters_at_boundaries() {
+        let raw = "文🔑é".repeat(TEXT_PER_PAGE);
+        let value = DbValue::Text(raw.clone());
+        let (_, size, pages) = page(&value, 0);
+        assert_eq!(size, raw.len());
+        let joined = (0..pages)
+            .map(|i| page(&value, i).0.display())
+            .collect::<String>();
+        assert_eq!(joined, raw);
+    }
+
+    #[tokio::test]
+    async fn binary_preview_pages_keep_offsets_and_save_complete_bytes() {
+        let raw = (0..BYTES_PER_PAGE * 2 + 3)
+            .map(|i| i as u8)
+            .collect::<Vec<_>>();
+        let data = DbValue::Bytes(raw.clone());
+        let (preview, bytes, pages) = page(&data, 2);
+        assert_eq!((bytes, pages), (raw.len(), 3));
+        assert_eq!(preview.display(), "000102");
+        assert!(inspector_value(&preview, 2 * BYTES_PER_PAGE).starts_with("00000800"));
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("blob.bin");
+        write_cell(&path, &data).unwrap();
+        assert_eq!(tokio::fs::read(path).await.unwrap(), raw);
+    }
+}

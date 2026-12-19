@@ -1,0 +1,706 @@
+use super::{connections::field, *};
+use crate::shortcuts::{self, SHORTCUTS};
+
+pub(super) mod colors;
+
+const PAGES: [(I, &str); 6] = [
+    (I::SlidersHorizontal, "外观与编辑器"),
+    (I::Keyboard, "快捷键"),
+    (I::ArrowLeftRight, "连接与同步"),
+    (I::Sparkles, "AI 助手"),
+    (I::Puzzle, "插件"),
+    (I::Palette, "数据颜色"),
+];
+
+impl Workspace {
+    pub(super) fn preferences(&mut self, page: usize, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.workspace_tools_open {
+            self.shortcut_draft
+                .clone_from(&self.settings_snapshot.shortcut_overrides);
+        }
+        self.workspace_tools_open = true;
+        self.preferences_page = page;
+        self.shortcut_capture = None;
+        if page == 4 {
+            self.refresh_plugin_catalog(cx);
+        }
+        self.overlay_feedback = None;
+        if let Some(handle) = &self.workspace_focus {
+            w.focus(handle, cx);
+        }
+        cx.notify();
+    }
+    fn choose_connection_export(&self, encrypted: bool, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_new_path(
+            std::path::Path::new("."),
+            Some(if encrypted {
+                "tabula-sync.json"
+            } else {
+                "connections.toml"
+            }),
+        );
+        cx.spawn(async move |this, cx| {
+            let result = receiver.await;
+            let _ = this.update(cx, |s, cx| match result {
+                Ok(Ok(Some(path))) if encrypted => s.export_encrypted_connections_to(path, cx),
+                Ok(Ok(Some(path))) => s.export_connection_configs_to(path, cx),
+                Ok(Ok(None)) => {}
+                _ => {
+                    s.overlay_feedback = Some("无法打开保存窗口".into());
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+    fn choose_connection_import(&self, encrypted: bool, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("导入连接配置".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = receiver.await else {
+                return;
+            };
+            if let Some(path) = paths.into_iter().next() {
+                let _ = this.update(cx, |s, cx| {
+                    if encrypted {
+                        s.import_encrypted_connections_from(path, cx)
+                    } else {
+                        s.import_connection_configs_from(path, cx)
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn display_settings(&self, cx: &mut Context<Self>) -> Div {
+        let current = if self.follow_system_theme {
+            0
+        } else if self.light_theme {
+            1
+        } else {
+            2
+        };
+        let owner = cx.entity();
+        let active_font = self.editor_font_family.clone();
+        let font_menu = icon_btn("choose-font", I::ChevronDown, "选择已安装的等宽字体")
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, cx| {
+                menu = menu.min_w(px(204.)).max_h(px(285.)).scrollable(true);
+                for name in [
+                    "monospace",
+                    "Menlo",
+                    "Monaco",
+                    "JetBrains Mono",
+                    "Fira Code",
+                    "SF Mono",
+                    "Cascadia Mono",
+                    "Consolas",
+                    "DejaVu Sans Mono",
+                    "Liberation Mono",
+                    "Noto Sans Mono",
+                    "Courier New",
+                ] {
+                    let Some(name) = installed_font(name, cx) else {
+                        continue;
+                    };
+                    if name.eq_ignore_ascii_case(mono_font().as_ref()) {
+                        continue;
+                    }
+                    let title = if name == "monospace" {
+                        format!("默认 · {}", mono_font())
+                    } else {
+                        name.clone()
+                    };
+                    let checked = name == active_font
+                        || (name == "monospace"
+                            && active_font.eq_ignore_ascii_case(mono_font().as_ref()));
+                    menu = menu.item(
+                        item(&owner, title, I::Type, move |s, w, cx| {
+                            s.fields
+                                .font_family
+                                .update(cx, |input, cx| input.set_value(name.clone(), w, cx));
+                            s.apply_editor_font_family(name.clone(), cx);
+                        })
+                        .checked(checked),
+                    );
+                }
+                menu
+            });
+        column()
+            .gap_3()
+            .child(div().font_medium().child("主题"))
+            .child(
+                row().gap_2().children(
+                    [
+                        (I::Monitor, "跟随系统"),
+                        (I::Sun, "浅色"),
+                        (I::Moon, "深色"),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, (icon, text))| {
+                        chip(("theme", i))
+                            .h(px(38.))
+                            .flex_1()
+                            .justify_center()
+                            .border_1()
+                            .border_color(line())
+                            .when(i == current, |s| {
+                                s.text_color(accent()).bg(selected()).border_color(accent())
+                            })
+                            .child(glyph(icon, 16.))
+                            .child(text)
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                if i == 0 {
+                                    s.use_system_theme(cx);
+                                } else {
+                                    s.light_theme = i == 1;
+                                    s.follow_system_theme = false;
+                                    apply_theme(s.light_theme, cx);
+                                    s.save_display_settings(false, "无法保存主题", cx);
+                                    cx.notify();
+                                }
+                            }))
+                    }),
+                ),
+            )
+            .child(rule().my_1())
+            .child(
+                row()
+                    .items_end()
+                    .gap_2()
+                    .child(field("SQL 编辑器字体", &self.fields.font_family))
+                    .child(font_menu)
+                    .child(tool("apply-font", I::Check, "应用").on_click(cx.listener(
+                        |s, _, _, cx| {
+                            let name = s.fields.font_family.read(cx).value().to_string();
+                            s.apply_editor_font_family(name, cx);
+                        },
+                    ))),
+            )
+            .when_some(self.overlay_feedback.clone(), |r, message| {
+                r.child(div().text_xs().text_color(danger()).child(message))
+            })
+            .child(setting_choices(
+                "编辑器字号",
+                self.editor_font_size,
+                &[
+                    (10, "10"),
+                    (11, "11"),
+                    (12, "12"),
+                    (13, "13"),
+                    (14, "14"),
+                    (15, "15"),
+                    (16, "16"),
+                    (17, "17"),
+                    (18, "18"),
+                ],
+                |s, v| s.editor_font_size = v,
+                cx,
+            ))
+            .child(setting_choices(
+                "表格行高",
+                self.grid_row_height,
+                &[(28, "紧凑"), (36, "标准"), (44, "宽松")],
+                |s, v| s.grid_row_height = v,
+                cx,
+            ))
+            .child(rule().my_1())
+            .child(div().font_medium().child("SQL 格式化"))
+            .child(setting_choices(
+                "关键字",
+                u8::from(self.formatter_lowercase_keywords),
+                &[(0, "大写"), (1, "小写")],
+                |s, v| s.formatter_lowercase_keywords = v > 0,
+                cx,
+            ))
+            .child(setting_choices(
+                "缩进",
+                self.formatter_indent_width,
+                &[(2, "2 个空格"), (4, "4 个空格"), (8, "8 个空格")],
+                |s, v| s.formatter_indent_width = v,
+                cx,
+            ))
+    }
+
+    pub(super) fn shortcut_hint(&self, id: &str, cx: &App) -> String {
+        SHORTCUTS
+            .iter()
+            .find(|entry| entry.id == id)
+            .map(|entry| {
+                entry.hint(
+                    &self.settings_snapshot.shortcut_overrides,
+                    cx.platform_info().os,
+                )
+            })
+            .unwrap_or_default()
+    }
+
+    fn start_recording(&mut self, index: usize, w: &mut Window, cx: &mut Context<Self>) {
+        self.shortcut_capture = None;
+        self.overlay_feedback = None;
+        if let Some(handle) = &self.workspace_focus {
+            w.focus(handle, cx);
+        }
+        let owner = cx.weak_entity();
+        let window = w.window_handle();
+        // Intercept before the existing keymap, including Escape and the
+        // palette shortcut. Drop the listener when leaving this setting.
+        let capture = cx.intercept_keystrokes(move |event, w, cx| {
+            if w.window_handle() != window {
+                return;
+            }
+            let _ = owner.update(cx, |s, cx| {
+                if s.shortcut_capture.is_none() {
+                    return;
+                }
+                cx.stop_propagation();
+                w.prevent_default();
+                let key = &event.keystroke;
+                if key.is_modifier_key() {
+                    return;
+                }
+                if key.key == "escape" {
+                    s.shortcut_capture = None;
+                    s.overlay_feedback = None;
+                } else {
+                    let mut candidate = s.shortcut_draft.clone();
+                    candidate.insert(
+                        SHORTCUTS[index].id.to_owned(),
+                        key.unparse(OperatingSystem::Mac),
+                    );
+                    match shortcuts::validate(&candidate) {
+                        Ok(()) => {
+                            s.shortcut_draft = candidate;
+                            s.shortcut_capture = None;
+                            s.overlay_feedback = None;
+                        }
+                        Err(reason) => s.overlay_feedback = Some(reason),
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self.shortcut_capture = Some((index, capture));
+        cx.notify();
+    }
+
+    fn save_shortcuts(&mut self, cx: &mut Context<Self>) {
+        self.shortcut_capture = None;
+        self.overlay_feedback = Some(match shortcuts::install(&self.shortcut_draft, cx) {
+            Err(error) => error.to_string(),
+            Ok(()) => {
+                match crate::config::settings::set_shortcut_overrides(self.shortcut_draft.clone()) {
+                    Ok(()) => {
+                        self.settings_snapshot
+                            .shortcut_overrides
+                            .clone_from(&self.shortcut_draft);
+                        "快捷键已生效".to_owned()
+                    }
+                    Err(error) => {
+                        let _ = shortcuts::install(&self.settings_snapshot.shortcut_overrides, cx);
+                        format!("无法保存快捷键 · {error}")
+                    }
+                }
+            }
+        });
+        cx.notify();
+    }
+
+    fn shortcut_list(&self, cx: &mut Context<Self>) -> Div {
+        let os = cx.platform_info().os;
+        column().children(SHORTCUTS.iter().enumerate().map(|(i, entry)| {
+            let recording = self
+                .shortcut_capture
+                .as_ref()
+                .is_some_and(|(ix, _)| *ix == i);
+            let customized = self.shortcut_draft.contains_key(entry.id);
+            let label = if recording {
+                "请按组合键".into()
+            } else {
+                entry.hint(&self.shortcut_draft, os)
+            };
+            row()
+                .h(px(37.))
+                .gap_2()
+                .flex_shrink_0()
+                .text_size(px(13.))
+                .child(div().flex_1().child(entry.label))
+                .child(
+                    chip(("record-shortcut", i))
+                        .h(px(26.))
+                        .min_w(px(85.))
+                        .justify_center()
+                        .bg(panel())
+                        .border_1()
+                        .border_color(line())
+                        .font_medium()
+                        .text_size(px(12.))
+                        .when(customized || recording, |d| {
+                            d.text_color(accent()).bg(selected())
+                        })
+                        .when(recording, |d| d.border_color(accent()))
+                        .child(label)
+                        .on_click(cx.listener(move |s, _, w, cx| s.start_recording(i, w, cx))),
+                )
+                .child(div().w(px(30.)).when(customized, |d| {
+                    d.child(
+                        icon_btn(("reset-shortcut", i), I::RotateCcw, "恢复默认快捷键").on_click(
+                            cx.listener(move |s, _, _, cx| {
+                                s.shortcut_capture = None;
+                                s.shortcut_draft.remove(entry.id);
+                                s.overlay_feedback = shortcuts::validate(&s.shortcut_draft).err();
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                }))
+        }))
+    }
+
+    fn shortcut_footer(&self, cx: &mut Context<Self>) -> Div {
+        let recording = self.shortcut_capture.is_some();
+        let dirty = self.shortcut_draft != self.settings_snapshot.shortcut_overrides;
+        let message = self.overlay_feedback.clone().unwrap_or_else(|| {
+            if recording {
+                "按 Esc 取消录制"
+            } else {
+                "点击快捷键后按下新的组合键"
+            }
+            .into()
+        });
+        row()
+            .border_t_1()
+            .border_color(line())
+            .px_4()
+            .h(px(54.))
+            .gap_2()
+            .child(
+                tool("reset-bindings", I::RotateCcw, "恢复默认")
+                    .disabled(self.shortcut_draft.is_empty())
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        s.shortcut_capture = None;
+                        s.shortcut_draft.clear();
+                        s.overlay_feedback = None;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_xs()
+                    .text_color(muted())
+                    .text_center()
+                    .child(message),
+            )
+            .child(
+                action_btn("save-bindings", I::Check, "应用快捷键")
+                    .disabled(recording || !dirty)
+                    .on_click(cx.listener(|s, _, _, cx| s.save_shortcuts(cx))),
+            )
+    }
+
+    pub(super) fn settings_dialog(&self, h: f32, cx: &mut Context<Self>) -> Div {
+        let page = self.preferences_page;
+        let content = match page {
+            1 => self.shortcut_list(cx),
+            2 => column()
+                .gap_3()
+                .child(div().font_semibold().child("连接配置"))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(muted())
+                        .child("导出 TOML 仅包含连接信息，密码保留在本机系统凭据库中。"),
+                )
+                .child(
+                    row()
+                        .gap_2()
+                        .child(tool("config-import", I::FileUp, "导入 TOML").on_click(
+                            cx.listener(|s, _, _, cx| s.choose_connection_import(false, cx)),
+                        ))
+                        .child(tool("config-export", I::FileDown, "导出 TOML").on_click(
+                            cx.listener(|s, _, _, cx| s.choose_connection_export(false, cx)),
+                        )),
+                )
+                .child(rule())
+                .child(div().font_semibold().child("加密同步"))
+                .child(field("同步口令", &self.fields.connection_sync_passphrase))
+                .child(field("本地同步目录", &self.fields.connection_sync_folder))
+                .child(
+                    row()
+                        .gap_2()
+                        .child(
+                            tool("enable-sync", I::RefreshCw, "开启同步")
+                                .on_click(cx.listener(|s, _, _, cx| s.enable_auto_sync(cx))),
+                        )
+                        .child(
+                            tool("disable-sync", I::CircleStop, "停止同步")
+                                .on_click(cx.listener(|s, _, _, cx| s.disable_auto_sync(cx))),
+                        ),
+                )
+                .child(
+                    row()
+                        .gap_2()
+                        .child(tool("bundle-import", I::FileUp, "导入加密包").on_click(
+                            cx.listener(|s, _, _, cx| s.choose_connection_import(true, cx)),
+                        ))
+                        .child(tool("bundle-export", I::FileDown, "导出加密包").on_click(
+                            cx.listener(|s, _, _, cx| s.choose_connection_export(true, cx)),
+                        )),
+                ),
+            3 => column()
+                .gap_3()
+                .child(div().text_size(px(13.)).text_color(subtext()).child(
+                    "支持本机服务、兼容 OpenAI 的接口和 \
+                     Anthropic。发送前可核对问题、SQL、表结构与历史消息。服务地址改变时，\
+                     原密钥不会自动转用。",
+                ))
+                .child(field("服务地址", &self.fields.ai_endpoint))
+                .child(field("模型", &self.fields.ai_model))
+                .child(field(
+                    "API 密钥（远程留空沿用此地址的密钥，本机留空将免密访问）",
+                    &self.fields.ai_api_key,
+                ))
+                .child(
+                    row().child(
+                        action_btn("save-ai", I::Check, "保存设置")
+                            .on_click(cx.listener(|s, _, w, cx| s.save_ai_settings(w, cx))),
+                    ),
+                ),
+            4 => column()
+                .gap_3()
+                .child(
+                    row().justify_between().child("JavaScript 插件").child(
+                        icon_btn("refresh-plugins", I::RefreshCw, "刷新")
+                            .disabled(self.plugin_refreshing)
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                s.refresh_plugin_catalog(cx);
+                                cx.notify();
+                            })),
+                    ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(muted())
+                        .child("请先检查清单与权限。只加载可信插件。"),
+                )
+                .when(self.plugin_refreshing, |c| {
+                    c.child(div().text_color(muted()).child("正在读取插件清单…"))
+                })
+                .when(
+                    self.plugin_catalog.is_empty() && !self.plugin_refreshing,
+                    |c| {
+                        c.child(div().text_color(muted()).child(
+                            "在应用数据目录的 plugins 文件夹下添加含 gpui-shell.json 的插件。",
+                        ))
+                    },
+                )
+                .when_some(self.plugin_manager_error.clone(), |c, e| {
+                    c.child(div().text_color(danger()).child(e))
+                })
+                .children(self.plugin_catalog.iter().map(|plugin| {
+                    let id = plugin.id.clone();
+                    column()
+                        .gap_2()
+                        .child(rule())
+                        .child(
+                            div()
+                                .font_medium()
+                                .child(format!("{}  {}", plugin.name, plugin.version)),
+                        )
+                        .child(
+                            div().text_xs().child(
+                                plugin
+                                    .error
+                                    .clone()
+                                    .unwrap_or_else(|| plugin.manifest.clone()),
+                            ),
+                        )
+                        .child(
+                            row().child(
+                                tool(format!("load-{id}"), I::Puzzle, "加载插件")
+                                    .disabled(
+                                        plugin.error.is_some() || self.opened_plugins.contains(&id),
+                                    )
+                                    .on_click(cx.listener(move |s, _, w, cx| {
+                                        s.load_plugin_panel(&id, w, cx)
+                                    })),
+                            ),
+                        )
+                })),
+            5 => self.color_settings(cx),
+            _ => self.display_settings(cx),
+        };
+        column()
+            .w(px(686.))
+            .child(self.modal_header(I::Settings2, "设置", cx))
+            .child(
+                row()
+                    .items_start()
+                    .h(px((h - 146.).clamp(340., 452.)))
+                    .child(
+                        column()
+                            .w(px(168.))
+                            .h_full()
+                            .bg(panel())
+                            .border_r_1()
+                            .border_color(line())
+                            .gap_1()
+                            .p_3()
+                            .children(PAGES.iter().enumerate().map(|(ix, (icon, name))| {
+                                chip(("settings-page", ix))
+                                    .h(px(35.))
+                                    .gap_2()
+                                    .child(glyph(*icon, 16.))
+                                    .child(*name)
+                                    .when(page == ix, |item| {
+                                        item.text_color(accent()).bg(selected())
+                                    })
+                                    .on_click(
+                                        cx.listener(move |s, _, w, cx| s.preferences(ix, w, cx)),
+                                    )
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .child(content.p_5().overflow_y_scrollbar()),
+                    ),
+            )
+            .when(page == 1, |d| d.child(self.shortcut_footer(cx)))
+            .when((2..=4).contains(&page), |d| {
+                d.child(
+                    div()
+                        .bg(panel())
+                        .text_xs()
+                        .text_color(muted())
+                        .py_2()
+                        .px_5()
+                        .max_h(px(58.))
+                        .overflow_hidden()
+                        .child(
+                            self.overlay_feedback
+                                .clone()
+                                .unwrap_or_else(|| self.notice.lock().clone()),
+                        ),
+                )
+            })
+    }
+}
+
+fn setting_choices(
+    title: &'static str,
+    selected_value: u8,
+    options: &[(u8, &'static str)],
+    update: fn(&mut Workspace, u8),
+    cx: &mut Context<Workspace>,
+) -> Div {
+    row()
+        .justify_between()
+        .text_size(px(13.))
+        .child(title)
+        .child(
+            row()
+                .rounded(px(7.))
+                .bg(panel())
+                .p(px(3.))
+                .gap(px(2.))
+                .children(options.iter().map(|&(value, label)| {
+                    chip((title, value as usize))
+                        .h(px(26.))
+                        .min_w(px(32.))
+                        .justify_center()
+                        .text_size(px(12.))
+                        .rounded(px(5.))
+                        .border_1()
+                        .border_color(rgba(0))
+                        .when(value == selected_value, |b| {
+                            b.bg(paper()).border_color(line()).text_color(accent())
+                        })
+                        .child(label)
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            update(s, value);
+                            s.save_display_settings(s.follow_system_theme, "无法保存外观设置", cx);
+                            cx.notify();
+                        }))
+                })),
+        )
+}
+
+impl Workspace {
+    pub(super) fn save_display_settings(
+        &self,
+        follow_system: bool,
+        failure_context: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        let mut settings = self.settings_snapshot.clone();
+        settings.light_theme = self.light_theme;
+        settings.follow_system = follow_system;
+        settings.formatter_lowercase_keywords = self.formatter_lowercase_keywords;
+        settings.formatter_indent_width = self.formatter_indent_width;
+        settings.editor_font_size = self.editor_font_size;
+        settings.grid_row_height = self.grid_row_height;
+        settings.result_panel_height = self.result_panel_height as u16;
+        settings.editor_font_family = self.editor_font_family.clone();
+        let runtime = self.runtime.clone();
+        let revision = self.settings_revision.fetch_add(1, Ordering::Relaxed) + 1;
+        let latest_revision = self.settings_revision.clone();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(150))
+                .await;
+            if latest_revision.load(Ordering::Relaxed) != revision {
+                return;
+            }
+            let result = runtime
+                .run_blocking(move || {
+                    crate::config::settings::save_if_current(&settings, revision, &latest_revision)
+                })
+                .await;
+            if let Err(error) = result {
+                let _ = this.update(cx, |workspace, cx| {
+                    *workspace.notice.lock() = format!("{failure_context} · {error}");
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn apply_editor_font_family(&mut self, family: String, cx: &mut Context<Self>) {
+        let family = family.trim();
+        let Some(family) = installed_font(family, cx) else {
+            self.overlay_feedback = Some("未找到该字体，请从下拉列表中选择已安装的字体".into());
+            cx.notify();
+            return;
+        };
+        self.overlay_feedback = None;
+        self.editor_font_family = family;
+        self.save_display_settings(self.follow_system_theme, "无法保存编辑器字体设置", cx);
+        cx.notify();
+    }
+
+    pub(super) fn toggle_theme(&mut self, cx: &mut Context<Self>) {
+        self.light_theme = !self.light_theme;
+        apply_theme(self.light_theme, cx);
+        self.follow_system_theme = false;
+        self.save_display_settings(false, "主题已切换，保存设置失败", cx);
+        cx.notify();
+    }
+
+    pub(super) fn use_system_theme(&mut self, cx: &mut Context<Self>) {
+        self.follow_system_theme = true;
+        self.save_display_settings(true, "已跟随系统主题，保存设置失败", cx);
+        cx.notify();
+    }
+}

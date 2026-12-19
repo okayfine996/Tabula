@@ -2,6 +2,14 @@
 name = "tabula"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.100.1"
+description = "A fast, native, cross-platform database client built with Rust and GPUI"
+license = "MIT OR Apache-2.0"
+readme = "README.md"
+repository = "https://github.com/okayfine996/Tabula"
+homepage = "https://github.com/okayfine996/Tabula"
+keywords = ["database", "sql", "gui", "gpui", "client"]
+categories = ["database", "gui", "development-tools"]
 
 [dependencies]
 anyhow = "1"
@@ -10,23 +18,39 @@ argon2 = "0.6"
 base64 = "0.22"
 async-trait = "0.1"
 async-channel = "2"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "net"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "net", "fs", "io-util"] }
+# Match the non-poisoning lock implementation used by GPUI and the driver runtime.
+parking_lot = "0.12.5"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.24", default-features = false, features = ["fmt", "std", "json"] }
 serde = { version = "1", features = ["derive", "rc"] }
-serde_json = { version = "1", features = ["arbitrary_precision"] }
+sha2 = "0.10"
+serde_json = { version = "1", features = ["arbitrary_precision", "preserve_order"] }
 chrono = { version = "0.4", features = ["serde"] }
 toml = "0.8"
 csv = "1"
+crc = "3"
+calamine = { version = "0.40", features = ["dates"] }
+dbase = { version = "0.8", features = ["encoding_rs", "chrono"] }
+roxmltree = "0.21"
+zip = { version = "9.1", default-features = false, features = ["deflate"] }
+parquet = { version = "60", default-features = false, features = ["snap", "brotli", "flate2-rust_backend", "lz4", "zstd", "json"] }
 encoding_rs = "0.8"
 rust_xlsxwriter = { version = "0.105", features = ["constant_memory"] }
 lsp-types = { version = "0.97", features = ["proposed"] }
 directories = "6"
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "vendored"] }
-rusqlite = { version = "0.32", features = ["bundled"] }
-sqlx = { version = "0.8", default-features = false, features = ["mysql", "postgres", "runtime-tokio-rustls", "chrono", "json"] }
+rusqlite = { version = "0.43", features = ["bundled", "backup"] }
+sqlparser = "0.64"
+svg2pdf = { version = "0.13", default-features = false, features = ["text"] }
+resvg = { version = "0.45", default-features = false, features = ["text", "system-fonts"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["mysql", "postgres", "runtime-tokio", "tls-rustls-aws-lc-rs", "chrono", "json"] }
 url = "2"
 urlencoding = "2"
 percent-encoding = "2"
 regex = "1"
+image-codec = { package = "image", version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
+memchr = "2"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 redis = { version = "1.8", default-features = false, features = ["tokio-rustls-comp", "tls-rustls-insecure", "connection-manager"] }
 mongodb = "3.3"
@@ -34,11 +58,23 @@ tempfile = "3"
 futures-util = "0.3"
 tokio-util = { version = "0.7", features = ["rt", "compat"] }
 tiberius = { version = "0.12", default-features = false, features = ["rustls", "tds73", "chrono"] }
-russh = { version = "0.66", features = ["key-encryption"] }
+russh = { version = "0.66.2", features = ["key-encryption"] }
 gpui-kit = { version = "0.12", features = ["tree-sitter-sql"] }
 gpui-shell = { version = "=0.12.0", default-features = false, features = ["gpui-pre", "quickjs", "components"] }
 getrandom = "0.4"
 zeroize = "1"
+secrecy = "0.10.3"
+typed-builder = "0.24"
+validator = { version = "0.21", features = ["derive"] }
+
+[target.'cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))'.dependencies]
+heap-release = { package = "dreamer-platform", version = "=0.26.0" }
+
+[target.'cfg(windows)'.dependencies]
+odbc-api = { version = "30.1", default-features = false, features = ["odbc_version_3_80"] }
+
+[target.'cfg(not(windows))'.dependencies]
+odbc-api = { version = "30.1", default-features = false, features = ["odbc_version_3_80", "vendored-unix-odbc"] }
 
 [patch.crates-io]
 gpui-pre-macros = { path = "vendor/gpui-pre-macros" }
@@ -48,4 +84,19 @@ tiberius = { path = "vendor/tiberius" }
 redis = { path = "vendor/redis" }
 mongodb = { path = "vendor/mongodb" }
 quickjs-jit-sys = { path = "vendor/quickjs-jit-sys" }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+rust_2024_compatibility = { level = "warn", priority = -1 }
+
+[lints.clippy]
+dbg_macro = "warn"
+expect_used = "warn"
+print_stderr = "warn"
+print_stdout = "warn"
+todo = "warn"
+unimplemented = "warn"
+unwrap_used = "warn"
 

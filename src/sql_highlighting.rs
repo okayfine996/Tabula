@@ -1,5 +1,6 @@
-use crate::config::connection::DatabaseKind;
 use gpui_kit::component::highlighter::{GrammarConfig, LanguageRegistry};
+
+use crate::config::connection::DatabaseKind;
 
 /// Register dialect aliases over the same SQL grammar. The extra captures
 /// distinguish dialect-only keywords while retaining GPUI's incremental parser
@@ -56,6 +57,7 @@ pub fn register_dialect_languages() {
 
 pub fn language_for(kind: &DatabaseKind) -> &'static str {
     match kind {
+        DatabaseKind::MongoDb => "json",
         DatabaseKind::Mysql => "sql-mysql",
         DatabaseKind::Postgres => "sql-postgres",
         DatabaseKind::Sqlite => "sql-sqlite",

@@ -1,3 +1,9 @@
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+    sync::OnceLock,
+};
+
 use aes_gcm::{
     Aes256Gcm, KeyInit, Nonce,
     aead::{Aead, Payload},
@@ -5,19 +11,18 @@ use aes_gcm::{
 use anyhow::{Context, Result, bail};
 use argon2::{Algorithm, Argon2, Params, Version};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use parking_lot::Mutex;
+use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::BTreeSet,
-    fs,
-    path::{Path, PathBuf},
-    sync::{Mutex, OnceLock},
-};
+use tracing::warn;
 use zeroize::{Zeroize, Zeroizing};
 
 use super::{
     connection::{self, ConnectionConfig},
+    credentials::{self, CredentialKind},
     keyring,
 };
+use crate::local_file::{ensure_folder, read_limited, write_limited};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FileStamp {
@@ -32,7 +37,7 @@ pub fn configured_file_stamp() -> Result<Option<FileStamp>> {
     if !path.exists() {
         return Ok(None);
     }
-    let metadata = fs::metadata(path)?;
+    let metadata = path.metadata()?;
     let modified_nanos = metadata
         .modified()?
         .duration_since(std::time::UNIX_EPOCH)
@@ -57,8 +62,7 @@ pub fn configure_sync(
 ) -> Result<PathBuf> {
     validate_passphrase(passphrase)?;
     let _credential_guard = keyring::credential_write_lock();
-    fs::create_dir_all(folder)
-        .with_context(|| format!("create sync folder {}", folder.display()))?;
+    ensure_folder(folder).with_context(|| format!("create sync folder {}", folder.display()))?;
     let folder = folder
         .canonicalize()
         .with_context(|| format!("resolve sync folder {}", folder.display()))?;
@@ -120,10 +124,7 @@ pub fn disable_sync() -> Result<()> {
 
 /// Publish while the caller already holds the credential transaction lock.
 pub(crate) fn publish_configured_locked(connections: &[ConnectionConfig]) -> Result<bool> {
-    let _guard = SYNC_BUNDLE_WRITE_LOCK
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .unwrap();
+    let _guard = SYNC_BUNDLE_WRITE_LOCK.get_or_init(|| Mutex::new(())).lock();
     let Some(path) = configured_path() else {
         return Ok(false);
     };
@@ -198,14 +199,6 @@ const KDF_ITERATIONS: u32 = 3;
 const KDF_LANES: u32 = 1;
 static SYNC_BUNDLE_WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
-struct SyncTempFile(PathBuf);
-
-impl Drop for SyncTempFile {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
-}
-
 #[derive(Debug, Serialize, Deserialize)]
 struct EncryptedBundle {
     version: u8,
@@ -228,31 +221,10 @@ struct SyncCredential {
     secret: String,
 }
 
-struct PreviousCredential {
-    connection_id: String,
-    kind: CredentialKind,
-    secret: Option<String>,
-}
-
-impl Drop for PreviousCredential {
-    fn drop(&mut self) {
-        if let Some(secret) = &mut self.secret {
-            secret.zeroize();
-        }
-    }
-}
-
 impl Drop for SyncCredential {
     fn drop(&mut self) {
         self.secret.zeroize();
     }
-}
-
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
-enum CredentialKind {
-    DatabasePassword,
-    SshPassword,
-    SshPassphrase,
 }
 
 /// Write a portable, encrypted connection bundle suitable for a user-selected
@@ -263,10 +235,7 @@ pub fn export_connections(
     passphrase: &str,
 ) -> Result<()> {
     let _credential_guard = keyring::credential_write_lock();
-    let _guard = SYNC_BUNDLE_WRITE_LOCK
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .unwrap();
+    let _guard = SYNC_BUNDLE_WRITE_LOCK.get_or_init(|| Mutex::new(())).lock();
     export_connections_unlocked(path, connections, passphrase)
 }
 
@@ -278,8 +247,10 @@ fn export_connections_unlocked(
     validate_passphrase(passphrase)?;
     let mut credentials = Vec::new();
     for connection in connections.iter().filter(|item| !item.is_demo) {
-        if let Some(secret) = keyring::get_password_if_present(&connection.id)
-            .with_context(|| format!("read Keychain password for {}", connection.name))?
+        if !connection.prompt_password
+            && connection.kind != connection::DatabaseKind::Sqlite
+            && let Some(secret) = keyring::get_password_if_present(&connection.id)
+                .with_context(|| format!("read Keychain password for {}", connection.name))?
         {
             credentials.push(SyncCredential {
                 connection_id: connection.id.clone(),
@@ -287,12 +258,16 @@ fn export_connections_unlocked(
                 secret,
             });
         }
+        if connection.ssh_tunnel.is_none() {
+            continue;
+        }
         for (name, kind) in [
             ("password", CredentialKind::SshPassword),
             ("passphrase", CredentialKind::SshPassphrase),
         ] {
-            if let Some(secret) = keyring::get_ssh_secret_if_present(&connection.id, name)
-                .with_context(|| format!("read SSH {name} for {}", connection.name))?
+            if kind.active(connection)
+                && let Some(secret) = keyring::get_ssh_secret_if_present(&connection.id, name)
+                    .with_context(|| format!("read SSH {name} for {}", connection.name))?
             {
                 credentials.push(SyncCredential {
                     connection_id: connection.id.clone(),
@@ -314,46 +289,7 @@ fn export_connections_unlocked(
     let plaintext =
         Zeroizing::new(serde_json::to_vec(&document).context("serialize sync document")?);
     let encrypted = encrypt_document(&plaintext, passphrase)?;
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty());
-    if let Some(parent) = parent {
-        fs::create_dir_all(parent)?;
-    }
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let temporary = SyncTempFile(path.with_extension(format!(
-        "tabula-sync.{}.{}.tmp",
-        std::process::id(),
-        nonce
-    )));
-    fs::write(&temporary.0, encrypted)?;
-    match fs::rename(&temporary.0, path) {
-        Ok(()) => Ok(()),
-        Err(error) if path.exists() => {
-            let backup =
-                path.with_extension(format!("tabula-sync.{}.{}.bak", std::process::id(), nonce));
-            fs::rename(path, &backup)
-                .with_context(|| format!("preserve {} after {error}", path.display()))?;
-            if let Err(replace_error) = fs::rename(&temporary.0, path) {
-                return match fs::rename(&backup, path) {
-                    Ok(()) => Err(replace_error).with_context(|| {
-                        format!("write {}; previous bundle was restored", path.display())
-                    }),
-                    Err(restore_error) => Err(anyhow::anyhow!(
-                        "write {} failed: {replace_error}; restoring previous bundle failed: {restore_error}; backup remains at {}",
-                        path.display(),
-                        backup.display()
-                    )),
-                };
-            }
-            let _ = fs::remove_file(backup);
-            Ok(())
-        }
-        Err(error) => Err(error.into()),
-    }
+    write_limited(path, &encrypted, MAX_BUNDLE_SIZE as u64)
 }
 
 /// Decrypt and merge a bundle into this device's connection list and system
@@ -367,7 +303,7 @@ fn import_connections_locked(
     path: &Path,
     passphrase: &str,
 ) -> Result<(Vec<ConnectionConfig>, usize)> {
-    let encrypted = fs::read(path).with_context(|| format!("read {}", path.display()))?;
+    let encrypted = read_limited(path, MAX_BUNDLE_SIZE as u64)?;
     let plaintext = Zeroizing::new(decrypt_document(&encrypted, passphrase)?);
     let document: SyncDocument =
         serde_json::from_slice(&plaintext).context("invalid sync document")?;
@@ -380,6 +316,9 @@ fn import_connections_locked(
         .any(|item| item.id.trim().is_empty() || item.name.trim().is_empty() || item.is_demo)
     {
         bail!("Sync document contains an invalid connection entry");
+    }
+    for item in &document.connections {
+        connection::validate_persistable_connection(item)?;
     }
     let imported_ids = document
         .connections
@@ -397,110 +336,69 @@ fn import_connections_locked(
         bail!("Sync document contains a credential for an unknown connection");
     }
 
-    let mut previous = Vec::new();
-    let mut credentials_changed = false;
-    for credential in &document.credentials {
-        let prior = match credential.kind {
-            CredentialKind::DatabasePassword => {
-                keyring::get_password_if_present(&credential.connection_id)?
-            }
-            CredentialKind::SshPassword => {
-                keyring::get_ssh_secret_if_present(&credential.connection_id, "password")?
-            }
-            CredentialKind::SshPassphrase => {
-                keyring::get_ssh_secret_if_present(&credential.connection_id, "passphrase")?
-            }
-        };
-        credentials_changed |= prior.as_deref() != Some(credential.secret.as_str());
-        previous.push(PreviousCredential {
-            connection_id: credential.connection_id.clone(),
-            kind: credential.kind,
-            secret: prior,
-        });
-    }
-    let mut applied = 0;
-    for credential in &document.credentials {
-        let result = match credential.kind {
-            CredentialKind::DatabasePassword => {
-                keyring::set_password(&credential.connection_id, &credential.secret)
-            }
-            CredentialKind::SshPassword => {
-                keyring::set_ssh_secret(&credential.connection_id, "password", &credential.secret)
-            }
-            CredentialKind::SshPassphrase => {
-                keyring::set_ssh_secret(&credential.connection_id, "passphrase", &credential.secret)
-            }
-        };
-        if let Err(error) = result {
-            let rollback_failures = rollback_credentials(&previous[..=applied]);
-            let context = if rollback_failures.is_empty() {
-                "store imported credential in system keychain".to_owned()
-            } else {
-                format!(
-                    "store imported credential in system keychain; credential rollback also failed: {}",
-                    rollback_failures.join(", ")
-                )
-            };
-            return Err(error).context(context);
-        }
-        applied += 1;
-    }
-    let (merged, connections_changed) =
-        match connection::merge_synced_connections(&document.connections) {
-            Ok(merged) => merged,
-            Err(error) => {
-                let rollback_failures = rollback_credentials(&previous);
-                let context = if rollback_failures.is_empty() {
-                    "merge imported connections".to_owned()
-                } else {
-                    format!(
-                        "merge imported connections; credential rollback also failed: {}",
-                        rollback_failures.join(", ")
-                    )
-                };
-                return Err(error).context(context);
-            }
-        };
-    if !connections_changed && credentials_changed {
-        if let Err(error) = publish_configured_locked(&merged) {
-            eprintln!("Tabula encrypted sync merge publish failed: {error}");
-        }
+    let old = connection::load_connections()?;
+    let changes = imported_changes(&document, &old)?;
+    let ((merged, connections_changed), credentials_changed) =
+        credentials::commit_locked(&changes, || {
+            connection::merge_synced_connections(&document.connections)
+        })?;
+    if !connections_changed && credentials_changed && publish_configured_locked(&merged).is_err() {
+        warn!("无法将合并后的凭据写入加密的连接配置包");
     }
     Ok((merged, document.credentials.len()))
 }
 
-fn rollback_credentials(previous: &[PreviousCredential]) -> Vec<String> {
-    rollback_credentials_with(previous, |previous| {
-        let id = &previous.connection_id;
-        match (previous.kind, previous.secret.as_deref()) {
-            (CredentialKind::DatabasePassword, Some(secret)) => keyring::set_password(id, secret),
-            (CredentialKind::DatabasePassword, None) => keyring::delete_password(id),
-            (CredentialKind::SshPassword, Some(secret)) => {
-                keyring::set_ssh_secret(id, "password", secret)
-            }
-            (CredentialKind::SshPassword, None) => keyring::delete_ssh_secret(id, "password"),
-            (CredentialKind::SshPassphrase, Some(secret)) => {
-                keyring::set_ssh_secret(id, "passphrase", secret)
-            }
-            (CredentialKind::SshPassphrase, None) => keyring::delete_ssh_secret(id, "passphrase"),
-        }
-    })
-}
-
-fn rollback_credentials_with(
-    previous: &[PreviousCredential],
-    mut restore: impl FnMut(&PreviousCredential) -> Result<()>,
-) -> Vec<String> {
-    let mut failures = Vec::new();
-    for previous in previous.iter().rev() {
-        if let Err(error) = restore(previous) {
-            failures.push(format!(
-                "{:?} for connection {}: {error}",
-                previous.kind, previous.connection_id
-            ));
-        }
+fn imported_changes(
+    document: &SyncDocument,
+    existing: &[ConnectionConfig],
+) -> Result<Vec<credentials::Change>> {
+    anyhow::ensure!(
+        document.connections.len() <= 4096 && document.credentials.len() <= 3 * 4096,
+        "同步包中的连接或凭据过多"
+    );
+    let mut pending = BTreeMap::new();
+    for credential in &document.credentials {
+        anyhow::ensure!(
+            (1..=4096).contains(&credential.secret.len())
+                && !credential.secret.contains(char::from(0)),
+            "同步凭据内容无效"
+        );
+        let key = (credential.connection_id.as_str(), credential.kind);
+        anyhow::ensure!(
+            pending
+                .insert(key, SecretString::from(credential.secret.clone()))
+                .is_none(),
+            "同步包中有重复的连接凭据"
+        );
     }
-    failures
+    let current = existing
+        .iter()
+        .map(|item| (item.id.as_str(), item))
+        .collect::<BTreeMap<_, _>>();
+    let mut changes = Vec::new();
+    for next in &document.connections {
+        let id = next.id.as_str();
+        let password = pending.remove(&(id, CredentialKind::DatabasePassword));
+        let mut secret = None;
+        for slot in [CredentialKind::SshPassword, CredentialKind::SshPassphrase] {
+            if let Some(value) = pending.remove(&(id, slot)) {
+                anyhow::ensure!(slot.active(next), "同步包中的 SSH 凭据与认证方式不匹配");
+                secret = Some(value);
+            }
+        }
+        anyhow::ensure!(
+            password.is_none() || CredentialKind::DatabasePassword.active(next),
+            "该连接不应在同步包中保存密码"
+        );
+        changes.extend(credentials::for_edit(
+            current.get(id).copied(),
+            next,
+            password,
+            secret,
+        ));
+    }
+    anyhow::ensure!(pending.is_empty(), "同步包中的凭据缺少对应的连接");
+    Ok(changes)
 }
 
 /// Encrypt a serialized sync document using a passphrase-derived AES-256-GCM key.
@@ -551,7 +449,7 @@ pub fn decrypt_document(bundle_bytes: &[u8], passphrase: &str) -> Result<Vec<u8>
             bundle.version
         );
     }
-    let max_ciphertext_encoded = ((MAX_DOCUMENT_SIZE + 16 + 2) / 3) * 4;
+    let max_ciphertext_encoded = (MAX_DOCUMENT_SIZE + 16).div_ceil(3) * 4;
     if bundle.salt.len() != 24
         || bundle.nonce.len() != 16
         || bundle.ciphertext.len() > max_ciphertext_encoded
@@ -612,11 +510,9 @@ fn derive_key(passphrase: &str, salt: &[u8]) -> Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        CredentialKind, PreviousCredential, decrypt_document, encrypt_document,
-        rollback_credentials_with,
-    };
     use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    use super::{decrypt_document, encrypt_document};
 
     const PASSPHRASE: &str = "correct horse battery staple";
 
@@ -675,27 +571,5 @@ mod tests {
         let error = decrypt_document(&serde_json::to_vec(&malformed).unwrap(), PASSPHRASE)
             .expect_err("reject invalid encrypted field sizes");
         assert!(error.to_string().contains("invalid field sizes"));
-    }
-
-    #[test]
-    fn credential_rollback_attempts_every_restore_and_reports_failures() {
-        let previous = ["first", "second", "third"].map(|connection_id| PreviousCredential {
-            connection_id: connection_id.into(),
-            kind: CredentialKind::DatabasePassword,
-            secret: Some("previous-secret".into()),
-        });
-        let mut attempted = Vec::new();
-        let failures = rollback_credentials_with(&previous, |credential| {
-            attempted.push(credential.connection_id.clone());
-            if credential.connection_id == "second" {
-                anyhow::bail!("keychain unavailable");
-            }
-            Ok(())
-        });
-
-        assert_eq!(attempted, ["third", "second", "first"]);
-        assert_eq!(failures.len(), 1);
-        assert!(failures[0].contains("DatabasePassword for connection second"));
-        assert!(failures[0].contains("keychain unavailable"));
     }
 }

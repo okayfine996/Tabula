@@ -1,22 +1,36 @@
-use super::{
-    Column, DatabaseDriver, PageQueryRequest, QueryResultSet, ServerInfo,
-    schema::{ForeignKeySchema, IndexSchema, TableColumn, TableSchema},
-    value::DbValue,
-};
-use crate::config::connection::{ConnectionConfig, DatabaseKind};
-use crate::state::RawQueryLogger;
-use anyhow::{Context, Result};
-use async_trait::async_trait;
-use sqlx::{
-    Column as SqlxColumn, Executor, MySqlPool, PgPool, Row, TypeInfo, mysql::MySqlPoolOptions,
-    postgres::PgPoolOptions,
-};
+mod console;
+#[cfg(test)]
+mod mysql_tests;
+mod options;
+mod postgres;
+#[cfg(test)]
+mod secure_tests;
 use std::{
     collections::BTreeMap,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
+};
+
+use anyhow::{Context, Result};
+use async_trait::async_trait;
+use options::Endpoint;
+use parking_lot::Mutex;
+use secrecy::SecretString;
+use sqlx::{
+    AssertSqlSafe, Column as SqlxColumn, Executor, MySqlPool, PgPool, Row, TypeInfo,
+    mysql::MySqlPoolOptions, postgres::PgPoolOptions,
+};
+
+use super::{
+    Column, DatabaseDriver, PageQueryRequest, QueryResultSet, ServerInfo,
+    schema::{ForeignKeySchema, IndexSchema, TableColumn, TableSchema},
+    value::DbValue,
+};
+use crate::{
+    config::connection::{ConnectionConfig, DatabaseKind},
+    state::RawQueryLogger,
 };
 
 fn record_raw_query(
@@ -31,93 +45,17 @@ fn record_raw_query(
     }
 }
 
-async fn postgres_constraints(
-    pool: &PgPool,
-    schema: &str,
-    table: &str,
-    logger: Option<&RawQueryLogger>,
-) -> Result<(Vec<IndexSchema>, Vec<ForeignKeySchema>, Vec<String>)> {
-    const INDEX_SQL: &str = "select i.relname as index_name,ix.indisunique as is_unique,ix.indisprimary as is_primary,am.amname as index_type,pg_get_indexdef(ix.indexrelid) as index_ddl,coalesce(a.attname,pg_get_indexdef(ix.indexrelid,k.ord::int,true)) as column_name from pg_class t join pg_namespace n on n.oid=t.relnamespace join pg_index ix on ix.indrelid=t.oid join pg_class i on i.oid=ix.indexrelid join pg_am am on am.oid=i.relam join lateral unnest(ix.indkey) with ordinality k(attnum,ord) on true left join pg_attribute a on a.attrelid=t.oid and a.attnum=k.attnum where n.nspname=$1 and t.relname=$2 order by i.relname,k.ord";
-    let started = std::time::Instant::now();
-    let index_result = sqlx::query(INDEX_SQL)
-        .bind(schema)
-        .bind(table)
-        .fetch_all(pool)
-        .await;
-    record_raw_query(
-        logger,
-        INDEX_SQL,
-        started,
-        index_result.as_ref().map_or(0, |rows| rows.len() as u64),
-        index_result.as_ref().err().map(ToString::to_string),
-    );
-    let rows = index_result?;
-    let mut groups: BTreeMap<String, (bool, String, bool, String, Vec<String>)> = BTreeMap::new();
-    for r in rows {
-        let name: String = r.try_get("index_name")?;
-        let unique: bool = r.try_get("is_unique")?;
-        let primary: bool = r.try_get("is_primary")?;
-        let index_type: String = r.try_get("index_type")?;
-        let index_ddl: String = r.try_get("index_ddl")?;
-        let col: String = r.try_get("column_name")?;
-        groups
-            .entry(name)
-            .or_insert((unique, index_type, primary, index_ddl, Vec::new()))
-            .4
-            .push(col);
-    }
-    let index_ddls = groups
-        .values()
-        .filter(|(_, _, primary, _, _)| !primary)
-        .map(|(_, _, _, ddl, _)| ddl.clone())
-        .collect::<Vec<_>>();
-    let indexes = groups
-        .into_iter()
-        .map(|(name, (unique, index_type, _, _, columns))| IndexSchema {
-            name,
-            columns,
-            unique,
-            index_type,
-        })
-        .collect();
-    const FOREIGN_KEY_SQL: &str = "select tc.constraint_name,kcu.column_name,ccu.table_schema as referenced_schema,ccu.table_name as referenced_table,ccu.column_name as referenced_column,rc.update_rule,rc.delete_rule from information_schema.table_constraints tc join information_schema.key_column_usage kcu on tc.constraint_name=kcu.constraint_name and tc.constraint_schema=kcu.constraint_schema join information_schema.constraint_column_usage ccu on ccu.constraint_name=tc.constraint_name and ccu.constraint_schema=tc.constraint_schema join information_schema.referential_constraints rc on rc.constraint_name=tc.constraint_name and rc.constraint_schema=tc.constraint_schema where tc.constraint_type='FOREIGN KEY' and tc.table_schema=$1 and tc.table_name=$2 order by tc.constraint_name,kcu.ordinal_position";
-    let started = std::time::Instant::now();
-    let foreign_result = sqlx::query(FOREIGN_KEY_SQL)
-        .bind(schema)
-        .bind(table)
-        .fetch_all(pool)
-        .await;
-    record_raw_query(
-        logger,
-        FOREIGN_KEY_SQL,
-        started,
-        foreign_result.as_ref().map_or(0, |rows| rows.len() as u64),
-        foreign_result.as_ref().err().map(ToString::to_string),
-    );
-    let rows = foreign_result?;
-    let foreign_keys = rows
-        .iter()
-        .map(|r| {
-            Ok(ForeignKeySchema {
-                name: r.try_get("constraint_name")?,
-                column: r.try_get("column_name")?,
-                referenced_table: r.try_get("referenced_table")?,
-                referenced_schema: r.try_get("referenced_schema")?,
-                referenced_column: r.try_get("referenced_column")?,
-                on_update: r.try_get("update_rule")?,
-                on_delete: r.try_get("delete_rule")?,
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
-    Ok((indexes, foreign_keys, index_ddls))
-}
 async fn mysql_constraints(
     pool: &MySqlPool,
     database: &str,
     table: &str,
     logger: Option<&RawQueryLogger>,
 ) -> Result<(Vec<IndexSchema>, Vec<ForeignKeySchema>)> {
-    const INDEX_SQL: &str = "select index_name,non_unique,column_name,index_type from information_schema.statistics where table_schema=? and table_name=? order by index_name,seq_in_index";
+    const INDEX_SQL: &str = "select index_name,cast(non_unique as \
+                             signed),column_name,index_type,cast(column_name is not null and \
+                             sub_part is null and s.collation='A' as signed) from \
+                             information_schema.statistics s where table_schema=? and \
+                             table_name=? order by index_name,seq_in_index";
     let started = std::time::Instant::now();
     let index_result = sqlx::query(INDEX_SQL)
         .bind(database)
@@ -132,28 +70,34 @@ async fn mysql_constraints(
         index_result.as_ref().err().map(ToString::to_string),
     );
     let rows = index_result?;
-    let mut groups: BTreeMap<String, (bool, String, Vec<String>)> = BTreeMap::new();
+    let mut groups = BTreeMap::<String, IndexSchema>::new();
+    // MySQL exposes INFORMATION_SCHEMA names in uppercase while MariaDB
+    // can preserve the query's spelling. Decode our fixed SELECTs by ordinal.
     for r in rows {
-        let name: String = r.try_get("index_name")?;
-        let unique: i64 = r.try_get("non_unique")?;
-        let col: String = r.try_get("column_name")?;
-        let kind: String = r.try_get("index_type")?;
-        groups
-            .entry(name)
-            .or_insert((unique == 0, kind, Vec::new()))
-            .2
-            .push(col);
-    }
-    let indexes = groups
-        .into_iter()
-        .map(|(name, (unique, index_type, columns))| IndexSchema {
+        let name: String = r.try_get_unchecked(0)?;
+        let unique: i64 = r.try_get(1)?;
+        let col: String = r
+            .try_get_unchecked::<Option<String>, _>(2)?
+            .unwrap_or_else(|| "(表达式)".into());
+        let kind: String = r.try_get_unchecked(3)?;
+        let entry = groups.entry(name.clone()).or_insert(IndexSchema {
             name,
-            columns,
-            unique,
-            index_type,
-        })
-        .collect();
-    const FOREIGN_KEY_SQL: &str = "select k.constraint_name,k.column_name,k.referenced_table_schema,k.referenced_table_name,k.referenced_column_name,r.update_rule,r.delete_rule from information_schema.key_column_usage k join information_schema.referential_constraints r on r.constraint_schema=k.constraint_schema and r.constraint_name=k.constraint_name where k.table_schema=? and k.table_name=? and k.referenced_table_name is not null order by k.constraint_name,k.ordinal_position";
+            unique: unique == 0,
+            index_type: kind,
+            columns: vec![],
+            simple: true,
+        });
+        entry.simple &= r.try_get::<Option<i64>, _>(4)? == Some(1);
+        entry.columns.push(col);
+    }
+    let indexes = groups.into_values().collect();
+    const FOREIGN_KEY_SQL: &str =
+        "select k.constraint_name,k.column_name,k.referenced_table_schema,k.referenced_table_name,\
+         k.referenced_column_name,r.update_rule,r.delete_rule from \
+         information_schema.key_column_usage k join information_schema.referential_constraints r \
+         on r.constraint_schema=k.constraint_schema and r.constraint_name=k.constraint_name and \
+         r.table_name=k.table_name where k.table_schema=? and k.table_name=? and \
+         k.referenced_table_name is not null order by k.constraint_name,k.ordinal_position";
     let started = std::time::Instant::now();
     let foreign_result = sqlx::query(FOREIGN_KEY_SQL)
         .bind(database)
@@ -172,13 +116,13 @@ async fn mysql_constraints(
         .iter()
         .map(|r| {
             Ok(ForeignKeySchema {
-                name: r.try_get("constraint_name")?,
-                column: r.try_get("column_name")?,
-                referenced_table: r.try_get("referenced_table_name")?,
-                referenced_schema: r.try_get("referenced_table_schema")?,
-                referenced_column: r.try_get("referenced_column_name")?,
-                on_update: r.try_get("update_rule")?,
-                on_delete: r.try_get("delete_rule")?,
+                name: r.try_get_unchecked(0)?,
+                column: r.try_get_unchecked(1)?,
+                referenced_table: r.try_get_unchecked(3)?,
+                referenced_schema: r.try_get_unchecked(2)?,
+                referenced_column: r.try_get_unchecked(4)?,
+                on_update: r.try_get_unchecked(5)?,
+                on_delete: r.try_get_unchecked(6)?,
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -190,6 +134,9 @@ pub enum NetworkDriver {
     Mysql(MySqlPool, Arc<AtomicU64>, DriverContext),
 }
 pub struct DriverContext {
+    transaction: Mutex<super::Transaction>,
+    console: tokio::sync::Mutex<console::Session>,
+    browser: tokio::sync::Mutex<console::Session>,
     _tunnel: Option<Arc<super::ssh_tunnel::SshTunnel>>,
     logger: Option<RawQueryLogger>,
 }
@@ -213,7 +160,11 @@ impl NetworkDriver {
         record_raw_query(self.query_logger(), sql, started, rows, error);
     }
 
-    pub async fn connect(config: &ConnectionConfig, password: Option<&str>) -> Result<Self> {
+    pub async fn connect(
+        config: &ConnectionConfig,
+        password: Option<&str>,
+        ssh_secret: Option<&SecretString>,
+    ) -> Result<Self> {
         let connect_timeout = std::time::Duration::from_secs(5);
         let connect_deadline = tokio::time::Instant::now() + connect_timeout;
         let remote_host = config.host.as_deref().context("missing database host")?;
@@ -224,7 +175,7 @@ impl NetworkDriver {
         let ssh_tunnel = if let Some(ssh) = &config.ssh_tunnel {
             let tunnel = tokio::time::timeout_at(
                 connect_deadline,
-                super::ssh_tunnel::SshTunnel::open(ssh, &config.id, remote_host, remote_port),
+                super::ssh_tunnel::SshTunnel::open(ssh, ssh_secret, remote_host, remote_port),
             )
             .await
             .context("SSH tunnel connection timed out after 5 seconds")??;
@@ -232,103 +183,40 @@ impl NetworkDriver {
         } else {
             None
         };
-        let host = ssh_tunnel
-            .as_ref()
-            .map(|tunnel| tunnel.local_addr().ip().to_string())
-            .as_deref()
-            .map(str::to_owned)
-            .unwrap_or_else(|| remote_host.to_owned());
-        let port = ssh_tunnel
-            .as_ref()
-            .map(|tunnel| tunnel.local_addr().port())
-            .unwrap_or(remote_port);
-        let host = if host.contains(':') && !host.starts_with('[') {
-            format!("[{host}]")
-        } else {
-            host.to_owned()
+        let endpoint = Endpoint {
+            host: remote_host,
+            port: remote_port,
+            tunnel: ssh_tunnel.as_ref().map(|t| t.local_addr()),
         };
-        let user = config.username.as_deref().unwrap_or("");
-        let db = config.database.as_deref().unwrap_or("");
-        let base_url = match config.kind {
-            DatabaseKind::Postgres => format!(
-                "postgres://{}:{}@{}:{}/{}",
-                urlencoding::encode(user),
-                urlencoding::encode(password.unwrap_or("")),
-                host,
-                port,
-                db
-            ),
-            DatabaseKind::Mysql => format!(
-                "mysql://{}:{}@{}:{}/{}",
-                urlencoding::encode(user),
-                urlencoding::encode(password.unwrap_or("")),
-                host,
-                port,
-                db
-            ),
-            _ => anyhow::bail!("network driver requires PostgreSQL or MySQL"),
-        };
-        let mut parsed_url = url::Url::parse(&base_url).context("invalid connection URL")?;
-        {
-            let mut query = parsed_url.query_pairs_mut();
-            match config.kind {
-                DatabaseKind::Postgres => {
-                    let mode = if matches!(
-                        config.ssl_mode.to_ascii_lowercase().as_str(),
-                        "no-verify" | "insecure"
-                    ) {
-                        "require"
-                    } else {
-                        config.ssl_mode.as_str()
-                    };
-                    query.append_pair("sslmode", mode);
-                    if let Some(schema) =
-                        config.schema.as_deref().filter(|schema| !schema.is_empty())
-                    {
-                        let escaped = schema.replace('"', "\"\"");
-                        query.append_pair("options", &format!("-c search_path=\"{escaped}\""));
-                    }
-                    if let Some(ca) = &config.ssl_ca {
-                        query.append_pair("sslrootcert", ca);
-                    }
-                    if let Some(cert) = &config.ssl_cert {
-                        query.append_pair("sslcert", cert);
-                    }
-                    if let Some(key) = &config.ssl_key {
-                        query.append_pair("sslkey", key);
-                    }
-                }
-                DatabaseKind::Mysql => {
-                    let mode = match config.ssl_mode.to_ascii_lowercase().as_str() {
-                        "disable" | "disabled" => "disabled",
-                        "prefer" | "preferred" | "allow" => "preferred",
-                        "require" | "required" | "no-verify" | "insecure" => "required",
-                        "verify-ca" | "verify_ca" => "verify_ca",
-                        "verify-full" | "verify_identity" | "verify-identity" => "verify_identity",
-                        unsupported => anyhow::bail!("unsupported MySQL TLS mode {unsupported:?}"),
-                    };
-                    query.append_pair("ssl-mode", mode);
-                    if let Some(ca) = &config.ssl_ca {
-                        query.append_pair("ssl-ca", ca);
-                    }
-                    if let Some(cert) = &config.ssl_cert {
-                        query.append_pair("ssl-cert", cert);
-                    }
-                    if let Some(key) = &config.ssl_key {
-                        query.append_pair("ssl-key", key);
-                    }
-                }
-                _ => unreachable!(),
-            }
-        }
-        let url = parsed_url.as_str();
         match config.kind {
             DatabaseKind::Postgres => {
+                let options =
+                    tokio::time::timeout_at(connect_deadline, endpoint.postgres(config, password))
+                        .await
+                        .context("准备 PostgreSQL 连接超时")??;
+                // Startup options split on spaces before Postgres parses identifiers.
+                // Bind the schema as data on every connection, including replacements.
+                let schema = config.schema.clone().filter(|s| !s.is_empty());
                 let pool = tokio::time::timeout_at(
                     connect_deadline,
                     PgPoolOptions::new()
                         .acquire_timeout(connect_timeout)
-                        .connect(&url),
+                        .after_connect(move |conn, _| {
+                            let schema = schema.clone();
+                            Box::pin(async move {
+                                if let Some(name) = schema {
+                                    sqlx::query(
+                                        "SELECT pg_catalog.set_config('search_path', \
+                                         pg_catalog.quote_ident($1), false)",
+                                    )
+                                    .bind(name)
+                                    .execute(conn)
+                                    .await?;
+                                }
+                                Ok(())
+                            })
+                        })
+                        .connect_with(options),
                 )
                 .await
                 .context("PostgreSQL connection timed out after 5 seconds")??;
@@ -336,17 +224,24 @@ impl NetworkDriver {
                     pool,
                     Arc::new(AtomicU64::new(0)),
                     DriverContext {
+                        transaction: Default::default(),
+                        console: Default::default(),
+                        browser: Default::default(),
                         _tunnel: ssh_tunnel,
                         logger: None,
                     },
                 ))
             }
             DatabaseKind::Mysql => {
+                let options =
+                    tokio::time::timeout_at(connect_deadline, endpoint.mysql(config, password))
+                        .await
+                        .context("准备 MySQL 连接超时")??;
                 let pool = tokio::time::timeout_at(
                     connect_deadline,
                     MySqlPoolOptions::new()
                         .acquire_timeout(connect_timeout)
-                        .connect(&url),
+                        .connect_with(options),
                 )
                 .await
                 .context("MySQL connection timed out after 5 seconds")??;
@@ -354,91 +249,24 @@ impl NetworkDriver {
                     pool,
                     Arc::new(AtomicU64::new(0)),
                     DriverContext {
+                        transaction: Default::default(),
+                        console: Default::default(),
+                        browser: Default::default(),
                         _tunnel: ssh_tunnel,
                         logger: None,
                     },
                 ))
             }
-            _ => unreachable!(),
+            _ => anyhow::bail!("network driver requires PostgreSQL or MySQL"),
         }
     }
 }
-fn pg_set(rows: Vec<sqlx::postgres::PgRow>, fallback_columns: Vec<Column>) -> QueryResultSet {
-    let columns: Vec<Column> = rows.first().map_or(fallback_columns, |row| {
-        row.columns()
-            .iter()
-            .map(|column| Column {
-                name: column.name().to_owned(),
-            })
-            .collect()
-    });
-    let values = rows
-        .iter()
-        .map(|r| {
-            (0..columns.len())
-                .map(|i| {
-                    if let Ok(v) = r.try_get::<Option<bool>, _>(i) {
-                        return v.map(DbValue::Bool).unwrap_or(DbValue::Null);
-                    }
-                    if let Ok(v) = r.try_get::<Option<i16>, _>(i) {
-                        return v
-                            .map(|number| DbValue::Int(number.into()))
-                            .unwrap_or(DbValue::Null);
-                    }
-                    if let Ok(v) = r.try_get::<Option<i32>, _>(i) {
-                        return v
-                            .map(|number| DbValue::Int(number.into()))
-                            .unwrap_or(DbValue::Null);
-                    }
-                    if let Ok(v) = r.try_get::<Option<i64>, _>(i) {
-                        return v.map(DbValue::Int).unwrap_or(DbValue::Null);
-                    }
-                    if let Ok(v) = r.try_get::<Option<f64>, _>(i) {
-                        return v.map(DbValue::Float).unwrap_or(DbValue::Null);
-                    }
-                    if let Ok(v) = r.try_get::<Option<serde_json::Value>, _>(i) {
-                        return v
-                            .and_then(|value| serde_json::to_string(&value).ok())
-                            .map(DbValue::Json)
-                            .unwrap_or(DbValue::Null);
-                    }
-                    if let Ok(v) = r.try_get::<Option<chrono::DateTime<chrono::Utc>>, _>(i) {
-                        return v
-                            .map(|value| DbValue::DateTime(value.to_rfc3339()))
-                            .unwrap_or(DbValue::Null);
-                    }
-                    if let Ok(v) = r.try_get::<Option<chrono::NaiveDateTime>, _>(i) {
-                        return v
-                            .map(|value| DbValue::DateTime(value.to_string()))
-                            .unwrap_or(DbValue::Null);
-                    }
-                    if let Ok(v) = r.try_get::<Option<chrono::NaiveDate>, _>(i) {
-                        return v
-                            .map(|value| DbValue::DateTime(value.to_string()))
-                            .unwrap_or(DbValue::Null);
-                    }
-                    if let Ok(v) = r.try_get::<Option<chrono::NaiveTime>, _>(i) {
-                        return v
-                            .map(|value| DbValue::DateTime(value.to_string()))
-                            .unwrap_or(DbValue::Null);
-                    }
-                    if let Ok(v) = r.try_get::<Option<String>, _>(i) {
-                        return v.map(DbValue::Text).unwrap_or(DbValue::Null);
-                    }
-                    if let Ok(v) = r.try_get::<Option<Vec<u8>>, _>(i) {
-                        return v.map(DbValue::Bytes).unwrap_or(DbValue::Null);
-                    }
-                    DbValue::Null
-                })
-                .collect()
-        })
-        .collect();
-    QueryResultSet {
-        columns,
-        rows: std::sync::Arc::new(values),
-        affected_rows: 0,
-    }
+// Linux servers can expose case-sensitive catalog names as VARBINARY.
+// These specific columns always contain identifiers in the connection charset.
+fn mysql_catalog_name(row: sqlx::mysql::MySqlRow) -> sqlx::Result<String> {
+    row.try_get_unchecked(0)
 }
+
 fn mysql_set(rows: Vec<sqlx::mysql::MySqlRow>, fallback_columns: Vec<Column>) -> QueryResultSet {
     let columns: Vec<Column> = rows.first().map_or(fallback_columns, |row| {
         row.columns()
@@ -457,10 +285,15 @@ fn mysql_set(rows: Vec<sqlx::mysql::MySqlRow>, fallback_columns: Vec<Column>) ->
                     // protocol metadata reports TINYINT(1) as BOOLEAN, so only decode
                     // BOOLEAN/BIT as bool and keep other integer types numeric.
                     let mysql_type = r.columns()[i].type_info().name();
-                    if matches!(mysql_type, "BOOLEAN" | "BIT") {
-                        if let Ok(v) = r.try_get::<Option<bool>, _>(i) {
-                            return v.map(DbValue::Bool).unwrap_or(DbValue::Null);
-                        }
+                    if mysql_type == "DECIMAL"
+                        && let Ok(v) = r.try_get_unchecked::<Option<String>, _>(i)
+                    {
+                        return v.map(DbValue::Text).unwrap_or(DbValue::Null);
+                    }
+                    if matches!(mysql_type, "BOOLEAN" | "BIT")
+                        && let Ok(v) = r.try_get::<Option<bool>, _>(i)
+                    {
+                        return v.map(DbValue::Bool).unwrap_or(DbValue::Null);
                     }
                     if let Ok(v) = r.try_get::<Option<i64>, _>(i) {
                         return v.map(DbValue::Int).unwrap_or(DbValue::Null);
@@ -477,20 +310,19 @@ fn mysql_set(rows: Vec<sqlx::mysql::MySqlRow>, fallback_columns: Vec<Column>) ->
                     if let Ok(v) = r.try_get::<Option<f64>, _>(i) {
                         return v.map(DbValue::Float).unwrap_or(DbValue::Null);
                     }
-                    if let Ok(v) = r.try_get::<Option<serde_json::Value>, _>(i) {
-                        return v
-                            .and_then(|value| serde_json::to_string(&value).ok())
-                            .map(DbValue::Json)
-                            .unwrap_or(DbValue::Null);
+                    // The generic SQLx JSON decoder also accepts strings
+                    // and BLOBs. Decoding these as JSON loses whitespace and
+                    // can even turn binary data into a different value.
+                    if mysql_type == "JSON"
+                        && let Ok(v) = r.try_get_unchecked::<Option<String>, _>(i)
+                    {
+                        return v.map(DbValue::Json).unwrap_or(DbValue::Null);
                     }
+                    // Preserve the server session's calendar representation. A
+                    // DATETIME has no offset, and MariaDB rejects RFC 3339 suffixes.
                     if let Ok(v) = r.try_get::<Option<chrono::DateTime<chrono::Utc>>, _>(i) {
                         return v
-                            .map(|value| DbValue::DateTime(value.to_rfc3339()))
-                            .unwrap_or(DbValue::Null);
-                    }
-                    if let Ok(v) = r.try_get::<Option<chrono::NaiveDateTime>, _>(i) {
-                        return v
-                            .map(|value| DbValue::DateTime(value.to_string()))
+                            .map(|value| DbValue::DateTime(value.naive_utc().to_string()))
                             .unwrap_or(DbValue::Null);
                     }
                     if let Ok(v) = r.try_get::<Option<chrono::NaiveDate>, _>(i) {
@@ -509,7 +341,13 @@ fn mysql_set(rows: Vec<sqlx::mysql::MySqlRow>, fallback_columns: Vec<Column>) ->
                     if let Ok(v) = r.try_get::<Option<Vec<u8>>, _>(i) {
                         return v.map(DbValue::Bytes).unwrap_or(DbValue::Null);
                     }
-                    DbValue::Null
+                    // Preserve uncommon server values as bytes instead of
+                    // silently changing a non-NULL cell into a SQL NULL.
+                    r.try_get_unchecked::<Option<Vec<u8>>, _>(i)
+                        .ok()
+                        .flatten()
+                        .map(DbValue::Bytes)
+                        .unwrap_or(DbValue::Null)
                 })
                 .collect()
         })
@@ -531,20 +369,32 @@ fn returns_rows(sql: &str) -> bool {
         let main_verb = words.iter().skip(1).rev().find(|verb| {
             matches!(
                 verb.as_str(),
-                "SELECT" | "INSERT" | "UPDATE" | "DELETE" | "REPLACE"
+                "SELECT" | "INSERT" | "UPDATE" | "DELETE" | "REPLACE" | "TABLE"
             )
         });
-        return main_verb.is_some_and(|verb| verb == "SELECT")
+        return main_verb.is_some_and(|verb| verb == "SELECT" || verb == "TABLE")
             || main_verb.is_none() && words.iter().any(|word| word == "VALUES")
             || words.iter().any(|word| word == "RETURNING");
     }
     matches!(
         first.as_str(),
-        "SELECT" | "SHOW" | "DESCRIBE" | "DESC" | "EXPLAIN" | "VALUES"
+        "SELECT" | "SHOW" | "DESCRIBE" | "DESC" | "EXPLAIN" | "VALUES" | "TABLE"
     ) || words.iter().any(|word| word == "RETURNING")
 }
 #[async_trait]
 impl DatabaseDriver for NetworkDriver {
+    fn postgres_pool(&self) -> Option<&PgPool> {
+        match self {
+            Self::Postgres(pool, _, _) => Some(pool),
+            Self::Mysql(..) => None,
+        }
+    }
+    fn editor_transaction(&self) -> super::Transaction {
+        let context = match self {
+            Self::Postgres(_, _, context) | Self::Mysql(_, _, context) => context,
+        };
+        *context.transaction.lock()
+    }
     async fn ping(&self) -> Result<ServerInfo> {
         let started = std::time::Instant::now();
         let result: Result<String> = async {
@@ -582,9 +432,10 @@ impl DatabaseDriver for NetworkDriver {
                 )
                 .fetch_all(p)
                 .await?),
-                Self::Mysql(p, _, _tunnel) => {
-                    Ok(sqlx::query_scalar("show databases").fetch_all(p).await?)
-                }
+                Self::Mysql(p, _, _tunnel) => Ok(sqlx::query(sql)
+                    .try_map(mysql_catalog_name)
+                    .fetch_all(p)
+                    .await?),
             }
         }
         .await;
@@ -598,15 +449,17 @@ impl DatabaseDriver for NetworkDriver {
     }
     async fn list_schemas(&self) -> Result<Vec<String>> {
         let started = std::time::Instant::now();
-        let sql = "select schema_name from information_schema.schemata where schema_name <> 'information_schema' and left(schema_name, 3) <> 'pg_' order by 1";
+        let sql = "select schema_name from information_schema.schemata where schema_name <> \
+                   'information_schema' and left(schema_name, 3) <> 'pg_' order by 1";
         let result = async {
             match self {
-            Self::Postgres(pool, _, _tunnel) => Ok(sqlx::query_scalar(
-                "select schema_name from information_schema.schemata where schema_name <> 'information_schema' and left(schema_name, 3) <> 'pg_' order by 1",
-            )
-            .fetch_all(pool)
-            .await?),
-            Self::Mysql(_, _, _) => Ok(Vec::new()),
+                Self::Postgres(pool, _, _tunnel) => Ok(sqlx::query_scalar(
+                    "select schema_name from information_schema.schemata where schema_name <> \
+                     'information_schema' and left(schema_name, 3) <> 'pg_' order by 1",
+                )
+                .fetch_all(pool)
+                .await?),
+                Self::Mysql(_, _, _) => Ok(Vec::new()),
             }
         }
         .await;
@@ -643,28 +496,35 @@ impl DatabaseDriver for NetworkDriver {
         let started = std::time::Instant::now();
         let sql = match self {
             Self::Postgres(_, _, _) => {
-                "select table_name from information_schema.tables where table_schema=$1 and table_type='BASE TABLE' order by 1"
+                "select table_name from information_schema.tables where table_schema=$1 and \
+                 table_type='BASE TABLE' order by 1"
             }
             Self::Mysql(_, _, _) => {
-                "select table_name from information_schema.tables where table_schema=? and table_type='BASE TABLE' order by 1"
+                "select table_name from information_schema.tables where table_schema=? and \
+                 table_type='BASE TABLE' order by 1"
             }
         };
         let result = async {
             match self {
-            Self::Postgres(p, _, _tunnel) => {
-                let schema = if database.is_empty() {
-                    self.current_schema().await?.unwrap_or_default()
-                } else {
-                    database.to_owned()
-                };
-                Ok(sqlx::query_scalar("select table_name from information_schema.tables where table_schema=$1 and table_type='BASE TABLE' order by 1").bind(schema).fetch_all(p).await?)
-            }
-            Self::Mysql(p, _, _tunnel) => Ok(sqlx::query_scalar(
-                "select table_name from information_schema.tables where table_schema=? and table_type='BASE TABLE' order by 1",
-            )
-            .bind(database)
-            .fetch_all(p)
-            .await?),
+                Self::Postgres(p, _, _tunnel) => {
+                    let schema = if database.is_empty() {
+                        self.current_schema().await?.unwrap_or_default()
+                    } else {
+                        database.to_owned()
+                    };
+                    Ok(sqlx::query_scalar(
+                        "select table_name from information_schema.tables where table_schema=$1 \
+                         and table_type='BASE TABLE' order by 1",
+                    )
+                    .bind(schema)
+                    .fetch_all(p)
+                    .await?)
+                }
+                Self::Mysql(p, _, _tunnel) => Ok(sqlx::query(sql)
+                    .bind(database)
+                    .try_map(mysql_catalog_name)
+                    .fetch_all(p)
+                    .await?),
             }
         }
         .await;
@@ -683,21 +543,31 @@ impl DatabaseDriver for NetworkDriver {
                 "select table_name from information_schema.views where table_schema=$1 order by 1"
             }
             Self::Mysql(_, _, _) => {
-                "select table_name from information_schema.tables where table_schema=? and table_type='VIEW' order by 1"
+                "select table_name from information_schema.tables where table_schema=? and \
+                 table_type='VIEW' order by 1"
             }
         };
         let result = async {
             match self {
-            Self::Postgres(pool, _, _tunnel) => {
-                let schema = if database.is_empty() {
-                    self.current_schema().await?.unwrap_or_default()
-                } else { database.to_owned() };
-                Ok(sqlx::query_scalar("select table_name from information_schema.views where table_schema=$1 order by 1")
-                    .bind(schema).fetch_all(pool).await?)
-            }
-            Self::Mysql(pool, _, _tunnel) => Ok(sqlx::query_scalar(
-                "select table_name from information_schema.tables where table_schema=? and table_type='VIEW' order by 1",
-            ).bind(database).fetch_all(pool).await?),
+                Self::Postgres(pool, _, _tunnel) => {
+                    let schema = if database.is_empty() {
+                        self.current_schema().await?.unwrap_or_default()
+                    } else {
+                        database.to_owned()
+                    };
+                    Ok(sqlx::query_scalar(
+                        "select table_name from information_schema.views where table_schema=$1 \
+                         order by 1",
+                    )
+                    .bind(schema)
+                    .fetch_all(pool)
+                    .await?)
+                }
+                Self::Mysql(pool, _, _tunnel) => Ok(sqlx::query(sql)
+                    .bind(database)
+                    .try_map(mysql_catalog_name)
+                    .fetch_all(pool)
+                    .await?),
             }
         }
         .await;
@@ -732,11 +602,17 @@ impl DatabaseDriver for NetworkDriver {
                         schema.replace('"', "\"\""),
                         view.replace('"', "\"\"")
                     );
+                    let mut tx = pool.begin().await?;
+                    sqlx::query("SET LOCAL search_path = pg_catalog")
+                        .execute(&mut *tx)
+                        .await?;
                     let definition: String =
                         sqlx::query_scalar("select pg_get_viewdef($1::regclass, true)")
                             .bind(qualified.clone())
-                            .fetch_one(pool)
+                            .fetch_one(&mut *tx)
                             .await?;
+                    tx.commit().await?;
+                    let definition = definition.trim_end().trim_end_matches(';');
                     Ok(format!(
                         "CREATE OR REPLACE VIEW {qualified} AS\n{definition};"
                     ))
@@ -747,10 +623,10 @@ impl DatabaseDriver for NetworkDriver {
                         database.replace('`', "``"),
                         view.replace('`', "``")
                     );
-                    let row = sqlx::query(&format!("SHOW CREATE VIEW {qualified}"))
+                    let row = sqlx::query(AssertSqlSafe(format!("SHOW CREATE VIEW {qualified}")))
                         .fetch_one(pool)
                         .await?;
-                    Ok(row.try_get::<String, _>(1)?)
+                    Ok(row.try_get_unchecked::<String, _>(1)?)
                 }
             }
         }
@@ -770,21 +646,30 @@ impl DatabaseDriver for NetworkDriver {
                 "select indexname from pg_indexes where schemaname=$1 order by 1"
             }
             Self::Mysql(_, _, _) => {
-                "select distinct concat(table_name, '.', index_name) from information_schema.statistics where table_schema=? order by 1"
+                "select distinct concat(table_name, '.', index_name) from \
+                 information_schema.statistics where table_schema=? order by 1"
             }
         };
         let result = async {
             match self {
-            Self::Postgres(pool, _, _tunnel) => {
-                let schema = if database.is_empty() {
-                    self.current_schema().await?.unwrap_or_default()
-                } else { database.to_owned() };
-                Ok(sqlx::query_scalar("select indexname from pg_indexes where schemaname=$1 order by 1")
-                    .bind(schema).fetch_all(pool).await?)
-            }
-            Self::Mysql(pool, _, _tunnel) => Ok(sqlx::query_scalar(
-                "select distinct concat(table_name, '.', index_name) from information_schema.statistics where table_schema=? order by 1",
-            ).bind(database).fetch_all(pool).await?),
+                Self::Postgres(pool, _, _tunnel) => {
+                    let schema = if database.is_empty() {
+                        self.current_schema().await?.unwrap_or_default()
+                    } else {
+                        database.to_owned()
+                    };
+                    Ok(sqlx::query_scalar(
+                        "select indexname from pg_indexes where schemaname=$1 order by 1",
+                    )
+                    .bind(schema)
+                    .fetch_all(pool)
+                    .await?)
+                }
+                Self::Mysql(pool, _, _tunnel) => Ok(sqlx::query(sql)
+                    .bind(database)
+                    .try_map(mysql_catalog_name)
+                    .fetch_all(pool)
+                    .await?),
             }
         }
         .await;
@@ -800,24 +685,35 @@ impl DatabaseDriver for NetworkDriver {
         let started = std::time::Instant::now();
         let sql = match self {
             Self::Postgres(_, _, _) => {
-                "select routine_name from information_schema.routines where specific_schema=$1 and routine_type='FUNCTION' order by 1"
+                "select routine_name from information_schema.routines where specific_schema=$1 and \
+                 routine_type='FUNCTION' order by 1"
             }
             Self::Mysql(_, _, _) => {
-                "select routine_name from information_schema.routines where routine_schema=? and routine_type='FUNCTION' order by 1"
+                "select routine_name from information_schema.routines where routine_schema=? and \
+                 routine_type='FUNCTION' order by 1"
             }
         };
         let result = async {
             match self {
-            Self::Postgres(pool, _, _tunnel) => {
-                let schema = if database.is_empty() {
-                    self.current_schema().await?.unwrap_or_default()
-                } else { database.to_owned() };
-                Ok(sqlx::query_scalar("select routine_name from information_schema.routines where specific_schema=$1 and routine_type='FUNCTION' order by 1")
-                    .bind(schema).fetch_all(pool).await?)
-            }
-            Self::Mysql(pool, _, _tunnel) => Ok(sqlx::query_scalar(
-                "select routine_name from information_schema.routines where routine_schema=? and routine_type='FUNCTION' order by 1",
-            ).bind(database).fetch_all(pool).await?),
+                Self::Postgres(pool, _, _tunnel) => {
+                    let schema = if database.is_empty() {
+                        self.current_schema().await?.unwrap_or_default()
+                    } else {
+                        database.to_owned()
+                    };
+                    Ok(sqlx::query_scalar(
+                        "select routine_name from information_schema.routines where \
+                         specific_schema=$1 and routine_type='FUNCTION' order by 1",
+                    )
+                    .bind(schema)
+                    .fetch_all(pool)
+                    .await?)
+                }
+                Self::Mysql(pool, _, _tunnel) => Ok(sqlx::query(sql)
+                    .bind(database)
+                    .try_map(mysql_catalog_name)
+                    .fetch_all(pool)
+                    .await?),
             }
         }
         .await;
@@ -829,171 +725,48 @@ impl DatabaseDriver for NetworkDriver {
         );
         result
     }
+    async fn describe_for_dump(
+        &self,
+        namespace: &str,
+        table: &str,
+        include_data: bool,
+    ) -> Result<(TableSchema, Vec<String>)> {
+        if let Self::Postgres(pool, ..) = self {
+            return postgres::describe(
+                pool,
+                namespace,
+                table,
+                self.query_logger(),
+                Some(include_data),
+            )
+            .await;
+        }
+        Ok((self.describe_table(namespace, table).await?, Vec::new()))
+    }
     async fn describe_table(&self, database: &str, table: &str) -> Result<TableSchema> {
-        let pg_schema = if matches!(self, Self::Postgres(_, _, _tunnel)) && database.is_empty() {
-            self.current_schema().await?.unwrap_or_default()
-        } else {
-            database.to_owned()
-        };
-        let qualified = match self {
-            Self::Postgres(_, _, _tunnel) => format!(
-                "\"{}\".\"{}\"",
-                pg_schema.replace('"', "\"\""),
-                table.replace('"', "\"\"")
-            ),
-            Self::Mysql(_, _, _tunnel) => format!(
-                "`{}`.`{}`",
-                database.replace('`', "``"),
-                table.replace('`', "``")
-            ),
-        };
         match self {
-            Self::Postgres(p, _, _tunnel) => {
-                let schema = pg_schema;
-                const COLUMN_SQL: &str = "select c.column_name,format_type(a.atttypid,a.atttypmod) as data_type,c.is_nullable,c.column_default,c.is_identity,c.identity_generation,c.is_generated,c.generation_expression,exists(select 1 from information_schema.key_column_usage k join information_schema.table_constraints t using(constraint_catalog,constraint_schema,constraint_name,table_name) where t.constraint_type='PRIMARY KEY' and k.table_schema=c.table_schema and k.table_name=c.table_name and k.column_name=c.column_name) as primary_key,col_description(t.oid,c.ordinal_position) as column_comment from information_schema.columns c join pg_namespace n on n.nspname=c.table_schema join pg_class t on t.relnamespace=n.oid and t.relname=c.table_name join pg_attribute a on a.attrelid=t.oid and a.attname=c.column_name and a.attnum>0 and not a.attisdropped where c.table_schema=$1 and c.table_name=$2 order by c.ordinal_position";
-                let started = std::time::Instant::now();
-                let query_rows = sqlx::query(COLUMN_SQL)
-                    .bind(&schema)
-                    .bind(table)
-                    .fetch_all(p)
-                    .await;
-                self.log_query(
-                    COLUMN_SQL,
-                    started,
-                    query_rows.as_ref().map_or(0, |rows| rows.len() as u64),
-                    query_rows.as_ref().err().map(ToString::to_string),
-                );
-                let rows = query_rows?;
-                let columns = rows
-                    .iter()
-                    .map(|r| {
-                        Ok(TableColumn {
-                            name: r.try_get("column_name")?,
-                            data_type: r.try_get("data_type")?,
-                            nullable: r
-                                .try_get::<String, _>("is_nullable")
-                                .map(|v| v == "YES")
-                                .unwrap_or(false),
-                            default_value: r.try_get("column_default").ok(),
-                            primary_key: r.try_get("primary_key").unwrap_or(false),
-                            extra: if r
-                                .try_get::<String, _>("is_identity")
-                                .is_ok_and(|value| value == "YES")
-                            {
-                                let generation = r
-                                    .try_get::<Option<String>, _>("identity_generation")
-                                    .ok()
-                                    .flatten()
-                                    .unwrap_or_else(|| "BY DEFAULT".into());
-                                format!("GENERATED {generation} AS IDENTITY")
-                            } else if r
-                                .try_get::<String, _>("is_generated")
-                                .is_ok_and(|value| value == "ALWAYS")
-                            {
-                                r.try_get::<Option<String>, _>("generation_expression")
-                                    .ok()
-                                    .flatten()
-                                    .map(|expression| {
-                                        format!("GENERATED ALWAYS AS ({expression}) STORED")
-                                    })
-                                    .unwrap_or_else(|| "GENERATED ALWAYS".into())
-                            } else {
-                                String::new()
-                            },
-                            comment: r
-                                .try_get::<Option<String>, _>("column_comment")
-                                .unwrap_or(None),
-                        })
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                let (indexes, foreign_keys, index_ddls) =
-                    postgres_constraints(p, &schema, table, self.query_logger()).await?;
-                let quote = |name: &str| format!("\"{}\"", name.replace('"', "\"\""));
-                let primary_columns = columns
-                    .iter()
-                    .filter(|column| column.primary_key)
-                    .map(|column| quote(&column.name))
-                    .collect::<Vec<_>>();
-                let mut definitions = columns
-                    .iter()
-                    .map(|c| {
-                        let generated = c.extra.starts_with("GENERATED ");
-                        format!(
-                            "  {} {}{}{}{}",
-                            quote(&c.name),
-                            c.data_type,
-                            if generated {
-                                format!(" {}", c.extra)
-                            } else {
-                                String::new()
-                            },
-                            if c.nullable { "" } else { " NOT NULL" },
-                            if generated {
-                                String::new()
-                            } else {
-                                c.default_value
-                                    .as_ref()
-                                    .map(|default| format!(" DEFAULT {default}"))
-                                    .unwrap_or_default()
-                            }
-                        )
-                    })
-                    .collect::<Vec<_>>();
-                if !primary_columns.is_empty() {
-                    definitions.push(format!("  PRIMARY KEY ({})", primary_columns.join(", ")));
-                }
-                let mut foreign_groups: BTreeMap<String, Vec<&ForeignKeySchema>> = BTreeMap::new();
-                for foreign_key in &foreign_keys {
-                    foreign_groups
-                        .entry(foreign_key.name.clone())
-                        .or_default()
-                        .push(foreign_key);
-                }
-                for (name, keys) in foreign_groups {
-                    let first = keys[0];
-                    definitions.push(format!(
-                        "  CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({}) ON UPDATE {} ON DELETE {}",
-                        quote(&name),
-                        keys.iter().map(|key| quote(&key.column)).collect::<Vec<_>>().join(", "),
-                        match first.referenced_schema.as_deref() {
-                            Some(referenced_schema) => format!(
-                                "{}.{}",
-                                quote(referenced_schema),
-                                quote(&first.referenced_table)
-                            ),
-                            None => quote(&first.referenced_table),
-                        },
-                        keys.iter().map(|key| quote(&key.referenced_column)).collect::<Vec<_>>().join(", "),
-                        first.on_update,
-                        first.on_delete
-                    ));
-                }
-                let mut ddl = format!(
-                    "-- Reconstructed from PostgreSQL catalog metadata\nCREATE TABLE {qualified} (\n{}\n);",
-                    definitions.join(",\n")
-                );
-                for index_ddl in index_ddls {
-                    ddl.push_str(&format!("\n{index_ddl};"));
-                }
-                for column in &columns {
-                    if let Some(comment) = column.comment.as_deref() {
-                        ddl.push_str(&format!(
-                            "\nCOMMENT ON COLUMN {qualified}.{} IS '{}';",
-                            quote(&column.name),
-                            comment.replace('\'', "''")
-                        ));
-                    }
-                }
-                Ok(TableSchema {
-                    name: table.into(),
-                    columns,
-                    indexes,
-                    foreign_keys,
-                    ddl,
-                })
+            Self::Postgres(pool, ..) => {
+                let schema = if database.is_empty() {
+                    self.current_schema().await?.unwrap_or_default()
+                } else {
+                    database.to_owned()
+                };
+                Ok(
+                    postgres::describe(pool, &schema, table, self.query_logger(), None)
+                        .await?
+                        .0,
+                )
             }
             Self::Mysql(p, _, _tunnel) => {
-                const COLUMN_SQL: &str = "select column_name,column_type,is_nullable,column_default,column_key,extra,column_comment from information_schema.columns where table_schema=? and table_name=? order by ordinal_position";
+                let qualified = format!(
+                    "`{}`.`{}`",
+                    database.replace('`', "``"),
+                    table.replace('`', "``")
+                );
+                const COLUMN_SQL: &str = "select column_name,column_type,is_nullable,\
+                                          column_default,column_key,extra,column_comment from \
+                                          information_schema.columns where table_schema=? and \
+                                          table_name=? order by ordinal_position";
                 let started = std::time::Instant::now();
                 let query_rows = sqlx::query(COLUMN_SQL)
                     .bind(database)
@@ -1007,36 +780,38 @@ impl DatabaseDriver for NetworkDriver {
                     query_rows.as_ref().err().map(ToString::to_string),
                 );
                 let rows = query_rows?;
+                // MySQL 8 returns textual COLUMN_TYPE and COLUMN_DEFAULT metadata
+                // with a binary collation. Decode UTF-8, still reporting invalid text.
                 let columns = rows
                     .iter()
                     .map(|r| {
                         Ok(TableColumn {
-                            name: r.try_get("column_name")?,
-                            data_type: r.try_get("column_type")?,
-                            nullable: r
-                                .try_get::<String, _>("is_nullable")
-                                .map(|v| v == "YES")
-                                .unwrap_or(false),
-                            default_value: r.try_get("column_default").ok(),
-                            primary_key: r
-                                .try_get::<String, _>("column_key")
-                                .map(|v| v == "PRI")
-                                .unwrap_or(false),
-                            extra: r.try_get("extra").unwrap_or_default(),
-                            comment: r.try_get("column_comment").ok(),
+                            name: r.try_get_unchecked(0)?,
+                            data_type: r.try_get_unchecked(1)?,
+                            nullable: r.try_get_unchecked::<String, _>(2)? == "YES",
+                            default_value: r.try_get_unchecked(3)?,
+                            primary_key: r.try_get_unchecked::<String, _>(4)? == "PRI",
+                            extra: r.try_get_unchecked(5)?,
+                            comment: r
+                                .try_get_unchecked::<Option<String>, _>(6)?
+                                .filter(|v| !v.is_empty()),
                         })
                     })
                     .collect::<Result<Vec<_>>>()?;
                 let ddl_sql = format!("SHOW CREATE TABLE {qualified}");
                 let ddl_started = std::time::Instant::now();
-                let ddl_result = sqlx::query_scalar::<_, String>(&ddl_sql).fetch_one(p).await;
+                // SHOW CREATE TABLE returns (name, CREATE statement).
+                let ddl_result = sqlx::query(AssertSqlSafe(ddl_sql.as_str()))
+                    .fetch_one(p)
+                    .await
+                    .and_then(|r| r.try_get_unchecked::<String, _>(1));
                 self.log_query(
                     &ddl_sql,
                     ddl_started,
                     u64::from(ddl_result.is_ok()),
                     ddl_result.as_ref().err().map(ToString::to_string),
                 );
-                let ddl = ddl_result.unwrap_or_default();
+                let ddl = ddl_result.context("无法读取 MySQL 建表语句")?;
                 let (indexes, foreign_keys) =
                     mysql_constraints(p, database, table, self.query_logger()).await?;
                 Ok(TableSchema {
@@ -1050,144 +825,20 @@ impl DatabaseDriver for NetworkDriver {
         }
     }
     async fn execute_sql(&self, sql: &str) -> Result<Vec<QueryResultSet>> {
-        let kind = match self {
-            Self::Postgres(..) => DatabaseKind::Postgres,
-            Self::Mysql(..) => DatabaseKind::Mysql,
-        };
-        let statements = super::sql_splitter::split_sql_with_kind(sql, Some(&kind));
-        let mut results = Vec::new();
-        for statement in statements {
-            let statement_started = std::time::Instant::now();
-            let result = match self {
-                Self::Postgres(pool, active_pid, _tunnel) => {
-                    let mut conn = pool.acquire().await?;
-                    let pid_started = std::time::Instant::now();
-                    let pid_result = sqlx::query_scalar("select pg_backend_pid()")
-                        .fetch_one(&mut *conn)
-                        .await;
-                    self.log_query(
-                        "select pg_backend_pid()",
-                        pid_started,
-                        u64::from(pid_result.is_ok()),
-                        pid_result.as_ref().err().map(ToString::to_string),
-                    );
-                    let pid: i32 = pid_result?;
-                    active_pid.store(pid as u64, Ordering::SeqCst);
-                    let result: Result<QueryResultSet> = async {
-                        if returns_rows(&statement) {
-                            let rows = sqlx::query(&statement)
-                                .fetch_all(&mut *conn)
-                                .await
-                                .context("PostgreSQL query failed")?;
-                            let fallback_columns = if rows.is_empty() {
-                                (&mut *conn)
-                                    .describe(&statement)
-                                    .await
-                                    .ok()
-                                    .map(|description| {
-                                        description
-                                            .columns()
-                                            .iter()
-                                            .map(|column| Column {
-                                                name: column.name().to_owned(),
-                                            })
-                                            .collect()
-                                    })
-                                    .unwrap_or_default()
-                            } else {
-                                Vec::new()
-                            };
-                            Ok(pg_set(rows, fallback_columns))
-                        } else {
-                            sqlx::query(&statement)
-                                .execute(&mut *conn)
-                                .await
-                                .map(|r| QueryResultSet {
-                                    columns: vec![],
-                                    rows: std::sync::Arc::new(Vec::new()),
-                                    affected_rows: r.rows_affected(),
-                                })
-                                .context("PostgreSQL command failed")
-                        }
-                    }
-                    .await;
-                    active_pid.store(0, Ordering::SeqCst);
-                    result
-                }
-                Self::Mysql(pool, active_id, _tunnel) => {
-                    let mut conn = pool.acquire().await?;
-                    let id_started = std::time::Instant::now();
-                    let id_result = sqlx::query_scalar("select connection_id()")
-                        .fetch_one(&mut *conn)
-                        .await;
-                    self.log_query(
-                        "select connection_id()",
-                        id_started,
-                        u64::from(id_result.is_ok()),
-                        id_result.as_ref().err().map(ToString::to_string),
-                    );
-                    let id: u64 = id_result?;
-                    active_id.store(id, Ordering::SeqCst);
-                    let result: Result<QueryResultSet> = async {
-                        if returns_rows(&statement) {
-                            let rows = sqlx::query(&statement)
-                                .fetch_all(&mut *conn)
-                                .await
-                                .context("MySQL query failed")?;
-                            let fallback_columns = if rows.is_empty() {
-                                (&mut *conn)
-                                    .describe(&statement)
-                                    .await
-                                    .ok()
-                                    .map(|description| {
-                                        description
-                                            .columns()
-                                            .iter()
-                                            .map(|column| Column {
-                                                name: column.name().to_owned(),
-                                            })
-                                            .collect()
-                                    })
-                                    .unwrap_or_default()
-                            } else {
-                                Vec::new()
-                            };
-                            Ok(mysql_set(rows, fallback_columns))
-                        } else {
-                            sqlx::query(&statement)
-                                .execute(&mut *conn)
-                                .await
-                                .map(|r| QueryResultSet {
-                                    columns: vec![],
-                                    rows: std::sync::Arc::new(Vec::new()),
-                                    affected_rows: r.rows_affected(),
-                                })
-                                .context("MySQL command failed")
-                        }
-                    }
-                    .await;
-                    active_id.store(0, Ordering::SeqCst);
-                    result
-                }
-            };
-            self.log_query(
-                &statement,
-                statement_started,
-                result.as_ref().map_or(0, |result| {
-                    (result.rows.len() as u64).max(result.affected_rows)
-                }),
-                result.as_ref().err().map(ToString::to_string),
-            );
-            results.push(result?);
-        }
-        Ok(results)
+        self.execute_in_session(sql, console::Target::Editor).await
+    }
+
+    async fn execute_object_sql(&self, sql: &str) -> Result<Vec<QueryResultSet>> {
+        self.execute_in_session(sql, console::Target::Browser).await
     }
 
     async fn ensure_atomic_import_target(&self, table: &str) -> Result<()> {
         let Self::Mysql(pool, _, _) = self else {
             return Ok(());
         };
-        const ENGINE_SQL: &str = "SELECT t.engine, e.transactions FROM information_schema.tables t LEFT JOIN information_schema.engines e ON e.engine = t.engine WHERE t.table_schema = DATABASE() AND t.table_name = ?";
+        const ENGINE_SQL: &str = "SELECT t.engine, e.transactions FROM information_schema.tables \
+                                  t LEFT JOIN information_schema.engines e ON e.engine = t.engine \
+                                  WHERE t.table_schema = DATABASE() AND t.table_name = ?";
         let started = std::time::Instant::now();
         let query_result = sqlx::query(ENGINE_SQL)
             .bind(table)
@@ -1197,13 +848,13 @@ impl DatabaseDriver for NetworkDriver {
             Err(error) => Err(error.into()),
             Ok(None) => anyhow::bail!("target table was not found in the active MySQL database"),
             Ok(Some(row)) => {
-                let engine: Option<String> = row.try_get("engine")?;
-                let transactions: Option<String> = row.try_get("transactions")?;
+                let engine: Option<String> = row.try_get_unchecked(0)?;
+                let transactions: Option<String> = row.try_get_unchecked(1)?;
                 match (engine.as_deref(), transactions.as_deref()) {
                     (Some(_), Some("YES")) => Ok(()),
-                    (Some(engine), _) => anyhow::bail!(
-                        "MySQL table {table} uses {engine}, which cannot guarantee transactional import rollback"
-                    ),
+                    (Some(engine), _) => {
+                        anyhow::bail!("MySQL 表 {table} 使用 {engine}，无法保证事务回滚")
+                    }
                     _ => anyhow::bail!(
                         "MySQL table {table} has no verified transactional storage engine"
                     ),
@@ -1247,7 +898,9 @@ impl DatabaseDriver for NetworkDriver {
                     let mut affected = 0_u64;
                     for (index, statement) in statements.iter().enumerate() {
                         let started = std::time::Instant::now();
-                        let statement_result = sqlx::query(statement)
+                        // The transaction accepts complete reviewed statements. Values and
+                        // identifiers are encoded by the dialect-specific generator.
+                        let statement_result = sqlx::query(AssertSqlSafe(statement.as_str()))
                             .execute(&mut *transaction)
                             .await
                             .map_err(anyhow::Error::from)
@@ -1333,7 +986,9 @@ impl DatabaseDriver for NetworkDriver {
                     let mut affected = 0_u64;
                     for (index, statement) in statements.iter().enumerate() {
                         let started = std::time::Instant::now();
-                        let statement_result = sqlx::query(statement)
+                        // The transaction accepts complete reviewed statements. Values and
+                        // identifiers are encoded by the dialect-specific generator.
+                        let statement_result = sqlx::query(AssertSqlSafe(statement.as_str()))
                             .execute(&mut *transaction)
                             .await
                             .map_err(anyhow::Error::from)
@@ -1400,9 +1055,58 @@ impl DatabaseDriver for NetworkDriver {
             Self::Postgres(_, _, _tunnel) => DatabaseKind::Postgres,
             Self::Mysql(_, _, _tunnel) => DatabaseKind::Mysql,
         };
-        self.execute_sql(&super::page_query_sql(&kind, &r))
-            .await
-            .map(|mut x| x.remove(0))
+        let mut page = self
+            .execute_object_sql(&super::page_query_sql(&kind, &r))
+            .await?
+            .into_iter()
+            .next()
+            .context("未返回分页结果")?;
+        // The MySQL wire flag BINARY also applies to character columns using
+        // a _bin collation. The driver cannot disambiguate them from BLOBs
+        // in arbitrary expressions. For a table page we know the exact source.
+        if let Self::Mysql(pool, ..) = self
+            && page
+                .rows
+                .iter()
+                .flatten()
+                .any(|v| matches!(v, DbValue::Bytes(_)))
+        {
+            const TEXT_FIELDS: &str = "SELECT column_name FROM information_schema.columns WHERE \
+                                       table_schema=DATABASE() AND table_name=? AND \
+                                       character_set_name IS NOT NULL";
+            let started = std::time::Instant::now();
+            let fields = sqlx::query(TEXT_FIELDS)
+                .bind(&r.table)
+                .fetch_all(pool)
+                .await;
+            self.log_query(
+                TEXT_FIELDS,
+                started,
+                fields.as_ref().map_or(0, |rows| rows.len() as u64),
+                fields.as_ref().err().map(ToString::to_string),
+            );
+            let names = fields?
+                .iter()
+                .map(|row| row.try_get_unchecked::<String, _>(0))
+                .collect::<sqlx::Result<std::collections::BTreeSet<_>>>()?;
+            let text_columns = page
+                .columns
+                .iter()
+                .enumerate()
+                .filter_map(|(index, col)| names.contains(&col.name).then_some(index))
+                .collect::<Vec<_>>();
+            for row in Arc::make_mut(&mut page.rows) {
+                for &index in &text_columns {
+                    if let Some(DbValue::Bytes(bytes)) = row.get_mut(index) {
+                        row[index] = match String::from_utf8(std::mem::take(bytes)) {
+                            Ok(text) => DbValue::Text(text),
+                            Err(error) => DbValue::Bytes(error.into_bytes()),
+                        };
+                    }
+                }
+            }
+        }
+        Ok(page)
     }
     async fn count_rows(&self, table: &str, where_clause: Option<&str>) -> Result<u64> {
         let kind = match self {
@@ -1410,7 +1114,7 @@ impl DatabaseDriver for NetworkDriver {
             Self::Mysql(_, _, _tunnel) => DatabaseKind::Mysql,
         };
         let sql = super::count_query_sql(&kind, table, where_clause);
-        let result = self.execute_sql(&sql).await?;
+        let result = self.execute_object_sql(&sql).await?;
         match result
             .first()
             .and_then(|set| set.rows.first())
@@ -1424,7 +1128,10 @@ impl DatabaseDriver for NetworkDriver {
     async fn estimate_rows(&self, table: &str) -> Result<Option<u64>> {
         match self {
             Self::Postgres(pool, _, _tunnel) => {
-                const SQL: &str = "select case when c.reltuples < 0 then null else c.reltuples::bigint end from pg_class c join pg_namespace n on n.oid = c.relnamespace where c.relname = $1 and n.nspname = current_schema() and c.relkind in ('r', 'p')";
+                const SQL: &str = "select case when c.reltuples < 0 then null else \
+                                   c.reltuples::bigint end from pg_class c join pg_namespace n on \
+                                   n.oid = c.relnamespace where c.relname = $1 and n.nspname = \
+                                   current_schema() and c.relkind in ('r', 'p')";
                 let started = std::time::Instant::now();
                 let result = sqlx::query_scalar::<_, i64>(SQL)
                     .bind(table)
@@ -1440,7 +1147,8 @@ impl DatabaseDriver for NetworkDriver {
                 Ok(count.map(|count| count.max(0) as u64))
             }
             Self::Mysql(pool, _, _tunnel) => {
-                const SQL: &str = "select table_rows from information_schema.tables where table_schema = database() and table_name = ?";
+                const SQL: &str = "select table_rows from information_schema.tables where \
+                                   table_schema = database() and table_name = ?";
                 let started = std::time::Instant::now();
                 let result = sqlx::query_scalar::<_, u64>(SQL)
                     .bind(table)
@@ -1459,15 +1167,16 @@ impl DatabaseDriver for NetworkDriver {
     }
     async fn cancel_running_query(&self) -> Result<()> {
         match self {
-            Self::Postgres(pool, pid, _tunnel) => {
+            Self::Postgres(pool, pid, context) => {
                 let id = pid.load(Ordering::SeqCst) as i32;
                 if id != 0 {
                     let started = std::time::Instant::now();
-                    let Some(mut connection) = pool.try_acquire() else {
-                        anyhow::bail!(
-                            "no idle PostgreSQL connection is available to cancel the query"
-                        );
-                    };
+                    let mut connection = tokio::time::timeout(
+                        std::time::Duration::from_millis(1000),
+                        pool.acquire(),
+                    )
+                    .await
+                    .context("获取PostgreSQL取消连接超时")??;
                     let result = match tokio::time::timeout(
                         std::time::Duration::from_millis(800),
                         sqlx::query_scalar("select pg_cancel_backend($1)")
@@ -1491,6 +1200,16 @@ impl DatabaseDriver for NetworkDriver {
                     if !cancelled {
                         anyhow::bail!("PostgreSQL did not cancel backend {id}");
                     }
+                    if !context
+                        .console
+                        .try_lock()
+                        .is_ok_and(|session| !session.pending)
+                    {
+                        context
+                            .transaction
+                            .lock()
+                            .observe(&DatabaseKind::Postgres, "", false);
+                    }
                     let _ = pid.compare_exchange(id as u64, 0, Ordering::SeqCst, Ordering::SeqCst);
                 }
             }
@@ -1499,12 +1218,15 @@ impl DatabaseDriver for NetworkDriver {
                 if id != 0 {
                     let sql = format!("KILL QUERY {id}");
                     let started = std::time::Instant::now();
-                    let Some(mut connection) = pool.try_acquire() else {
-                        anyhow::bail!("no idle MySQL connection is available to cancel the query");
-                    };
+                    let mut connection = tokio::time::timeout(
+                        std::time::Duration::from_millis(1000),
+                        pool.acquire(),
+                    )
+                    .await
+                    .context("获取MySQL取消连接超时")??;
                     let result = match tokio::time::timeout(
                         std::time::Duration::from_millis(800),
-                        sqlx::query(&sql).execute(&mut *connection),
+                        sqlx::query(AssertSqlSafe(sql.as_str())).execute(&mut *connection),
                     )
                     .await
                     {
@@ -1530,13 +1252,15 @@ impl DatabaseDriver for NetworkDriver {
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
+    use tokio::net::TcpListener;
+
     use super::NetworkDriver;
     use crate::{
         config::connection::{ConnectionConfig, DatabaseKind},
         db::{DatabaseDriver, PageQueryRequest, value::DbValue},
     };
-    use std::time::{Duration, Instant};
-    use tokio::net::TcpListener;
 
     async fn live_database_smoke(uri: &str, expected_kind: DatabaseKind) -> anyhow::Result<()> {
         let parsed_uri = url::Url::parse(uri)?;
@@ -1550,10 +1274,100 @@ mod tests {
             config.kind == expected_kind,
             "URI has the wrong database kind"
         );
-        let driver = NetworkDriver::connect(&config, password.as_deref()).await?;
+        let driver = NetworkDriver::connect(&config, password.as_deref(), None).await?;
         let server = driver.ping().await?;
         anyhow::ensure!(!server.version.is_empty(), "server version is empty");
 
+        let decimal = "12345678901234567890.01230000";
+        let number = driver
+            .execute_sql(&format!(
+                "SELECT CAST('{decimal}' AS DECIMAL(30,8)) AS total"
+            ))
+            .await?;
+        anyhow::ensure!(
+            number[0].rows[0][0] == DbValue::Text(decimal.into()),
+            "DECIMAL changed: {:?}",
+            number[0].rows
+        );
+        driver
+            .execute_sql(
+                "CREATE TEMPORARY TABLE tabula_session_check (n INTEGER); INSERT INTO \
+                 tabula_session_check VALUES (7); BEGIN;",
+            )
+            .await?;
+        assert!(driver.editor_transaction().is_open());
+        assert!(driver.ensure_can_reopen().is_err());
+        driver
+            .execute_sql("UPDATE tabula_session_check SET n=8")
+            .await?;
+        driver.ping().await?;
+        driver.execute_sql("ROLLBACK").await?;
+        assert!(!driver.editor_transaction().is_open());
+        driver.ensure_can_reopen()?;
+        let check = driver
+            .execute_sql("SELECT n FROM tabula_session_check")
+            .await?;
+        anyhow::ensure!(
+            check[0].rows[0][0] == DbValue::Int(7),
+            "session transaction lost"
+        );
+        if expected_kind == DatabaseKind::Postgres {
+            let result = driver
+                .execute_sql(
+                    "SELECT 'b10439b3-06f0-433b-aaeb-a62e0eb00019'::uuid,ARRAY[1,2]::int[],\
+                     decode('00ff','hex'),NULL::int,1.25::real",
+                )
+                .await?;
+            anyhow::ensure!(
+                result[0].rows[0]
+                    == [
+                        DbValue::Text("b10439b3-06f0-433b-aaeb-a62e0eb00019".into()),
+                        DbValue::Text("{1,2}".into()),
+                        DbValue::Bytes(vec![0, 255]),
+                        DbValue::Null,
+                        DbValue::Float(1.25)
+                    ],
+                "PostgreSQL type mismatch: {:?}",
+                result[0].rows
+            );
+            driver.execute_sql("BEGIN").await?;
+            anyhow::ensure!(driver.execute_sql("SELECT 1/0").await.is_err());
+            assert_eq!(
+                driver.editor_transaction(),
+                crate::db::Transaction::NeedsRollback
+            );
+            driver.execute_sql("ROLLBACK").await?;
+            driver.ensure_can_reopen()?;
+        }
+
+        let slow_query = match expected_kind {
+            DatabaseKind::Postgres => "SELECT pg_sleep(6)",
+            _ => "SELECT SLEEP(6)",
+        };
+        if expected_kind == DatabaseKind::Postgres {
+            driver.execute_sql("BEGIN").await?;
+        }
+        tokio::select! {
+            result=driver.execute_sql(slow_query)=>anyhow::bail!("query finished before cancellation: {result:?}"),
+            _=tokio::time::sleep(Duration::from_millis(250))=>driver.cancel_running_query().await?,
+        }
+        if expected_kind == DatabaseKind::Postgres {
+            assert_eq!(
+                driver.editor_transaction(),
+                crate::db::Transaction::NeedsRollback
+            );
+            driver.execute_sql("ROLLBACK").await?;
+            driver.ensure_can_reopen()?;
+        }
+        let query = tokio::time::timeout(
+            Duration::from_secs(2),
+            driver.execute_sql("SELECT n FROM tabula_session_check"),
+        )
+        .await??;
+        anyhow::ensure!(
+            query[0].rows[0][0] == DbValue::Int(7),
+            "session unavailable after cancellation"
+        );
         let suffix = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_nanos();
@@ -1565,10 +1379,36 @@ mod tests {
         };
         driver
             .execute_sql(&format!(
-                "CREATE TABLE {table} (id INTEGER PRIMARY KEY, payload VARCHAR(80) NOT NULL, active BOOLEAN NOT NULL, small_value {small_integer_type} NOT NULL); INSERT INTO {table} (id, payload, active, small_value) VALUES (1, 'alpha', TRUE, 7), (2, 'beta', FALSE, 1);"
+                "CREATE TABLE {table} (id INTEGER PRIMARY KEY, payload VARCHAR(80) NOT NULL, \
+                 active BOOLEAN NOT NULL, small_value {small_integer_type} NOT NULL); INSERT INTO \
+                 {table} (id, payload, active, small_value) VALUES (1, 'alpha', TRUE, 7), (2, \
+                 'beta', FALSE, 1);"
             ))
             .await?;
 
+        let namespace = config.catalog_namespace();
+        let metadata = driver.describe_table(namespace, &table).await?;
+        assert_eq!(metadata.columns[0].name, "id");
+        assert!(metadata.columns[0].primary_key);
+        assert!(!metadata.columns[1].nullable);
+        assert!(
+            metadata.ddl.to_ascii_uppercase().contains("CREATE TABLE"),
+            "{}",
+            metadata.ddl
+        );
+        assert!(
+            metadata
+                .indexes
+                .iter()
+                .any(|idx| idx.unique && idx.columns == ["id"])
+        );
+        // A same-named temporary table must remain private to the SQL editor.
+        driver
+            .execute_sql(&format!(
+                "CREATE TEMPORARY TABLE {table} (shadow INTEGER); INSERT INTO {table} VALUES (42)"
+            ))
+            .await?;
+        driver.ensure_atomic_import_target(&table).await?;
         let page = driver
             .query_page(PageQueryRequest {
                 table: table.clone(),
@@ -1589,6 +1429,13 @@ mod tests {
         anyhow::ensure!(page.rows[0][3] == DbValue::Int(1));
         anyhow::ensure!(driver.count_rows(&table, Some("payload = 'beta'")).await? == 1);
 
+        let shadow = driver
+            .execute_sql(&format!("SELECT shadow FROM {table}"))
+            .await?;
+        assert_eq!(shadow[0].rows[0][0], DbValue::Int(42));
+        driver
+            .execute_object_sql(&format!("DROP TABLE {table}"))
+            .await?;
         driver.execute_sql(&format!("DROP TABLE {table}")).await?;
         Ok(())
     }
@@ -1610,7 +1457,7 @@ mod tests {
         .expect("valid MySQL URI");
 
         let started = Instant::now();
-        let result = NetworkDriver::connect(&config, None).await;
+        let result = NetworkDriver::connect(&config, None, None).await;
 
         assert!(result.is_err());
         assert!(started.elapsed() >= Duration::from_secs(4));

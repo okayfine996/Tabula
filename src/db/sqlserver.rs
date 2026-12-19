@@ -1,11 +1,3 @@
-use super::{
-    Column, DatabaseDriver, PageQueryRequest, QueryResultSet, ServerInfo,
-    schema::{ForeignKeySchema, IndexSchema, TableColumn, TableSchema},
-    value::DbValue,
-};
-use crate::{config::connection::ConnectionConfig, state::RawQueryLogger};
-use anyhow::{Context, Result};
-use async_trait::async_trait;
 use std::{
     sync::{
         Arc,
@@ -13,9 +5,20 @@ use std::{
     },
     time::Instant,
 };
+
+use anyhow::{Context, Result};
+use async_trait::async_trait;
+use secrecy::SecretString;
 use tiberius::{AuthMethod, Client, ColumnData, Config, EncryptionLevel, FromSqlOwned, Query, Row};
 use tokio::{net::TcpStream, sync::Mutex};
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
+
+use super::{
+    Column, DatabaseDriver, PageQueryRequest, QueryResultSet, ServerInfo,
+    schema::{ForeignKeySchema, IndexSchema, TableColumn, TableSchema},
+    value::DbValue,
+};
+use crate::{config::connection::ConnectionConfig, state::RawQueryLogger};
 
 type SqlServerClient = Client<Compat<TcpStream>>;
 
@@ -32,7 +35,11 @@ pub struct SqlServerDriver {
 }
 
 impl SqlServerDriver {
-    pub async fn connect(config: &ConnectionConfig, password: Option<&str>) -> Result<Self> {
+    pub async fn connect(
+        config: &ConnectionConfig,
+        password: Option<&str>,
+        ssh_secret: Option<&SecretString>,
+    ) -> Result<Self> {
         if config.ssl_cert.is_some() != config.ssl_key.is_some() {
             anyhow::bail!(
                 "SQL Server mutual TLS requires both a client certificate and private key"
@@ -44,7 +51,7 @@ impl SqlServerDriver {
             Some(Arc::new(
                 tokio::time::timeout(
                     std::time::Duration::from_secs(5),
-                    super::ssh_tunnel::SshTunnel::open(ssh, &config.id, host, port),
+                    super::ssh_tunnel::SshTunnel::open(ssh, ssh_secret, host, port),
                 )
                 .await
                 .context("SSH tunnel connection timed out after 5 seconds")??,
@@ -294,22 +301,56 @@ impl DatabaseDriver for SqlServerDriver {
 
     async fn list_tables(&self, database: &str) -> Result<Vec<String>> {
         self.use_database(database).await?;
-        Ok(self.first_rows("SELECT s.name + '.' + t.name AS name FROM sys.tables t JOIN sys.schemas s ON s.schema_id=t.schema_id ORDER BY s.name,t.name").await?.iter().map(|row| text(row, "name")).collect())
+        Ok(self
+            .first_rows(
+                "SELECT s.name + '.' + t.name AS name FROM sys.tables t JOIN sys.schemas s ON \
+                 s.schema_id=t.schema_id ORDER BY s.name,t.name",
+            )
+            .await?
+            .iter()
+            .map(|row| text(row, "name"))
+            .collect())
     }
 
     async fn list_views(&self, database: &str) -> Result<Vec<String>> {
         self.use_database(database).await?;
-        Ok(self.first_rows("SELECT s.name + '.' + v.name AS name FROM sys.views v JOIN sys.schemas s ON s.schema_id=v.schema_id ORDER BY s.name,v.name").await?.iter().map(|row| text(row, "name")).collect())
+        Ok(self
+            .first_rows(
+                "SELECT s.name + '.' + v.name AS name FROM sys.views v JOIN sys.schemas s ON \
+                 s.schema_id=v.schema_id ORDER BY s.name,v.name",
+            )
+            .await?
+            .iter()
+            .map(|row| text(row, "name"))
+            .collect())
     }
 
     async fn list_indexes(&self, database: &str) -> Result<Vec<String>> {
         self.use_database(database).await?;
-        Ok(self.first_rows("SELECT s.name + '.' + t.name + '.' + i.name AS name FROM sys.indexes i JOIN sys.tables t ON t.object_id=i.object_id JOIN sys.schemas s ON s.schema_id=t.schema_id WHERE i.name IS NOT NULL ORDER BY s.name,t.name,i.name").await?.iter().map(|row| text(row, "name")).collect())
+        Ok(self
+            .first_rows(
+                "SELECT s.name + '.' + t.name + '.' + i.name AS name FROM sys.indexes i JOIN \
+                 sys.tables t ON t.object_id=i.object_id JOIN sys.schemas s ON \
+                 s.schema_id=t.schema_id WHERE i.name IS NOT NULL ORDER BY s.name,t.name,i.name",
+            )
+            .await?
+            .iter()
+            .map(|row| text(row, "name"))
+            .collect())
     }
 
     async fn list_functions(&self, database: &str) -> Result<Vec<String>> {
         self.use_database(database).await?;
-        Ok(self.first_rows("SELECT s.name + '.' + o.name AS name FROM sys.objects o JOIN sys.schemas s ON s.schema_id=o.schema_id WHERE o.type IN ('FN','IF','TF','FS','FT') ORDER BY s.name,o.name").await?.iter().map(|row| text(row, "name")).collect())
+        Ok(self
+            .first_rows(
+                "SELECT s.name + '.' + o.name AS name FROM sys.objects o JOIN sys.schemas s ON \
+                 s.schema_id=o.schema_id WHERE o.type IN ('FN','IF','TF','FS','FT') ORDER BY \
+                 s.name,o.name",
+            )
+            .await?
+            .iter()
+            .map(|row| text(row, "name"))
+            .collect())
     }
 
     async fn describe_view(&self, database: &str, view: &str) -> Result<String> {
@@ -331,7 +372,33 @@ impl DatabaseDriver for SqlServerDriver {
         self.use_database(database).await?;
         let (schema_name, table_name) = table.split_once('.').unwrap_or(("dbo", table));
         let sql = format!(
-            "SELECT c.name, CASE WHEN TYPE_NAME(c.user_type_id) IN ('varchar','char','varbinary','binary') THEN TYPE_NAME(c.user_type_id)+'('+CASE WHEN c.max_length=-1 THEN 'max' ELSE CAST(c.max_length AS varchar(10)) END+')' WHEN TYPE_NAME(c.user_type_id) IN ('nvarchar','nchar') THEN TYPE_NAME(c.user_type_id)+'('+CASE WHEN c.max_length=-1 THEN 'max' ELSE CAST(c.max_length/2 AS varchar(10)) END+')' WHEN TYPE_NAME(c.user_type_id) IN ('decimal','numeric') THEN TYPE_NAME(c.user_type_id)+'('+CAST(c.precision AS varchar(10))+','+CAST(c.scale AS varchar(10))+')' WHEN TYPE_NAME(c.user_type_id) IN ('time','datetime2','datetimeoffset') THEN TYPE_NAME(c.user_type_id)+'('+CAST(c.scale AS varchar(10))+')' ELSE TYPE_NAME(c.user_type_id) END AS data_type, c.is_nullable, dc.definition AS default_value, c.is_identity, CONVERT(nvarchar(100), identity_column.seed_value) AS identity_seed, CONVERT(nvarchar(100), identity_column.increment_value) AS identity_increment, computed.definition AS computed_definition, computed.is_persisted AS computed_persisted, CAST(CASE WHEN pk.column_id IS NULL THEN 0 ELSE 1 END AS bit) AS is_primary, CAST(ep.value AS nvarchar(max)) AS column_comment FROM sys.columns c JOIN sys.tables t ON t.object_id=c.object_id JOIN sys.schemas s ON s.schema_id=t.schema_id LEFT JOIN sys.default_constraints dc ON dc.object_id=c.default_object_id LEFT JOIN sys.identity_columns identity_column ON identity_column.object_id=c.object_id AND identity_column.column_id=c.column_id LEFT JOIN sys.computed_columns computed ON computed.object_id=c.object_id AND computed.column_id=c.column_id LEFT JOIN sys.extended_properties ep ON ep.major_id=c.object_id AND ep.minor_id=c.column_id AND ep.name='MS_Description' LEFT JOIN (SELECT ic.object_id,ic.column_id FROM sys.indexes i JOIN sys.index_columns ic ON ic.object_id=i.object_id AND ic.index_id=i.index_id WHERE i.is_primary_key=1) pk ON pk.object_id=c.object_id AND pk.column_id=c.column_id WHERE s.name={} AND t.name={} ORDER BY c.column_id",
+            "SELECT c.name, CASE WHEN TYPE_NAME(c.user_type_id) IN \
+             ('varchar','char','varbinary','binary') THEN TYPE_NAME(c.user_type_id)+'('+CASE WHEN \
+             c.max_length=-1 THEN 'max' ELSE CAST(c.max_length AS varchar(10)) END+')' WHEN \
+             TYPE_NAME(c.user_type_id) IN ('nvarchar','nchar') THEN \
+             TYPE_NAME(c.user_type_id)+'('+CASE WHEN c.max_length=-1 THEN 'max' ELSE \
+             CAST(c.max_length/2 AS varchar(10)) END+')' WHEN TYPE_NAME(c.user_type_id) IN \
+             ('decimal','numeric') THEN TYPE_NAME(c.user_type_id)+'('+CAST(c.precision AS \
+             varchar(10))+','+CAST(c.scale AS varchar(10))+')' WHEN TYPE_NAME(c.user_type_id) IN \
+             ('time','datetime2','datetimeoffset') THEN \
+             TYPE_NAME(c.user_type_id)+'('+CAST(c.scale AS varchar(10))+')' ELSE \
+             TYPE_NAME(c.user_type_id) END AS data_type, c.is_nullable, dc.definition AS \
+             default_value, c.is_identity, CONVERT(nvarchar(100), identity_column.seed_value) AS \
+             identity_seed, CONVERT(nvarchar(100), identity_column.increment_value) AS \
+             identity_increment, computed.definition AS computed_definition, \
+             computed.is_persisted AS computed_persisted, CAST(CASE WHEN pk.column_id IS NULL \
+             THEN 0 ELSE 1 END AS bit) AS is_primary, CAST(ep.value AS nvarchar(max)) AS \
+             column_comment FROM sys.columns c JOIN sys.tables t ON t.object_id=c.object_id JOIN \
+             sys.schemas s ON s.schema_id=t.schema_id LEFT JOIN sys.default_constraints dc ON \
+             dc.object_id=c.default_object_id LEFT JOIN sys.identity_columns identity_column ON \
+             identity_column.object_id=c.object_id AND identity_column.column_id=c.column_id LEFT \
+             JOIN sys.computed_columns computed ON computed.object_id=c.object_id AND \
+             computed.column_id=c.column_id LEFT JOIN sys.extended_properties ep ON \
+             ep.major_id=c.object_id AND ep.minor_id=c.column_id AND ep.name='MS_Description' \
+             LEFT JOIN (SELECT ic.object_id,ic.column_id FROM sys.indexes i JOIN \
+             sys.index_columns ic ON ic.object_id=i.object_id AND ic.index_id=i.index_id WHERE \
+             i.is_primary_key=1) pk ON pk.object_id=c.object_id AND pk.column_id=c.column_id \
+             WHERE s.name={} AND t.name={} ORDER BY c.column_id",
             sql_literal(schema_name),
             sql_literal(table_name)
         );
@@ -400,7 +467,14 @@ impl DatabaseDriver for SqlServerDriver {
             })
             .collect::<Vec<_>>();
         let index_sql = format!(
-            "SELECT i.name AS index_name, i.is_unique, i.is_primary_key, i.type_desc, c.name AS column_name, ic.key_ordinal, ic.is_descending_key, ic.is_included_column, i.filter_definition FROM sys.indexes i JOIN sys.tables t ON t.object_id=i.object_id JOIN sys.schemas s ON s.schema_id=t.schema_id JOIN sys.index_columns ic ON ic.object_id=i.object_id AND ic.index_id=i.index_id JOIN sys.columns c ON c.object_id=ic.object_id AND c.column_id=ic.column_id WHERE s.name={} AND t.name={} AND i.is_hypothetical=0 ORDER BY i.name,ic.is_included_column,ic.key_ordinal,ic.index_column_id",
+            "SELECT i.name AS index_name, i.is_unique, i.is_primary_key, i.type_desc, c.name AS \
+             column_name, ic.key_ordinal, ic.is_descending_key, ic.is_included_column, \
+             i.filter_definition FROM sys.indexes i JOIN sys.tables t ON t.object_id=i.object_id \
+             JOIN sys.schemas s ON s.schema_id=t.schema_id JOIN sys.index_columns ic ON \
+             ic.object_id=i.object_id AND ic.index_id=i.index_id JOIN sys.columns c ON \
+             c.object_id=ic.object_id AND c.column_id=ic.column_id WHERE s.name={} AND t.name={} \
+             AND i.is_hypothetical=0 ORDER BY \
+             i.name,ic.is_included_column,ic.key_ordinal,ic.index_column_id",
             sql_literal(schema_name),
             sql_literal(table_name)
         );
@@ -450,6 +524,7 @@ impl DatabaseDriver for SqlServerDriver {
             .iter()
             .filter(|(_, (_, _, _, _, primary))| !primary)
             .map(|(name, (unique, index_type, columns, _, _))| IndexSchema {
+                simple: false,
                 name: name.clone(),
                 columns: columns.iter().map(|(name, _, _)| name.clone()).collect(),
                 unique: *unique,
@@ -457,7 +532,17 @@ impl DatabaseDriver for SqlServerDriver {
             })
             .collect();
         let fk_sql = format!(
-            "SELECT fk.name AS fk_name, pc.name AS column_name, rs.name + '.' + rt.name AS referenced_table, rc.name AS referenced_column, fk.update_referential_action_desc AS on_update, fk.delete_referential_action_desc AS on_delete FROM sys.foreign_keys fk JOIN sys.tables pt ON pt.object_id=fk.parent_object_id JOIN sys.schemas ps ON ps.schema_id=pt.schema_id JOIN sys.foreign_key_columns fkc ON fkc.constraint_object_id=fk.object_id JOIN sys.columns pc ON pc.object_id=fkc.parent_object_id AND pc.column_id=fkc.parent_column_id JOIN sys.tables rt ON rt.object_id=fk.referenced_object_id JOIN sys.schemas rs ON rs.schema_id=rt.schema_id JOIN sys.columns rc ON rc.object_id=fkc.referenced_object_id AND rc.column_id=fkc.referenced_column_id WHERE ps.name={} AND pt.name={} ORDER BY fk.name,fkc.constraint_column_id",
+            "SELECT fk.name AS fk_name, pc.name AS column_name, rs.name + '.' + rt.name AS \
+             referenced_table, rc.name AS referenced_column, fk.update_referential_action_desc AS \
+             on_update, fk.delete_referential_action_desc AS on_delete FROM sys.foreign_keys fk \
+             JOIN sys.tables pt ON pt.object_id=fk.parent_object_id JOIN sys.schemas ps ON \
+             ps.schema_id=pt.schema_id JOIN sys.foreign_key_columns fkc ON \
+             fkc.constraint_object_id=fk.object_id JOIN sys.columns pc ON \
+             pc.object_id=fkc.parent_object_id AND pc.column_id=fkc.parent_column_id JOIN \
+             sys.tables rt ON rt.object_id=fk.referenced_object_id JOIN sys.schemas rs ON \
+             rs.schema_id=rt.schema_id JOIN sys.columns rc ON \
+             rc.object_id=fkc.referenced_object_id AND rc.column_id=fkc.referenced_column_id \
+             WHERE ps.name={} AND pt.name={} ORDER BY fk.name,fkc.constraint_column_id",
             sql_literal(schema_name),
             sql_literal(table_name)
         );
@@ -636,7 +721,9 @@ impl DatabaseDriver for SqlServerDriver {
         for column in &columns {
             if let Some(comment) = column.comment.as_deref() {
                 ddl.push_str(&format!(
-                    "\nEXEC sys.sp_addextendedproperty @name=N'MS_Description', @value={}, @level0type=N'SCHEMA', @level0name={}, @level1type=N'TABLE', @level1name={}, @level2type=N'COLUMN', @level2name={};",
+                    "\nEXEC sys.sp_addextendedproperty @name=N'MS_Description', @value={}, \
+                     @level0type=N'SCHEMA', @level0name={}, @level1type=N'TABLE', @level1name={}, \
+                     @level2type=N'COLUMN', @level2name={};",
                     sql_literal(comment),
                     sql_literal(schema_name),
                     sql_literal(table_name),
@@ -702,7 +789,9 @@ impl DatabaseDriver for SqlServerDriver {
             }
 
             let plan_started = Instant::now();
-            let plan: Result<Vec<QueryResultSet>> = if enable.is_ok() {
+            let plan: Result<Vec<QueryResultSet>> = if let Err(error) = enable {
+                Err(error)
+            } else {
                 match Query::new(sql).query(client).await {
                     Ok(stream) => stream
                         .into_results()
@@ -711,8 +800,6 @@ impl DatabaseDriver for SqlServerDriver {
                         .map_err(anyhow::Error::from),
                     Err(error) => Err(error.into()),
                 }
-            } else {
-                Err(enable.unwrap_err())
             };
             let plan_rows = plan
                 .as_ref()
@@ -805,12 +892,12 @@ impl DatabaseDriver for SqlServerDriver {
                     .execute(sql, &[])
                     .await
                     .map_err(anyhow::Error::from)
-                    .map_err(|error| error.context(format!("IMPORT_ROW_INDEX={index}")))
                     .and_then(|result| {
                         let rows = result.rows_affected().iter().sum();
                         super::ensure_staged_row_was_affected(sql, rows)?;
                         Ok(result)
-                    });
+                    })
+                    .map_err(|error| error.context(format!("IMPORT_ROW_INDEX={index}")));
                 let rows = statement_result
                     .as_ref()
                     .map_or(0, |result| result.rows_affected().iter().sum());
@@ -1011,6 +1098,47 @@ impl DatabaseDriver for SqlServerDriver {
     }
 }
 
+async fn session_id(client: &mut SqlServerClient) -> Result<i32> {
+    client
+        .query("SELECT @@SPID AS spid", &[])
+        .await?
+        .into_results()
+        .await?
+        .first()
+        .and_then(|rows| rows.first())
+        .and_then(|row| row.try_get::<i32, _>("spid").ok().flatten())
+        .context("could not determine SQL Server session id")
+}
+
+async fn connect_client(
+    tds: &Config,
+    host: &str,
+    port: u16,
+    ssh_tunnel: Option<&Arc<super::ssh_tunnel::SshTunnel>>,
+) -> Result<SqlServerClient> {
+    let tcp = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        if let Some(tunnel) = ssh_tunnel {
+            TcpStream::connect(tunnel.local_addr()).await
+        } else {
+            TcpStream::connect((host, port)).await
+        }
+    })
+    .await
+    .context("SQL Server connection timed out after 5 seconds")??;
+    tcp.set_nodelay(true)?;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        Client::connect(tds.clone(), tcp.compat_write()),
+    )
+    .await
+    .context("SQL Server login timed out after 5 seconds")?
+    .context("connect to SQL Server")
+}
+
+fn sql_literal(value: &str) -> String {
+    format!("N'{}'", value.replace('\'', "''"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::SqlServerDriver;
@@ -1032,7 +1160,7 @@ mod tests {
         });
         let config = ConnectionConfig::from_uri("SQL Server integration test", &uri)
             .expect("valid SQL Server connection configuration");
-        let driver = SqlServerDriver::connect(&config, password.as_deref())
+        let driver = SqlServerDriver::connect(&config, password.as_deref(), None)
             .await
             .expect("connect to SQL Server");
         let server = driver.ping().await.expect("ping SQL Server");
@@ -1045,7 +1173,8 @@ mod tests {
         let table = format!("tabula_it_{}_{}", std::process::id(), suffix);
         driver
             .execute_sql(&format!(
-                "CREATE TABLE dbo.{table} (id INT NOT NULL PRIMARY KEY, payload NVARCHAR(80) NOT NULL); INSERT INTO dbo.{table} (id, payload) VALUES (1, N'alpha'), (2, N'beta')"
+                "CREATE TABLE dbo.{table} (id INT NOT NULL PRIMARY KEY, payload NVARCHAR(80) NOT \
+                 NULL); INSERT INTO dbo.{table} (id, payload) VALUES (1, N'alpha'), (2, N'beta')"
             ))
             .await
             .expect("create and seed SQL Server smoke table");
@@ -1087,45 +1216,4 @@ mod tests {
         result.expect("SQL Server table catalog and paging smoke test");
         cleanup.expect("drop SQL Server smoke table");
     }
-}
-
-async fn session_id(client: &mut SqlServerClient) -> Result<i32> {
-    client
-        .query("SELECT @@SPID AS spid", &[])
-        .await?
-        .into_results()
-        .await?
-        .first()
-        .and_then(|rows| rows.first())
-        .and_then(|row| row.try_get::<i32, _>("spid").ok().flatten())
-        .context("could not determine SQL Server session id")
-}
-
-async fn connect_client(
-    tds: &Config,
-    host: &str,
-    port: u16,
-    ssh_tunnel: Option<&Arc<super::ssh_tunnel::SshTunnel>>,
-) -> Result<SqlServerClient> {
-    let tcp = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        if let Some(tunnel) = ssh_tunnel {
-            TcpStream::connect(tunnel.local_addr()).await
-        } else {
-            TcpStream::connect((host, port)).await
-        }
-    })
-    .await
-    .context("SQL Server connection timed out after 5 seconds")??;
-    tcp.set_nodelay(true)?;
-    tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        Client::connect(tds.clone(), tcp.compat_write()),
-    )
-    .await
-    .context("SQL Server login timed out after 5 seconds")?
-    .context("connect to SQL Server")
-}
-
-fn sql_literal(value: &str) -> String {
-    format!("N'{}'", value.replace('\'', "''"))
 }

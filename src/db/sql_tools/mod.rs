@@ -1,0 +1,261 @@
+//! Offline editor operations. All edits use byte ranges in the original text.
+//! SQL is never round-tripped through the AST printer.
+pub mod insight;
+pub mod refactor;
+use std::ops::Range;
+
+use anyhow::{Context, Result, ensure};
+use sqlparser::{
+    dialect::{
+        ClickHouseDialect, Dialect, GenericDialect, MsSqlDialect, MySqlDialect, PostgreSqlDialect,
+        SQLiteDialect,
+    },
+    parser::Parser,
+    tokenizer::{Location, Token, Tokenizer, Whitespace},
+};
+
+use crate::config::connection::DatabaseKind as Db;
+
+pub(super) fn dialect(kind: &Db) -> &'static dyn Dialect {
+    match kind {
+        Db::Sqlite => &SQLiteDialect {},
+        Db::Postgres => &PostgreSqlDialect {},
+        Db::Mysql => &MySqlDialect {},
+        Db::SqlServer => &MsSqlDialect {},
+        Db::Clickhouse => &ClickHouseDialect {},
+        _ => &GenericDialect {},
+    }
+}
+
+struct Lexeme {
+    token: Token,
+    bytes: Range<usize>,
+    start: Location,
+}
+impl Lexeme {
+    fn trivia(&self) -> bool {
+        matches!(self.token, Token::Whitespace(_))
+    }
+}
+
+/// The tokenizer reports Unicode character positions, while GPUI stores byte
+/// offsets. Walk the original text once, also preserving CRLFs and escapes.
+fn scan(sql: &str, kind: &Db) -> Result<Vec<Lexeme>> {
+    // MySqlDialect normally expands executable comments into virtual tokens.
+    // Neutralize that marker in the scanner only, retaining the original
+    // bytes for exact output (including markers inside strings).
+    let mask;
+    let input = if *kind == Db::Mysql && sql.contains("/*!") {
+        mask = sql.replace("/*!", "/*?");
+        &mask
+    } else {
+        sql
+    };
+    let tokens = Tokenizer::new(dialect(kind), input).tokenize_with_location()?;
+    let mut line = 1;
+    let mut column = 1;
+    let mut bytes = 0;
+    let mut items: Vec<Lexeme> = Vec::with_capacity(tokens.len());
+    for item in tokens {
+        ensure!(
+            !matches!(item.token, Token::CopyData { .. }),
+            "请单独处理 COPY 的数据区"
+        );
+        let start = item.span.start;
+        while (line, column) < (start.line, start.column) {
+            let c = sql[bytes..].chars().next().context("无法定位 SQL 词元")?;
+            bytes += c.len_utf8();
+            if c == '\n' {
+                line += 1;
+                column = 1;
+            } else {
+                column += 1;
+            }
+        }
+        ensure!(
+            (line, column) == (start.line, start.column),
+            "SQL 文本位置无法匹配"
+        );
+        if let Some(previous) = items.last_mut() {
+            previous.bytes.end = bytes;
+        }
+        items.push(Lexeme {
+            token: item.token,
+            start,
+            bytes: bytes..sql.len(),
+        });
+    }
+    Ok(items)
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum SqlStyle {
+    Keyword,
+    Literal,
+    Number,
+    Comment,
+}
+
+/// Syntax colors for line-based read-only views. Preserve original byte
+/// ranges across dollar-quoted strings and multiline comments.
+pub fn plpgsql_styles(sql: &str) -> Vec<(Range<usize>, SqlStyle)> {
+    use sqlparser::keywords::Keyword;
+    scan(sql, &Db::Postgres)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|item| {
+            let style = match item.token {
+                Token::Word(word)
+                    if word.quote_style.is_none()
+                        && (word.keyword != Keyword::NoKeyword
+                            || matches!(
+                                word.value.to_ascii_uppercase().as_str(),
+                                "PERFORM"
+                                    | "ELSIF"
+                                    | "LOOP"
+                                    | "EXCEPTION"
+                                    | "RAISE"
+                                    | "RETURN"
+                                    | "FOUND"
+                                    | "RETURNING"
+                                    | "NOTICE"
+                            )) =>
+                {
+                    SqlStyle::Keyword
+                }
+                Token::Number(..) | Token::Placeholder(_) => SqlStyle::Number,
+                Token::SingleQuotedString(_)
+                | Token::DollarQuotedString(_)
+                | Token::EscapedStringLiteral(_) => SqlStyle::Literal,
+                Token::Whitespace(
+                    Whitespace::SingleLineComment { .. } | Whitespace::MultiLineComment(_),
+                ) => SqlStyle::Comment,
+                _ => return None,
+            };
+            Some((item.bytes, style))
+        })
+        .collect()
+}
+
+fn meaningful_comment(raw: &str) -> bool {
+    let text = raw.as_bytes();
+    text.starts_with(b"/*+")
+        || text.starts_with(b"/*!")
+        || text.starts_with(b"--+")
+        || text
+            .get(..4)
+            .is_some_and(|v| v.eq_ignore_ascii_case(b"/*M!") || v.eq_ignore_ascii_case(b"/*T!"))
+}
+
+fn signature<'a>(items: &[Lexeme], source: &'a str) -> Vec<&'a str> {
+    items
+        .iter()
+        .filter_map(|t| {
+            let raw = &source[t.bytes.clone()];
+            (!t.trivia() || meaningful_comment(raw)).then_some(raw)
+        })
+        .collect()
+}
+
+/// Remove ordinary comments and redundant spaces. Never join adjacent tokens
+/// that might become a comment, a string introducer or a different operator.
+pub fn minify(sql: &str, kind: &Db) -> Result<String> {
+    ensure!(!matches!(kind, Db::MongoDb | Db::Redis), "仅支持 SQL 查询");
+    ensure!(sql.len() <= 256 * 1024, "请选取不超过 256 KiB 的 SQL");
+    for line in sql.lines() {
+        let text = line.trim();
+        ensure!(
+            !text.eq_ignore_ascii_case("GO")
+                && !text.starts_with('\\')
+                && !text
+                    .split_whitespace()
+                    .next()
+                    .is_some_and(|a| a.eq_ignore_ascii_case("DELIMITER")),
+            "包含按行执行的命令，请单独选择 SQL 语句"
+        );
+    }
+    let items = scan(sql, kind)?;
+    let mut buf = String::with_capacity(sql.len());
+    let mut gap = false;
+    let mut newline = false;
+    let mut previous: Option<&Token> = None;
+    for item in &items {
+        let raw = &sql[item.bytes.clone()];
+        if item.trivia() && !meaningful_comment(raw) {
+            if *kind == Db::Mysql
+                && raw.starts_with("--")
+                && raw
+                    .as_bytes()
+                    .get(2)
+                    .is_some_and(|b| !b.is_ascii_whitespace())
+            {
+                anyhow::bail!("存在有歧义的 MySQL 双减号，请先核对语句");
+            }
+            gap = true;
+            newline |= raw.contains(['\n', '\r']);
+            continue;
+        }
+        if let Some(prev) = previous
+            && gap
+            && !buf.ends_with('\n')
+        {
+            if newline && buf.ends_with('\'') && raw.starts_with('\'') {
+                // PostgreSQL concatenates adjacent strings across newlines.
+                buf.push('\n');
+            } else if !matches!(prev, Token::Comma | Token::LParen)
+                && !matches!(item.token, Token::RParen | Token::Comma | Token::SemiColon)
+            {
+                buf.push(' ');
+            }
+        }
+        buf.push_str(raw);
+        if matches!(
+            &item.token,
+            Token::Whitespace(Whitespace::SingleLineComment { .. })
+        ) && !raw.ends_with('\n')
+        {
+            buf.push('\n');
+        }
+        previous = Some(&item.token);
+        gap = false;
+        newline = false;
+    }
+    ensure!(!buf.trim().is_empty(), "选区中没有 SQL");
+    let check = scan(&buf, kind)?;
+    ensure!(
+        signature(&items, sql) == signature(&check, &buf),
+        "压缩会改变 SQL 词元，已保留原文"
+    );
+    Ok(buf)
+}
+
+#[cfg(test)]
+mod minify_tests {
+    use super::*;
+    #[test]
+    fn preserve_quoted_sql_parameters_hints_and_operators() -> Result<()> {
+        let pg = "  SELECT   '北京  🪴'  AS \"姓 名\", -- 备注\r\n  'one'\n 'two', $tag$ -- \
+                  literal \n content $tag$, a - -5, :user_id /* note */ FROM   data; ";
+        let result = minify(pg, &Db::Postgres)?;
+        assert_eq!(
+            result,
+            "SELECT '北京  🪴' AS \"姓 名\",'one'\n'two',$tag$ -- literal \n content $tag$,a - \
+             -5,:user_id FROM data;"
+        );
+        assert_eq!(minify(&result, &Db::Postgres)?, result);
+        let mysql = "SELECT  /*+ MAX_EXECUTION_TIME(50) */ a, b, '/*ignored*/' # note\n FROM \
+                     my_table  /*! WHERE a = ' =  x' */ ;";
+        assert_eq!(
+            minify(mysql, &Db::Mysql)?,
+            "SELECT /*+ MAX_EXECUTION_TIME(50) */ a,b,'/*ignored*/' FROM my_table /*! WHERE a = ' \
+             =  x' */;"
+        );
+        assert_eq!(
+            minify("SELECT  [a   b]  FROM [table  name]", &Db::SqlServer)?,
+            "SELECT [a   b] FROM [table  name]"
+        );
+        assert!(minify("SELECT 'unfinished", &Db::Sqlite).is_err());
+        assert!(minify("DELIMITER $$\nSELECT 1$$", &Db::Mysql).is_err());
+        Ok(())
+    }
+}

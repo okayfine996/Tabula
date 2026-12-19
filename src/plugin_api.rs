@@ -1,7 +1,10 @@
-use crate::db::{Column, value::DbValue};
+use std::sync::Arc;
+
 use gpui_shell::{HostModule, HostValue};
+use parking_lot::Mutex;
 use serde_json::{Map, Value};
-use std::sync::{Arc, Mutex};
+
+use crate::db::{Column, value::DbValue};
 
 #[derive(Clone, Debug)]
 pub struct CellFormatter {
@@ -22,15 +25,19 @@ pub type SharedRows = Arc<Mutex<Vec<Value>>>;
 pub fn host_module(formatters: SharedCellFormatters, rows: SharedRows) -> HostModule {
     HostModule::new("tabula")
         .declarations(
-            "export function formatCell(value: unknown, style?: string): string;\n\
-             export function generateMockRows(schema: Array<{name: string, type: string}>, count?: number): object[];\n\
-             export function maskRows(rows: object[], columns: string[], replacement?: string): object[];\n\
-             export function currentRows(): object[];\n\
-             export function registerCellFormatter(formatter: {name: string, column?: string, style?: string, prefix?: string, suffix?: string, replacement?: string}): boolean;",
+            "export function formatCell(value: unknown, style?: string): string;\nexport function \
+             generateMockRows(schema: Array<{name: string, type: string}>, count?: number): \
+             object[];\nexport function maskRows(rows: object[], columns: string[], replacement?: \
+             string): object[];\nexport function currentRows(): object[];\nexport function \
+             registerCellFormatter(formatter: {name: string, column?: string, style?: string, \
+             prefix?: string, suffix?: string, replacement?: string}): boolean;",
         )
         .function("formatCell", |arguments| {
             let value = host_to_json(arguments.value(0)?);
-            let style = arguments.get(1).and_then(HostValue::as_str).unwrap_or("plain");
+            let style = arguments
+                .get(1)
+                .and_then(HostValue::as_str)
+                .unwrap_or("plain");
             Ok(HostValue::from(format_cell(&value, style)))
         })
         .function("generateMockRows", |arguments| {
@@ -86,7 +93,10 @@ pub fn host_module(formatters: SharedCellFormatters, rows: SharedRows) -> HostMo
                     if let Some(object) = row.as_object_mut() {
                         for column in &columns {
                             if object.contains_key(*column) {
-                                object.insert((*column).to_owned(), Value::String(replacement.into()));
+                                object.insert(
+                                    (*column).to_owned(),
+                                    Value::String(replacement.into()),
+                                );
                             }
                         }
                     }
@@ -96,7 +106,7 @@ pub fn host_module(formatters: SharedCellFormatters, rows: SharedRows) -> HostMo
             Ok(json_to_host(Value::Array(masked)))
         })
         .function("currentRows", move |_| {
-            Ok(json_to_host(Value::Array(rows.lock().unwrap().clone())))
+            Ok(json_to_host(Value::Array(rows.lock().clone())))
         })
         .function("registerCellFormatter", move |arguments| {
             let spec = host_to_json(arguments.value(0)?);
@@ -115,8 +125,13 @@ pub fn host_module(formatters: SharedCellFormatters, rows: SharedRows) -> HostMo
                 .get("style")
                 .and_then(Value::as_str)
                 .unwrap_or("plain");
-            if !matches!(style, "plain" | "json" | "upper" | "lower" | "bytes" | "timestamp" | "mask") {
-                return Err(gpui_shell::HostError::new("unsupported cell formatter style"));
+            if !matches!(
+                style,
+                "plain" | "json" | "upper" | "lower" | "bytes" | "timestamp" | "mask"
+            ) {
+                return Err(gpui_shell::HostError::new(
+                    "unsupported cell formatter style",
+                ));
             }
             let formatter = CellFormatter {
                 name: name.to_owned(),
@@ -147,8 +162,11 @@ pub fn host_module(formatters: SharedCellFormatters, rows: SharedRows) -> HostMo
                     .take(128)
                     .collect(),
             };
-            let mut registered = formatters.lock().unwrap();
-            if registered.iter().any(|existing| existing.name == formatter.name) {
+            let mut registered = formatters.lock();
+            if registered
+                .iter()
+                .any(|existing| existing.name == formatter.name)
+            {
                 return Err(gpui_shell::HostError::new(
                     "formatter names must be unique across enabled plugins",
                 ));
@@ -211,7 +229,7 @@ fn format_cell(value: &Value, style: &str) -> String {
         "lower" => value.as_str().unwrap_or(&value.to_string()).to_lowercase(),
         "bytes" => value
             .as_u64()
-            .map(|bytes| human_bytes(bytes))
+            .map(human_bytes)
             .unwrap_or_else(|| value.to_string()),
         "timestamp" => value
             .as_i64()
@@ -243,7 +261,7 @@ fn human_bytes(bytes: u64) -> String {
 fn mock_value(kind: &str, row_index: usize) -> Value {
     let index = row_index + 1;
     if kind.contains("bool") {
-        Value::Bool(index % 2 == 0)
+        Value::Bool(index.is_multiple_of(2))
     } else if kind.contains("int") || kind.contains("serial") {
         Value::from(index as u64)
     } else if kind.contains("float") || kind.contains("double") || kind.contains("decimal") {

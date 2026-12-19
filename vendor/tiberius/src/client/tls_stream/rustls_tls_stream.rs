@@ -1,34 +1,36 @@
+//! SQL Server's TLS transport with native or explicitly supplied trust roots.
+//! Clients that explicitly opt out of chain verification must still verify
+//! the server's proof of possession of its handshake key.
 use crate::{
     client::{config::Config, TrustConfig},
-    error::IoErrorKind,
     Error,
 };
 use futures_util::io::{AsyncRead, AsyncWrite};
 use std::{
-    fs, io,
-    io::BufReader,
+    fs::File,
+    io::{self, Read},
+    path::Path,
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
-    time::SystemTime,
 };
 use tokio_rustls::{
     rustls::{
-        client::{
-            HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
-            WantsTransparencyPolicyOrClientCert,
+        client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+        crypto::{
+            aws_lc_rs, verify_tls12_signature, verify_tls13_signature, WebPkiSupportedAlgorithms,
         },
-        Certificate, ClientConfig, ConfigBuilder, DigitallySignedStruct, Error as RustlsError,
-        PrivateKey, RootCertStore, ServerName, WantsVerifier,
+        pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer, ServerName, UnixTime},
+        ClientConfig, DigitallySignedStruct, Error as RustlsError, RootCertStore, SignatureScheme,
     },
     TlsConnector,
 };
 use tokio_util::compat::{Compat, FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
 use tracing::{event, Level};
 
-impl From<tokio_rustls::rustls::Error> for Error {
-    fn from(e: tokio_rustls::rustls::Error) -> Self {
-        crate::Error::Tls(e.to_string())
+impl From<RustlsError> for Error {
+    fn from(error: RustlsError) -> Self {
+        Self::Tls(error.to_string())
     }
 }
 
@@ -36,151 +38,152 @@ pub(crate) struct TlsStream<S: AsyncRead + AsyncWrite + Unpin + Send>(
     Compat<tokio_rustls::client::TlsStream<Compat<S>>>,
 );
 
-struct NoCertVerifier;
+#[derive(Debug)]
+struct ExplicitTrust(WebPkiSupportedAlgorithms);
 
-impl ServerCertVerifier for NoCertVerifier {
+impl ServerCertVerifier for ExplicitTrust {
     fn verify_server_cert(
         &self,
-        _end_entity: &Certificate,
-        _intermediates: &[Certificate],
-        _server_name: &ServerName,
-        _scts: &mut dyn Iterator<Item = &[u8]>,
-        _ocsp_response: &[u8],
-        _now: SystemTime,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _name: &ServerName<'_>,
+        _ocsp: &[u8],
+        _now: UnixTime,
     ) -> Result<ServerCertVerified, RustlsError> {
         Ok(ServerCertVerified::assertion())
     }
-
     fn verify_tls12_signature(
         &self,
-        _message: &[u8],
-        _cert: &Certificate,
-        _dss: &DigitallySignedStruct,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, RustlsError> {
-        Ok(HandshakeSignatureValid::assertion())
+        verify_tls12_signature(message, cert, signature, &self.0)
+    }
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, RustlsError> {
+        verify_tls13_signature(message, cert, signature, &self.0)
+    }
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.0.supported_schemes()
     }
 }
 
-fn get_server_name(config: &Config) -> crate::Result<ServerName> {
-    match (ServerName::try_from(config.get_host()), &config.trust) {
-        (Ok(sn), _) => Ok(sn),
-        (Err(_), TrustConfig::TrustAll) => {
-            Ok(ServerName::try_from("placeholder.domain.com").unwrap())
-        }
-        (Err(e), _) => Err(crate::Error::Tls(e.to_string())),
+const MAX_PEM_BYTES: u64 = 4 * 1024 * 1024;
+fn read_certificate_file(path: &Path) -> crate::Result<Vec<u8>> {
+    let file = File::open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(Error::Tls(
+            "Expected a regular certificate or key file".into(),
+        ));
     }
+    let mut bytes = Vec::new();
+    file.take(MAX_PEM_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_PEM_BYTES {
+        return Err(Error::Tls(
+            "Certificate or private key file exceeds 4 MiB".into(),
+        ));
+    }
+    Ok(bytes)
+}
+
+fn pem_chain(bytes: &[u8]) -> crate::Result<Vec<CertificateDer<'static>>> {
+    let certs = CertificateDer::pem_slice_iter(bytes)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| Error::Tls("Invalid PEM certificate".into()))?;
+    if certs.is_empty() {
+        return Err(Error::Tls("No PEM certificate found".into()));
+    }
+    Ok(certs)
+}
+
+fn trust_roots(path: &Path) -> crate::Result<RootCertStore> {
+    let bytes = read_certificate_file(path)?;
+    let mut roots = RootCertStore::empty();
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("pem" | "crt") => {
+            for cert in pem_chain(&bytes)? {
+                roots.add(cert)?;
+            }
+        }
+        Some("der") => roots.add(CertificateDer::from(bytes))?,
+        _ => {
+            return Err(Error::Tls(
+                "Choose a PEM, CRT or DER certificate file".into(),
+            ))
+        }
+    }
+    Ok(roots)
+}
+
+fn client_config(config: &Config) -> crate::Result<ClientConfig> {
+    let provider = aws_lc_rs::default_provider();
+    let algorithms = provider.signature_verification_algorithms;
+    let builder = ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()?;
+    let builder = match &config.trust {
+        TrustConfig::CaCertificateLocation(path) => {
+            builder.with_root_certificates(trust_roots(path)?)
+        }
+        TrustConfig::TrustAll => {
+            event!(
+                Level::WARN,
+                "SQL Server certificate validation explicitly disabled"
+            );
+            builder
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(ExplicitTrust(algorithms)))
+        }
+        TrustConfig::Default => {
+            let native = rustls_native_certs::load_native_certs();
+            let mut roots = RootCertStore::empty();
+            let (valid, invalid) = roots.add_parsable_certificates(native.certs);
+            if valid == 0 {
+                return Err(Error::Tls("No valid native CA certificates found".into()));
+            }
+            event!(
+                Level::TRACE,
+                valid,
+                invalid,
+                "Loaded native CA certificates"
+            );
+            builder.with_root_certificates(roots)
+        }
+    };
+    let Some((cert_path, key_path)) = &config.client_identity else {
+        return Ok(builder.with_no_client_auth());
+    };
+    let certificates = pem_chain(&read_certificate_file(cert_path)?)?;
+    let mut bytes = read_certificate_file(key_path)?;
+    let private_key = PrivateKeyDer::from_pem_slice(&bytes);
+    bytes.fill(0);
+    let key = private_key.map_err(|_| {
+        Error::Tls("Expected an unencrypted PKCS#8, RSA or EC PEM private key".into())
+    })?;
+    Ok(builder.with_client_auth_cert(certificates, key)?)
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin + Send> TlsStream<S> {
     pub(super) async fn new(config: &Config, stream: S) -> crate::Result<Self> {
-        event!(Level::INFO, "Performing a TLS handshake");
-
-        let builder = ClientConfig::builder().with_safe_defaults();
-
-        let mut client_config = match &config.trust {
-            TrustConfig::CaCertificateLocation(path) => {
-                if let Ok(buf) = fs::read(path) {
-                    let cert = match path.extension() {
-                            Some(ext)
-                            if ext.to_ascii_lowercase() == "pem"
-                                || ext.to_ascii_lowercase() == "crt" =>
-                                {
-                                    let pem_cert = rustls_pemfile::certs(&mut buf.as_slice())?;
-                                    if pem_cert.len() != 1 {
-                                        return Err(crate::Error::Io {
-                                            kind: IoErrorKind::InvalidInput,
-                                            message: format!("Certificate file {} contain 0 or more than 1 certs", path.to_string_lossy()),
-                                        });
-                                    }
-
-                                    Certificate(pem_cert.into_iter().next().unwrap())
-                                }
-                            Some(ext) if ext.to_ascii_lowercase() == "der" => {
-                                Certificate(buf)
-                            }
-                            Some(_) | None => return Err(crate::Error::Io {
-                                kind: IoErrorKind::InvalidInput,
-                                message: "Provided CA certificate with unsupported file-extension! Supported types are pem, crt and der.".to_string(),
-                            }),
-                        };
-                    let mut cert_store = RootCertStore::empty();
-                    cert_store.add(&cert)?;
-                    with_client_identity(builder.with_root_certificates(cert_store), config)?
-                } else {
-                    return Err(Error::Io {
-                        kind: IoErrorKind::InvalidData,
-                        message: "Could not read provided CA certificate!".to_string(),
-                    });
-                }
-            }
-            TrustConfig::TrustAll => {
-                event!(
-                    Level::WARN,
-                    "Trusting the server certificate without validation."
-                );
-                with_client_identity(
-                    builder.with_root_certificates(RootCertStore::empty()),
-                    config,
-                )?
-            }
-            TrustConfig::Default => {
-                event!(Level::INFO, "Using default trust configuration.");
-                with_client_identity(builder.with_native_roots(), config)?
-            }
-        };
-        if matches!(&config.trust, TrustConfig::TrustAll) {
-            client_config
-                .dangerous()
-                .set_certificate_verifier(Arc::new(NoCertVerifier {}));
-        }
-
-        let connector = TlsConnector::from(Arc::new(client_config));
-
-        let tls_stream = connector
-            .connect(get_server_name(config)?, stream.compat())
-            .await?;
-
-        Ok(TlsStream(tls_stream.compat()))
+        let name = ServerName::try_from(config.get_host().to_owned())
+            .map_err(|_| Error::Tls("Invalid SQL Server TLS host".into()))?;
+        let connector = TlsConnector::from(Arc::new(client_config(config)?));
+        let tls_stream = connector.connect(name, stream.compat()).await?;
+        Ok(Self(tls_stream.compat()))
     }
 
     pub(crate) fn get_mut(&mut self) -> &mut S {
         self.0.get_mut().get_mut().0.get_mut()
     }
-}
-
-fn with_client_identity(
-    builder: ConfigBuilder<ClientConfig, WantsTransparencyPolicyOrClientCert>,
-    config: &Config,
-) -> crate::Result<ClientConfig> {
-    let Some((certificate_path, key_path)) = &config.client_identity else {
-        return Ok(builder.with_no_client_auth());
-    };
-    let certificate_bytes = fs::read(certificate_path)?;
-    let certificate_chain = rustls_pemfile::certs(&mut certificate_bytes.as_slice())?
-        .into_iter()
-        .map(Certificate)
-        .collect::<Vec<_>>();
-    if certificate_chain.is_empty() {
-        return Err(crate::Error::Io {
-            kind: IoErrorKind::InvalidInput,
-            message: "Client certificate file contains no PEM certificates".to_owned(),
-        });
-    }
-    let key_bytes = fs::read(key_path)?;
-    let mut key_reader = BufReader::new(key_bytes.as_slice());
-    let private_key = match rustls_pemfile::read_one(&mut key_reader)? {
-        Some(rustls_pemfile::Item::PKCS8Key(key))
-        | Some(rustls_pemfile::Item::RSAKey(key))
-        | Some(rustls_pemfile::Item::ECKey(key)) => PrivateKey(key),
-        _ => {
-            return Err(crate::Error::Io {
-                kind: IoErrorKind::InvalidInput,
-                message: "Client private key must be an unencrypted PKCS#8, RSA, or EC PEM key"
-                    .to_owned(),
-            });
-        }
-    };
-    Ok(builder.with_client_auth_cert(certificate_chain, private_key)?)
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin + Send> AsyncRead for TlsStream<S> {
@@ -212,39 +215,5 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> AsyncWrite for TlsStream<S> {
     fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let inner = Pin::get_mut(self);
         Pin::new(&mut inner.0).poll_close(cx)
-    }
-}
-
-trait ConfigBuilderExt {
-    fn with_native_roots(self) -> ConfigBuilder<ClientConfig, WantsTransparencyPolicyOrClientCert>;
-}
-
-impl ConfigBuilderExt for ConfigBuilder<ClientConfig, WantsVerifier> {
-    fn with_native_roots(self) -> ConfigBuilder<ClientConfig, WantsTransparencyPolicyOrClientCert> {
-        let mut roots = RootCertStore::empty();
-        let mut valid_count = 0;
-        let mut invalid_count = 0;
-
-        for cert in rustls_native_certs::load_native_certs().expect("could not load platform certs")
-        {
-            let cert = Certificate(cert.0);
-            match roots.add(&cert) {
-                Ok(_) => valid_count += 1,
-                Err(err) => {
-                    tracing::event!(Level::TRACE, "invalid cert der {:?}", cert.0);
-                    tracing::event!(Level::DEBUG, "certificate parsing failed: {:?}", err);
-                    invalid_count += 1
-                }
-            }
-        }
-        tracing::event!(
-            Level::TRACE,
-            "with_native_roots processed {} valid and {} invalid certs",
-            valid_count,
-            invalid_count
-        );
-        assert!(!roots.is_empty(), "no CA certificates found");
-
-        self.with_root_certificates(roots)
     }
 }
