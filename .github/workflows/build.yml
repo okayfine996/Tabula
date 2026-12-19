@@ -1,0 +1,43 @@
+name: build
+
+on:
+  push:
+    branches:
+      - master
+  pull_request:
+    branches:
+      - master
+
+permissions:
+  contents: read
+
+jobs:
+  build-rust:
+    strategy:
+      matrix:
+        platform: [macos-15]
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          submodules: recursive
+      - name: Install Rust (pinned in rust-toolchain.toml)
+        run: rustup show active-toolchain
+      - name: Install nightly rustfmt for the repository import grouping
+        run: rustup toolchain install nightly --profile minimal --component rustfmt --no-self-update
+      - name: Install nextest
+        uses: taiki-e/install-action@nextest
+      - uses: Swatinem/rust-cache@v2
+      - name: Check agent instructions sync
+        run: make check-agent-sync
+      - name: Check code format
+        run: cargo +nightly fmt --all -- --check
+      - name: Check the package for errors
+        run: cargo check --workspace --all-targets --all-features
+      - name: Lint rust sources
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - name: Execute rust tests
+        run: cargo nextest run --workspace --all-features
+      - name: Check dependencies (advisories, licenses, bans, sources)
+        uses: EmbarkStudios/cargo-deny-action@v2

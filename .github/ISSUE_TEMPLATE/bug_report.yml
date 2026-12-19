@@ -1,0 +1,59 @@
+name: Bug Report
+description: Report a crash, incorrect query behavior, or UI issue in Tabula
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! Please fill in the details below so we can reproduce and fix it quickly.
+        **Do not include real database credentials or sensitive data.**
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the bug and what you expected to happen instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Minimal steps (and sample SQL/schema if applicable) to reproduce the issue.
+      placeholder: |
+        1. Connect to ...
+        2. Run ...
+        3. Observe ...
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - macOS (Apple Silicon)
+        - macOS (Intel)
+        - Windows (x64)
+        - Windows (ARM64)
+        - Linux (x64)
+        - Linux (ARM64)
+    validations:
+      required: true
+  - type: input
+    id: database
+    attributes:
+      label: Database Engine & Version
+      placeholder: "e.g. PostgreSQL 16.4, SQLite 3.46, MySQL 8.0"
+  - type: input
+    id: version
+    attributes:
+      label: Tabula Version / Commit
+      placeholder: "e.g. v0.1.0 or commit SHA"
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or Screenshots
+      description: Paste relevant sanitized logs or drag-and-drop screenshots.
+      render: shell
