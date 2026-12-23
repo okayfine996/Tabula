@@ -2,6 +2,7 @@
 use gpui_kit::component::{Icon, Theme, ThemeMode};
 
 use super::*;
+use crate::i18n::tr;
 
 pub(super) fn tone(light: u32, dark: u32) -> Rgba {
     rgb(if LIGHT_THEME.load(Ordering::Relaxed) {
@@ -73,6 +74,20 @@ pub(super) fn environment_color(env: &str) -> Rgba {
         "production" | "prod" => danger(),
         _ => tone(0x7752af, 0xc3abff),
     }
+}
+pub(super) fn parse_hex_color(hex: &str) -> Option<Rgba> {
+    let raw = hex.trim().strip_prefix('#')?;
+    if raw.len() != 6 || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u32::from_str_radix(raw, 16).ok().map(rgb)
+}
+pub(super) fn connection_color(config: &ConnectionConfig) -> Rgba {
+    config
+        .color
+        .as_deref()
+        .and_then(parse_hex_color)
+        .unwrap_or_else(|| environment_color(&config.environment))
 }
 pub(super) fn production(env: &str) -> bool {
     matches!(env.to_ascii_lowercase().as_str(), "production" | "prod")
@@ -253,28 +268,19 @@ pub(super) fn item(
             owner.update(app, |this, cx| handler(this, window, cx));
         })
 }
-pub(super) fn engine_name(kind: &DatabaseKind) -> &'static str {
-    match kind {
-        DatabaseKind::Odbc => "ODBC",
-        DatabaseKind::Sqlite => "SQLite",
-        DatabaseKind::Mysql => "MySQL",
-        DatabaseKind::Postgres => "PostgreSQL",
-        DatabaseKind::Clickhouse => "ClickHouse",
-        DatabaseKind::Redis => "Redis",
-        DatabaseKind::MongoDb => "MongoDB",
-        DatabaseKind::SqlServer => "SQL Server",
-    }
-}
 pub(super) fn engine_icon(kind: &DatabaseKind) -> Icon {
     let (icon, color) = match kind {
         DatabaseKind::Odbc => (I::Plug, info()),
         DatabaseKind::Sqlite => (I::Database, info()),
         DatabaseKind::Mysql => (I::Database, tone(0x007e98, 0x69c6da)),
+        DatabaseKind::MariaDb => (I::Database, tone(0x006f8f, 0x5cc3d8)),
         DatabaseKind::Postgres => (I::Database, tone(0x375e98, 0x8db8ef)),
         DatabaseKind::Clickhouse => (I::ChartNoAxesColumn, warning()),
         DatabaseKind::Redis => (I::Layers, danger()),
         DatabaseKind::MongoDb => (I::Leaf, good()),
         DatabaseKind::SqlServer => (I::Server, danger()),
+        DatabaseKind::Oracle => (I::Database, tone(0xc74634, 0xff8a7a)),
+        DatabaseKind::Snowflake => (I::Sparkles, tone(0x29b5e8, 0x7ad7f6)),
     };
     glyph(icon, 17.).text_color(color)
 }
@@ -283,16 +289,7 @@ pub(super) fn database_name(config: &ConnectionConfig) -> &str {
         .database
         .as_deref()
         .filter(|db| !db.is_empty())
-        .unwrap_or(match config.kind {
-            DatabaseKind::Clickhouse => "default",
-            DatabaseKind::Redis => "0",
-            DatabaseKind::SqlServer => "master",
-            DatabaseKind::MongoDb => "test",
-            DatabaseKind::Postgres => "postgres",
-            DatabaseKind::Odbc => "DSN",
-            DatabaseKind::Mysql => "选择数据库",
-            DatabaseKind::Sqlite => "main",
-        })
+        .unwrap_or_else(|| tr(config.kind.info().database_label))
 }
 
 pub(super) fn duration_label(ms: u64) -> String {

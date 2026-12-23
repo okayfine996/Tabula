@@ -5,17 +5,26 @@ use results::result_switch;
 use super::*;
 use crate::{
     db::explain::outline::{Node, Operation, Plan},
+    i18n::{tf, tr},
     local_file::write_atomic,
     studio::decimal,
 };
 
 pub(super) type Shared = Arc<Mutex<Option<View>>>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlanMode {
+    Tree,
+    Graph,
+    Text,
+}
+
 #[derive(Clone)]
 pub(super) struct View {
     report: Arc<Plan>,
+    baseline: Option<Arc<Plan>>,
     folded: BTreeSet<usize>,
-    text: bool,
+    mode: PlanMode,
     scans: bool,
     selected: Option<usize>,
 }
@@ -24,8 +33,9 @@ impl View {
     pub fn new(text: String) -> Self {
         Self {
             report: Arc::new(Plan::parse(text)),
+            baseline: None,
             folded: BTreeSet::new(),
-            text: false,
+            mode: PlanMode::Tree,
             scans: false,
             selected: None,
         }
@@ -60,7 +70,7 @@ fn head_cell(w: f32, t: &'static str) -> Div {
 fn node_details(n: &Node, i: usize, shared: &Shared, cx: &Context<Workspace>) -> Div {
     let value = n.detail.clone();
     let text = match n.parent {
-        Some(i) => format!("父节点 #{} · {value}", i + 1),
+        Some(i) => tf!("父节点 #{} · {value}", "Parent node #{} · {value}", i + 1),
         None => value.clone(),
     };
     let op = n.operation;
@@ -89,17 +99,17 @@ fn node_details(n: &Node, i: usize, shared: &Shared, cx: &Context<Workspace>) ->
                     col.child(
                         div()
                             .text_color(muted())
-                            .child("请结合记录数、过滤条件与索引判断扫描成本。"),
+                            .child(tr("请结合记录数、过滤条件与索引判断扫描成本。")),
                     )
                 }),
         )
         .child(
-            icon_btn("plan-step-copy", I::Copy, "复制算子详情").on_click(
+            icon_btn("plan-step-copy", I::Copy, tr("复制算子详情")).on_click(
                 cx.listener(move |_, _, _, cx| cx.write_to_clipboard(value.clone().into())),
             ),
         )
         .child(
-            icon_btn("plan-step-close", I::X, "收起算子详情").on_click(cx.listener(
+            icon_btn("plan-step-close", I::X, tr("收起算子详情")).on_click(cx.listener(
                 move |_, _, _, cx| {
                     if let Some(v) = target.lock().as_mut() {
                         v.selected = None
@@ -128,9 +138,12 @@ impl Workspace {
             .await;
             let _ = this.update(cx, |s, cx| {
                 match result {
-                    Ok(Some(file)) => *s.notice.lock() = format!("已保存 · {file}"),
+                    Ok(Some(file)) => *s.notice.lock() = tf!("已保存 · {file}", "Saved · {file}"),
                     Ok(None) => return,
-                    Err(e) => *s.notice.lock() = format!("无法保存文件 · {e:#}"),
+                    Err(e) => {
+                        *s.notice.lock() =
+                            tf!("无法保存文件 · {e:#}", "Cannot save the file · {e:#}")
+                    }
                 }
                 cx.notify();
             });
@@ -149,12 +162,16 @@ impl Workspace {
         let report = &view.report;
         let compact = width < 650.;
         let tree = shared.clone();
+        let graph = shared.clone();
         let text = shared.clone();
         let scans = shared.clone();
         let collapse = shared.clone();
+        let pin = shared.clone();
         let close = shared.clone();
         let save = report.clone();
         let clip = report.clone();
+        let has_baseline = view.baseline.is_some();
+        let diff = view.baseline.as_ref().map(|b| report.diff(b));
         let has_branches = report.nodes.iter().enumerate().any(|(i, n)| i < n.last);
         let bar = row()
             .w_full()
@@ -167,60 +184,124 @@ impl Workspace {
             .child(
                 result_switch(
                     "plan-tree",
-                    !view.text,
+                    view.mode == PlanMode::Tree,
                     I::Workflow,
                     if compact {
-                        "计划".to_string()
+                        tr("计划").to_string()
                     } else {
-                        format!("执行计划  {}", report.nodes.len())
+                        tf!("执行计划  {}", "Explain plan  {}", report.nodes.len())
                     },
                 )
                 .on_click(cx.listener(move |_, _, _, cx| {
                     if let Some(v) = tree.lock().as_mut() {
-                        v.text = false;
+                        v.mode = PlanMode::Tree;
                     }
                     cx.notify()
                 })),
             )
             .child(
-                result_switch("plan-details", view.text, I::Braces, "文本").on_click(cx.listener(
-                    move |_, _, _, cx| {
-                        if let Some(v) = text.lock().as_mut() {
-                            v.text = true;
-                        }
-                        cx.notify()
-                    },
-                )),
+                result_switch(
+                    "plan-graph",
+                    view.mode == PlanMode::Graph,
+                    I::GitFork,
+                    tr("流程图"),
+                )
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    if let Some(v) = graph.lock().as_mut() {
+                        v.mode = PlanMode::Graph;
+                    }
+                    cx.notify()
+                })),
             )
-            .when(!view.text && report.scans > 0 && width > 390., |b| {
+            .child(
+                result_switch(
+                    "plan-details",
+                    view.mode == PlanMode::Text,
+                    I::Braces,
+                    tr("文本"),
+                )
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    if let Some(v) = text.lock().as_mut() {
+                        v.mode = PlanMode::Text;
+                    }
+                    cx.notify()
+                })),
+            )
+            .when(
+                view.mode == PlanMode::Tree && report.scans > 0 && width > 390.,
+                |b| {
+                    b.child(
+                        chip("plan-scans")
+                            .gap_1()
+                            .text_color(warning())
+                            .when(view.scans, |c| c.bg(selected()))
+                            .child(glyph(I::TriangleAlert, 14.))
+                            .child(tf!("{} 处扫描", "{} scans", report.scans))
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                if let Some(v) = scans.lock().as_mut() {
+                                    v.scans = !v.scans;
+                                    v.selected = None;
+                                }
+                                cx.notify()
+                            })),
+                    )
+                },
+            )
+            .when_some(diff, |b, d| {
+                let delta_color = if d.cost_delta < 0.0 || d.scan_delta < 0 {
+                    accent()
+                } else if d.cost_delta > 0.0 || d.scan_delta > 0 {
+                    warning()
+                } else {
+                    muted()
+                };
                 b.child(
-                    chip("plan-scans")
+                    div()
+                        .text_size(px(11.))
+                        .text_color(delta_color)
+                        .px_1()
+                        .child(tf!(
+                            "Δ成本 {:+.1} · Δ扫描 {:+}",
+                            "Δcost {:+.1} · Δscans {:+}",
+                            d.cost_delta,
+                            d.scan_delta
+                        )),
+                )
+            })
+            .child(div().flex_1())
+            .when(width > 500., |b| {
+                b.child(
+                    chip("plan-baseline")
                         .gap_1()
-                        .text_color(warning())
-                        .when(view.scans, |c| c.bg(selected()))
-                        .child(glyph(I::TriangleAlert, 14.))
-                        .child(format!("{} 处扫描", report.scans))
+                        .when(has_baseline, |c| c.bg(selected()).text_color(accent()))
+                        .child(if has_baseline {
+                            tr("清除基线")
+                        } else {
+                            tr("设为基线")
+                        })
                         .on_click(cx.listener(move |_, _, _, cx| {
-                            if let Some(v) = scans.lock().as_mut() {
-                                v.scans = !v.scans;
-                                v.selected = None;
+                            if let Some(v) = pin.lock().as_mut() {
+                                if v.baseline.is_some() {
+                                    v.baseline = None;
+                                } else {
+                                    v.baseline = Some(v.report.clone());
+                                }
                             }
                             cx.notify()
                         })),
                 )
             })
-            .child(div().flex_1())
             .when(
-                !view.text && !view.scans && has_branches && width > 480.,
+                view.mode == PlanMode::Tree && !view.scans && has_branches && width > 480.,
                 |bar| {
                     bar.child(
                         icon_btn(
                             "fold-plan",
                             I::ListCollapse,
                             if view.folded.is_empty() {
-                                "折叠全部"
+                                tr("折叠全部")
                             } else {
-                                "展开全部"
+                                tr("展开全部")
                             },
                         )
                         .on_click(cx.listener(move |_, _, _, cx| {
@@ -245,18 +326,18 @@ impl Workspace {
             )
             .when(width > 365., |b| {
                 b.child(
-                    icon_btn("export-plan", I::Download, "导出 HTML 执行计划").on_click(
+                    icon_btn("export-plan", I::Download, tr("导出 HTML 执行计划")).on_click(
                         cx.listener(move |s, _, _, cx| {
                             s.save_local_report("execution-plan.html", save.html(), cx)
                         }),
                     ),
                 )
             })
-            .child(icon_btn("copy-plan", I::Copy, "复制执行计划").on_click(
+            .child(icon_btn("copy-plan", I::Copy, tr("复制执行计划")).on_click(
                 cx.listener(move |_, _, _, cx| cx.write_to_clipboard(clip.text.clone().into())),
             ))
             .child(
-                icon_btn("close-plan", I::X, "查看原始结果").on_click(cx.listener(
+                icon_btn("close-plan", I::X, tr("查看原始结果")).on_click(cx.listener(
                     move |_, _, _, cx| {
                         *close.lock() = None;
                         cx.notify()
@@ -264,7 +345,7 @@ impl Workspace {
                 )),
             );
         let mut root = column().size_full().overflow_hidden().child(bar);
-        if view.text {
+        if view.mode == PlanMode::Text {
             return Some(
                 root.child(
                     div().flex_1().min_h_0().overflow_hidden().child(
@@ -288,6 +369,107 @@ impl Workspace {
                 ),
             );
         }
+        if view.mode == PlanMode::Graph {
+            let max_depth = report.nodes.iter().map(|n| n.depth).max().unwrap_or(0);
+            let mut flow = row().p_4().gap_4().items_start();
+            for depth in 0..=max_depth.min(12) {
+                let mut col = column().gap_2().w(px(220.)).flex_shrink_0();
+                col = col.child(div().text_size(px(11.)).text_color(muted()).child(tf!(
+                    "层级 {}",
+                    "Level {}",
+                    depth + 1
+                )));
+                for (i, node) in report.nodes.iter().enumerate() {
+                    if node.depth.min(12) != depth {
+                        continue;
+                    }
+                    let (icon, color) = operator(node.operation);
+                    let is_selected = view.selected == Some(i);
+                    let select = shared.clone();
+                    let ratio = if report.peak > 0.0 {
+                        (node.cost.unwrap_or_default() / report.peak).clamp(0.0, 1.0) as f32
+                    } else {
+                        0.0
+                    };
+                    col = col.child(
+                        column()
+                            .id(("plan-graph-node", i))
+                            .w_full()
+                            .p_2()
+                            .gap_1()
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(if is_selected { accent() } else { line() })
+                            .bg(if is_selected { selected() } else { panel() })
+                            .cursor_pointer()
+                            .hover(|r| r.bg(hover()))
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                if let Some(v) = select.lock().as_mut() {
+                                    v.selected = (!is_selected).then_some(i);
+                                }
+                                cx.notify()
+                            }))
+                            .child(
+                                row()
+                                    .gap_1()
+                                    .child(glyph(icon, 14.).text_color(color))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .truncate()
+                                            .text_size(px(12.))
+                                            .font_semibold()
+                                            .child(node.title.clone()),
+                                    ),
+                            )
+                            .child(
+                                row()
+                                    .text_size(px(11.))
+                                    .text_color(muted())
+                                    .child(format!("#{} · {}", i + 1, node.operation.label()))
+                                    .child(div().flex_1())
+                                    .when_some(node.cost, |r, c| r.child(decimal(c))),
+                            )
+                            .when(report.peak > 0.0, |c| {
+                                c.child(
+                                    div()
+                                        .w_full()
+                                        .h(px(4.))
+                                        .rounded(px(2.))
+                                        .bg(hairline())
+                                        .child(
+                                            div()
+                                                .h_full()
+                                                .rounded(px(2.))
+                                                .bg(color)
+                                                .w(relative(ratio)),
+                                        ),
+                                )
+                            }),
+                    );
+                }
+                flow = flow.child(col);
+                if depth < max_depth.min(12) {
+                    flow = flow.child(
+                        div()
+                            .pt(px(28.))
+                            .text_color(muted())
+                            .child(glyph(I::ArrowRight, 16.)),
+                    );
+                }
+            }
+            root = root.child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .child(flow.size_full().overflow_scrollbar()),
+            );
+            if let Some(i) = view.selected {
+                root = root.child(node_details(&report.nodes[i], i, shared, cx));
+            }
+            return Some(root);
+        }
         let show_cost = report.peak > 0. && width > 540.;
         let show_rows = width > 615. && report.nodes.iter().any(|n| n.rows.is_some());
         let show_actual = width > 720. && report.nodes.iter().any(|n| n.actual.is_some());
@@ -302,12 +484,14 @@ impl Workspace {
             .flex_shrink_0()
             .border_b_1()
             .border_color(line())
-            .child(div().flex_1().child("算子与访问路径"))
-            .when(show_rows, |b| b.child(head_cell(76., "估算行数")))
-            .when(show_actual, |b| b.child(head_cell(76., "实际行数")))
-            .when(show_time, |b| b.child(head_cell(85., "耗时 ms")))
-            .when(show_cost, |b| b.child(head_cell(139., "成本 / 最高成本")))
-            .when(!compact, |b| b.child(head_cell(61., "操作")));
+            .child(div().flex_1().child(tr("算子与访问路径")))
+            .when(show_rows, |b| b.child(head_cell(76., tr("估算行数"))))
+            .when(show_actual, |b| b.child(head_cell(76., tr("实际行数"))))
+            .when(show_time, |b| b.child(head_cell(85., tr("耗时 ms"))))
+            .when(show_cost, |b| {
+                b.child(head_cell(139., tr("成本 / 最高成本")))
+            })
+            .when(!compact, |b| b.child(head_cell(61., tr("操作"))));
         root = root.child(head);
         let mut rows = column();
         for i in report.visible(&view.folded, view.scans) {

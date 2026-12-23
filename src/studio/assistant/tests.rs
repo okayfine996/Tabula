@@ -6,7 +6,7 @@ use tokio::{
 };
 
 use super::*;
-use crate::config::connection::DatabaseKind;
+use crate::{config::connection::DatabaseKind, studio::checks::named};
 
 fn settings(endpoint: &str) -> AppSettings {
     AppSettings {
@@ -191,11 +191,11 @@ async fn live_assistant_metadata_excludes_rows_comments_and_defaults() -> Result
         crate::studio::checks::scratch("TABULA_TEST_STUDIO_URI").await?
     };
     let create = match db.kind {
-        DatabaseKind::Postgres => {
+        DatabaseKind::Postgres | DatabaseKind::Oracle | DatabaseKind::SqlServer => {
             "CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id INTEGER, note VARCHAR(64) \
              DEFAULT 'private-default')"
         }
-        DatabaseKind::Mysql => {
+        DatabaseKind::Mysql | DatabaseKind::MariaDb => {
             "CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id INTEGER, note VARCHAR(64) \
              DEFAULT 'private-default' COMMENT 'private-comment')"
         }
@@ -205,15 +205,34 @@ async fn live_assistant_metadata_excludes_rows_comments_and_defaults() -> Result
         }
         _ => anyhow::bail!("unknown test database"),
     };
-    db.driver.execute_sql(create).await?;
+    db.driver.execute_sql(&named(&db.kind, create)).await?;
     let result = async {
-        if db.kind == DatabaseKind::Postgres {
+        if matches!(db.kind, DatabaseKind::Postgres | DatabaseKind::Oracle) {
             db.driver
-                .execute_sql("COMMENT ON COLUMN orders.note IS 'private-comment'")
+                .execute_sql(&named(
+                    &db.kind,
+                    "COMMENT ON COLUMN orders.note IS 'private-comment'",
+                ))
                 .await?;
         }
+        if db.kind == DatabaseKind::SqlServer {
+            let design = db.kind.design()?;
+            let sql = design
+                .comment(
+                    "[dbo].[orders]",
+                    "dbo.orders",
+                    Some("note"),
+                    crate::engine::Stored::No,
+                    "private-comment",
+                )
+                .context("SQL Server stores comments with a statement")?;
+            db.driver.execute_sql(&sql).await?;
+        }
         db.driver
-            .execute_sql("INSERT INTO orders VALUES (1, 2, 'private-cell')")
+            .execute_sql(&named(
+                &db.kind,
+                "INSERT INTO orders VALUES (1, 2, 'private-cell')",
+            ))
             .await?;
         let req = draft()
             .prepare(
@@ -232,6 +251,61 @@ async fn live_assistant_metadata_excludes_rows_comments_and_defaults() -> Result
         anyhow::Ok(())
     }
     .await;
-    db.driver.execute_sql("DROP TABLE orders").await?;
+    db.driver
+        .execute_sql(&named(&db.kind, "DROP TABLE orders"))
+        .await?;
     result
+}
+
+#[tokio::test]
+async fn test_should_suggest_comments_from_structure_only() -> Result<()> {
+    let db = crate::studio::demo().await?;
+    let schema = db.schema("orders").await?;
+    let columns = vec![
+        schema.columns[0].name.clone(),
+        schema.columns[1].name.clone(),
+    ];
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let mut config = settings(&format!("http://{}/v1", listener.local_addr()?));
+    config.ai_model = "good-model".into();
+    let answer = json!({(columns[0].clone()): "编号", "unknown": "忽略"}).to_string();
+    let serve = async {
+        let (stream, _) = listener.accept().await?;
+        let mut reader = BufReader::new(stream);
+        let mut length = 0;
+        loop {
+            let mut line = String::new();
+            ensure!(reader.read_line(&mut line).await? > 0);
+            if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                length = n.trim().parse::<usize>()?;
+            }
+            if line.trim().is_empty() {
+                break;
+            }
+        }
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body).await?;
+        let reply = json!({"choices":[{"message":{"content":answer}}]}).to_string();
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+            reply.len()
+        );
+        reader
+            .get_mut()
+            .write_all((head + &reply).as_bytes())
+            .await?;
+        Ok::<_, anyhow::Error>(String::from_utf8(body)?)
+    };
+    let token = CancellationToken::new();
+    let (sent, list) = timeout(Duration::from_secs(8), async {
+        tokio::join!(
+            serve,
+            fill::comments(&db.kind, &schema, &columns, &config, &token)
+        )
+    })
+    .await?;
+    let sent = sent?;
+    assert!(sent.contains(&columns[1]) && !sent.contains("已支付") && !sent.contains("CREATE"));
+    assert_eq!(list?, [(columns[0].clone(), "编号".to_owned())]);
+    Ok(())
 }

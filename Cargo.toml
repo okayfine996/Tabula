@@ -7,7 +7,6 @@ description = "A fast, native, cross-platform database client built with Rust an
 license = "MIT OR Apache-2.0"
 readme = "README.md"
 repository = "https://github.com/okayfine996/Tabula"
-homepage = "https://github.com/okayfine996/Tabula"
 keywords = ["database", "sql", "gui", "gpui", "client"]
 categories = ["database", "gui", "development-tools"]
 
@@ -32,8 +31,15 @@ csv = "1"
 crc = "3"
 calamine = { version = "0.40", features = ["dates"] }
 dbase = { version = "0.8", features = ["encoding_rs", "chrono"] }
+jetdb = "0.4"
+lettre = { version = "0.11.26", default-features = false, features = ["builder", "smtp-transport", "tokio1-rustls", "aws-lc-rs", "webpki-roots", "hostname"] }
+# Oracle's own pure-Rust thin driver. The exact version is pinned while it is in beta.
+oracledb = "=26.0.0-beta.7"
 roxmltree = "0.21"
+html5ever = "0.40.1"
+markdown = "1.0.0"
 zip = { version = "9.1", default-features = false, features = ["deflate"] }
+flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
 parquet = { version = "60", default-features = false, features = ["snap", "brotli", "flate2-rust_backend", "lz4", "zstd", "json"] }
 encoding_rs = "0.8"
 rust_xlsxwriter = { version = "0.105", features = ["constant_memory"] }
@@ -42,6 +48,9 @@ directories = "6"
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "vendored"] }
 rusqlite = { version = "0.43", features = ["bundled", "backup"] }
 sqlparser = "0.64"
+winnow = "1.0.5"
+# SVG chunks must use the same pdf-writer types as svg2pdf.
+pdf-writer = "0.12.1"
 svg2pdf = { version = "0.13", default-features = false, features = ["text"] }
 resvg = { version = "0.45", default-features = false, features = ["text", "system-fonts"] }
 sqlx = { version = "0.9.1", default-features = false, features = ["mysql", "postgres", "runtime-tokio", "tls-rustls-aws-lc-rs", "chrono", "json"] }
@@ -53,13 +62,17 @@ image-codec = { package = "image", version = "0.25", default-features = false, f
 memchr = "2"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 redis = { version = "1.8", default-features = false, features = ["tokio-rustls-comp", "tls-rustls-insecure", "connection-manager"] }
-mongodb = "3.3"
+mongodb = { version = "3.3", features = ["gssapi-auth"] }
 tempfile = "3"
 futures-util = "0.3"
 tokio-util = { version = "0.7", features = ["rt", "compat"] }
 tiberius = { version = "0.12", default-features = false, features = ["rustls", "tds73", "chrono"] }
 russh = { version = "0.66.2", features = ["key-encryption"] }
-gpui-kit = { version = "0.12", features = ["tree-sitter-sql"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
+rustls-pki-types = "1"
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "tls12"] }
+webpki-roots = "1"
+gpui-kit = { version = "0.12", features = ["tree-sitter-sql", "tree-sitter-javascript"] }
 gpui-shell = { version = "=0.12.0", default-features = false, features = ["gpui-pre", "quickjs", "components"] }
 getrandom = "0.4"
 zeroize = "1"
@@ -83,6 +96,7 @@ quickjs-jit-stdlib = { path = "vendor/quickjs-jit-stdlib" }
 tiberius = { path = "vendor/tiberius" }
 redis = { path = "vendor/redis" }
 mongodb = { path = "vendor/mongodb" }
+sqlx-postgres = { path = "vendor/sqlx-postgres" }
 quickjs-jit-sys = { path = "vendor/quickjs-jit-sys" }
 
 [lints.rust]
@@ -99,4 +113,3 @@ print_stdout = "warn"
 todo = "warn"
 unimplemented = "warn"
 unwrap_used = "warn"
-

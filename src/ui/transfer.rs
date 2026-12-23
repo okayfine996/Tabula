@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use super::*;
+use crate::i18n::{tf, tr};
 
 fn suggested_filename(label: &str, extension: &str) -> String {
     let stem = label
@@ -30,7 +31,7 @@ impl Workspace {
         launch: impl FnOnce(&mut Workspace, PathBuf, &mut Context<Workspace>) + 'static,
     ) {
         if self.is_running || self.is_importing || self.export_cancel.is_some() {
-            *self.notice.lock() = "请等待当前操作完成".into();
+            *self.notice.lock() = tr("请等待当前操作完成").into();
             cx.notify();
             return;
         }
@@ -51,7 +52,7 @@ impl Workspace {
                     Ok(Ok(Some(path))) => path,
                     Ok(Ok(None)) => return,
                     _ => {
-                        *s.notice.lock() = "无法打开保存窗口".into();
+                        *s.notice.lock() = tr("无法打开保存窗口").into();
                         cx.notify();
                         return;
                     }
@@ -60,7 +61,7 @@ impl Workspace {
                     || s.input.as_ref().map(|i| i.entity_id()) != selection
                     || s.selected_result != index
                 {
-                    *s.notice.lock() = "数据来源已改变，请重新导出".into();
+                    *s.notice.lock() = tr("数据来源已改变，请重新导出").into();
                     cx.notify();
                     return;
                 }
@@ -70,14 +71,28 @@ impl Workspace {
         .detach();
     }
 
-    pub(super) fn export_current(&self, format: &'static str, cx: &mut Context<Self>) {
+    pub(super) fn export_current(&mut self, format: &'static str, cx: &mut Context<Self>) {
+        if let Ok(selected) = export::StreamFormat::parse(format)
+            && self.configure_export(None, selected, cx)
+        {
+            return;
+        }
+        self.export_result_with(format, None, cx);
+    }
+
+    pub(super) fn export_result_with(
+        &self,
+        format: &'static str,
+        options: Option<export::CsvOptions>,
+        cx: &mut Context<Self>,
+    ) {
         if !self
             .results
             .lock()
             .get(self.selected_result)
             .is_some_and(|r| !r.columns.is_empty())
         {
-            *self.notice.lock() = "请先运行查询或打开表格".into();
+            *self.notice.lock() = tr("请先运行查询或打开表格").into();
             cx.notify();
             return;
         }
@@ -89,20 +104,32 @@ impl Workspace {
         self.choose_destination(
             suggested_filename(&label, format),
             cx,
-            move |s, path, cx| s.write_current(format, path, cx),
+            move |s, path, cx| s.write_current(format, path, options, cx),
         );
     }
     pub(super) fn export_named_table(
+        &mut self,
+        table: String,
+        format: export::StreamFormat,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.configure_export(Some(table.clone()), format, cx) {
+            self.export_table_with(table, format, None, cx);
+        }
+    }
+
+    pub(super) fn export_table_with(
         &self,
         table: String,
         format: export::StreamFormat,
+        options: Option<export::CsvOptions>,
         cx: &mut Context<Self>,
     ) {
         let extension = format.extension();
         self.choose_destination(
             suggested_filename(&table, extension),
             cx,
-            move |s, path, cx| s.write_named_table(table, format, path, cx),
+            move |s, path, cx| s.write_named_table(table, format, path, options, cx),
         );
     }
     pub(super) fn table_export_options(
@@ -113,15 +140,12 @@ impl Workspace {
     ) -> PopupMenu {
         let s = owner.read(cx);
         let ready = !s.grid_locked();
-        let relational = s
-            .active
-            .as_ref()
-            .is_some_and(|a| !matches!(a.config.kind, DatabaseKind::Redis | DatabaseKind::MongoDb));
+        let relational = s.active.as_ref().is_some_and(|a| a.config.kind.is_sql());
         let name = table.to_owned();
         menu = menu.max_h(px(398.)).scrollable(true).item(
             item(
                 owner,
-                "Excel 工作簿",
+                tr("Excel 工作簿"),
                 I::FileSpreadsheet,
                 move |s, _, cx| {
                     let name = name.clone();
@@ -179,7 +203,7 @@ pub(super) struct ProposedTable {
 impl Workspace {
     /// Infer in a worker. Neither choosing the file nor previewing its schema writes to the server.
     pub(super) fn create_import_table(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        self.reload_import_table(path, Default::default(), cx);
+        self.start_file_import(path, true, cx);
     }
     pub(super) fn reload_import_table(
         &mut self,
@@ -191,7 +215,7 @@ impl Workspace {
             return;
         };
         if active.config.read_only || !active.driver.supports_transactions() || self.grid_locked() {
-            *self.notice.lock() = "请先连接支持事务的可写数据库，并完成当前操作".into();
+            *self.notice.lock() = tr("请先连接支持事务的可写数据库，并完成当前操作").into();
             cx.notify();
             return;
         }
@@ -217,7 +241,7 @@ impl Workspace {
             name.insert_str(0, "import_");
         }
         self.is_importing = true;
-        *self.notice.lock() = "正在读取文件并推断字段类型…".into();
+        *self.notice.lock() = tr("正在读取文件并推断字段类型…").into();
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = runtime
@@ -241,18 +265,21 @@ impl Workspace {
                     .as_ref()
                     .is_some_and(|a| Arc::ptr_eq(&a.driver, &origin))
                 {
-                    *s.notice.lock() = "连接已切换，导入已取消".into();
+                    *s.notice.lock() = tr("连接已切换，导入已取消").into();
                     cx.notify();
                     return;
                 }
                 match result {
                     Ok(proposal) => {
+                        s.file_dialog = None;
                         s.import_proposal = Some(proposal);
                         *s.notice.lock() =
-                            "字段类型根据前 100 行推断。创建空表后，可核对映射再导入数据。".into();
+                            tr("字段类型根据前 100 行推断。创建空表后，可核对映射再导入数据。")
+                                .into();
                     }
                     Err(e) => {
-                        *s.notice.lock() = format!("无法解析文件 · {e:#}");
+                        *s.notice.lock() =
+                            tf!("无法解析文件 · {e:#}", "Cannot parse the file · {e:#}");
                     }
                 }
                 cx.notify();
@@ -261,7 +288,12 @@ impl Workspace {
         .detach();
     }
 
-    pub(super) fn proposal_dialog(&self, proposal: &ProposedTable, cx: &mut Context<Self>) -> Div {
+    pub(super) fn proposal_dialog(
+        &self,
+        proposal: &ProposedTable,
+        height: f32,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let name = &self.fields.ddl_table;
         let target = name.read(cx).value().trim().to_owned();
         let ddl = proposal.schema.sql(&target);
@@ -273,13 +305,14 @@ impl Workspace {
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
-        let stats = format!(
+        let stats = tf!(
             "{} 行 · {} 列",
+            "{} rows · {} columns",
             proposal.data.rows.len(),
             proposal.data.columns.len()
         );
         let options = self.import_controls(&proposal.path, &proposal.file, true, cx);
-        column()
+        let body = column()
             .gap_3()
             .child(
                 row()
@@ -301,11 +334,11 @@ impl Workspace {
             .child(
                 row()
                     .gap_3()
-                    .child(div().text_sm().child("新表名称"))
+                    .child(div().text_sm().child(tr("新表名称")))
                     .child(
                         div()
                             .flex_1()
-                            .child(Input::new(name).aria_label("新表名称").disabled(busy)),
+                            .child(Input::new(name).aria_label(tr("新表名称")).disabled(busy)),
                     ),
             )
             .child(options)
@@ -314,52 +347,57 @@ impl Workspace {
                     div()
                         .text_xs()
                         .text_color(danger())
-                        .child("同名对象已存在，请更换表名。"),
+                        .child(tr("同名对象已存在，请更换表名。")),
                 )
             })
-            .child(div().text_sm().font_medium().child("建表 SQL"))
+            .child(div().text_sm().font_medium().child(tr("建表 SQL")))
             .child(
-                div().max_h(px(230.)).overflow_y_scrollbar().child(
-                    div()
-                        .p_3()
-                        .bg(panel())
-                        .text_size(px(13.))
-                        .font_family(mono_font())
-                        .child(ddl.clone()),
-                ),
-            )
-            .child(
-                row()
-                    .gap_2()
-                    .child(tool("copy-proposal", I::Copy, "复制 SQL").on_click({
-                        let ddl = ddl.clone();
-                        move |_, _, cx| cx.write_to_clipboard(ddl.clone().into())
-                    }))
-                    .child(div().flex_1())
+                div()
+                    .max_h(px((height - 446.).clamp(100., 260.)))
+                    .overflow_y_scrollbar()
                     .child(
-                        Button::new("cancel-create-import")
-                            .ghost()
-                            .small()
-                            .label("取消")
-                            .disabled(busy)
-                            .on_click(cx.listener(|s, _, w, cx| s.dismiss_overlay(w, cx))),
-                    )
-                    .child(
-                        action_btn("confirm-create-import", I::Table2, "创建表并核对映射")
-                            .disabled(busy || existing || target.is_empty())
-                            .on_click(cx.listener(move |s, _, _, cx| {
-                                s.run_query(
-                                    cx,
-                                    ddl.clone(),
-                                    QueryIntent::Table {
-                                        name: target.clone(),
-                                        change: TableChange::Create,
-                                    },
-                                    false,
-                                );
-                            })),
+                        div()
+                            .p_3()
+                            .bg(panel())
+                            .text_size(px(13.))
+                            .font_family(mono_font())
+                            .child(ddl.clone()),
                     ),
-            )
+            );
+        exchange::with_actions(
+            height,
+            body,
+            row()
+                .gap_2()
+                .child(tool("copy-proposal", I::Copy, tr("复制 SQL")).on_click({
+                    let ddl = ddl.clone();
+                    move |_, _, cx| cx.write_to_clipboard(ddl.clone().into())
+                }))
+                .child(div().flex_1())
+                .child(
+                    Button::new("cancel-create-import")
+                        .ghost()
+                        .small()
+                        .label(tr("取消"))
+                        .disabled(busy)
+                        .on_click(cx.listener(|s, _, w, cx| s.dismiss_overlay(w, cx))),
+                )
+                .child(
+                    action_btn("confirm-create-import", I::Table2, tr("创建表并核对映射"))
+                        .disabled(busy || existing || target.is_empty())
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            s.run_query(
+                                cx,
+                                ddl.clone(),
+                                QueryIntent::Table {
+                                    name: target.clone(),
+                                    change: TableChange::Create,
+                                },
+                                false,
+                            );
+                        })),
+                ),
+        )
     }
 }
 

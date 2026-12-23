@@ -21,7 +21,7 @@ use tokio_rustls::{
             aws_lc_rs, verify_tls12_signature, verify_tls13_signature, WebPkiSupportedAlgorithms,
         },
         pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer, ServerName, UnixTime},
-        ClientConfig, DigitallySignedStruct, Error as RustlsError, RootCertStore, SignatureScheme,
+        CertificateError, ClientConfig, DigitallySignedStruct, Error as RustlsError, RootCertStore, SignatureScheme,
     },
     TlsConnector,
 };
@@ -41,6 +41,74 @@ pub(crate) struct TlsStream<S: AsyncRead + AsyncWrite + Unpin + Send>(
 #[derive(Debug)]
 struct ExplicitTrust(WebPkiSupportedAlgorithms);
 
+/// The certificate that SQL Server generates for itself is X.509 version 1. webpki refuses it
+/// before it looks at the key, so find the key here and check the signature with it.
+fn verify_with_legacy_certificate(
+    algorithms: &WebPkiSupportedAlgorithms,
+    message: &[u8],
+    cert: &[u8],
+    signature: &DigitallySignedStruct,
+) -> Option<Result<HandshakeSignatureValid, RustlsError>> {
+    let (algorithm, key) = legacy_public_key(cert)?;
+    let verified = algorithms
+        .mapping
+        .iter()
+        .filter(|(scheme, _)| *scheme == signature.scheme)
+        .flat_map(|(_, candidates)| candidates.iter())
+        .filter(|candidate| candidate.public_key_alg_id().as_ref() == algorithm)
+        .any(|candidate| {
+            candidate
+                .verify_signature(key, message, signature.signature())
+                .is_ok()
+        });
+    Some(if verified {
+        Ok(HandshakeSignatureValid::assertion())
+    } else {
+        Err(RustlsError::InvalidCertificate(
+            CertificateError::BadSignature,
+        ))
+    })
+}
+
+/// Splits one DER element into its tag, its content and what follows it.
+fn der(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let (&tag, rest) = input.split_first()?;
+    let (&first, rest) = rest.split_first()?;
+    let (len, rest) = if first < 0x80 {
+        (usize::from(first), rest)
+    } else {
+        let count = usize::from(first & 0x7f);
+        if !(1..=3).contains(&count) {
+            return None;
+        }
+        let bytes = rest.get(..count)?;
+        let len = bytes
+            .iter()
+            .fold(0usize, |len, byte| (len << 8) | usize::from(*byte));
+        (len, &rest[count..])
+    };
+    Some((tag, rest.get(..len)?, rest.get(len..)?))
+}
+
+/// The key algorithm and the key of a certificate without a version field, which means version 1.
+fn legacy_public_key(cert: &[u8]) -> Option<(&[u8], &[u8])> {
+    const SEQUENCE: u8 = 0x30;
+    let sequence = |input| der(input).filter(|(tag, ..)| *tag == SEQUENCE);
+    let (_, cert, _) = sequence(cert)?;
+    let (_, body, _) = sequence(cert)?;
+    // A later version starts with an explicit [0] tag instead of the serial number.
+    let (_, _, mut rest) = der(body).filter(|(tag, ..)| *tag == 0x02)?;
+    for _ in ["signature", "issuer", "validity", "subject"] {
+        (_, _, rest) = sequence(rest)?;
+    }
+    let (_, key_info, _) = sequence(rest)?;
+    let (_, algorithm, rest) = sequence(key_info)?;
+    let (_, bits, _) = der(rest).filter(|(tag, ..)| *tag == 0x03)?;
+    // The first byte counts the unused bits at the end.
+    let key = bits.strip_prefix(&[0])?;
+    Some((algorithm, key))
+}
+
 impl ServerCertVerifier for ExplicitTrust {
     fn verify_server_cert(
         &self,
@@ -58,7 +126,8 @@ impl ServerCertVerifier for ExplicitTrust {
         cert: &CertificateDer<'_>,
         signature: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, RustlsError> {
-        verify_tls12_signature(message, cert, signature, &self.0)
+        verify_with_legacy_certificate(&self.0, message, cert, signature)
+            .unwrap_or_else(|| verify_tls12_signature(message, cert, signature, &self.0))
     }
     fn verify_tls13_signature(
         &self,
@@ -66,7 +135,8 @@ impl ServerCertVerifier for ExplicitTrust {
         cert: &CertificateDer<'_>,
         signature: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, RustlsError> {
-        verify_tls13_signature(message, cert, signature, &self.0)
+        verify_with_legacy_certificate(&self.0, message, cert, signature)
+            .unwrap_or_else(|| verify_tls13_signature(message, cert, signature, &self.0))
     }
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         self.0.supported_schemes()

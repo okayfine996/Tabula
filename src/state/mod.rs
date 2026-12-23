@@ -10,7 +10,12 @@ use anyhow::{Context, Result};
 use parking_lot::Mutex;
 use rusqlite::{Connection, params};
 
-use crate::{ai::contains_credential, local_file::ensure_folder, runtime::AppRuntime};
+use crate::{
+    ai::contains_credential,
+    i18n::{tf, tr},
+    local_file::ensure_folder,
+    runtime::AppRuntime,
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum QueryOutcome {
@@ -33,7 +38,11 @@ const SENSITIVE: &str = "-- 语句可能含有凭据，未保存原文";
 
 fn log_text(sql: &str, limit: usize) -> String {
     if sql.len() > limit {
-        format!("-- SQL 超过日志上限 · {} 字节，未保留原文", sql.len())
+        tf!(
+            "-- SQL 超过日志上限 · {} 字节，未保留原文",
+            "-- The SQL exceeds the log limit · {} bytes. Its text was not kept",
+            sql.len()
+        )
     } else if contains_credential(sql) {
         SENSITIVE.to_owned()
     } else {
@@ -77,7 +86,7 @@ impl RawQueryLogger {
             status: if error.is_some() { "error" } else { "success" }.into(),
             detail: error.map(|message| {
                 if sensitive || contains_credential(&message) {
-                    "已隐藏可能含凭据的错误信息".into()
+                    tr("已隐藏可能含凭据的错误信息").into()
                 } else if message.len() > 8192 {
                     format!("{}…", &message[..message.floor_char_boundary(8192)])
                 } else {

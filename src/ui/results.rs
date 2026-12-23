@@ -1,6 +1,7 @@
 use gpui_kit::component::input as input_action;
 
 use super::{preferences::colors::Family, *};
+use crate::i18n::{tf, tr};
 
 const GUTTER: f32 = 46.;
 const HEADER: f32 = 34.;
@@ -265,7 +266,7 @@ impl Workspace {
 
     fn copy_selection(&self, format: &str, cx: &mut Context<Self>) {
         let Some((columns, rows)) = self.selected_rows_for_copy() else {
-            *self.notice.lock() = "请先选择要复制的单元格".into();
+            *self.notice.lock() = tr("请先选择要复制的单元格").into();
             cx.notify();
             return;
         };
@@ -273,7 +274,7 @@ impl Workspace {
             .active
             .as_ref()
             .map(|a| a.config.kind.clone())
-            .unwrap_or(DatabaseKind::Sqlite);
+            .unwrap_or_default();
         let copied = if format == "value" && rows.len() == 1 && rows[0].len() == 1 {
             Ok(rows[0][0].display())
         } else if format == "value" {
@@ -292,7 +293,7 @@ impl Workspace {
                 .active
                 .as_ref()
                 .and_then(|a| a.config.schema.as_deref())
-                .filter(|_| kind == DatabaseKind::Postgres);
+                .filter(|_| kind.spans_schemas());
             format_rows_copy_into_with_schema(
                 format,
                 &columns,
@@ -308,25 +309,29 @@ impl Workspace {
         *self.notice.lock() = match copied {
             Ok(text) => {
                 cx.write_to_clipboard(text.into());
-                format!("已复制 {} 个单元格", rows.len() * columns.len())
+                tf!(
+                    "已复制 {} 个单元格",
+                    "{} cells copied",
+                    rows.len() * columns.len()
+                )
             }
-            Err(error) => format!("复制失败 · {error}"),
+            Err(error) => tf!("复制失败 · {error}", "Copy failed · {error}"),
         };
         cx.notify();
     }
 
     fn copy_menu(mut menu: PopupMenu, owner: &Entity<Self>) -> PopupMenu {
         menu = menu
-            .item(item(owner, "复制选中值", I::Copy, |s, _, cx| {
+            .item(item(owner, tr("复制选中值"), I::Copy, |s, _, cx| {
                 s.copy_selection("value", cx)
             }))
             .separator();
         for (label, format, icon) in [
-            ("复制为 TSV", "tsv", I::Table2),
-            ("复制为 CSV", "csv", I::Sheet),
-            ("复制为 JSON", "json", I::Braces),
-            ("复制为 Markdown", "markdown", I::FileText),
-            ("复制为 INSERT", "sql", I::SquareTerminal),
+            (tr("复制为 TSV"), "tsv", I::Table2),
+            (tr("复制为 CSV"), "csv", I::Sheet),
+            (tr("复制为 JSON"), "json", I::Braces),
+            (tr("复制为 Markdown"), "markdown", I::FileText),
+            (tr("复制为 INSERT"), "sql", I::SquareTerminal),
         ] {
             menu = menu.item(item(owner, label, icon, move |s, _, cx| {
                 s.copy_selection(format, cx)
@@ -356,14 +361,14 @@ impl Workspace {
         let forms = owner.clone();
         let has_rows = selected.as_ref().is_some_and(|r| !r.rows.is_empty())
             || self.grid_query && !self.staged_row_inserts.is_empty();
-        let picker = icon_btn("result-columns", I::Columns3Cog, "设置可见列和列宽")
+        let picker = icon_btn("result-columns", I::Columns3Cog, tr("设置可见列和列宽"))
             .dropdown_menu_with_anchor(Anchor::TopRight, move |mut m, _, _| {
                 m = m
                     .max_h(px(335.))
                     .scrollable(true)
                     .item(item(
                         &columns_owner,
-                        "重置列布局",
+                        tr("重置列布局"),
                         I::RotateCcw,
                         |s, _, cx| {
                             s.hidden_columns.clear();
@@ -396,19 +401,19 @@ impl Workspace {
                 "result-export",
                 I::Download,
                 if tab.grid_context.is_some() {
-                    "导出当前页"
+                    tr("导出当前页")
                 } else {
-                    "导出"
+                    tr("导出")
                 },
             )
         } else {
-            icon_btn("result-export", I::Download, "导出当前结果")
+            icon_btn("result-export", I::Download, tr("导出当前结果"))
         })
         .disabled(busy)
         .dropdown_menu_with_anchor(Anchor::TopRight, move |mut m, _, _| {
             m = m.max_h(px(398.)).scrollable(true).item(item(
                 &owner,
-                "Excel 工作簿",
+                tr("Excel 工作簿"),
                 I::FileSpreadsheet,
                 |s, _, cx| s.export_current("xlsx", cx),
             ));
@@ -435,22 +440,28 @@ impl Workspace {
             .flex_shrink_0()
             .when(width > 465., |r| {
                 r.child(
-                    icon_btn("record-tools", I::PanelTopOpen, "记录表单、查找与分析")
+                    icon_btn("record-tools", I::PanelTopOpen, tr("记录表单、查找与分析"))
                         .disabled(!has_rows || !focused)
                         .dropdown_menu_with_anchor(Anchor::TopRight, move |m, _, _| {
-                            m.item(item(&forms, "记录表单", I::PanelTopOpen, |s, w, cx| {
-                                s.show_records(false, w, cx)
-                            }))
-                            .item(item(&forms, "查找与替换", I::Replace, |s, w, cx| {
-                                s.show_records(true, w, cx)
-                            }))
+                            m.item(item(
+                                &forms,
+                                tr("记录表单"),
+                                I::PanelTopOpen,
+                                |s, w, cx| s.show_records(false, w, cx),
+                            ))
+                            .item(item(
+                                &forms,
+                                tr("查找与替换"),
+                                I::Replace,
+                                |s, w, cx| s.show_records(true, w, cx),
+                            ))
                             .separator()
-                            .item(item(&forms, "数据剖析", I::ScanLine, |s, w, cx| {
+                            .item(item(&forms, tr("数据剖析"), I::ScanLine, |s, w, cx| {
                                 s.show_tool(studio::Page::Profile, None, w, cx)
                             }))
                             .item(item(
                                 &forms,
-                                "图表分析",
+                                tr("图表分析"),
                                 I::ChartColumn,
                                 |s, w, cx| s.show_tool(studio::Page::Charts, None, w, cx),
                             ))
@@ -459,7 +470,7 @@ impl Workspace {
             })
             .child(picker)
             .child(
-                icon_btn("copy-cell", I::Copy, "复制选区")
+                icon_btn("copy-cell", I::Copy, tr("复制选区"))
                     .disabled(!has_selection)
                     .dropdown_menu_with_anchor(Anchor::TopRight, move |m, _, _| {
                         Self::copy_menu(m, &copy_owner)
@@ -475,7 +486,7 @@ impl Workspace {
                 .as_ref()
                 .is_some_and(|p| p.columns[p.col] == name)
         {
-            *self.notice.lock() = "请先完成当前单元格编辑".into();
+            *self.notice.lock() = tr("请先完成当前单元格编辑").into();
             cx.notify();
             return;
         }
@@ -508,7 +519,7 @@ impl Workspace {
                     }
                 }
             } else {
-                *self.notice.lock() = "请至少保留一列".into();
+                *self.notice.lock() = tr("请至少保留一列").into();
             }
         }
         cx.notify();
@@ -522,7 +533,7 @@ impl Workspace {
             || self.has_grid_drafts()
             || self.editing_cell.is_some()
         {
-            *self.notice.lock() = "请先完成当前操作，再对数据排序".into();
+            *self.notice.lock() = tr("请先完成当前操作，再对数据排序").into();
             cx.notify();
             return;
         }
@@ -651,15 +662,18 @@ impl Workspace {
                 let pin = pin_name.clone();
                 let hide = hide_name.clone();
                 let reset = reset_name.clone();
-                m.item(item(&owner, "复制列名", I::Copy, move |_, _, cx| {
-                    cx.write_to_clipboard(copy_name.clone().into())
-                }))
+                m.item(item(
+                    &owner,
+                    tr("复制列名"),
+                    I::Copy,
+                    move |_, _, cx| cx.write_to_clipboard(copy_name.clone().into()),
+                ))
                 .item(item(
                     &owner,
                     if frozen {
-                        "取消固定"
+                        tr("取消固定")
                     } else {
-                        "固定到左侧"
+                        tr("固定到左侧")
                     },
                     if frozen { I::PinOff } else { I::Pin },
                     move |s, _, cx| {
@@ -669,12 +683,12 @@ impl Workspace {
                         cx.notify();
                     },
                 ))
-                .item(item(&owner, "隐藏列", I::EyeOff, move |s, _, cx| {
+                .item(item(&owner, tr("隐藏列"), I::EyeOff, move |s, _, cx| {
                     s.toggle_column(&hide, cx)
                 }))
                 .item(item(
                     &owner,
-                    "自动调整列宽",
+                    tr("自动调整列宽"),
                     I::ArrowLeftRight,
                     move |s, _, cx| {
                         s.column_widths.remove(&reset);
@@ -693,6 +707,12 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Div {
         let copy = text.clone();
+        let failure = (color == danger()
+            && self
+                .active
+                .as_ref()
+                .is_some_and(|a| studio::Page::Assistant.supported(&a.config.kind)))
+        .then(|| text.chars().take(2000).collect::<String>());
         column().flex_1().overflow_hidden().child(
             column()
                 .p_4()
@@ -707,8 +727,26 @@ impl Workspace {
                         .child(glyph(icon, 16.))
                         .child(title.to_owned())
                         .child(div().flex_1())
+                        .when_some(failure, |r, failure| {
+                            r.child(
+                                tool("explain-failure", I::Sparkles, tr("用 AI 排查…")).on_click(
+                                    cx.listener(move |s, _, w, cx| {
+                                        s.ask_assistant(
+                                            studio::Preset {
+                                                action: "排查报错",
+                                                tables: vec![],
+                                                question: failure.clone(),
+                                                with_sql: true,
+                                            },
+                                            w,
+                                            cx,
+                                        )
+                                    }),
+                                ),
+                            )
+                        })
                         .when(!text.is_empty(), |r| {
-                            r.child(icon_btn("copy-message", I::Copy, "复制消息").on_click(
+                            r.child(icon_btn("copy-message", I::Copy, tr("复制消息")).on_click(
                                 cx.listener(move |_, _, _, cx| {
                                     cx.write_to_clipboard(copy.clone().into())
                                 }),
@@ -765,9 +803,15 @@ impl Workspace {
                 batch.switches(selected_index, message, viewport_width - 85., cx)
             } else {
                 let result = if let Some(r) = results.first().filter(|_| live > 0) {
-                    Self::result_tab(0, "结果".into(), r.reported_rows(), !message && !pinned, cx)
+                    Self::result_tab(
+                        0,
+                        tr("结果").into(),
+                        r.reported_rows(),
+                        !message && !pinned,
+                        cx,
+                    )
                 } else {
-                    result_switch("empty", !message, I::Table2, "结果")
+                    result_switch("empty", !message, I::Table2, tr("结果"))
                         .on_click(cx.listener(|s, _, _, cx| s.select_result(0, cx)))
                 };
                 row()
@@ -777,7 +821,7 @@ impl Workspace {
                     .overflow_hidden()
                     .when(!empty || !pinned, |r| r.child(result))
                     .child(
-                        result_switch("messages", message, I::SquareTerminal, "消息")
+                        result_switch("messages", message, I::SquareTerminal, tr("消息"))
                             .on_click(cx.listener(|s, _, _, cx| s.open_messages(cx))),
                     )
             };
@@ -818,20 +862,20 @@ impl Workspace {
             if let Some(batch) = batch {
                 return body.child(batch.render(cx));
             }
-            let cancelled = output.starts_with("已取消");
+            let cancelled = output.starts_with(tr("已取消查询"));
             let (icon, color, title) = if empty && !output.is_empty() && !cancelled {
-                (I::CircleAlert, danger(), "查询失败")
+                (I::CircleAlert, danger(), tr("查询失败"))
             } else if empty {
-                (I::SquareTerminal, muted(), "执行消息")
+                (I::SquareTerminal, muted(), tr("执行消息"))
             } else {
-                (I::CircleCheck, good(), "执行完成")
+                (I::CircleCheck, good(), tr("执行完成"))
             };
             return body.child(self.result_message(
                 icon,
                 color,
                 title,
                 if output.is_empty() {
-                    "尚未执行查询".into()
+                    tr("尚未执行查询").into()
                 } else {
                     output
                 },
@@ -843,25 +887,26 @@ impl Workspace {
                 return body.child(self.result_message(
                     I::CircleAlert,
                     danger(),
-                    "无法读取数据",
+                    tr("无法读取数据"),
                     output,
                     cx,
                 ));
             }
             let (icon, title, description) = if grid || running {
-                (I::Loader, "正在读取数据…", String::new())
+                (I::Loader, tr("正在读取数据…"), String::new())
             } else if self.active.is_none() {
                 (
                     I::Unplug,
-                    "尚未连接数据库",
-                    "选择左侧连接，或打开示例商店".into(),
+                    tr("尚未连接数据库"),
+                    tr("选择左侧连接，或打开示例商店").into(),
                 )
             } else {
                 (
                     I::Table2,
-                    "暂无查询结果",
-                    format!(
+                    tr("暂无查询结果"),
+                    tf!(
                         "按 {} 运行当前语句或选区",
+                        "Press {} to run the current statement or selection",
                         self.shortcut_hint("execute_query", cx)
                     ),
                 )
@@ -889,8 +934,8 @@ impl Workspace {
             return body.child(self.result_message(
                 I::CircleCheck,
                 good(),
-                "执行成功",
-                format!("影响了 {} 行", result.affected_rows),
+                tr("执行成功"),
+                tf!("影响了 {} 行", "{} rows affected", result.affected_rows),
                 cx,
             ));
         }
@@ -1043,7 +1088,7 @@ impl Workspace {
                     {
                         hints.insert(i, "DEFAULT");
                     } else if !field.nullable {
-                        hints.insert(i, "必填");
+                        hints.insert(i, tr("必填"));
                     }
                 }
             }
@@ -1192,7 +1237,7 @@ impl Workspace {
                         let family = Family::of(value, declared.get(col_index).copied().flatten());
                         let numeric = matches!(family, Family::Integer | Family::Decimal);
                         let tag_color = if status { status_color(&label) } else { None };
-                        let color = if hint == Some("必填") {
+                        let color = if hint == Some(tr("必填")) {
                             warning()
                         } else {
                             family.color(colors, tag_color)
@@ -1319,7 +1364,7 @@ impl Workspace {
                                 c.bg(paper()).child(
                                     Input::new(&grid_edit_input)
                                         .small()
-                                        .aria_label("编辑单元格"),
+                                        .aria_label(tr("编辑单元格")),
                                 )
                             });
                         if is_frozen {
@@ -1442,6 +1487,7 @@ impl Workspace {
                 .on_action(
                     cx.listener(|s, _: &input_action::Copy, _, cx| s.copy_selection("value", cx)),
                 )
+                .on_action(cx.listener(|s, _: &FindInGrid, w, cx| s.show_records(true, w, cx)))
                 .when(grid_query && !read_only, |g| {
                     g.on_action(
                         cx.listener(|s, _: &input_action::Paste, w, cx| s.paste_grid(w, cx)),
@@ -1477,38 +1523,85 @@ impl Workspace {
                         .text_color(muted())
                         .child(glyph(I::Table2, 16.))
                         .child(if tab.grid_context.is_none() {
-                            "查询返回了 0 行"
+                            tr("查询返回了 0 行")
                         } else if self.visual_conditions.is_empty()
                             && self.fields.filter.read(cx).value().trim().is_empty()
                             && self.page_offset == 0
                         {
-                            "此表暂无数据"
+                            tr("此表暂无数据")
                         } else {
-                            "没有符合条件的记录"
+                            tr("没有符合条件的记录")
                         }),
                 )
             })
-            .context_menu(move |m, _, _| {
+            .context_menu(move |m, _, cx| {
+                let fk_jump = entity.read(cx).selected_cell.as_ref().and_then(|pick| {
+                    let s = entity.read(cx);
+                    if !s.grid_query {
+                        return None;
+                    }
+                    let schema_guard = s.schema.lock();
+                    let schema = schema_guard.as_ref()?;
+                    let result = s.results.lock().get(s.selected_result)?.clone();
+                    let kind = s.active.as_ref()?.config.kind.clone();
+                    table_query::foreign_key_jump_target(
+                        schema,
+                        &result.columns,
+                        pick.values.values(),
+                        pick.col,
+                        &kind,
+                    )
+                });
                 let m = Self::copy_menu(m, &entity);
                 m.separator()
+                    .when(grid_query, |m| {
+                        m.item(item(
+                            &entity,
+                            tr("按此值筛选"),
+                            I::Funnel,
+                            |s, _, cx| s.filter_by_selected_cell(false, cx),
+                        ))
+                        .item(item(&entity, tr("排除此值"), I::X, |s, _, cx| {
+                            s.filter_by_selected_cell(true, cx)
+                        }))
+                        .when_some(fk_jump, |m, (target_table, target_schema, clause)| {
+                            let label = tf!(
+                                "跳转到关联表 · {target_table}",
+                                "Go to related table · {target_table}"
+                            );
+                            m.item(item(&entity, label, I::Link2, move |s, w, cx| {
+                                s.jump_to_foreign_key(
+                                    target_table.clone(),
+                                    target_schema.clone(),
+                                    clause.clone(),
+                                    w,
+                                    cx,
+                                )
+                            }))
+                        })
+                        .separator()
+                    })
                     .item(item(
                         &entity,
-                        "记录表单",
+                        tr("记录表单"),
                         I::PanelTopOpen,
                         |s, w, cx| s.show_records(false, w, cx),
                     ))
-                    .item(item(&entity, "查找与替换", I::Replace, |s, w, cx| {
-                        s.show_records(true, w, cx)
-                    }))
                     .item(item(
                         &entity,
-                        "展开单元格",
+                        tr("查找与替换"),
+                        I::Replace,
+                        |s, w, cx| s.show_records(true, w, cx),
+                    ))
+                    .item(item(
+                        &entity,
+                        tr("展开单元格"),
                         I::Maximize2,
                         |s, w, cx| s.show_cell_detail(0, w, cx),
                     ))
                     .item(item(
                         &entity,
-                        "在检查器中查看",
+                        tr("在检查器中查看"),
                         I::PanelRightOpen,
                         |s, w, cx| {
                             if !s.is_open(DockPlacement::Right, cx) {
@@ -1519,15 +1612,18 @@ impl Workspace {
                     .when(grid_query && !read_only, |m| {
                         m.item(item(
                             &entity,
-                            "粘贴到选区",
+                            tr("粘贴到选区"),
                             I::ClipboardPaste,
                             |s, w, cx| s.paste_grid(w, cx),
                         ))
-                        .item(item(&entity, "复制为新行", I::CopyPlus, |s, w, cx| {
-                            s.duplicate_grid_row(w, cx)
-                        }))
+                        .item(item(
+                            &entity,
+                            tr("复制为新行"),
+                            I::CopyPlus,
+                            |s, w, cx| s.duplicate_grid_row(w, cx),
+                        ))
                         .item(
-                            item(&entity, "标记删除行", I::Trash, |s, _, cx| {
+                            item(&entity, tr("标记删除行"), I::Trash, |s, _, cx| {
                                 s.stage_grid_row_delete(cx)
                             })
                             .danger(),
@@ -1645,7 +1741,7 @@ impl Workspace {
                 .and_then(|s| s.columns.iter().find(|c| c.name == *field))
                 .is_some_and(|column| import::is_non_importable_column(&a.config.kind, column))
         }) {
-            *self.notice.lock() = "该字段由数据库生成，不能直接修改".into();
+            *self.notice.lock() = tr("该字段由数据库生成，不能直接修改").into();
             cx.notify();
             return;
         }

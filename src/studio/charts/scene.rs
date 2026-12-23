@@ -2,6 +2,10 @@
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
 use super::{Datum, Graph, Kind, decimal};
+use crate::i18n::{tf, tr};
+mod axis;
+mod series;
+use axis::Scale;
 pub const WIDTH: f32 = 640.;
 pub const HEIGHT: f32 = 300.;
 pub type Point = (f32, f32);
@@ -39,12 +43,24 @@ impl Ink {
 }
 use Ink::*;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Hit {
+    pub(crate) rank: usize,
+    pub(crate) series: Option<usize>,
+}
+
+impl Hit {
+    pub(crate) fn group(rank: usize) -> Self {
+        Self { rank, series: None }
+    }
+}
+
 pub struct Path {
     pub points: Vec<Point>,
     pub ink: Ink,
     pub stroke: f32,
     pub opacity: f32,
-    pub datum: Option<usize>,
+    pub datum: Option<Hit>,
 }
 pub struct Label {
     pub at: Point,
@@ -59,10 +75,17 @@ pub struct Scene {
     pub labels: Vec<Label>,
 }
 
+/// The name of a group as shown. Snapshots and filters keep the source text of these names.
+pub(crate) fn group_name(label: &str) -> &str {
+    match label {
+        "（NULL）" | "（空文本）" | "全部分组" => tr(label),
+        _ => label,
+    }
+}
 pub fn short(text: &str, max: usize) -> String {
     let mut out = String::new();
     let mut n = 0;
-    for ch in text.chars() {
+    for ch in group_name(text).chars() {
         n += if ch.is_ascii() { 1 } else { 2 };
         if n > max {
             out.push('…');
@@ -95,21 +118,26 @@ fn extent(items: impl Iterator<Item = f64>) -> (f64, f64) {
 }
 
 impl Scene {
-    /// Filled marks are painted back to front. Test their actual outlines in
-    /// reverse order so a ring hole, empty axis, or overlapping point is handled correctly.
-    pub(crate) fn datum_at(&self, (x, y): Point) -> Option<usize> {
-        self.paths.iter().rev().find_map(|path| {
-            let index = path.datum?;
-            let &(mut u, mut v) = path.points.last()?;
-            let mut inside = false;
-            for &(a, b) in &path.points {
-                if (b > y) != (v > y) && x < (u - a) * (y - b) / (v - b) + a {
-                    inside = !inside;
+    /// Hit-test a coordinate in scene space (`WIDTH x HEIGHT`) returning the
+    /// topmost datum rank whose fill polygon or marker contains the point.
+    pub fn datum_at(&self, (px, py): Point) -> Option<Hit> {
+        for path in self.paths.iter().rev() {
+            let Some(rank) = path.datum else {
+                continue;
+            };
+            if path.stroke <= 0. && path.points.len() >= 3 {
+                if point_in_polygon((px, py), &path.points) {
+                    return Some(rank);
                 }
-                (u, v) = (a, b);
+            } else if path.points.windows(2).any(|pair| {
+                matches!(pair,
+                    [a, b] if distance_to_segment((px,py),*a,*b) <= (path.stroke*0.5).max(4.)
+                )
+            }) {
+                return Some(rank);
             }
-            inside.then_some(index)
-        })
+        }
+        None
     }
     fn draw(
         &mut self,
@@ -124,7 +152,7 @@ impl Scene {
             ink,
             stroke,
             opacity,
-            datum,
+            datum: datum.map(Hit::group),
         });
     }
     fn area(&mut self, points: Vec<Point>, ink: Ink, opacity: f32, d: &Datum) {
@@ -201,7 +229,7 @@ impl Scene {
         if data.len() > 10 {
             self.label(
                 (361., 285.),
-                format!("另有 {} 组", data.len() - 10),
+                tf!("另有 {} 组", "{} more groups", data.len() - 10),
                 13.,
                 Label,
                 0.,
@@ -283,7 +311,7 @@ impl Scene {
             }
             if kind == Kind::Ring {
                 self.label((159., 142.), tick(sum), 24., Text, 0.5);
-                self.label((159., 170.), "所示指标合计", 14., Label, 0.5);
+                self.label((159., 170.), tr("所示指标合计"), 14., Label, 0.5);
             }
         }
         self.legend(data, matches!(kind, Kind::Pie | Kind::Ring | Kind::Gauge));
@@ -365,7 +393,7 @@ impl Scene {
                     0.,
                 );
                 if kind == Kind::Table {
-                    self.label((492., cy), format!("{} 行", d.count), 14., Label, 1.)
+                    self.label((492., cy), tf!("{} 行", "{} rows", d.count), 14., Label, 1.)
                 }
                 self.label((626., cy), tick(d.value), 15., Text, 1.);
             }
@@ -456,25 +484,29 @@ impl Scene {
         } else {
             extent(data.iter().map(|d| d.value))
         };
-        let low = low.min(0.);
-        let high = if high == 0. && low == 0. {
-            1.
+        let axis = if kind == Kind::Pareto {
+            Scale {
+                low: 0.,
+                high,
+                steps: 4,
+            }
         } else {
-            high.max(0.)
+            Scale::new(low, high, true)
         };
-        let y = |v: f64| 260. - 239. * ((v - low) / span(low, high)) as f32;
-        let left = 82.;
-        let right = if kind == Kind::Pareto { 578. } else { 623. };
-        for i in 0..=4 {
-            let value = low + (high - low) * i as f64 / 4.;
+        let (low, high) = (axis.low, axis.high);
+        let y = |v: f64| axis.y(v, 24.);
+        let left = 72.;
+        let right = if kind == Kind::Pareto { 578. } else { 624. };
+        for i in 0..=axis.steps {
+            let value = axis.at(i);
             let baseline = y(value);
             self.line((left, baseline), (right, baseline), Grid, 1.);
-            self.label((left - 10., baseline), tick(value), 14., Label, 1.);
+            self.label((left - 9., baseline), tick(value), 12., Label, 1.);
             if kind == Kind::Pareto {
                 self.label(
                     (right + 9., baseline),
                     format!("{}%", i * 25),
-                    13.,
+                    12.,
                     Series(2),
                     0.,
                 );
@@ -522,21 +554,11 @@ impl Scene {
             }
             return;
         }
-        let step = (right - left) / data.len() as f32;
+        let step = self.categories(data, left, right);
         let x = |i: usize| left + step * (i as f32 + 0.5);
-        let width = (step * 0.65).min(66.);
+        let width = (step * 0.57).min(46.);
         let mut series = Vec::with_capacity(data.len() * 2);
         for (i, d) in data.iter().enumerate() {
-            if i % data.len().div_ceil(7) == 0 {
-                let max = (step * data.len().div_ceil(7) as f32 / 9.).floor() as usize;
-                self.label(
-                    (x(i), 282.),
-                    short(&d.label, max.clamp(4, 18)),
-                    14.,
-                    Label,
-                    0.5,
-                )
-            }
             let color = if d.value < 0. { Negative } else { Series(0) };
             let point = (x(i), y(d.value));
             match kind {
@@ -563,7 +585,18 @@ impl Scene {
                         d,
                     );
                     if kind == Kind::Pareto {
-                        series.push((x(i), 260. - 239. * (totals[i] / cumulative) as f32))
+                        series.push((x(i), 260. - 236. * (totals[i] / cumulative) as f32))
+                    } else if kind == Kind::Columns && data.len() <= 9 {
+                        let text = tick(d.value);
+                        if text.len() as f32 * 7. < step - 4. {
+                            self.label(
+                                (x(i), y(end) + if end < 0. { 11. } else { -11. }),
+                                text,
+                                12.,
+                                Text,
+                                0.5,
+                            );
+                        }
                     }
                 }
                 Kind::Lollipop => {
@@ -609,7 +642,13 @@ impl Graph {
         let mut s = Scene::default();
         let data = &self.points;
         let Some(peak) = data.first() else {
-            s.label((WIDTH / 2., HEIGHT / 2.), "没有符合筛选条件的数据", 18., Ink::Label, 0.5);
+            s.label(
+                (WIDTH / 2., HEIGHT / 2.),
+                tr("没有符合筛选条件的数据"),
+                18.,
+                Ink::Label,
+                0.5,
+            );
             return s;
         };
         let kind = self.spec.kind;
@@ -620,12 +659,15 @@ impl Graph {
             Kind::Funnel | Kind::Bars | Kind::Pyramid | Kind::Table => s.stacked(data, kind),
             Kind::Treemap => s.treemap(data, (10., 10., 620., 280.)),
             Kind::Heat => s.tiles(data),
+            Kind::Matrix | Kind::Pivot => s.matrix(self),
+            Kind::Clustered | Kind::Stacked | Kind::MultiLine => s.multi(self),
+            Kind::BoxPlot | Kind::Candlestick | Kind::DualAxis => s.ranges(self),
             Kind::Score => {
                 s.label((161., 120.), tick(peak.value), 42., Series(0), 0.5);
                 s.label((161., 174.), short(&peak.label, 23), 19., Text, 0.5);
                 s.label(
                     (161., 207.),
-                    format!("首个分组 · {} 行", peak.count),
+                    tf!("首个分组 · {} 行", "First group · {} rows", peak.count),
                     15.,
                     Label,
                     0.5,
@@ -635,5 +677,56 @@ impl Graph {
             _ => s.cartesian(data, kind),
         }
         s
+    }
+}
+
+fn distance_to_segment((x, y): Point, (ax, ay): Point, (bx, by): Point) -> f32 {
+    let (dx, dy) = (bx - ax, by - ay);
+    let len = dx * dx + dy * dy;
+    let t = if len > 0. {
+        (((x - ax) * dx + (y - ay) * dy) / len).clamp(0., 1.)
+    } else {
+        0.
+    };
+    (x - ax - t * dx).hypot(y - ay - t * dy)
+}
+
+fn point_in_polygon((px, py): Point, pts: &[Point]) -> bool {
+    let mut inside = false;
+    let mut j = pts.len() - 1;
+    for i in 0..pts.len() {
+        let (xi, yi) = pts[i];
+        let (xj, yj) = pts[j];
+        let crosses = (yi > py) != (yj > py);
+        if crosses {
+            let denom = yj - yi;
+            if denom.abs() > f32::EPSILON && px < (xj - xi) * (py - yi) / denom + xi {
+                inside = !inside;
+            }
+        }
+        j = i;
+    }
+    inside
+}
+
+#[cfg(test)]
+mod hit_test_tests {
+    use super::*;
+
+    #[test]
+    fn test_should_hit_test_filled_bar_polygon_and_miss_empty_space() {
+        let mut s = Scene::default();
+        s.paths.push(Path {
+            points: vec![(10., 10.), (50., 10.), (50., 60.), (10., 60.)],
+            ink: Ink::Series(0),
+            stroke: 0.,
+            opacity: 1.,
+            datum: Some(Hit::group(3)),
+        });
+        assert_eq!(s.datum_at((25., 35.)), Some(Hit::group(3)));
+        assert_eq!(s.datum_at((200., 200.)), None);
+        s.draw(vec![(60., 0.), (60., 200.)], Ink::Text, 1.5, 1., Some(2));
+        assert_eq!(s.datum_at((61., 99.)), Some(Hit::group(2)));
+        assert_eq!(s.datum_at((66., 99.)), None);
     }
 }

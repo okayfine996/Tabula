@@ -13,18 +13,28 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use super::{Source, check_cancel};
-use crate::db::mongodb::{is_write_command, parse_document, parse_value};
+use crate::{
+    engine::mongodb::driver::{is_write_command, parse_document, parse_value, value_json},
+    i18n::tr,
+};
 
+pub mod access;
 pub mod archive;
 mod builder;
+pub(crate) mod design;
 mod documents;
+mod fields;
+pub(crate) mod gridfs;
+mod pipeline;
 pub use builder::*;
 pub use documents::*;
+pub use fields::*;
+pub use pipeline::*;
 #[cfg(test)]
 mod tests;
 
 fn database(db: &Source) -> Result<Database> {
-    db.driver.mongo_database().context("请先连接 MongoDB")
+    db.driver.mongo_database().context(tr("请先连接 MongoDB"))
 }
 pub fn collection(name: &str) -> Result<()> {
     ensure!(
@@ -32,7 +42,7 @@ pub fn collection(name: &str) -> Result<()> {
             && !name.contains('\0')
             && !name.contains('$')
             && !name.starts_with("system."),
-        "请输入普通集合名称"
+        tr("请输入普通集合名称")
     );
     Ok(())
 }
@@ -40,35 +50,5 @@ pub fn collection(name: &str) -> Result<()> {
 /// Keep narrow integers legible, preserve Int64 even if it currently fits
 /// in Int32, and retain tagged non-finite doubles and all special BSON data.
 pub fn editor_json(doc: &Document) -> Result<String> {
-    fn shorten(v: &mut Value) {
-        if let Value::Object(m) = v
-            && m.len() == 1
-        {
-            if let Some(n) = m
-                .get("$numberInt")
-                .and_then(Value::as_str)
-                .and_then(|s| s.parse::<i32>().ok())
-            {
-                *v = Value::from(n);
-                return;
-            }
-            if let Some(n) = m
-                .get("$numberDouble")
-                .and_then(Value::as_str)
-                .and_then(|s| s.parse::<f64>().ok())
-                .filter(|n| n.is_finite())
-            {
-                *v = Value::from(n);
-                return;
-            }
-        }
-        match v {
-            Value::Array(a) => a.iter_mut().for_each(shorten),
-            Value::Object(map) => map.values_mut().for_each(shorten),
-            _ => (),
-        }
-    }
-    let mut json = Bson::Document(doc.clone()).into_canonical_extjson();
-    shorten(&mut json);
-    Ok(serde_json::to_string_pretty(&json)?)
+    value_json(Bson::Document(doc.clone()))
 }

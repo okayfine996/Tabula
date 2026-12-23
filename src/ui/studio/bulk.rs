@@ -4,6 +4,7 @@ use dbtools::{
 };
 
 use super::*;
+use crate::i18n::{list_separator, tf, tr};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum View {
@@ -26,8 +27,8 @@ impl Bulk {
     pub(super) fn new(w: &mut Window, cx: &mut Context<Studio>) -> Self {
         Self {
             rules: Options::default(),
-            prefix: text_input("可选前缀", "copy_", w, cx),
-            suffix: text_input("可选后缀", "", w, cx),
+            prefix: text_input(tr("可选前缀"), "copy_", w, cx),
+            suffix: text_input(tr("可选后缀"), "", w, cx),
             selecting: false,
             batch: None,
             view: View::Tables,
@@ -81,7 +82,7 @@ impl Studio {
         let rules = self.bulk.options(cx);
         let source = self.source();
         self.run(
-            "正在比较所选表",
+            tr("正在比较所选表"),
             move |cancel| async move { rules.prepare(&source, dest, &cancel).await },
             |s, plan, _| {
                 s.bulk.batch = Some(Arc::new(plan));
@@ -117,10 +118,10 @@ impl Studio {
         let summary = batch.summary();
         self.writing = true;
         self.run(
-            "正在写入目标库",
+            tr("正在写入目标库"),
             move |_| async move { batch.apply().await },
             move |s, _, cx| {
-                s.message = Some(format!("已完成 · {summary}"));
+                s.message = Some(tf!("已完成 · {summary}", "Completed · {summary}"));
                 for name in &tables {
                     s.transfer.note_created(name);
                 }
@@ -145,9 +146,9 @@ impl Studio {
         let options = &self.bulk.rules;
         let mut bar = toolbar();
         for (i, (method, name)) in [
-            (Method::Create, "新建表"),
-            (Method::Append, "追加数据"),
-            (Method::Sync, "比较与同步"),
+            (Method::Create, tr("新建表")),
+            (Method::Append, tr("追加数据")),
+            (Method::Sync, tr("比较与同步")),
         ]
         .into_iter()
         .enumerate()
@@ -177,12 +178,12 @@ impl Studio {
         let limits = [1000, 10000, 50000, 100000];
         bar = bar
             .child(div().flex_1())
-            .child(caption("每表上限"))
+            .child(caption(tr("每表上限")))
             .child(choice(
                 "bulk-limit",
                 120.,
-                format!("{} 行", options.limit),
-                limits.iter().map(|n| format!("{n} 行")).collect(),
+                tf!("{} 行", "{} rows", options.limit),
+                limits.iter().map(|n| tf!("{n} 行", "{n} rows")).collect(),
                 cx,
                 move |s, i, _, _| s.bulk.rules.limit = limits[i],
             ));
@@ -193,9 +194,9 @@ impl Studio {
             .take(5)
             .cloned()
             .collect::<Vec<_>>()
-            .join("、");
+            .join(list_separator());
         let title = if count > 5 {
-            format!("{title} 等")
+            tf!("{title} 等", "{title} and more")
         } else {
             title
         };
@@ -203,48 +204,51 @@ impl Studio {
             .child(
                 row()
                     .gap_2()
-                    .child(heading(I::Table2, format!("源表 · {count} 张")))
+                    .child(heading(
+                        I::Table2,
+                        tf!("源表 · {count} 张", "Source tables · {count}"),
+                    ))
                     .child(cell(0., title).text_color(muted()))
                     .child(
-                        tool("select-bulk", I::ListChecks, "选择表")
+                        tool("select-bulk", I::ListChecks, tr("选择表"))
                             .on_click(cx.listener(|s, _, w, cx| s.choose_bulk(w, cx))),
                     ),
             )
             .child(
                 row()
                     .gap_2()
-                    .child(caption("目标表名"))
+                    .child(caption(tr("目标表名")))
                     .child(
                         div().flex_1().min_w_0().child(
                             Input::new(&self.bulk.prefix)
                                 .small()
-                                .aria_label("目标表前缀"),
+                                .aria_label(tr("目标表前缀")),
                         ),
                     )
-                    .child(caption("+  原表名  +"))
+                    .child(caption(tr("+  原表名  +")))
                     .child(
                         div().flex_1().min_w_0().child(
                             Input::new(&self.bulk.suffix)
                                 .small()
-                                .aria_label("目标表后缀"),
+                                .aria_label(tr("目标表后缀")),
                         ),
                     ),
             );
-        let mut rules = section().child(heading(I::GitMerge, "传输规则"));
+        let mut rules = section().child(heading(I::GitMerge, tr("传输规则")));
         let mut flags = row().gap_2();
         let mut items = Vec::new();
         match options.method {
-            Method::Create => items.push((0, "仅复制结构", options.schema_only)),
+            Method::Create => items.push((0, tr("仅复制结构"), options.schema_only)),
             Method::Sync => items.extend([
-                (2, "新增缺失行", options.insert),
-                (3, "更新差异行", options.update),
-                (4, "删除目标独有行", options.delete),
-                (5, "新建缺少的表", options.create_missing),
+                (2, tr("新增缺失行"), options.insert),
+                (3, tr("更新差异行"), options.update),
+                (4, tr("删除目标独有行"), options.delete),
+                (5, tr("新建缺少的表"), options.create_missing),
             ]),
             Method::Append => (),
         }
         if options.method == Method::Create {
-            items.push((1, "复制所选表之间的外键", options.foreign_keys))
+            items.push((1, tr("复制所选表之间的外键"), options.foreign_keys))
         }
         for (id, label, on) in items {
             flags = flags.child(
@@ -285,7 +289,7 @@ impl Studio {
                 row().child(
                     switch(
                         "bulk-missing-links",
-                        "新表复制所选外键",
+                        tr("新表复制所选外键"),
                         options.foreign_keys,
                     )
                     .on_click(cx.listener(|s, _, _, cx| {
@@ -297,12 +301,11 @@ impl Studio {
         }
         rules = rules.child(caption(match options.method {
             Method::Create => {
-                "保留主键、非空约束并转换字段类型。默认值、自增属性、索引和触发器需单独迁移。"
+                tr("保留主键、非空约束并转换字段类型。默认值、自增属性、索引和触发器需单独迁移。")
             }
-            Method::Append => "按字段名匹配并追加到已有表。任一表写入冲突将回滚整批数据。",
-            Method::Sync => {
-                "按目标表主键比较同名字段。先写入父表，删除时先处理子表。未映射的目标字段保留原值。"
-            }
+            Method::Append => tr("按字段名匹配并追加到已有表。任一表写入冲突将回滚整批数据。"),
+            Method::Sync => tr("按目标表主键比较同名字段。先写入父表，删除时先处理子表。\
+                                未映射的目标字段保留原值。"),
         }));
         let ready = count > 0 && self.transfer.target.is_some() && self.busy.is_none();
         column()
@@ -317,10 +320,10 @@ impl Studio {
             ))
             .child(
                 footer()
-                    .child(caption("预览不会修改目标库"))
+                    .child(caption(tr("预览不会修改目标库")))
                     .child(div().flex_1())
                     .child(
-                        tool("schedule-bulk", I::Clock, "加入批处理")
+                        tool("schedule-bulk", I::Clock, tr("加入批处理"))
                             .disabled(!ready || self.bulk.rules.delete)
                             .on_click(cx.listener(|s, _, w, cx| {
                                 let Some(target) = &s.transfer.config else {
@@ -343,7 +346,7 @@ impl Studio {
                             })),
                     )
                     .child(
-                        action_btn("preview-bulk", I::ListChecks, "比较并预览")
+                        action_btn("preview-bulk", I::ListChecks, tr("比较并预览"))
                             .disabled(!ready)
                             .on_click(cx.listener(|s, _, _, cx| s.preview_bulk(cx))),
                     ),
@@ -362,10 +365,10 @@ impl Studio {
                 .child(self.table_picker(cx))
                 .child(
                     footer()
-                        .child(caption("只选择需要传输的表"))
+                        .child(caption(tr("只选择需要传输的表")))
                         .child(div().flex_1())
                         .child(
-                            tool("cancel-bulk-tables", I::X, "取消").on_click(cx.listener(
+                            tool("cancel-bulk-tables", I::X, tr("取消")).on_click(cx.listener(
                                 |s, _, _, cx| {
                                     s.bulk.selecting = false;
                                     cx.notify()
@@ -373,7 +376,7 @@ impl Studio {
                             )),
                         )
                         .child(
-                            action_btn("use-bulk-tables", I::Check, "使用所选表")
+                            action_btn("use-bulk-tables", I::Check, tr("使用所选表"))
                                 .disabled(self.picker.empty())
                                 .on_click(cx.listener(|s, _, _, cx| {
                                     s.bulk.rules.tables = s.picker.selection();
@@ -410,9 +413,9 @@ impl Studio {
                     "bulk-back",
                     I::ArrowLeft,
                     if matches!(page, View::Tables) {
-                        "返回设置"
+                        tr("返回设置")
                     } else {
-                        "全部表"
+                        tr("全部表")
                     },
                 )
                 .disabled(busy)
@@ -429,10 +432,10 @@ impl Studio {
                 })),
             )
             .child(separator())
-            .child(caption("目标"))
+            .child(caption(tr("目标")))
             .child(cell(0., batch.destination.label.clone()).font_semibold());
         if batch.destination.read_only {
-            heading_row = heading_row.child(caption("只读").text_color(warning()));
+            heading_row = heading_row.child(caption(tr("只读")).text_color(warning()));
         }
         let header = heading_row.when(!batch.empty(), |heading| {
             heading.child(
@@ -450,35 +453,41 @@ impl Studio {
             )
         });
         let mut body = column().flex_1().overflow_hidden().child(header);
-        let is_mysql = batch.destination.db.kind == DatabaseKind::Mysql && counts.creates > 0;
+        let commits_tables =
+            !batch.destination.db.kind.info().transactional_ddl && counts.creates > 0;
         match page {
             View::Sql => {
                 let code = batch.sql(120);
                 body = body
                     .child(
                         section()
-                            .child(heading(I::SquareTerminal, "执行顺序"))
-                            .child(caption(
-                                "显示前 120 条语句，长内容已截断。保存 SQL 可查看全部语句。",
-                            )),
+                            .child(heading(I::SquareTerminal, tr("执行顺序")))
+                            .child(caption(tr(
+                                "显示前 120 条语句，长内容已截断。保存 SQL 可查看全部语句。"
+                            ))),
                     )
                     .child(self.sql_preview(&code.chars().take(65536).collect::<String>(), w, cx))
             }
             View::Tables => {
-                let mut note = format!(
+                let mut note = tf!(
                     "新表外键 {} · 相同 {} 行 · 保留 {} 行",
-                    counts.links, counts.unchanged, counts.retained
+                    "New table foreign keys {} · {} same rows · {} kept rows",
+                    counts.links,
+                    counts.unchanged,
+                    counts.retained
                 );
                 if !batch.warnings.is_empty() {
-                    note.push_str(&format!(" · {} 条提示", batch.warnings.len()))
+                    note.push_str(&tf!(" · {} 条提示", " · {} notices", batch.warnings.len()))
                 }
                 let mut summary = section()
                     .child(heading(I::ListChecks, sum.clone()))
                     .child(caption(note));
-                if is_mysql {
+                if commits_tables {
                     summary = summary.child(
-                        caption("MySQL 单独提交建表操作。若数据写入失败，新建的空表会保留。")
-                            .text_color(warning()),
+                        caption(tr(
+                            "此数据库会单独提交建表操作。若数据写入失败，新建的空表会保留。"
+                        ))
+                        .text_color(warning()),
                     )
                 }
                 let mut list = column();
@@ -506,11 +515,11 @@ impl Studio {
                                     cell(
                                         64.,
                                         if plan.create.is_some() {
-                                            "新建"
+                                            tr("新建")
                                         } else if plan.is_empty() {
-                                            "跳过"
+                                            tr("跳过")
                                         } else {
-                                            "写入"
+                                            tr("写入")
                                         },
                                     )
                                     .text_color(if plan.is_empty() { muted() } else { accent() }),
@@ -533,8 +542,15 @@ impl Studio {
                 }
                 let mut head = table_header()
                     .child(cell(34., "#"))
-                    .child(cell(0., "目标表"));
-                for label in ["操作", "新增", "更新", "删除", "相同", "保留"] {
+                    .child(cell(0., tr("目标表")));
+                for label in [
+                    tr("操作"),
+                    tr("新增"),
+                    tr("更新"),
+                    tr("删除"),
+                    tr("相同"),
+                    tr("保留"),
+                ] {
                     head = head.child(cell(64., label))
                 }
                 body = body
@@ -559,10 +575,10 @@ impl Studio {
                 if !plan.differences.is_empty() {
                     list = list.child(
                         table_header()
-                            .child(cell(60., "操作"))
-                            .child(cell(width, "主键 / 行"))
-                            .child(cell(0., "原值"))
-                            .child(cell(0., "写入值")),
+                            .child(cell(60., tr("操作")))
+                            .child(cell(width, tr("主键 / 行")))
+                            .child(cell(0., tr("原值")))
+                            .child(cell(0., tr("写入值"))),
                     );
                     for item in &plan.differences {
                         list = list.child(
@@ -570,7 +586,7 @@ impl Studio {
                                 .h_auto()
                                 .min_h(px(36.))
                                 .py_2()
-                                .child(cell(60., item.action).text_color(
+                                .child(cell(60., tr(item.action)).text_color(
                                     if item.action == "删除" {
                                         danger()
                                     } else {
@@ -588,7 +604,7 @@ impl Studio {
                         );
                     }
                 } else if plan.create.is_none() {
-                    list = list.child(section().child(caption("所选范围内没有变更。")));
+                    list = list.child(section().child(caption(tr("所选范围内没有变更。"))));
                 }
                 body = body
                     .child(
@@ -605,43 +621,42 @@ impl Studio {
                     .p_3()
                     .gap_1()
                     .bg(faint_danger())
-                    .child(
-                        div()
-                            .font_semibold()
-                            .text_color(danger())
-                            .child(format!("确认写入 {}？", batch.destination.label)),
-                    )
+                    .child(div().font_semibold().text_color(danger()).child(tf!(
+                        "确认写入 {}？",
+                        "Write to {}?",
+                        batch.destination.label
+                    )))
                     .child(caption(sum))
-                    .when(is_mysql, |b| {
-                        b.child(caption("MySQL 中建表语句无法随数据事务一起回滚。"))
+                    .when(commits_tables, |b| {
+                        b.child(caption(tr("MySQL 中建表语句无法随数据事务一起回滚。")))
                     }),
             )
         }
         let mut foot = footer();
         if confirming {
-            foot = foot
-                .child(div().flex_1())
-                .child(
-                    tool("bulk-cancel", I::X, "取消").on_click(cx.listener(|s, _, _, cx| {
-                        s.bulk.confirmed = false;
-                        cx.notify()
-                    })),
-                );
+            foot =
+                foot.child(div().flex_1())
+                    .child(tool("bulk-cancel", I::X, tr("取消")).on_click(cx.listener(
+                        |s, _, _, cx| {
+                            s.bulk.confirmed = false;
+                            cx.notify()
+                        },
+                    )));
         } else {
             let note = if self.bulk.finished {
-                "请重新比较以获取最新状态"
+                tr("请重新比较以获取最新状态")
             } else if batch.empty() {
-                "没有待执行的变更"
+                tr("没有待执行的变更")
             } else {
                 match page {
-                    View::Tables => "点击表名查看差异",
-                    View::Changes(_) => "每表最多展示 200 条差异",
-                    View::Sql => "以目标库的 SQL 方言生成",
+                    View::Tables => tr("点击表名查看差异"),
+                    View::Changes(_) => tr("每表最多展示 200 条差异"),
+                    View::Sql => tr("以目标库的 SQL 方言生成"),
                 }
             };
             foot = foot
                 .child(
-                    tool("save-bulk", I::FileDown, "保存 SQL")
+                    tool("save-bulk", I::FileDown, tr("保存 SQL"))
                         .disabled(busy || batch.empty())
                         .on_click(cx.listener({
                             let batch = batch.clone();
@@ -659,9 +674,9 @@ impl Studio {
                     "bulk-execute",
                     I::Save,
                     if confirming {
-                        "确认写入全部"
+                        tr("确认写入全部")
                     } else {
-                        "应用全部变更"
+                        tr("应用全部变更")
                     },
                 )
                 .disabled(locked)

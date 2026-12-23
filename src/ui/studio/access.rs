@@ -4,7 +4,21 @@ use dbtools::{
 };
 
 use super::*;
+use crate::{
+    i18n::{tf, tr},
+    studio::access::accounts::Realm,
+};
+mod accounts;
+mod login;
+mod matrix;
+mod policy;
+
 pub(super) struct Access {
+    native: accounts::Accounts,
+    login: Option<login::LoginForm>,
+    matrix: Option<matrix::View>,
+    policy: Option<policy::Panel>,
+    select_after: Option<String>,
     people: Option<Principals>,
     index: Option<usize>,
     report: Option<Report>,
@@ -13,12 +27,13 @@ pub(super) struct Access {
     action: Action,
     table: String,
     rights: BTreeSet<String>,
+    grant_option: bool,
     offset: usize,
     report_page: usize,
 }
 impl Access {
     pub fn new(w: &mut Window, cx: &mut Context<Studio>) -> Self {
-        let filter = text_input("筛选用户或角色", "", w, cx);
+        let filter = text_input(tr("筛选用户或角色"), "", w, cx);
         cx.subscribe(&filter, |s, _, e: &InputEvent, cx| {
             if matches!(e, InputEvent::Change) {
                 s.access.offset = 0;
@@ -27,33 +42,66 @@ impl Access {
         })
         .detach();
         Self {
+            native: accounts::Accounts::default(),
+            login: None,
+            matrix: None,
+            policy: None,
+            select_after: None,
             people: None,
             index: None,
             report: None,
             filter,
-            role: text_input("角色名称", "", w, cx),
+            role: text_input(tr("角色名称"), "", w, cx),
             action: Action::Grants,
             table: String::new(),
             rights: BTreeSet::new(),
+            grant_option: false,
             offset: 0,
             report_page: 0,
         }
     }
+    pub(super) fn showing_login(&self) -> bool {
+        self.login.is_some()
+    }
+
+    pub(super) fn drafting(&self) -> bool {
+        self.native.drafting()
+            || self.login.is_some()
+            || self.matrix.as_ref().is_some_and(matrix::View::reviewing)
+            || self.policy.as_ref().is_some_and(policy::Panel::drafting)
+    }
+
+    pub(super) fn leave(&mut self) {
+        self.policy = None;
+        self.matrix = None;
+    }
+
     fn person(&self) -> Option<&Principal> {
         self.people.as_ref()?.entries.get(self.index?)
     }
 }
 impl Studio {
     pub(super) fn init_access(&mut self, cx: &mut Context<Self>) {
+        if let Some(realm) = Realm::connected(&self.source()) {
+            self.init_native_accounts(realm, cx);
+            return;
+        }
         if self.access.people.is_none() {
             self.load_accounts(cx)
+        } else if self.access.report.is_none()
+            && let Some(i) = self.access.index
+        {
+            self.load_grants(i, cx);
         }
     }
     fn load_accounts(&mut self, cx: &mut Context<Self>) {
         if self.busy.is_some() {
             return;
         }
-        let account = self.access.person().map(|p| p.label());
+        let updated = self.access.select_after.take();
+        let account = updated
+            .clone()
+            .or_else(|| self.access.person().map(Principal::label));
         let user = self.active.config.username.clone().unwrap_or_default();
         let db = self.source();
         self.access.people = None;
@@ -62,7 +110,7 @@ impl Studio {
         self.access.table = self.table.clone();
         self.access.action = Action::Grants;
         self.run(
-            "读取账户目录",
+            tr("读取账户目录"),
             move |cancel| async move {
                 let users = access::list(&db).await?;
                 dbtools::check_cancel(&cancel)?;
@@ -72,16 +120,22 @@ impl Studio {
                 let current = users
                     .entries
                     .iter()
-                    .position(|p| Some(p.label()) == account)
+                    .position(|p| account.as_ref().is_some_and(|name| &p.label() == name))
                     .or_else(|| users.entries.iter().position(|p| p.name == user))
                     .or_else(|| (!users.entries.is_empty()).then_some(0));
                 if users.limited {
-                    s.message = Some("当前权限仅可读取登录账户".into())
+                    s.message = Some(tr("当前权限仅可读取登录账户").into())
                 }
                 s.access.people = Some(users);
                 if let Some(i) = current {
                     s.access.offset = i / 50 * 50;
-                    s.load_grants(i, cx)
+                    s.load_grants(i, cx);
+                }
+                if let Some(name) = updated {
+                    s.message = Some(tf!(
+                        "已提交 {name} 的账户变更",
+                        "Account change for {name} submitted"
+                    ));
                 }
             },
             cx,
@@ -102,7 +156,7 @@ impl Studio {
             return;
         };
         self.run(
-            "读取账户权限",
+            tr("读取账户权限"),
             move |cancel| async move {
                 let permissions = principal.grants(&db).await?;
                 dbtools::check_cancel(&cancel)?;
@@ -110,7 +164,14 @@ impl Studio {
             },
             |s, r, _| {
                 if s.access.people.as_ref().is_some_and(|p| p.limited) {
-                    s.message = Some("账户目录不可用，仅显示当前登录账户".into());
+                    s.message = Some(
+                        if s.active.driver.oracle().is_some() {
+                            tr("缺少管理视图的查询权限，仅显示用户名")
+                        } else {
+                            tr("账户目录不可用，仅显示当前登录账户")
+                        }
+                        .into(),
+                    );
                 }
                 s.access.report = Some(r)
             },
@@ -159,9 +220,11 @@ impl Studio {
             .border_r_1()
             .border_color(line())
             .child(
-                div()
-                    .p_2()
-                    .child(Input::new(&a.filter).small().aria_label("筛选用户或角色")),
+                div().p_2().child(
+                    Input::new(&a.filter)
+                        .small()
+                        .aria_label(tr("筛选用户或角色")),
+                ),
             )
             .child(scroll_body(body))
             .child(
@@ -171,11 +234,11 @@ impl Studio {
                     .flex_shrink_0()
                     .border_t_1()
                     .border_color(line())
-                    .child(caption(format!("{n} 项")))
+                    .child(caption(tf!("{n} 项", "{n} items")))
                     .child(div().flex_1())
                     .when(n > 50, |r| {
                         r.child(
-                            icon_btn("account-prev", I::ChevronLeft, "上页")
+                            icon_btn("account-prev", I::ChevronLeft, tr("上页"))
                                 .disabled(offset == 0)
                                 .on_click(cx.listener(move |s, _, _, cx| {
                                     s.access.offset = offset.saturating_sub(50);
@@ -183,7 +246,7 @@ impl Studio {
                                 })),
                         )
                         .child(
-                            icon_btn("account-next", I::ChevronRight, "下页")
+                            icon_btn("account-next", I::ChevronRight, tr("下页"))
                                 .disabled(offset + 50 >= n)
                                 .on_click(cx.listener(move |s, _, _, cx| {
                                     s.access.offset = offset + 50;
@@ -198,8 +261,8 @@ impl Studio {
         let Some(report) = &a.report else {
             return blank(
                 I::ShieldCheck,
-                "用户与权限",
-                "请选择账户。读取服务器目录需要相应的系统权限。",
+                tr("用户与权限"),
+                tr("请选择账户。读取服务器目录需要相应的系统权限。"),
             );
         };
         let n = report.rows.len();
@@ -216,11 +279,14 @@ impl Studio {
             .flex_shrink_0()
             .border_t_1()
             .border_color(line())
-            .child(caption(format!("{n} 条可见授权 · 不含全部继承权限")))
+            .child(caption(tf!(
+                "{n} 条可见授权 · 不含全部继承权限",
+                "{n} visible grants · not all inherited permissions are included"
+            )))
             .child(div().flex_1())
             .when(n > 50, |r| {
                 r.child(
-                    icon_btn("grant-prev", I::ChevronLeft, "上页")
+                    icon_btn("grant-prev", I::ChevronLeft, tr("上页"))
                         .disabled(offset == 0)
                         .on_click(cx.listener(move |s, _, _, cx| {
                             s.access.report_page = s.access.report_page.saturating_sub(1);
@@ -229,7 +295,7 @@ impl Studio {
                 )
                 .child(caption(format!("{} / {}", offset / 50 + 1, n.div_ceil(50))))
                 .child(
-                    icon_btn("grant-next", I::ChevronRight, "下页")
+                    icon_btn("grant-next", I::ChevronRight, tr("下页"))
                         .disabled(offset + 50 >= n)
                         .on_click(cx.listener(move |s, _, _, cx| {
                             s.access.report_page += 1;
@@ -253,13 +319,14 @@ impl Studio {
                     })),
             );
         column()
+            .h_full()
             .flex_1()
             .overflow_hidden()
             .child(if n == 0 {
                 blank(
                     I::ShieldCheck,
-                    "没有可见的直接授权",
-                    "可见范围受当前登录账户权限限制。",
+                    tr("没有可见的直接授权"),
+                    tr("可见范围受当前登录账户权限限制。"),
                 )
             } else {
                 scroll_body(lines)
@@ -272,10 +339,22 @@ impl Studio {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
+        if let Some(form) = &self.access.login {
+            return self.login_body(form, cx);
+        }
+        if self.access.policy.is_some() {
+            return self.policy_body(compact, w, cx);
+        }
+        if self.access.matrix.is_some() {
+            return self.matrix_body(compact, w, cx);
+        }
+        if self.access.native.connected() {
+            return self.native_accounts(compact, cx);
+        }
         let a = &self.access;
         let actions = Action::available(self.kind());
         let who = if a.action == Action::CreateRole {
-            heading(I::ShieldCheck, "创建角色")
+            heading(I::ShieldCheck, tr("创建角色"))
         } else if let Some(user) = a.person() {
             row()
                 .gap_2()
@@ -284,7 +363,7 @@ impl Studio {
                 .child(heading(I::User, user.label()).truncate())
                 .child(caption(user.detail.clone()).truncate())
         } else {
-            caption("请选择用户")
+            caption(tr("请选择用户"))
         };
         let top = toolbar()
             .child(choice(
@@ -300,13 +379,12 @@ impl Studio {
                     s.access.rights.clear();
                 },
             ))
-            .child(who)
-            .child(div().flex_1())
-            .child(
-                icon_btn("refresh-users", I::RefreshCw, "刷新账户目录")
-                    .disabled(self.busy.is_some())
-                    .on_click(cx.listener(|s, _, _, cx| s.load_accounts(cx))),
-            );
+            .child(who.flex_1().min_w_0());
+        let top = self.sql_management_buttons(top, compact, cx).child(
+            icon_btn("refresh-users", I::RefreshCw, tr("刷新账户目录"))
+                .disabled(self.busy.is_some())
+                .on_click(cx.listener(|s, _, _, cx| s.load_accounts(cx))),
+        );
         let list = self.principals(compact, cx);
         let mut root = column().flex_1().overflow_hidden().child(top);
         if a.action == Action::Grants {
@@ -321,7 +399,7 @@ impl Studio {
         }
         let mut controls = section().flex_shrink_0();
         match a.action {
-            Action::Grant | Action::Revoke => {
+            Action::Grant | Action::Revoke | Action::Deny => {
                 let names = self.objects.clone();
                 let mut perms = row().gap_1().flex_wrap();
                 for (i, &right) in access::rights(self.kind()).iter().enumerate() {
@@ -337,7 +415,7 @@ impl Studio {
                     );
                 }
                 controls = controls
-                    .child(row().gap_2().child(caption("表或视图")).child(choice(
+                    .child(row().gap_2().child(caption(tr("表或视图"))).child(choice(
                         "perm-table",
                         210.,
                         a.table.clone(),
@@ -345,7 +423,20 @@ impl Studio {
                         cx,
                         move |s, i, _, _| s.access.table = names[i].clone(),
                     )))
-                    .child(perms);
+                    .child(perms)
+                    .when(a.action == Action::Grant, |c| {
+                        c.child(
+                            switch(
+                                "grant-option",
+                                tr("可转授 (WITH GRANT OPTION)"),
+                                a.grant_option,
+                            )
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                s.access.grant_option = !s.access.grant_option;
+                                cx.notify()
+                            })),
+                        )
+                    });
             }
             Action::AddMember | Action::RemoveMember | Action::CreateRole => {
                 let options = a
@@ -361,13 +452,13 @@ impl Studio {
                         .child(
                             div()
                                 .flex_1()
-                                .child(Input::new(&a.role).small().aria_label("角色名称")),
+                                .child(Input::new(&a.role).small().aria_label(tr("角色名称"))),
                         )
                         .when(a.action != Action::CreateRole && !options.is_empty(), |r| {
                             r.child(choice(
                                 "member-role",
                                 142.,
-                                "选择角色",
+                                tr("选择角色"),
                                 options.clone(),
                                 cx,
                                 move |s, i, w, cx| {
@@ -380,22 +471,23 @@ impl Studio {
                 );
             }
             _ => {
-                controls = controls.child(caption(
-                    "请核对目标账户及依赖该账户的应用，确保仍有可用的管理账户。",
-                ))
+                controls = controls.child(caption(tr(
+                    "请核对目标账户及依赖该账户的应用，确保仍有可用的管理账户。"
+                )))
             }
         }
-        let generated = access::sql(
+        let generated = access::sql_with_options(
             &self.source(),
             a.action,
             a.person(),
             &a.table,
             &a.rights,
             &a.role.read(cx).value(),
+            a.grant_option,
         );
         let preview = match &generated {
             Ok(sql) => self.sql_preview(sql, w, cx),
-            Err(err) => blank(I::ShieldCheck, "权限变更预览", &err.to_string()),
+            Err(err) => blank(I::ShieldCheck, tr("权限变更预览"), &err.to_string()),
         };
         root = root.child(
             row()
@@ -418,6 +510,7 @@ impl Studio {
 fn row_item(i: usize, value: String, copy: String, cx: &Context<Studio>) -> Div {
     row()
         .w_full()
+        .flex_shrink_0()
         .px_3()
         .py_2()
         .gap_2()
@@ -431,7 +524,7 @@ fn row_item(i: usize, value: String, copy: String, cx: &Context<Studio>) -> Div 
                 .child(value),
         )
         .child(
-            icon_btn(("copy-grant", i), I::Copy, "复制授权").on_click(
+            icon_btn(("copy-grant", i), I::Copy, tr("复制授权")).on_click(
                 cx.listener(move |_, _, _, cx| cx.write_to_clipboard(copy.clone().into())),
             ),
         )

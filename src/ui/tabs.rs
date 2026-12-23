@@ -1,5 +1,6 @@
 //! Dock activation, tab lifetimes and per-editor session state.
 use super::*;
+use crate::i18n::{tf, tr};
 
 impl Workspace {
     pub(super) fn activate_query_tab(&mut self, index: usize) {
@@ -198,7 +199,7 @@ impl Workspace {
                             .is_none_or(|a| !source.matches(&a.config))
                 }))
         {
-            *self.notice.lock() = "请先处理当前表格的修改，再切换到其他表".into();
+            *self.notice.lock() = tr("请先处理当前表格的修改，再切换到其他表").into();
             if let (Some(area), Some(current)) = (
                 self.dock_area.clone(),
                 self.query_tabs.get(self.active_tab_index),
@@ -251,7 +252,7 @@ impl Workspace {
                     .is_some_and(|active| context.source.matches(&active.config));
                 if !connection_matches {
                     *self.selected_table.lock() = None;
-                    *self.notice.lock() = "重新连接后即可查看表结构".into();
+                    *self.notice.lock() = tr("重新连接后即可查看表结构").into();
                     cx.notify();
                     return;
                 }
@@ -280,7 +281,7 @@ impl Workspace {
         if !connection_matches {
             *self.selected_table.lock() = None;
             self.grid_query = false;
-            *self.notice.lock() = "重新连接后即可浏览表数据".into();
+            *self.notice.lock() = tr("重新连接后即可浏览表数据").into();
             cx.notify();
             return;
         }
@@ -365,12 +366,12 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if self.is_running || self.is_importing || self.export_cancel.is_some() {
-            *self.notice.lock() = "请等待当前操作完成".into();
+            *self.notice.lock() = tr("请等待当前操作完成").into();
             cx.notify();
             return;
         }
         if self.has_grid_drafts() || self.editing_cell.is_some() {
-            *self.notice.lock() = "请先提交或放弃表格修改".into();
+            *self.notice.lock() = tr("请先提交或放弃表格修改").into();
             cx.notify();
             return;
         }
@@ -379,18 +380,9 @@ impl Workspace {
             .active
             .as_ref()
             .map(|active| active.config.kind.clone())
-            .unwrap_or(DatabaseKind::Sqlite);
-        let sql = if kind == DatabaseKind::Redis {
-            format!(
-                "TYPE \"{}\"",
-                table.replace('\\', "\\\\").replace('"', "\\\"")
-            )
-        } else if kind == DatabaseKind::MongoDb {
-            format!(
-                "{{\"find\":{},\"filter\":{{}},\"limit\":{}}}",
-                serde_json::to_string(&table).unwrap_or_else(|_| "\"\"".into()),
-                self.page_size
-            )
+            .unwrap_or_default();
+        let sql = if let Some(commands) = kind.commands() {
+            commands.browse(&table, self.page_size)
         } else {
             crate::db::page_query_sql(
                 &kind,
@@ -407,7 +399,7 @@ impl Workspace {
         self.open_data_grid_tab(&table, sql, window, cx);
     }
 
-    fn open_data_grid_tab(
+    pub(super) fn open_data_grid_tab(
         &mut self,
         table: &str,
         sql: String,
@@ -415,7 +407,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let Some(active) = &self.active else {
-            *self.notice.lock() = "查看表数据前请先连接数据库".into();
+            *self.notice.lock() = tr("查看表数据前请先连接数据库").into();
             cx.notify();
             return;
         };
@@ -495,12 +487,12 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if self.is_running || self.is_importing || self.export_cancel.is_some() {
-            *self.notice.lock() = "请等待当前操作完成".into();
+            *self.notice.lock() = tr("请等待当前操作完成").into();
             cx.notify();
             return;
         }
         let Some(source) = self.active.as_ref().map(|a| TabSource::new(&a.config)) else {
-            *self.notice.lock() = "查看表结构前请先连接数据库".into();
+            *self.notice.lock() = tr("查看表结构前请先连接数据库").into();
             cx.notify();
             return;
         };
@@ -519,7 +511,7 @@ impl Workspace {
             return;
         }
         if self.has_grid_drafts() || self.editing_cell.is_some() {
-            *self.notice.lock() = "请先提交或放弃表格修改".into();
+            *self.notice.lock() = tr("请先提交或放弃表格修改").into();
             cx.notify();
             return;
         }
@@ -537,7 +529,7 @@ impl Workspace {
             .active
             .as_ref()
             .map(|active| active.config.kind.clone())
-            .unwrap_or(DatabaseKind::Sqlite);
+            .unwrap_or_default();
         let language = crate::sql_highlighting::language_for(&kind).to_owned();
         let state = cx.new(|cx| {
             let mut state = EditorState::new(window, cx)
@@ -582,7 +574,7 @@ impl Workspace {
 
     pub(super) fn new_query_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.editing_cell.is_some() {
-            *self.notice.lock() = "请先完成单元格编辑".into();
+            *self.notice.lock() = tr("请先完成单元格编辑").into();
             cx.notify();
             return;
         }
@@ -659,7 +651,7 @@ impl Workspace {
             return;
         }
         let Some((sql, path)) = self.closed_queries.pop() else {
-            *self.notice.lock() = "没有可以重新打开的查询".into();
+            *self.notice.lock() = tr("没有可以重新打开的查询").into();
             cx.notify();
             return;
         };
@@ -674,7 +666,7 @@ impl Workspace {
                 cx.notify();
             });
         }
-        *self.notice.lock() = "已恢复关闭的查询".into();
+        *self.notice.lock() = tr("已恢复关闭的查询").into();
         cx.notify();
     }
 
@@ -700,7 +692,7 @@ impl Workspace {
                             .is_some_and(|a| source.matches(&a.config))
                 })
         {
-            *self.notice.lock() = "请先提交或放弃表格修改".into();
+            *self.notice.lock() = tr("请先提交或放弃表格修改").into();
             cx.notify();
             return;
         }
@@ -842,7 +834,10 @@ impl Workspace {
                 .await;
             if let Err(error) = result {
                 let _ = this.update(cx, |workspace, cx| {
-                    *workspace.notice.lock() = format!("保存 SQL 草稿失败 · {error}");
+                    *workspace.notice.lock() = tf!(
+                        "保存 SQL 草稿失败 · {error}",
+                        "Could not save the SQL draft · {error}"
+                    );
                     cx.notify();
                 });
             }
@@ -853,7 +848,7 @@ impl Workspace {
     pub(super) fn save_named_snippet(&mut self, name: String, sql: String, cx: &mut Context<Self>) {
         let name = name.trim().to_owned();
         if name.is_empty() || sql.trim().is_empty() {
-            *self.notice.lock() = "请填写片段名称和 SQL 内容".into();
+            *self.notice.lock() = tr("请填写片段名称和 SQL 内容").into();
             cx.notify();
             return;
         }
@@ -870,12 +865,16 @@ impl Workspace {
             let _ = this.update(cx, |workspace, cx| {
                 match result {
                     Ok(()) => {
-                        *notice.lock() = format!("已保存 SQL 片段 · {name}");
+                        *notice.lock() =
+                            tf!("已保存 SQL 片段 · {name}", "SQL snippet saved · {name}");
                         workspace.requested_history_filter = None;
                         revision.fetch_add(1, Ordering::Relaxed);
                     }
                     Err(error) => {
-                        *notice.lock() = format!("保存 SQL 片段失败 · {error}");
+                        *notice.lock() = tf!(
+                            "保存 SQL 片段失败 · {error}",
+                            "Could not save the SQL snippet · {error}"
+                        );
                     }
                 }
                 cx.notify();

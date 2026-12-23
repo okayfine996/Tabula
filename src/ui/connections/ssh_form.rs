@@ -1,6 +1,9 @@
 //! SSH forwarding and TLS settings for the network connection dialog.
 use super::*;
-use crate::config::ssh::{SshAuth, SshTunnelConfig};
+use crate::{
+    config::ssh::{SshAuth, SshTunnelConfig},
+    i18n::{tf, tr},
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(in crate::ui) enum ConnectionPage {
@@ -8,6 +11,8 @@ pub(in crate::ui) enum ConnectionPage {
     General,
     Ssh,
     Tls,
+    Tunnel,
+    Advanced,
 }
 
 #[derive(Debug)]
@@ -49,15 +54,15 @@ impl SshForm {
                 false,
             ),
             port: input("22", Some(&port), false),
-            user: input("SSH 用户名", config.map(|c| c.username.as_str()), false),
+            user: input(tr("SSH 用户名"), config.map(|c| c.username.as_str()), false),
             secret: input("", None, true),
             private_key: input(
-                "选择 OpenSSH 私钥",
+                tr("选择 OpenSSH 私钥"),
                 config.and_then(|c| c.private_key.as_deref()),
                 false,
             ),
             fingerprint: input(
-                "SHA256:…   留空使用 ~/.ssh/known_hosts",
+                tr("SHA256:…   留空使用 ~/.ssh/known_hosts"),
                 config.and_then(|c| c.fingerprint.as_deref()),
                 false,
             ),
@@ -123,7 +128,7 @@ impl SshForm {
                         .border_color(line())
                         .when(enabled, |chip| chip.bg(selected()).text_color(accent()))
                         .child(glyph(if enabled { I::SquareCheck } else { I::Square }, 15.))
-                        .child("启用 SSH 隧道")
+                        .child(tr("启用 SSH 隧道"))
                         .on_click(cx.listener(|s, _, w, cx| {
                             s.ssh_form.enabled = !s.ssh_form.enabled;
                             if !s.ssh_form.enabled {
@@ -138,9 +143,9 @@ impl SshForm {
                         .text_size(px(12.))
                         .text_color(muted())
                         .child(if enabled {
-                            "数据库地址相对于跳板机"
+                            tr("数据库地址相对于跳板机")
                         } else {
-                            "当前直连数据库"
+                            tr("当前直连数据库")
                         }),
                 ),
         );
@@ -154,12 +159,15 @@ impl SshForm {
                         div()
                             .font_medium()
                             .text_size(px(14.))
-                            .child("通过跳板机访问内网数据库"),
+                            .child(tr("通过跳板机访问内网数据库")),
                     )
-                    .child(div().text_size(px(13.)).text_color(subtext()).child(
-                        "在常规页填写跳板机可访问的数据库地址。启用隧道后，可使用系统 SSH \
-                         代理、密码或私钥登录跳板机。",
-                    )),
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .text_color(subtext())
+                            .child(tr("在常规页填写跳板机可访问的数据库地址。启用隧道后，\
+                                       可使用系统 SSH 代理、密码或私钥登录跳板机。")),
+                    ),
             );
         }
         let auth = self.auth;
@@ -167,15 +175,15 @@ impl SshForm {
             .child(
                 row()
                     .gap_3()
-                    .child(field("跳板机地址", &self.host))
-                    .child(div().w(px(100.)).child(field("SSH 端口", &self.port))),
+                    .child(field(tr("跳板机地址"), &self.host))
+                    .child(div().w(px(100.)).child(field(tr("SSH 端口"), &self.port))),
             )
             .child(
                 row().gap_1().children(
                     [
-                        (SshAuth::Agent, "SSH 代理"),
-                        (SshAuth::Password, "密码"),
-                        (SshAuth::Key, "私钥文件"),
+                        (SshAuth::Agent, tr("SSH 代理")),
+                        (SshAuth::Password, tr("密码")),
+                        (SshAuth::Key, tr("私钥文件")),
                     ]
                     .into_iter()
                     .enumerate()
@@ -195,30 +203,34 @@ impl SshForm {
                     }),
                 ),
             )
-            .child(row().gap_3().child(field("SSH 用户名", &self.user)).when(
-                auth != SshAuth::Agent,
-                |row| {
-                    row.child(field(
-                        match (auth, editing) {
-                            (SshAuth::Password, true) => "SSH 密码（原主机可留空）",
-                            (SshAuth::Password, false) => "SSH 密码",
-                            (SshAuth::Key, true) => "私钥口令（未更换可留空）",
-                            _ => "私钥口令（可选）",
-                        },
-                        &self.secret,
-                    ))
-                },
-            ));
-        if auth == SshAuth::Key {
-            form = form.child(file_field("SSH 私钥文件", "ssh-key", &self.private_key, cx));
-        }
-        form.child(row().child(field("主机指纹（可选）", &self.fingerprint)))
             .child(
-                div()
-                    .text_color(muted())
-                    .text_size(px(12.))
-                    .child("仅填写已向管理员核实的指纹。指纹或 known_hosts 不匹配时将拒绝连接。"),
-            )
+                row()
+                    .gap_3()
+                    .child(field(tr("SSH 用户名"), &self.user))
+                    .when(auth != SshAuth::Agent, |row| {
+                        row.child(field(
+                            match (auth, editing) {
+                                (SshAuth::Password, true) => tr("SSH 密码（原主机可留空）"),
+                                (SshAuth::Password, false) => tr("SSH 密码"),
+                                (SshAuth::Key, true) => tr("私钥口令（未更换可留空）"),
+                                _ => tr("私钥口令（可选）"),
+                            },
+                            &self.secret,
+                        ))
+                    }),
+            );
+        if auth == SshAuth::Key {
+            form = form.child(file_field(
+                tr("SSH 私钥文件"),
+                "ssh-key",
+                &self.private_key,
+                cx,
+            ));
+        }
+        form.child(row().child(field(tr("主机指纹（可选）"), &self.fingerprint)))
+            .child(div().text_color(muted()).text_size(px(12.)).child(tr(
+                "仅填写已向管理员核实的指纹。指纹或 known_hosts 不匹配时将拒绝连接。",
+            )))
     }
 }
 
@@ -230,7 +242,7 @@ fn file_field(
 ) -> Div {
     let target = input.clone();
     row().items_end().gap_2().child(field(title, input)).child(
-        icon_btn(id, I::FolderOpen, format!("选择{title}"))
+        icon_btn(id, I::FolderOpen, tf!("选择{title}", "Select {title}"))
             .h(px(32.))
             .w(px(32.))
             .on_click(cx.listener(move |s, _, w, cx| {
@@ -268,11 +280,11 @@ impl Workspace {
             .border_color(line())
             .children(
                 [
-                    (ConnectionPage::General, I::Database, "常规", false),
+                    (ConnectionPage::General, I::Database, tr("常规"), false),
                     (
                         ConnectionPage::Ssh,
                         I::Network,
-                        "SSH 隧道",
+                        tr("SSH 隧道"),
                         self.ssh_form.enabled,
                     ),
                     (
@@ -280,6 +292,18 @@ impl Workspace {
                         I::ShieldCheck,
                         "SSL / TLS",
                         matches!(self.connection_ssl_mode, 1..=3 | 5),
+                    ),
+                    (
+                        ConnectionPage::Tunnel,
+                        I::Globe,
+                        tr("隧道与代理"),
+                        self.tunnel_form.has_transport(),
+                    ),
+                    (
+                        ConnectionPage::Advanced,
+                        I::SlidersHorizontal,
+                        tr("高级"),
+                        self.tunnel_form.has_custom_color(cx),
                     ),
                 ]
                 .into_iter()
@@ -310,25 +334,25 @@ impl Workspace {
     pub(super) fn tls_fields(&self, cx: &mut Context<Self>) -> Div {
         let owner = cx.entity();
         let mode = self.connection_ssl_mode;
-        let database = self.connection_form_kind;
-        let sqlx = matches!(database, 1 | 2);
+        let engine = self.connection_form_kind.info();
+        let sqlx = engine.negotiates_tls;
+        let mongo = engine.form == FormKind::Mongo;
         let info = match mode {
-            0 if sqlx => "优先使用 TLS，服务器不支持时允许明文连接。",
-            0 if database == 5 => "按 SQL Server 的默认协商方式连接。",
-            0 => "沿用协议默认设置。需要加密时请选择强制 TLS。",
-            1 if sqlx => "只允许加密连接。需要验证主机身份时请选择完整校验。",
-            2 if sqlx => "校验证书签发机构，不校验主机名。",
-            1..=3 => "校验证书链与数据库主机名。使用 SSH 时仍按数据库地址校验。",
-            4 => "此连接将不使用 TLS。在不可信网络上可能泄露数据。",
-            _ => "加密传输但跳过证书校验，仅应用于可控的测试环境。",
+            0 if sqlx => tr("优先使用 TLS，服务器不支持时允许明文连接。"),
+            0 => tr("沿用协议默认设置。需要加密时请选择强制 TLS。"),
+            1 if sqlx => tr("只允许加密连接。需要验证主机身份时请选择完整校验。"),
+            2 if sqlx => tr("校验证书签发机构，不校验主机名。"),
+            1..=3 => tr("校验证书链与数据库主机名。使用 SSH 时仍按数据库地址校验。"),
+            4 => tr("此连接将不使用 TLS。在不可信网络上可能泄露数据。"),
+            _ => tr("加密传输但跳过证书校验，仅应用于可控的测试环境。"),
         };
         let label = |ix: u8| match ix {
-            0 => "协议默认",
-            1 => "强制 TLS",
-            2 => "校验 CA",
-            3 => "完整校验",
-            4 => "禁用 TLS",
-            _ => "跳过证书校验",
+            0 => tr("协议默认"),
+            1 => tr("强制 TLS"),
+            2 => tr("校验 CA"),
+            3 => tr("完整校验"),
+            4 => tr("禁用 TLS"),
+            _ => tr("跳过证书校验"),
         };
         column()
             .px_5()
@@ -338,7 +362,7 @@ impl Workspace {
                 row()
                     .gap_2()
                     .child(glyph(I::LockKeyhole, 16.).text_color(subtext()))
-                    .child(div().font_medium().text_size(px(13.)).child("传输加密"))
+                    .child(div().font_medium().text_size(px(13.)).child(tr("传输加密")))
                     .child(div().flex_1())
                     .child(
                         Button::new("tls-mode")
@@ -381,25 +405,25 @@ impl Workspace {
                 form.child(rule())
                     .when(mode != 5, |form| {
                         form.child(file_field(
-                            "CA 证书",
+                            tr("CA 证书"),
                             "tls-ca",
                             &self.fields.connection_ssl_ca,
                             cx,
                         ))
                     })
                     .child(file_field(
-                        if database == 6 {
-                            "客户端证书和私钥（合并 PEM）"
+                        if mongo {
+                            tr("客户端证书和私钥（合并 PEM）")
                         } else {
-                            "客户端证书"
+                            tr("客户端证书")
                         },
                         "tls-cert",
                         &self.fields.connection_ssl_cert,
                         cx,
                     ))
-                    .when(database != 6, |form| {
+                    .when(!mongo, |form| {
                         form.child(file_field(
-                            "客户端私钥",
+                            tr("客户端私钥"),
                             "tls-key",
                             &self.fields.connection_ssl_key,
                             cx,

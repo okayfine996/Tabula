@@ -1,17 +1,23 @@
 use std::{collections::BTreeMap, ops::Range};
 
 use super::*;
-use crate::db::{sql_splitter::statement_range, sql_tools::refactor::Query};
+use crate::{
+    db::{sql_splitter::statement_range, sql_tools::refactor::Query},
+    i18n::{tf, tr},
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Expand,
+    Qualify,
     Rename,
+    ExtractCte,
 }
 
 struct Prepared {
     query: Query,
     expanded: Result<String, String>,
+    qualified: Result<String, String>,
     original: String,
     range: Range<usize>,
     alias_indices: Vec<usize>,
@@ -34,7 +40,7 @@ impl Refactor {
     ) -> Self {
         Self {
             editor,
-            field: text_input("输入新别名，不需要引号", "", w, cx),
+            field: text_input(tr("输入新别名，不需要引号"), "", w, cx),
             ready: None,
             mode: Mode::Expand,
             alias: 0,
@@ -42,18 +48,30 @@ impl Refactor {
         }
     }
     fn output(&mut self, cx: &App) -> Result<String, String> {
-        let prepared = self.ready.as_mut().ok_or("暂无可重构的 SQL")?;
-        if self.mode == Mode::Expand {
-            return prepared.expanded.clone();
+        let prepared = self.ready.as_mut().ok_or(tr("暂无可重构的 SQL"))?;
+        match self.mode {
+            Mode::Expand => return prepared.expanded.clone(),
+            Mode::Qualify => return prepared.qualified.clone(),
+            Mode::ExtractCte => {
+                let name = self.field.read(cx).value().to_string();
+                if name.trim().is_empty() {
+                    return Err(tr("请输入 CTE 名称").into());
+                }
+                return prepared
+                    .query
+                    .extract_to_cte(&name)
+                    .map_err(|e| format!("{e:#}"));
+            }
+            Mode::Rename => {}
         }
         let name = self.field.read(cx).value().to_string();
         if name.trim().is_empty() {
-            return Err("请输入新别名".into());
+            return Err(tr("请输入新别名").into());
         }
         let index = *prepared
             .alias_indices
             .get(self.alias)
-            .ok_or("没有可修改的表别名")?;
+            .ok_or(tr("没有可修改的表别名"))?;
         if let Some((i, old, result)) = &prepared.renamed
             && *i == index
             && *old == name
@@ -88,16 +106,16 @@ impl Studio {
         let cursor = editor.cursor();
         let db = self.source();
         self.run(
-            "正在读取查询和字段",
+            tr("正在读取查询和字段"),
             move |cancel| async move {
                 use anyhow::Context as _;
                 let range = if selection.is_empty() {
                     statement_range(&original, cursor, Some(&db.kind))
-                        .context("请将光标放在一条 SELECT 语句上")?
+                        .context(tr("请将光标放在一条 SELECT 语句上"))?
                 } else {
                     selection
                 };
-                let sql = original.get(range.clone()).context("选区已变化")?;
+                let sql = original.get(range.clone()).context(tr("选区已变化"))?;
                 let query = Query::analyze(sql.into(), &db.kind)?;
                 let alias_indices = query
                     .tables
@@ -109,24 +127,31 @@ impl Studio {
                     .iter()
                     .position(|&i| query.tables[i].at(cursor.saturating_sub(range.start)))
                     .unwrap_or_default();
-                let expanded = async {
+                let (expanded, qualified) = async {
                     let mut schemas = BTreeMap::new();
-                    let required = query.required_tables();
-                    anyhow::ensure!(required.len() <= 64, "请选择引用不超过 64 张表的查询");
-                    for index in required {
-                        dbtools::check_cancel(&cancel)?;
-                        let name = query.tables[index].source(&db.kind, &db.namespace)?;
-                        schemas.insert(index, db.schema(&name).await?);
+                    if query.tables.len() <= 64 {
+                        for (index, table) in query.tables.iter().enumerate() {
+                            dbtools::check_cancel(&cancel)?;
+                            if let Ok(name) = table.source(&db.kind, &db.namespace)
+                                && let Ok(schema) = db.schema(&name).await
+                            {
+                                schemas.insert(index, schema);
+                            }
+                        }
                     }
-                    query.expand(&schemas)
+                    let expanded = query.expand(&schemas).map_err(|e| format!("{e:#}"));
+                    let qualified = query
+                        .qualify_columns(&schemas)
+                        .map_err(|e| format!("{e:#}"));
+                    Ok::<_, anyhow::Error>((expanded, qualified))
                 }
-                .await
-                .map_err(|e| format!("{e:#}"));
+                .await?;
                 dbtools::check_cancel(&cancel)?;
                 Ok((
                     Prepared {
                         query,
                         expanded,
+                        qualified,
                         alias_indices,
                         original,
                         range,
@@ -149,7 +174,7 @@ impl Studio {
         );
     }
 
-    fn replace_sql(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    fn replace_sql(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         let Ok(mut text) = self.refactor.output(cx) else {
             return;
         };
@@ -157,7 +182,7 @@ impl Studio {
             return;
         };
         if editor.read(cx).value().as_str() != p.original {
-            self.error = Some("查询内容已变化，请重新读取语句".into());
+            self.error = Some(tr("查询内容已变化，请重新读取语句").into());
             cx.notify();
             return;
         }
@@ -165,24 +190,21 @@ impl Studio {
         text.insert_str(0, &p.original[..p.range.start]);
         text.push_str(&p.original[p.range.end..]);
         let start = p.range.start;
-        let _ = self.owner.update(cx, |ws, cx| {
-            if ws.input.as_ref() != Some(editor)
-                || ws
-                    .active
-                    .as_ref()
-                    .is_none_or(|a| !Arc::ptr_eq(&a.driver, &self.active.driver))
-            {
-                self.error = Some("活动查询或连接已变化，请重新打开 SQL 重构".into());
-                return;
-            }
+        let editor = editor.clone();
+        let original = p.original.clone();
+        self.handoff(cx, move |ws, w, cx| {
+            anyhow::ensure!(
+                ws.input.as_ref() == Some(&editor) && editor.read(cx).value().as_str() == original,
+                tr("活动查询已变化，请重新打开 SQL 重构")
+            );
+            ws.select_tab(ws.active_tab_index, w, cx);
             editor.update(cx, |state, cx| {
                 state.replace_all(text, w, cx);
                 state.set_selected_range(start..start + length, cx);
                 w.focus(&state.presentation().focus_handle().clone(), cx);
             });
-            ws.studio = None;
-            *ws.notice.lock() = "已替换选中语句，可撤销".into();
-            cx.notify();
+            *ws.notice.lock() = tr("已替换选中语句，可撤销").into();
+            Ok(())
         });
         cx.notify();
     }
@@ -198,15 +220,15 @@ impl Studio {
         let Some(p) = self.refactor.ready.as_ref() else {
             root = root.child(blank(
                 I::Braces,
-                "重构当前查询",
-                "将光标放在 SELECT 语句上，或选中完整查询。可展开 * 和重命名表别名。",
+                tr("重构当前查询"),
+                tr("将光标放在 SELECT 语句上，或选中完整查询。可展开 * 和重命名表别名。"),
             ));
             return root.child(
                 footer()
-                    .child(caption("重构只修改编辑器文本").flex_1())
+                    .child(caption(tr("重构只修改编辑器文本")).flex_1())
                     .when(self.active.config.is_demo, |r| {
                         r.child(
-                            tool("refactor-sample", I::FileCode, "打开示例查询")
+                            tool("refactor-sample", I::FileCode, tr("打开示例查询"))
                                 .disabled(self.busy.is_some())
                                 .on_click(cx.listener(|s, _, w, cx| {
                                     s.to_editor(
@@ -221,16 +243,21 @@ impl Studio {
                         )
                     })
                     .child(
-                        tool("refactor-close", I::ArrowLeft, "返回编辑器")
+                        tool("refactor-close", I::ArrowLeft, tr("返回编辑器"))
                             .disabled(self.busy.is_some())
                             .on_click(cx.listener(|s, _, _, cx| s.close(cx))),
                     ),
             );
         };
         let mut bar = toolbar();
-        for (i, (mode, label)) in [(Mode::Expand, "展开字段"), (Mode::Rename, "重命名别名")]
-            .into_iter()
-            .enumerate()
+        for (i, (mode, label)) in [
+            (Mode::Expand, tr("展开 *")),
+            (Mode::Qualify, tr("限定字段")),
+            (Mode::Rename, tr("重命名别名")),
+            (Mode::ExtractCte, tr("提取 CTE")),
+        ]
+        .into_iter()
+        .enumerate()
         {
             bar = bar.child(
                 chip(("refactor-mode", i))
@@ -246,16 +273,14 @@ impl Studio {
             );
         }
         let before = self.refactor.original;
-        bar =
-            bar.child(div().flex_1())
-                .child(
-                    switch("check-original", "查看原文", before).on_click(cx.listener(
-                        |s, _, _, cx| {
-                            s.refactor.original = !s.refactor.original;
-                            cx.notify()
-                        },
-                    )),
-                );
+        bar = bar.child(div().flex_1()).child(
+            switch("check-original", tr("查看原文"), before).on_click(cx.listener(
+                |s, _, _, cx| {
+                    s.refactor.original = !s.refactor.original;
+                    cx.notify()
+                },
+            )),
+        );
         root = root.child(bar);
         let q = &p.query;
         if self.refactor.mode == Mode::Rename && !p.alias_indices.is_empty() {
@@ -288,19 +313,43 @@ impl Studio {
                         div().min_w_0().flex_1().child(
                             Input::new(&self.refactor.field)
                                 .small()
-                                .aria_label("新表别名"),
+                                .aria_label(tr("新表别名")),
                         ),
                     )
-                    .child(caption(format!(
+                    .child(caption(tf!(
                         "1 处声明 · {} 处引用",
+                        "1 declaration · {} references",
                         table.references.len()
                     ))),
             );
+        } else if self.refactor.mode == Mode::ExtractCte {
+            root = root.child(
+                toolbar()
+                    .child(caption(tr("CTE 名称")))
+                    .child(
+                        div().min_w_0().flex_1().child(
+                            Input::new(&self.refactor.field)
+                                .small()
+                                .aria_label(tr("CTE 名称")),
+                        ),
+                    )
+                    .child(caption(tr("将当前查询封装为 WITH 子句"))),
+            );
+        } else if self.refactor.mode == Mode::Qualify {
+            root = root.child(table_header().child(cell(
+                0.,
+                tf!(
+                    "{} 张表 · 自动跳过多表重名字段",
+                    "{} tables · columns that exist in several tables are skipped",
+                    q.tables.len()
+                ),
+            )));
         } else if self.refactor.mode == Mode::Expand {
             root = root.child(table_header().child(cell(
                 0.,
-                format!(
+                tf!(
                     "{} 张表 · {} 处通配符 · 保留函数和表达式",
+                    "{} tables · {} wildcards · functions and expressions are kept",
                     q.tables.len(),
                     q.wildcard_count()
                 ),
@@ -326,22 +375,22 @@ impl Studio {
             footer()
                 .child(
                     caption(if before {
-                        "正在查看原文"
+                        tr("正在查看原文")
                     } else {
-                        "只修改编辑器文本，不执行查询"
+                        tr("只修改编辑器文本，不执行查询")
                     })
                     .flex_1()
                     .truncate(),
                 )
                 .child(
-                    tool("refactor-copy", I::FileCode, "在新查询中打开")
+                    tool("refactor-copy", I::FileCode, tr("在新查询中打开"))
                         .disabled(!enabled)
                         .on_click(cx.listener(move |s, _, w, cx| {
                             s.to_editor(code.clone(), false, w, cx);
                         })),
                 )
                 .child(
-                    action_btn("refactor-apply", I::Check, "替换原语句")
+                    action_btn("refactor-apply", I::Check, tr("替换原语句"))
                         .disabled(!enabled)
                         .on_click(cx.listener(|s, _, w, cx| s.replace_sql(w, cx))),
                 ),

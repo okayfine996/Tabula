@@ -1,15 +1,386 @@
 //! Filter, sort, page and refresh the active table.
+use serde::{Deserialize, Serialize};
+
 use super::*;
-use crate::state::QueryOutcome;
+use crate::{
+    db::{Column, schema::TableColumn},
+    i18n::{tf, tr},
+    state::QueryOutcome,
+    studio::library::Library,
+};
+
+const MAX_SAVED_FILTERS: usize = 200;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct VisualCondition {
+    #[serde(default)]
+    pub or_connector: bool,
+    pub expr: String,
+}
+
+/// A saved view of one table: filter, order and columns.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(super) struct FilterPreset {
+    pub connection_id: String,
+    pub table: String,
+    pub name: String,
+    #[serde(default)]
+    pub raw_where: String,
+    #[serde(default)]
+    pub conditions: Vec<VisualCondition>,
+    /// Missing in presets that older versions saved. Applying one of those keeps the layout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<TableLayout>,
+}
+
+/// Order and columns of a table profile.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(super) struct TableLayout {
+    /// Columns with their direction. `true` is descending.
+    #[serde(default)]
+    pub order_by: Vec<(String, bool)>,
+    #[serde(default)]
+    pub hidden: BTreeSet<String>,
+    #[serde(default)]
+    pub frozen: BTreeSet<String>,
+    #[serde(default)]
+    pub widths: BTreeMap<String, f32>,
+}
+
+impl TableLayout {
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Leaves out columns that the table no longer has. The filter of the profile still fails if
+    /// it needs one of them, but the order must not add a second error.
+    fn fitted(mut self, columns: &[TableColumn]) -> Self {
+        let exists = |name: &String| columns.iter().any(|column| column.name == *name);
+        self.order_by.retain(|(name, _)| exists(name));
+        self.hidden.retain(exists);
+        self.frozen.retain(exists);
+        self.widths
+            .retain(|name, width| exists(name) && width.is_finite());
+        if self.hidden.len() >= columns.len() {
+            self.hidden.clear();
+        }
+        self
+    }
+
+    /// One line that tells saved profiles apart.
+    fn summary(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some((column, descending)) = self.order_by.first() {
+            let arrow = if *descending { "↓" } else { "↑" };
+            parts.push(format!("{column} {arrow}"));
+        }
+        for (names, text) in [
+            (self.hidden.len(), tr("隐藏列")),
+            (self.frozen.len(), tr("冻结列")),
+            (self.widths.len(), tr("列宽")),
+        ] {
+            if names > 0 {
+                parts.push(format!("{text} {names}"));
+            }
+        }
+        parts.join(" · ")
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub(super) struct SavedFilters {
+    #[serde(default)]
+    pub presets: Vec<FilterPreset>,
+}
+
+pub(super) fn load_saved_filters() -> SavedFilters {
+    Library::local("filters.json")
+        .and_then(|lib| lib.load::<SavedFilters>())
+        .map(|snap| snap.data)
+        .unwrap_or_default()
+}
+
+pub(super) fn save_filter_preset(preset: FilterPreset) -> anyhow::Result<SavedFilters> {
+    let lib = Library::local("filters.json")?;
+    let mut snap = lib.load::<SavedFilters>()?;
+    snap.data.presets.retain(|p| {
+        !(p.connection_id == preset.connection_id
+            && p.table == preset.table
+            && p.name == preset.name)
+    });
+    snap.data.presets.insert(0, preset);
+    snap.data.presets.truncate(MAX_SAVED_FILTERS);
+    let saved = lib.save(snap)?;
+    Ok(saved.data)
+}
+
+pub(super) fn delete_filter_preset(
+    connection_id: &str,
+    table: &str,
+    name: &str,
+) -> anyhow::Result<SavedFilters> {
+    let lib = Library::local("filters.json")?;
+    let mut snap = lib.load::<SavedFilters>()?;
+    snap.data
+        .presets
+        .retain(|p| !(p.connection_id == connection_id && p.table == table && p.name == name));
+    let saved = lib.save(snap)?;
+    Ok(saved.data)
+}
+
+pub(super) fn build_visual_condition_sql(
+    kind: &DatabaseKind,
+    column: &str,
+    operator: &str,
+    value: &str,
+) -> Option<String> {
+    let identifier = crate::db::quote_identifier(kind, column);
+    let literal = |text: &str| crate::db::string_literal(kind, text);
+    Some(match operator {
+        "IS NULL" | "IS NOT NULL" => format!("{identifier} {operator}"),
+        "IN" | "NOT IN" => {
+            let values = value
+                .split(',')
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(literal)
+                .collect::<Vec<_>>();
+            if values.is_empty() {
+                return None;
+            }
+            format!("{identifier} {operator} ({})", values.join(", "))
+        }
+        "BETWEEN" => {
+            let mut parts = if value.contains("..") {
+                value.splitn(2, "..").collect::<Vec<_>>()
+            } else {
+                value.splitn(2, ',').collect::<Vec<_>>()
+            }
+            .into_iter()
+            .map(str::trim)
+            .filter(|v| !v.is_empty());
+            let low = literal(parts.next()?);
+            let high = literal(parts.next()?);
+            format!("{identifier} BETWEEN {low} AND {high}")
+        }
+        _ if value.is_empty() => return None,
+        "LIKE" | "NOT LIKE" => {
+            format!("{identifier} {operator} {}", literal(&format!("%{value}%")))
+        }
+        _ => format!("{identifier} {operator} {}", literal(value)),
+    })
+}
+
+pub(super) fn combine_visual_conditions(conditions: &[VisualCondition]) -> String {
+    let mut out = String::new();
+    for (i, cond) in conditions.iter().enumerate() {
+        if i > 0 {
+            out.push_str(if cond.or_connector { " OR " } else { " AND " });
+        }
+        out.push_str(&cond.expr);
+    }
+    out
+}
+
+pub(super) fn foreign_key_jump_target(
+    schema: &TableSchema,
+    columns: &[Column],
+    row: &[DbValue],
+    col: usize,
+    kind: &DatabaseKind,
+) -> Option<(String, Option<String>, String)> {
+    let col_name = &columns.get(col)?.name;
+    let fk = schema
+        .foreign_keys
+        .iter()
+        .find(|fk| fk.column == *col_name)?;
+    let group: Vec<_> = schema
+        .foreign_keys
+        .iter()
+        .filter(|other| other.name == fk.name)
+        .collect();
+    let mut predicates = Vec::with_capacity(group.len());
+    for part in group {
+        let idx = columns.iter().position(|c| c.name == part.column)?;
+        let val = row.get(idx)?;
+        if matches!(val, DbValue::Null) {
+            return None;
+        }
+        let target_col = crate::db::quote_identifier(kind, &part.referenced_column);
+        let lit = crate::import::sql_literal(val, kind);
+        predicates.push(format!("{target_col} = {lit}"));
+    }
+    Some((
+        fk.referenced_table.clone(),
+        fk.referenced_schema.clone(),
+        predicates.join(" AND "),
+    ))
+}
 
 impl Workspace {
+    /// Saves the current filter, order and columns as a profile of the table.
+    pub(super) fn save_table_profile(
+        &mut self,
+        connection_id: String,
+        table: String,
+        cx: &mut Context<Self>,
+    ) {
+        let raw_where = self.fields.filter.read(cx).value().trim().to_owned();
+        let conditions = self.visual_conditions.clone();
+        let layout = TableLayout {
+            order_by: self.order_by.clone(),
+            hidden: self.hidden_columns.clone(),
+            frozen: self.frozen_columns.clone(),
+            widths: self.column_widths.clone(),
+        };
+        if raw_where.is_empty() && conditions.is_empty() && layout.is_empty() {
+            *self.notice.lock() = tr("请先设置筛选、排序或列布局").into();
+            cx.notify();
+            return;
+        }
+        let filter = conditions
+            .first()
+            .map_or(raw_where.as_str(), |condition| condition.expr.as_str());
+        let name = [
+            filter.chars().take(28).collect::<String>(),
+            layout.summary(),
+        ]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ");
+        let saved = save_filter_preset(FilterPreset {
+            connection_id,
+            table,
+            name: name.clone(),
+            raw_where,
+            conditions,
+            layout: Some(layout),
+        });
+        *self.notice.lock() = match saved {
+            Ok(_) => tf!("已保存表配置 · {name}", "Table profile saved · {name}"),
+            Err(err) => tf!(
+                "保存表配置失败 · {err}",
+                "Could not save the table profile · {err}"
+            ),
+        };
+        cx.notify();
+    }
+
+    pub(super) fn load_table_profile(
+        &mut self,
+        profile: &FilterPreset,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.has_grid_drafts() || self.editing_cell.is_some() {
+            *self.notice.lock() = tr("筛选前请先提交或放弃表格修改").into();
+            cx.notify();
+            return;
+        }
+        self.fields.filter.update(cx, |input, cx| {
+            input.set_value(profile.raw_where.clone(), w, cx);
+        });
+        self.visual_conditions = profile.conditions.clone();
+        let columns = self
+            .schema
+            .lock()
+            .as_ref()
+            .map(|schema| schema.columns.clone());
+        if let (Some(layout), Some(columns)) = (profile.layout.clone(), columns) {
+            let layout = layout.fitted(&columns);
+            self.order_by = layout.order_by;
+            self.hidden_columns = layout.hidden;
+            self.frozen_columns = layout.frozen;
+            self.column_widths = layout.widths;
+        }
+        self.page_offset = 0;
+        self.grid_total_rows = None;
+        self.apply_filter(cx);
+    }
+
+    pub(super) fn filter_by_selected_cell(&mut self, exclude: bool, cx: &mut Context<Self>) {
+        if self.grid_locked() || !self.grid_query {
+            return;
+        }
+        let Some(pick) = self.selected_cell.clone() else {
+            return;
+        };
+        let Some(result) = self.results.lock().get(self.selected_result).cloned() else {
+            return;
+        };
+        let Some(col) = result.columns.get(pick.col) else {
+            return;
+        };
+        let Some(val) = pick.values.values().get(pick.col) else {
+            return;
+        };
+        let kind = self
+            .active
+            .as_ref()
+            .map(|a| a.config.kind.clone())
+            .unwrap_or_default();
+        let ident = crate::db::quote_identifier(&kind, &col.name);
+        let expr = if matches!(val, DbValue::Null) {
+            if exclude {
+                format!("{ident} IS NOT NULL")
+            } else {
+                format!("{ident} IS NULL")
+            }
+        } else {
+            let lit = crate::import::sql_literal(val, &kind);
+            if exclude {
+                format!("{ident} != {lit}")
+            } else {
+                format!("{ident} = {lit}")
+            }
+        };
+        self.visual_conditions.push(VisualCondition {
+            or_connector: false,
+            expr,
+        });
+        self.page_offset = 0;
+        self.grid_total_rows = None;
+        self.apply_filter(cx);
+    }
+
+    pub(super) fn jump_to_foreign_key(
+        &mut self,
+        table: String,
+        schema: Option<String>,
+        where_clause: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(active) = self.active.clone() else {
+            return;
+        };
+        let req = crate::db::PageQueryRequest {
+            table: table.clone(),
+            schema,
+            limit: self.page_size,
+            offset: 0,
+            order_by: Vec::new(),
+            where_clause: Some(where_clause.clone()),
+        };
+        let sql = crate::db::page_query_sql(&active.config.kind, &req);
+        self.open_data_grid_tab(&table, sql, window, cx);
+        self.fields
+            .filter
+            .update(cx, |input, cx| input.set_value(where_clause, window, cx));
+        self.visual_conditions.clear();
+        self.page_offset = 0;
+        self.grid_total_rows = None;
+        self.apply_filter(cx);
+    }
+
     pub(super) fn add_visual_condition(&mut self, cx: &mut Context<Self>) {
         if self.is_running
             || self.is_importing
             || self.export_cancel.is_some()
             || self.has_grid_drafts()
         {
-            *self.notice.lock() = "筛选前请完成当前操作并处理表格修改".into();
+            *self.notice.lock() = tr("筛选前请完成当前操作并处理表格修改").into();
             cx.notify();
             return;
         }
@@ -38,29 +409,15 @@ impl Workspace {
             .active
             .as_ref()
             .map(|active| active.config.kind.clone())
-            .unwrap_or(DatabaseKind::Sqlite);
-        let identifier = crate::db::quote_identifier(&kind, &column);
+            .unwrap_or_default();
         let value = self.fields.condition_value.read(cx).value().to_string();
-        let escaped = value.replace('\'', "''");
-        let condition = match operator {
-            "IS NULL" | "IS NOT NULL" => format!("{identifier} {operator}"),
-            "IN" => {
-                let values = value
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty())
-                    .map(|value| format!("'{}'", value.replace('\'', "''")))
-                    .collect::<Vec<_>>();
-                if values.is_empty() {
-                    return;
-                }
-                format!("{identifier} IN ({})", values.join(", "))
-            }
-            _ if value.is_empty() => return,
-            "LIKE" => format!("{identifier} LIKE '%{escaped}%'"),
-            _ => format!("{identifier} {operator} '{escaped}'"),
+        let Some(condition) = build_visual_condition_sql(&kind, &column, operator, &value) else {
+            return;
         };
-        self.visual_conditions.push(condition);
+        self.visual_conditions.push(VisualCondition {
+            or_connector: false,
+            expr: condition,
+        });
         self.page_offset = 0;
         self.grid_total_rows = None;
         self.apply_filter(cx);
@@ -68,12 +425,12 @@ impl Workspace {
 
     pub(super) fn apply_filter(&mut self, cx: &mut Context<Self>) {
         if self.is_running || self.is_importing || self.export_cancel.is_some() {
-            *self.notice.lock() = "请等待当前操作完成".into();
+            *self.notice.lock() = tr("请等待当前操作完成").into();
             cx.notify();
             return;
         }
         if self.has_grid_drafts() || self.editing_cell.is_some() {
-            *self.notice.lock() = "筛选前请先提交或放弃表格修改".into();
+            *self.notice.lock() = tr("筛选前请先提交或放弃表格修改").into();
             cx.notify();
             return;
         }
@@ -82,16 +439,16 @@ impl Workspace {
             self.selected_table.lock().clone(),
             self.fields.filter.read(cx).value().to_string(),
         ) else {
-            *self.notice.lock() = "请先选择要筛选的表".into();
+            *self.notice.lock() = tr("请先选择要筛选的表").into();
             return;
         };
         let Some(raw_filter) = strip_where_keyword(&filter) else {
-            *self.notice.lock() = "请在 WHERE 后输入条件".into();
+            *self.notice.lock() = tr("请在 WHERE 后输入条件").into();
             cx.notify();
             return;
         };
         let raw_filter = raw_filter.to_owned();
-        let visual_filter = self.visual_conditions.join(" AND ");
+        let visual_filter = combine_visual_conditions(&self.visual_conditions);
         let where_clause = match (raw_filter.is_empty(), visual_filter.is_empty()) {
             (true, true) => String::new(),
             (false, true) => raw_filter,
@@ -101,7 +458,7 @@ impl Workspace {
         if let Err(error) =
             crate::db::sql_splitter::validate_where_fragment(&where_clause, &active.config.kind)
         {
-            *self.notice.lock() = format!("筛选条件无效 · {error}");
+            *self.notice.lock() = tf!("筛选条件无效 · {error}", "Invalid filter · {error}");
             cx.notify();
             return;
         }
@@ -277,7 +634,10 @@ impl Workspace {
                                     QueryOutcome::Failed,
                                 )
                                 .await;
-                            status = format!("{table} · 已加载 {count} 行，统计失败 · {error}");
+                            status = tf!(
+                                "{table} · 已加载 {count} 行，统计失败 · {error}",
+                                "{table} · {count} rows loaded, count failed · {error}"
+                            );
                         }
                     }
                     page = Some(result);
@@ -295,7 +655,7 @@ impl Workspace {
                         )
                         .await;
                     metrics = format!("{e:#}");
-                    status = format!("查询失败 · {e}");
+                    status = tf!("查询失败 · {e}", "Query failed · {e}");
                 }
                 Ok((Ok(result), None, _, page_elapsed, _, page_has_more)) => {
                     let returned_rows = result.rows.len() as u64;
@@ -312,12 +672,12 @@ impl Workspace {
                             QueryOutcome::Success(returned_rows),
                         )
                         .await;
-                    status = "无法统计筛选后的总行数".into();
+                    status = tr("无法统计筛选后的总行数").into();
                     loaded_grid = true;
                 }
                 Err(error) => {
                     metrics = format!("{error:#}");
-                    status = format!("查询失败 · {error}");
+                    status = tf!("查询失败 · {error}", "Query failed · {error}");
                 }
             };
             // Recording history yields to other requests. Commit the page,
@@ -364,22 +724,22 @@ impl Workspace {
 
     pub(super) fn change_page(&mut self, delta: i8, cx: &mut Context<Self>) {
         if !self.grid_query {
-            *self.notice.lock() = "请先打开表数据".into();
+            *self.notice.lock() = tr("请先打开表数据").into();
             cx.notify();
             return;
         }
         if self.is_running || self.is_importing || self.export_cancel.is_some() {
-            *self.notice.lock() = "请等待当前操作完成后再翻页".into();
+            *self.notice.lock() = tr("请等待当前操作完成后再翻页").into();
             cx.notify();
             return;
         }
         if self.has_grid_drafts() || self.editing_cell.is_some() {
-            *self.notice.lock() = "翻页前请先提交或放弃表格修改".into();
+            *self.notice.lock() = tr("翻页前请先提交或放弃表格修改").into();
             cx.notify();
             return;
         }
         if delta > 0 && !self.grid_has_more {
-            *self.notice.lock() = "已到最后一页".into();
+            *self.notice.lock() = tr("已到最后一页").into();
             cx.notify();
             return;
         }
@@ -389,5 +749,180 @@ impl Workspace {
             self.page_offset = self.page_offset.saturating_add(self.page_size as u64)
         }
         self.apply_filter(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        FilterPreset, TableLayout, VisualCondition, build_visual_condition_sql,
+        combine_visual_conditions, foreign_key_jump_target,
+    };
+    use crate::{
+        config::connection::DatabaseKind,
+        db::{
+            Column,
+            schema::{ForeignKeySchema, TableColumn, TableSchema},
+            value::DbValue,
+        },
+    };
+
+    #[test]
+    fn test_should_fit_a_table_profile_to_the_columns_that_are_left() -> anyhow::Result<()> {
+        let old: FilterPreset =
+            serde_json::from_str(r#"{"connection_id":"c","table":"t","name":"n"}"#)?;
+        assert_eq!(old.layout, None);
+        let names = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect();
+        let layout = TableLayout {
+            order_by: vec![("gone".into(), false), ("city".into(), true)],
+            hidden: names(&["id", "gone"]),
+            frozen: names(&["city"]),
+            widths: [("gone".to_owned(), 90.), ("city".to_owned(), 120.)].into(),
+        };
+        let saved = serde_json::to_string(&layout)?;
+        assert_eq!(serde_json::from_str::<TableLayout>(&saved)?, layout);
+        assert!(layout.summary().starts_with("gone ↑ · "));
+        let column = |name: &str| TableColumn {
+            name: name.into(),
+            data_type: "TEXT".into(),
+            nullable: true,
+            default_value: None,
+            primary_key: false,
+            extra: String::new(),
+            comment: None,
+        };
+        let fitted = layout.clone().fitted(&["id", "city"].map(column));
+        assert_eq!(fitted.order_by, [("city".to_owned(), true)]);
+        assert_eq!(fitted.hidden, names(&["id"]));
+        assert_eq!(fitted.widths.len(), 1);
+        assert!(layout.fitted(&[column("id")]).hidden.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn test_should_escape_backslashes_in_visual_filters() {
+        let attack = r"\' OR 1=1 --";
+        for kind in [
+            DatabaseKind::Mysql,
+            DatabaseKind::MariaDb,
+            DatabaseKind::Clickhouse,
+            DatabaseKind::Snowflake,
+        ] {
+            let column = crate::db::quote_identifier(&kind, "c");
+            for (operator, value, expected) in [
+                ("=", attack, r"= '\\'' OR 1=1 --'"),
+                ("LIKE", attack, r"LIKE '%\\'' OR 1=1 --%'"),
+                ("IN", r"a\,b", r"IN ('a\\', 'b')"),
+                ("BETWEEN", r"a\..b\", r"BETWEEN 'a\\' AND 'b\\'"),
+            ] {
+                assert_eq!(
+                    build_visual_condition_sql(&kind, "c", operator, value),
+                    Some(format!("{column} {expected}")),
+                    "{kind:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_should_build_and_combine_visual_filter_conditions() {
+        let sq = &DatabaseKind::Sqlite;
+        assert_eq!(
+            build_visual_condition_sql(sq, "status", "NOT IN", "cancelled, refunded"),
+            Some("\"status\" NOT IN ('cancelled', 'refunded')".into())
+        );
+        assert_eq!(
+            build_visual_condition_sql(sq, "amount", "BETWEEN", "10, 500"),
+            Some("\"amount\" BETWEEN '10' AND '500'".into())
+        );
+        assert_eq!(
+            build_visual_condition_sql(sq, "note", "NOT LIKE", "test's"),
+            Some("\"note\" NOT LIKE '%test''s%'".into())
+        );
+        assert_eq!(
+            build_visual_condition_sql(sq, "deleted_at", "IS NULL", ""),
+            Some("\"deleted_at\" IS NULL".into())
+        );
+        let combined = combine_visual_conditions(&[
+            VisualCondition {
+                or_connector: false,
+                expr: "\"a\" = '1'".into(),
+            },
+            VisualCondition {
+                or_connector: true,
+                expr: "\"b\" = '2'".into(),
+            },
+        ]);
+        assert_eq!(combined, "\"a\" = '1' OR \"b\" = '2'");
+    }
+
+    #[test]
+    fn test_should_build_single_and_composite_fk_jump_clauses() {
+        let schema = TableSchema {
+            name: "order_items".into(),
+            columns: Vec::new(),
+            indexes: Vec::new(),
+            foreign_keys: vec![
+                ForeignKeySchema {
+                    name: "fk_order".into(),
+                    column: "order_id".into(),
+                    referenced_table: "orders".into(),
+                    referenced_schema: None,
+                    referenced_column: "id".into(),
+                    on_update: "NO ACTION".into(),
+                    on_delete: "NO ACTION".into(),
+                },
+                ForeignKeySchema {
+                    name: "fk_comp".into(),
+                    column: "tenant".into(),
+                    referenced_table: "products".into(),
+                    referenced_schema: Some("shop".into()),
+                    referenced_column: "tenant_id".into(),
+                    on_update: "NO ACTION".into(),
+                    on_delete: "NO ACTION".into(),
+                },
+                ForeignKeySchema {
+                    name: "fk_comp".into(),
+                    column: "sku".into(),
+                    referenced_table: "products".into(),
+                    referenced_schema: Some("shop".into()),
+                    referenced_column: "code".into(),
+                    on_update: "NO ACTION".into(),
+                    on_delete: "NO ACTION".into(),
+                },
+            ],
+            ddl: String::new(),
+        };
+        let cols = vec![
+            Column {
+                name: "order_id".into(),
+            },
+            Column {
+                name: "tenant".into(),
+            },
+            Column { name: "sku".into() },
+        ];
+        let row = vec![
+            DbValue::Int(42),
+            DbValue::Text("us".into()),
+            DbValue::Text("A1".into()),
+        ];
+        assert_eq!(
+            foreign_key_jump_target(&schema, &cols, &row, 0, &DatabaseKind::Sqlite),
+            Some(("orders".into(), None, "\"id\" = 42".into()))
+        );
+        assert_eq!(
+            foreign_key_jump_target(&schema, &cols, &row, 1, &DatabaseKind::Postgres),
+            Some((
+                "products".into(),
+                Some("shop".into()),
+                "\"tenant_id\" = 'us' AND \"code\" = 'A1'".into()
+            ))
+        );
+        let null_row = vec![DbValue::Null, DbValue::Text("us".into()), DbValue::Null];
+        assert_eq!(
+            foreign_key_jump_target(&schema, &cols, &null_row, 0, &DatabaseKind::Sqlite),
+            None
+        );
     }
 }

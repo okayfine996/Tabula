@@ -3,7 +3,10 @@
 use std::path::Path;
 
 use super::*;
-use crate::local_file::write_atomic;
+use crate::{
+    i18n::{tf, tr},
+    local_file::write_atomic,
+};
 
 const PAGE_BYTES: usize = 4096;
 
@@ -78,36 +81,35 @@ impl GridPreview {
                         .text_xs()
                         .gap_1()
                         .text_color(muted())
+                        .child(div().flex_1().truncate().child(tf!(
+                            "完整 SQL  ·  {} 字节",
+                            "Full SQL  ·  {} bytes",
+                            self.sql.len()
+                        )))
                         .child(
-                            div()
-                                .flex_1()
-                                .truncate()
-                                .child(format!("完整 SQL  ·  {} 字节", self.sql.len())),
-                        )
-                        .child(
-                            icon_btn("sql-first", I::ChevronsLeft, "第一页")
+                            icon_btn("sql-first", I::ChevronsLeft, tr("第一页"))
                                 .disabled(current == 0)
                                 .on_click(
                                     cx.listener(|s, _, _, cx| s.show_grid_preview_page(0, cx)),
                                 ),
                         )
                         .child(
-                            icon_btn("sql-prev", I::ChevronLeft, "上一页")
+                            icon_btn("sql-prev", I::ChevronLeft, tr("上一页"))
                                 .disabled(current == 0)
                                 .on_click(cx.listener(move |s, _, _, cx| {
                                     s.show_grid_preview_page(current.saturating_sub(1), cx)
                                 })),
                         )
-                        .child(format!("第 {} / {pages} 页", current + 1))
+                        .child(tf!("第 {} / {pages} 页", "Page {} / {pages}", current + 1))
                         .child(
-                            icon_btn("sql-next", I::ChevronRight, "下一页")
+                            icon_btn("sql-next", I::ChevronRight, tr("下一页"))
                                 .disabled(current + 1 >= pages)
                                 .on_click(cx.listener(move |s, _, _, cx| {
                                     s.show_grid_preview_page(current + 1, cx)
                                 })),
                         )
                         .child(
-                            icon_btn("sql-last", I::ChevronsRight, "最后一页")
+                            icon_btn("sql-last", I::ChevronsRight, tr("最后一页"))
                                 .disabled(current + 1 >= pages)
                                 .on_click(cx.listener(move |s, _, _, cx| {
                                     s.show_grid_preview_page(pages - 1, cx)
@@ -157,9 +159,11 @@ impl GridPreview {
             .await;
             let _ = this.update(cx, |s, cx| {
                 *s.notice.lock() = match result {
-                    Ok(Some(path)) => format!("已保存完整 SQL · {}", path.display()),
+                    Ok(Some(path)) => {
+                        tf!("已保存完整 SQL · {}", "Full SQL saved · {}", path.display())
+                    }
                     Ok(None) => return,
-                    Err(e) => format!("保存 SQL 失败 · {e:#}"),
+                    Err(e) => tf!("保存 SQL 失败 · {e:#}", "Could not save SQL · {e:#}"),
                 };
                 cx.notify();
             });

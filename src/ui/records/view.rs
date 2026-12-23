@@ -1,4 +1,5 @@
 use super::*;
+use crate::i18n::{tf, tr};
 
 impl Records {
     fn fields_view(&self, cx: &Context<Self>) -> Div {
@@ -67,7 +68,7 @@ impl Records {
                             .justify_end()
                             .when(fk && editing.is_some(), |r| {
                                 r.child(
-                                    icon_btn(("pick-reference", col), I::Link2, "从引用表选择")
+                                    icon_btn(("pick-reference", col), I::Link2, tr("从引用表选择"))
                                         .on_click(cx.listener(move |s, _, w, cx| {
                                             s.open_lookup(col, w, cx)
                                         })),
@@ -75,7 +76,7 @@ impl Records {
                             })
                             .when(dirty, |r| {
                                 r.child(
-                                    icon_btn(("restore-record", col), I::Undo2, "恢复字段")
+                                    icon_btn(("restore-record", col), I::Undo2, tr("恢复字段"))
                                         .on_click(cx.listener(move |s, _, w, cx| {
                                             s.changes.remove(&(s.row, col));
                                             s.load_fields(w, cx);
@@ -85,16 +86,17 @@ impl Records {
                                         })),
                                 )
                             })
-                            .child(icon_btn(("copy-record", col), I::Copy, "复制值").on_click(
-                                cx.listener(move |s, _, _, cx| {
-                                    let value = s
-                                        .changes
-                                        .get(&(s.row, col))
-                                        .cloned()
-                                        .unwrap_or_else(|| s.page.values(s.row)[col].display());
-                                    cx.write_to_clipboard(value.into())
-                                }),
-                            )),
+                            .child(
+                                icon_btn(("copy-record", col), I::Copy, tr("复制值")).on_click(
+                                    cx.listener(move |s, _, _, cx| {
+                                        let value =
+                                            s.changes.get(&(s.row, col)).cloned().unwrap_or_else(
+                                                || s.page.values(s.row)[col].display(),
+                                            );
+                                        cx.write_to_clipboard(value.into())
+                                    }),
+                                ),
+                            ),
                     ),
             );
         }
@@ -109,41 +111,55 @@ impl Records {
         let offset = self.page.offset;
         let mut r = bar()
             .child(
-                icon_btn("record-first", I::ChevronsLeft, "第一条")
+                icon_btn("record-first", I::ChevronsLeft, tr("第一条"))
                     .disabled(row == 0)
                     .on_click(cx.listener(|s, _, w, cx| s.move_to(0, w, cx))),
             )
             .child(
-                icon_btn("record-back", I::ChevronLeft, "上一条")
+                icon_btn("record-back", I::ChevronLeft, tr("上一条"))
                     .disabled(row == 0)
                     .on_click(cx.listener(|s, _, w, cx| s.move_to(s.row.saturating_sub(1), w, cx))),
             )
             .child(div().font_medium().child(format!("{} / {}", row + 1, n)))
             .child(
-                icon_btn("record-next", I::ChevronRight, "下一条")
+                icon_btn("record-next", I::ChevronRight, tr("下一条"))
                     .disabled(row + 1 >= n)
                     .on_click(cx.listener(|s, _, w, cx| s.move_to(s.row + 1, w, cx))),
             )
             .child(
-                icon_btn("record-last", I::ChevronsRight, "最后一条")
+                icon_btn("record-last", I::ChevronsRight, tr("最后一条"))
                     .disabled(row + 1 >= n)
                     .on_click(cx.listener(move |s, _, w, cx| s.move_to(n - 1, w, cx))),
             )
             .when(offset > 0, |r| {
-                r.child(note(format!("第 {} 行", offset + row + 1)))
+                r.child(note(tf!("第 {} 行", "Row {}", offset + row + 1)))
             });
         if self.page.drafts.deletions.contains_key(&(offset + row)) {
-            r = r.child(note("已标记删除").text_color(danger()));
+            r = r.child(note(tr("已标记删除")).text_color(danger()));
         } else if row >= self.page.set.rows.len() {
-            r = r.child(note("新记录").text_color(accent()));
+            r = r.child(note(tr("新记录")).text_color(accent()));
         } else if self.page.drafts.edits.contains_key(&(offset + row)) {
-            r = r.child(note("已暂存修改").text_color(accent()));
+            r = r.child(note(tr("已暂存修改")).text_color(accent()));
         }
-        r.child(div().flex_1()).child(note(if self.page.writable {
-            "可编辑"
-        } else {
-            "只读"
-        }))
+        r.child(div().flex_1())
+            .when(self.page.writable, |r| {
+                r.child(
+                    tool("record-insert-row", I::Plus, tr("新增记录"))
+                        .disabled(self.busy)
+                        .on_click(cx.listener(|s, _, w, cx| s.insert_new_row(w, cx))),
+                )
+                .child(
+                    tool("record-delete-row", I::Trash, tr("删除记录"))
+                        .disabled(self.busy)
+                        .on_click(cx.listener(|s, _, _, cx| s.delete_current_row(cx))),
+                )
+                .child(separator())
+            })
+            .child(note(if self.page.writable {
+                tr("可编辑")
+            } else {
+                tr("只读")
+            }))
     }
 }
 impl Render for Records {
@@ -161,14 +177,19 @@ impl Render for Records {
                 bar()
                     .h(px(55.))
                     .child(glyph(I::PanelTopOpen, 17.).text_color(accent()))
-                    .child(div().text_size(px(16.)).font_semibold().child("记录表单"))
+                    .child(
+                        div()
+                            .text_size(px(16.))
+                            .font_semibold()
+                            .child(tr("记录表单")),
+                    )
                     .child(
                         note(
                             self.page
                                 .schema
                                 .as_ref()
                                 .map(|s| s.name.clone())
-                                .unwrap_or_else(|| "查询结果".into()),
+                                .unwrap_or_else(|| tr("查询结果").into()),
                         )
                         .flex_1()
                         .truncate(),
@@ -179,9 +200,9 @@ impl Render for Records {
                                 "toggle-record-find",
                                 I::Search,
                                 if self.find.open {
-                                    "返回表单"
+                                    tr("返回表单")
                                 } else {
-                                    "查找与替换"
+                                    tr("查找与替换")
                                 },
                             )
                             .disabled(self.busy)
@@ -199,7 +220,7 @@ impl Render for Records {
                         )
                     })
                     .child(
-                        icon_btn("close-record", I::X, "关闭  Esc")
+                        icon_btn("close-record", I::X, tr("关闭  Esc"))
                             .on_click(cx.listener(|s, _, _, cx| s.close(cx))),
                     ),
             );
@@ -236,16 +257,20 @@ impl Render for Records {
         if self.discard {
             footer = footer
                 .child(
-                    note(format!("放弃表单中的 {} 处修改？", self.changes.len()))
-                        .text_color(warning()),
+                    note(tf!(
+                        "放弃表单中的 {} 处修改？",
+                        "Discard {} changes in the form?",
+                        self.changes.len()
+                    ))
+                    .text_color(warning()),
                 )
                 .child(div().flex_1())
                 .child(
-                    tool("discard-record", I::Trash, "放弃修改")
+                    tool("discard-record", I::Trash, tr("放弃修改"))
                         .on_click(cx.listener(|s, _, _, cx| s.dismiss(cx))),
                 )
                 .child(
-                    action_btn("keep-record", I::Pencil, "继续编辑").on_click(cx.listener(
+                    action_btn("keep-record", I::Pencil, tr("继续编辑")).on_click(cx.listener(
                         |s, _, _, cx| {
                             s.discard = false;
                             cx.notify()
@@ -254,16 +279,20 @@ impl Render for Records {
                 );
         } else {
             let text = if self.dirty() {
-                format!("{} 处修改 · 暂存后可在表格中预览并提交", self.changes.len())
+                tf!(
+                    "{} 处修改 · 暂存后可在表格中预览并提交",
+                    "{} changes · preview and commit them in the table after staging",
+                    self.changes.len()
+                )
             } else if self.page.writable {
-                r"输入 NULL 设为空值，输入 \NULL 保存同名文本。".into()
+                tr(r"输入 NULL 设为空值，输入 \NULL 保存同名文本。").into()
             } else {
-                "可复制字段值，或在表格中定位当前记录。".into()
+                tr("可复制字段值，或在表格中定位当前记录。").into()
             };
             footer = footer
                 .child(note(text).flex_1().truncate())
                 .child(
-                    tool("cancel-record", I::X, "取消")
+                    tool("cancel-record", I::X, tr("取消"))
                         .on_click(cx.listener(|s, _, _, cx| s.close(cx))),
                 )
                 .child(
@@ -271,9 +300,9 @@ impl Render for Records {
                         "accept-record",
                         if self.dirty() { I::Check } else { I::Table2 },
                         if self.dirty() {
-                            "暂存到表格"
+                            tr("暂存到表格")
                         } else {
-                            "定位到表格"
+                            tr("定位到表格")
                         },
                     )
                     .disabled(self.busy)

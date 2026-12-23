@@ -1,5 +1,8 @@
 use super::*;
-use crate::studio::collections::{Group, ObjectLink, Saved, library};
+use crate::{
+    i18n::{tf, tr},
+    studio::collections::{Group, ObjectLink, Saved, library},
+};
 
 #[derive(Default)]
 pub(super) struct Collections {
@@ -74,7 +77,12 @@ impl Workspace {
                 }
                 match result {
                     Ok(saved) => s.replace_groups(saved, s.collections.filter.clone(), cx),
-                    Err(e) => *s.notice.lock() = format!("无法读取对象分组 · {e:#}"),
+                    Err(e) => {
+                        *s.notice.lock() = tf!(
+                            "无法读取对象分组 · {e:#}",
+                            "Cannot read object groups · {e:#}"
+                        )
+                    }
                 }
                 cx.notify();
             });
@@ -98,14 +106,14 @@ impl Workspace {
         self.collections.busy = true;
         let status = if group == Group::Starred {
             if added {
-                "已收藏".to_string()
+                tr("已收藏").to_string()
             } else {
-                "已取消收藏".into()
+                tr("已取消收藏").into()
             }
         } else if added {
-            format!("已加入「{}」", group.label())
+            tf!("已加入「{}」", "Added to \"{}\"", group.label())
         } else {
-            format!("已从「{}」移出", group.label())
+            tf!("已从「{}」移出", "Removed from \"{}\"", group.label())
         };
         let runtime = self.runtime.clone();
         let cfg = active.config;
@@ -127,7 +135,7 @@ impl Workspace {
                         *s.notice.lock() = status;
                     }
                     Err(e) => {
-                        *s.notice.lock() = format!("未更新分组 · {e:#}");
+                        *s.notice.lock() = tf!("未更新分组 · {e:#}", "Group not updated · {e:#}");
                         s.load_groups(cx);
                     }
                 }
@@ -140,14 +148,14 @@ impl Workspace {
     pub(super) fn group_menu(&self, cx: &Context<Self>) -> impl IntoElement {
         let owner = cx.entity();
         let selected_group = self.collections.filter.clone();
-        icon_btn("object-groups", I::ListFilter, "按收藏或分组筛选")
+        icon_btn("object-groups", I::ListFilter, tr("按收藏或分组筛选"))
             .when(selected_group.is_some(), |b| {
                 b.bg(selected()).text_color(accent())
             })
             .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, cx| {
                 let saved = &owner.read(cx).collections.saved.data;
                 menu = menu.min_w(px(192.)).item(
-                    item(&owner, "全部对象", I::Database, |s, _, cx| {
+                    item(&owner, tr("全部对象"), I::Database, |s, _, cx| {
                         s.show_group(None, cx)
                     })
                     .checked(selected_group.is_none()),
@@ -172,7 +180,7 @@ impl Workspace {
                 }
                 menu.separator().item(item(
                     &owner,
-                    "管理收藏和分组…",
+                    tr("管理收藏和分组…"),
                     I::Settings2,
                     |s, w, cx| s.show_tool(studio::Page::Groups, None, w, cx),
                 ))
@@ -198,7 +206,11 @@ impl Workspace {
         let menu = menu.item(
             item(
                 owner,
-                if star { "取消收藏" } else { "收藏对象" },
+                if star {
+                    tr("取消收藏")
+                } else {
+                    tr("收藏对象")
+                },
                 I::Star,
                 move |s, _, cx| s.change_membership(Group::Starred, &value, cx),
             )
@@ -206,7 +218,7 @@ impl Workspace {
         );
         let menu = menu.submenu_with_icon(
             Some(glyph(I::Folder, 15.)),
-            "加入或移出分组",
+            tr("加入或移出分组"),
             w,
             cx,
             {
@@ -228,7 +240,7 @@ impl Workspace {
                     }
                     sub.item(item(
                         &owner,
-                        "新建或管理分组…",
+                        tr("新建或管理分组…"),
                         I::Settings2,
                         |s, w, cx| s.show_tool(studio::Page::Groups, None, w, cx),
                     ))
@@ -237,12 +249,12 @@ impl Workspace {
         );
         menu.item(item(
             owner,
-            "复制对象链接",
+            tr("复制对象链接"),
             I::Link,
             move |s, _, cx| {
                 if let Some(url) = &link {
                     cx.write_to_clipboard(url.clone().into());
-                    *s.notice.lock() = "已复制对象链接，可粘贴到命令面板打开".into();
+                    *s.notice.lock() = tr("已复制对象链接，可粘贴到命令面板打开").into();
                     cx.notify();
                 }
             },

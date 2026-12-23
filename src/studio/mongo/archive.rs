@@ -10,6 +10,7 @@ use anyhow::bail;
 use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
 
 use super::*;
+use crate::i18n::{list_separator, tf, tr};
 const MAX_DOC: usize = 16 * 1024 * 1024;
 const MAX_COUNT: usize = 1000;
 const MAX_STAGE: u64 = 16 * 1024 * 1024 * 1024;
@@ -25,10 +26,10 @@ impl Format {
     pub const ALL: [Self; 4] = [Self::Json, Self::Lines, Self::Bson, Self::Archive];
     pub fn label(self) -> &'static str {
         match self {
-            Self::Json => "扩展 JSON 数组",
-            Self::Lines => "逐行 JSON",
-            Self::Bson => "原始 BSON",
-            Self::Archive => "集合备份 ZIP",
+            Self::Json => tr("扩展 JSON 数组"),
+            Self::Lines => tr("逐行 JSON"),
+            Self::Bson => tr("原始 BSON"),
+            Self::Archive => tr("集合备份 ZIP"),
         }
     }
     pub fn file(self) -> &'static str {
@@ -54,10 +55,10 @@ fn index_spec(mut index: Document) -> Result<Option<Document>> {
     }
     ensure!(
         !name.trim().is_empty() && !name.contains('\0'),
-        "索引名称无效"
+        tr("索引名称无效")
     );
     let keys = index.get_document("key")?;
-    ensure!(!keys.is_empty() && keys.len() <= 32, "索引键无效");
+    ensure!(!keys.is_empty() && keys.len() <= 32, tr("索引键无效"));
     if keys.contains_key("_fts") {
         let weights = index.get_document("weights")?;
         let mut keys2 = doc! {};
@@ -114,21 +115,24 @@ pub async fn export(
 ) -> Result<ResultInfo> {
     ensure!(
         !names.is_empty() && names.len() <= MAX_COUNT,
-        "请选择 1 至 {MAX_COUNT} 个集合"
+        tf!(
+            "请选择 1 至 {MAX_COUNT} 个集合",
+            "Select 1 to {MAX_COUNT} collections"
+        )
     );
     ensure!(
         names.len() == 1 || format == Format::Archive,
-        "多集合备份需要 ZIP 格式"
+        tr("多集合备份需要 ZIP 格式")
     );
     for n in &names {
         collection(n)?
     }
     let db = database(db)?;
-    let mut file = tempfile::NamedTempFile::new_in(path.parent().context("未指定目录")?)?;
+    let mut file = tempfile::NamedTempFile::new_in(path.parent().context(tr("未指定目录"))?)?;
     let mut count = 0;
     let mut notes = vec![];
     if format == Format::Archive {
-        ensure!(filter.trim().is_empty(), "完整备份不能应用筛选条件");
+        ensure!(filter.trim().is_empty(), tr("完整备份不能应用筛选条件"));
         let mut zip = ZipWriter::new(file.as_file_mut());
         let options = SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Deflated)
@@ -139,17 +143,24 @@ pub async fn export(
             let mut catalog = db
                 .run_cursor_command(doc! {"listCollections":1,"filter":{"name":name}})
                 .await?;
-            let info = catalog.try_next().await?.context("集合已被移除")?;
+            let info = catalog.try_next().await?.context(tr("集合已被移除"))?;
             ensure!(
                 info.get_str("type")? == "collection",
-                "仅支持普通集合 · {name}"
+                tf!(
+                    "仅支持普通集合 · {name}",
+                    "Only regular collections are supported · {name}"
+                )
             );
             if let Ok(opts) = info.get_document("options")
                 && !opts.is_empty()
             {
-                notes.push(format!(
+                notes.push(tf!(
                     "{name} 的集合配置需要另行设置 · {}",
-                    opts.keys().cloned().collect::<Vec<_>>().join("、")
+                    "The collection options of {name} must be set separately · {}",
+                    opts.keys()
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(list_separator())
                 ));
             }
             let mut idx = db.run_cursor_command(doc! {"listIndexes":name}).await?;
@@ -217,7 +228,7 @@ async fn write_collection<W: Write + Send>(
                     writer.write_all(b"\n")?;
                 }
             }
-            Format::Archive => bail!("无效的集合编码"),
+            Format::Archive => bail!(tr("无效的集合编码")),
         }
         count += 1;
     }
@@ -251,12 +262,14 @@ fn read_bson(r: &mut impl BufRead) -> Result<Option<Document>> {
         return Ok(None);
     }
     let mut header = [0u8; 4];
-    r.read_exact(&mut header).context("BSON 文档长度不完整")?;
+    r.read_exact(&mut header)
+        .context(tr("BSON 文档长度不完整"))?;
     let len = u32::from_le_bytes(header) as usize;
-    ensure!((5..=MAX_DOC).contains(&len), "BSON 长度无效");
+    ensure!((5..=MAX_DOC).contains(&len), tr("BSON 长度无效"));
     let mut bytes = vec![0; len];
     bytes[..4].copy_from_slice(&header);
-    r.read_exact(&mut bytes[4..]).context("BSON 文档被截断")?;
+    r.read_exact(&mut bytes[4..])
+        .context(tr("BSON 文档被截断"))?;
     Ok(Some(bson::from_slice(&bytes)?))
 }
 
@@ -266,7 +279,7 @@ fn scan_json<R: Read>(
     mut emit: impl FnMut(Document) -> Result<()>,
 ) -> Result<()> {
     fn convert(v: Value) -> Result<Document> {
-        ensure!(v.is_object(), "每一条数据必须是 JSON 对象");
+        ensure!(v.is_object(), tr("每一条数据必须是 JSON 对象"));
         parse_document(&serde_json::to_string(&v)?)
     }
     if array {
@@ -278,7 +291,7 @@ fn scan_json<R: Read>(
         {
             type Value = ();
             fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("扩展 JSON 对象数组")
+                f.write_str(tr("扩展 JSON 对象数组"))
             }
             fn visit_seq<A: SeqAccess<'de>>(
                 mut self,
@@ -310,7 +323,7 @@ impl Import {
     )]
     pub fn preview(path: &Path, format: Format, cancel: &CancellationToken) -> Result<Self> {
         let source = File::open(path)?;
-        ensure!(source.metadata()?.is_file(), "请选择普通数据文件");
+        ensure!(source.metadata()?.is_file(), tr("请选择普通数据文件"));
         let mut staged = tempfile::tempfile()?;
         let mut writer = BufWriter::new(&mut staged);
         let mut size = 0;
@@ -319,9 +332,9 @@ impl Import {
         let mut record = |entry: &mut Entry, d: Document| -> Result<()> {
             check_cancel(cancel)?;
             let bytes = bson::to_vec(&d)?;
-            ensure!(bytes.len() <= MAX_DOC, "单个文档超过 16 MiB");
+            ensure!(bytes.len() <= MAX_DOC, tr("单个文档超过 16 MiB"));
             size += bytes.len() as u64;
-            ensure!(size <= MAX_STAGE, "临时文件超过 16 GiB，请拆分备份");
+            ensure!(size <= MAX_STAGE, tr("临时文件超过 16 GiB，请拆分备份"));
             if entry.count == 0 {
                 entry.example = d
                     .iter()
@@ -336,37 +349,37 @@ impl Import {
         };
         if format == Format::Archive {
             let mut archive = ZipArchive::new(source)?;
-            ensure!(archive.len() <= MAX_COUNT + 1, "集合过多");
+            ensure!(archive.len() <= MAX_COUNT + 1, tr("集合过多"));
             let manifest = {
                 let mut r = BufReader::new(
                     archive
                         .by_name("manifest.bson")
-                        .context("未找到 MongoDB 备份清单")?,
+                        .context(tr("未找到 MongoDB 备份清单"))?,
                 );
-                let doc = read_bson(&mut r)?.context("清单为空")?;
-                ensure!(r.fill_buf()?.is_empty(), "备份清单包含多余数据");
+                let doc = read_bson(&mut r)?.context(tr("清单为空"))?;
+                ensure!(r.fill_buf()?.is_empty(), tr("备份清单包含多余数据"));
                 doc
             };
             ensure!(
                 manifest.get_str("format")? == MAGIC,
-                "不支持的 MongoDB 备份版本"
+                tr("不支持的 MongoDB 备份版本")
             );
             let records = manifest.get_array("entries")?;
             ensure!(
                 !records.is_empty() && records.len() + 1 == archive.len(),
-                "备份清单与数据文件不匹配"
+                tr("备份清单与数据文件不匹配")
             );
             let mut unique = BTreeSet::new();
             for (i, record_meta) in records.iter().enumerate() {
-                let info = record_meta.as_document().context("集合元数据无效")?;
+                let info = record_meta.as_document().context(tr("集合元数据无效"))?;
                 let name = info.get_str("name")?.to_owned();
                 collection(&name)?;
-                ensure!(unique.insert(name.clone()), "集合名称重复");
+                ensure!(unique.insert(name.clone()), tr("集合名称重复"));
                 let count = u64::try_from(info.get_i64("count")?)?;
                 let mut indexes = vec![];
                 for index in info.get_array("indexes")? {
                     if let Some(spec) =
-                        index_spec(index.as_document().context("索引格式错误")?.clone())?
+                        index_spec(index.as_document().context(tr("索引格式错误"))?.clone())?
                     {
                         indexes.push(spec)
                     }
@@ -381,7 +394,14 @@ impl Import {
                 while let Some(doc) = read_bson(&mut r)? {
                     record(&mut entry, doc)?
                 }
-                ensure!(count == entry.count, "{} 的记录数与清单不符", entry.name);
+                ensure!(
+                    count == entry.count,
+                    tf!(
+                        "{} 的记录数与清单不符",
+                        "The number of records in {} does not match the manifest",
+                        entry.name
+                    )
+                );
                 entries.push(entry);
             }
             if let Ok(list) = manifest.get_array("notes") {
@@ -451,7 +471,7 @@ impl Import {
         ttl: bool,
         read_only: bool,
     ) -> Result<ResultInfo> {
-        ensure!(!read_only, "当前连接为只读");
+        ensure!(!read_only, tr("当前连接为只读"));
         let handle = database(db)?;
         let names = self.targets(target)?;
         let existing = handle
@@ -462,7 +482,11 @@ impl Import {
         for name in &names {
             ensure!(
                 !existing.contains(name),
-                "集合 {name} 已存在，不会覆盖。请更换目标名称或前缀"
+                tf!(
+                    "集合 {name} 已存在，不会覆盖。请更换目标名称或前缀",
+                    "Collection {name} exists and will not be overwritten. Change the target name \
+                     or prefix"
+                )
             );
         }
         let mut staged = BufReader::new(self.staged);
@@ -474,15 +498,18 @@ impl Import {
             // race with a collection created after the existence check.
             let temp = format!("tabula_load_{}", bson::oid::ObjectId::new().to_hex());
             let temp_collection = handle.collection::<Document>(&temp);
-            handle
-                .create_collection(&temp)
-                .await
-                .with_context(|| format!("无法创建临时集合，已完成 {} 个集合", done.len()))?;
+            handle.create_collection(&temp).await.with_context(|| {
+                tf!(
+                    "无法创建临时集合，已完成 {} 个集合",
+                    "Cannot create a temporary collection. {} collections were completed",
+                    done.len()
+                )
+            })?;
             let result=async{
                 let mut data=Vec::with_capacity(256);
                 let mut size=0;
                 for _ in 0..entry.count{
-                    let d=read_bson(&mut staged)?.context("已核对的数据不完整")?;
+                    let d=read_bson(&mut staged)?.context(tr("已核对的数据不完整"))?;
                     size+=bson::to_vec(&d)?.len();
                     data.push(d);
                     if data.len()>=256||size>=8*1024*1024 {
@@ -495,7 +522,7 @@ impl Import {
                     let mut indexes=vec![];
                     for index in entry.indexes{
                         if index.contains_key("expireAfterSeconds")&&!ttl{
-                            notes.push(format!("{name} · 跳过 TTL 索引 {}",index.get_str("name").unwrap_or_default()));
+                            notes.push(tf!("{name} · 跳过 TTL 索引 {}", "{name} · TTL index {} skipped",index.get_str("name").unwrap_or_default()));
                         }else{indexes.push(index)}
                     }
                     if !indexes.is_empty(){
@@ -513,12 +540,16 @@ impl Import {
                 let note = if cleanup.is_ok() {
                     String::new()
                 } else {
-                    format!("，请核对临时集合 {temp}")
+                    tf!(
+                        "，请核对临时集合 {temp}",
+                        ", check temporary collection {temp}"
+                    )
                 };
-                bail!(
+                bail!(tf!(
                     "恢复 {name} 失败，已完成 {} 个集合{note} · {error:#}",
+                    "Could not restore {name}. {} collections were completed{note} · {error:#}",
                     done.len()
-                )
+                ))
             }
             count += entry.count;
             done.push(name);

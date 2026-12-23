@@ -2,15 +2,18 @@
 use std::path::{Path, PathBuf};
 
 use super::*;
-use crate::local_file::{MIB, read_text, write_atomic};
+use crate::{
+    i18n::{tf, tr},
+    local_file::{MIB, read_text, write_atomic},
+};
 
 fn read_script(path: &Path) -> anyhow::Result<String> {
-    let mut text =
-        read_text(path, 64 * MIB).context("无法读取 UTF-8 脚本，请在还原工具中导入大型转储文件")?;
+    let mut text = read_text(path, 64 * MIB)
+        .context(tr("无法读取 UTF-8 脚本，请在还原工具中导入大型转储文件"))?;
     if text.starts_with('\u{feff}') {
         text.remove(0);
     }
-    anyhow::ensure!(!text.contains('\0'), "请选择文本格式的 SQL 脚本");
+    anyhow::ensure!(!text.contains('\0'), tr("请选择文本格式的 SQL 脚本"));
     Ok(text)
 }
 
@@ -21,7 +24,7 @@ fn save_script(path: &Path, sql: &str) -> anyhow::Result<()> {
 impl Workspace {
     pub(super) fn open_script(&self, w: &Window, cx: &mut Context<Self>) {
         if self.editing_cell.is_some() {
-            *self.notice.lock() = "请先完成单元格编辑".into();
+            *self.notice.lock() = tr("请先完成单元格编辑").into();
             cx.notify();
             return;
         }
@@ -29,7 +32,7 @@ impl Workspace {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("打开 SQL 脚本".into()),
+            prompt: Some(tr("打开 SQL 脚本").into()),
         });
         let window = w.window_handle();
         let runtime = self.runtime.clone();
@@ -59,11 +62,14 @@ impl Workspace {
                                     cx.notify();
                                 });
                             }
-                            *s.notice.lock() = "已在新查询中打开脚本".into();
+                            *s.notice.lock() = tr("已在新查询中打开脚本").into();
                         }
-                        Ok(Some(_)) => *s.notice.lock() = "请结束当前编辑后重新打开脚本".into(),
+                        Ok(Some(_)) => *s.notice.lock() = tr("请结束当前编辑后重新打开脚本").into(),
                         Ok(None) => return,
-                        Err(e) => *s.notice.lock() = format!("打开脚本失败 · {e:#}"),
+                        Err(e) => {
+                            *s.notice.lock() =
+                                tf!("打开脚本失败 · {e:#}", "Could not open the script · {e:#}")
+                        }
                     }
                     cx.notify();
                 });
@@ -106,14 +112,18 @@ impl Workspace {
             let _ = this.update(cx, |s, cx| {
                 match result {
                     Ok(Some(path)) => {
-                        *s.notice.lock() = format!("已保存脚本 · {}", path.display());
+                        *s.notice.lock() =
+                            tf!("已保存脚本 · {}", "Script saved · {}", path.display());
                         let _ = panel.update(cx, |p, cx| {
                             p.script_path = Some(path);
                             cx.notify();
                         });
                     }
                     Ok(None) => return,
-                    Err(e) => *s.notice.lock() = format!("保存脚本失败 · {e:#}"),
+                    Err(e) => {
+                        *s.notice.lock() =
+                            tf!("保存脚本失败 · {e:#}", "Could not save the script · {e:#}")
+                    }
                 }
                 cx.notify();
             });

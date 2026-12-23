@@ -1,20 +1,25 @@
 //! Local model workspace. Drafts survive closing the tool within a session.
 //! No database is mutated here. SQL is handed to the standard editor.
-use std::cell::RefCell;
-
 use dbtools::{
+    graphics::FileKind,
     library::{Library, Snapshot},
-    model::{self, Collection, Document, FileKind, Level, Naming, Role, Script},
+    model::{self, Collection, Document, Level, Naming, Notation, Role, Script},
 };
+use gpui_kit::component::Selectable as _;
 
 use super::*;
+use crate::i18n::{tf, tr};
+mod bulk;
 mod canvas;
+mod diagrams;
+mod drafts;
 mod edit;
+mod links;
 mod storage;
 
-pub(in crate::ui) type Drafts = Rc<RefCell<HashMap<String, Document>>>;
+pub(in crate::ui) use drafts::Drafts;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Stage {
     Diagram,
     Subset,
@@ -45,17 +50,22 @@ enum Action {
     Svg,
     Png,
     Pdf,
+    AllPdf,
     Remove,
 }
 pub(super) struct Model {
     cache: Drafts,
+    slot: Option<drafts::Slot>,
     scope: String,
     book: Option<Snapshot<Collection>>,
     doc: Document,
     dirty: bool,
     initialized: bool,
-    history: Vec<Document>,
-    redo: Vec<Document>,
+    history: Vec<(Document, Option<usize>)>,
+    redo: Vec<(Document, Option<usize>)>,
+    sheet: Option<usize>,
+    inspector: Option<diagrams::Inspector>,
+    overview: bool,
     current: usize,
     stage: Stage,
     zoom: f32,
@@ -67,8 +77,12 @@ pub(super) struct Model {
     table_name: Entity<InputState>,
     column_name: Entity<InputState>,
     column_type: Entity<InputState>,
+    column_default: Entity<InputState>,
+    column_comment: Entity<InputState>,
     nullable: bool,
     primary: bool,
+    show_grid: bool,
+    allow_drop_sync: bool,
     note: Entity<InputState>,
     title: Entity<InputState>,
     index: Entity<InputState>,
@@ -81,6 +95,7 @@ pub(super) struct Model {
     term: Entity<InputState>,
     meaning: Entity<InputState>,
     naming: Naming,
+    bulk: bulk::Bulk,
     prefix: Entity<InputState>,
     output: Option<Script>,
     script_target: DatabaseKind,
@@ -123,15 +138,19 @@ impl Model {
             config.is_demo,
         ))
         .unwrap_or_default();
-        let name = format!("{} 模型", config.name);
+        let name = tf!("{} 模型", "{} model", config.name);
         let init = Document::blank(name.clone(), config.kind.clone());
         Self {
             cache,
+            slot: None,
             scope,
             book: None,
             doc: init,
             dirty: false,
             initialized: false,
+            sheet: None,
+            inspector: None,
+            overview: false,
             history: vec![],
             redo: vec![],
             current: 0,
@@ -142,24 +161,29 @@ impl Model {
             editing: None,
             pending_reset: true,
             pending_name: true,
-            table_name: text_input("表名", "", w, cx),
-            column_name: text_input("字段名称", "", w, cx),
-            column_type: text_input("字段类型", "TEXT", w, cx),
+            table_name: text_input(tr("表名"), "", w, cx),
+            column_name: text_input(tr("字段名称"), "", w, cx),
+            column_type: text_input(tr("字段类型"), "TEXT", w, cx),
+            column_default: text_input(tr("默认值（可留空）"), "", w, cx),
+            column_comment: text_input(tr("列注释（可留空）"), "", w, cx),
             nullable: true,
             primary: false,
-            title: text_input("本地模型名称", &name, w, cx),
-            note: text_input("实体备注或业务说明", "", w, cx),
-            index: text_input("索引名称", "", w, cx),
+            show_grid: true,
+            allow_drop_sync: false,
+            title: text_input(tr("本地模型名称"), &name, w, cx),
+            note: text_input(tr("实体备注或业务说明"), "", w, cx),
+            index: text_input(tr("索引名称"), "", w, cx),
             index_fields: vec![],
             unique: false,
             link_col: 0,
             other: 0,
             foreign: 0,
             on_delete: 0,
-            term: text_input("表名或字段名", "", w, cx),
-            meaning: text_input("逻辑名称", "", w, cx),
-            prefix: text_input("表名前缀，可留空", "", w, cx),
+            term: text_input(tr("表名或字段名"), "", w, cx),
+            meaning: text_input(tr("逻辑名称"), "", w, cx),
+            prefix: text_input(tr("表名前缀，可留空"), "", w, cx),
             naming: Naming::Snake,
+            bulk: bulk::Bulk::new(w, cx),
             output: None,
             script_target: config.kind.clone(),
             compare: None,
@@ -168,7 +192,7 @@ impl Model {
         }
     }
     fn remember(&mut self) {
-        self.history.push(self.doc.clone());
+        self.history.push((self.doc.clone(), self.sheet));
         if self.history.len() > 24 {
             self.history.remove(0);
         }
@@ -193,6 +217,8 @@ impl Model {
     }
     fn open(&mut self, doc: Document, dirty: bool) {
         self.doc = doc;
+        self.sheet = None;
+        self.inspector = None;
         self.select(0);
         self.stage = Stage::Diagram;
         self.initial_scale = true;
@@ -207,14 +233,15 @@ impl Model {
         self.open(doc, dirty)
     }
     fn undo(&mut self, redo: bool) {
-        if redo {
-            if let Some(next) = self.redo.pop() {
-                self.history.push(self.doc.clone());
-                self.open(next, true)
-            }
-        } else if let Some(prev) = self.history.pop() {
-            self.redo.push(self.doc.clone());
-            self.open(prev, true)
+        let (from, to) = if redo {
+            (&mut self.redo, &mut self.history)
+        } else {
+            (&mut self.history, &mut self.redo)
+        };
+        if let Some((doc, sheet)) = from.pop() {
+            to.push((self.doc.clone(), self.sheet));
+            self.open(doc, true);
+            self.select_sheet(sheet);
         }
     }
     fn reset_inputs(&mut self, w: &mut Window, cx: &mut Context<Studio>) {
@@ -242,6 +269,16 @@ impl Model {
                 &self.column_type,
                 column.map_or("TEXT", |c| c.data_type.as_str()),
             ),
+            (
+                &self.column_default,
+                column
+                    .and_then(|c| c.default_value.as_deref())
+                    .unwrap_or(""),
+            ),
+            (
+                &self.column_comment,
+                column.and_then(|c| c.comment.as_deref()).unwrap_or(""),
+            ),
             (&self.index, ""),
         ] {
             state.update(cx, |i, cx| i.set_value(value.to_owned(), w, cx))
@@ -250,20 +287,25 @@ impl Model {
 }
 impl Drop for Model {
     fn drop(&mut self) {
-        if self.initialized {
-            if self.dirty {
-                self.cache
-                    .borrow_mut()
-                    .insert(self.scope.clone(), self.doc.clone());
-            } else {
-                self.cache.borrow_mut().remove(&self.scope);
-            }
+        if self.dirty
+            && let (Some(slot), Some(book)) = (&mut self.slot, &self.book)
+        {
+            slot.park(self.doc.clone(), book);
         }
     }
 }
+
+impl Studio {
+    pub(in crate::ui) fn dirty_model(&self) -> bool {
+        self.model.dirty
+    }
+}
+
 fn engine_list() -> Vec<DatabaseKind> {
     use DatabaseKind::*;
-    vec![Sqlite, Postgres, Mysql, SqlServer]
+    vec![
+        Sqlite, Postgres, Mysql, MariaDb, SqlServer, Oracle, Snowflake,
+    ]
 }
 fn names<T: Copy>(list: &[T], f: impl Fn(T) -> &'static str) -> Vec<String> {
     list.iter().map(|&v| f(v).into()).collect()
@@ -302,19 +344,29 @@ impl Studio {
     }
     fn model_table_choice(&self, width: f32, cx: &Context<Self>) -> AnyElement {
         let m = &self.model;
-        let list = m.doc.table_names();
-        let title = list
+        let visible = m.visible_tables();
+        let list = visible
+            .iter()
+            .filter_map(|&i| m.doc.entities.get(i).map(|e| e.table.name.clone()))
+            .collect();
+        let title = m
+            .doc
+            .entities
             .get(m.current)
-            .cloned()
-            .unwrap_or_else(|| "选择表".into());
+            .filter(|_| visible.contains(&m.current))
+            .map(|e| e.table.name.clone())
+            .unwrap_or_else(|| tr("选择表").into());
         choice(
             "current-model-table",
             width,
             title,
             list,
             cx,
-            |s, i, _, _| {
-                s.model.select(i);
+            move |s, i, _, _| {
+                let Some(&table) = visible.get(i) else {
+                    return;
+                };
+                s.model.select(table);
                 if s.model.stage == Stage::Diagram {
                     s.model.center_selected()
                 }
@@ -326,6 +378,9 @@ impl Studio {
             return;
         }
         self.model.stage = stage;
+        if stage == Stage::Diagram {
+            self.model.ensure_visible();
+        }
         self.model.pending_delete = false;
         self.error = None;
         self.message = None;
@@ -349,7 +404,8 @@ impl Studio {
             })
             .unwrap_or_default();
         let can_delete = docs.contains(&m.doc.name);
-        let empty = m.doc.entities.is_empty();
+        let empty = m.doc.entities.is_empty() && m.doc.notes.is_empty() && m.doc.pages.is_empty();
+        let has_sheets = !m.doc.pages.is_empty();
         let dirty = m.dirty;
         let raw = m.doc.name.clone();
         let name = if raw.chars().count() > 10 {
@@ -359,6 +415,8 @@ impl Studio {
         };
         Button::new("model-menu")
             .small()
+            .tooltip(m.doc.name.clone())
+            .accessibility_label(tf!("模型 · {}", "Model · {}", m.doc.name))
             .label(format!("{}{}", name, if dirty { " •" } else { "" }))
             .dropdown_caret(true)
             .disabled(self.busy.is_some())
@@ -375,50 +433,67 @@ impl Studio {
                     .min_w(px(204.))
                     .max_h(px(398.))
                     .scrollable(true)
-                    .item(button("新建空白模型".into(), I::Plus, Action::New, 0))
+                    .item(button(tr("新建空白模型").into(), I::Plus, Action::New, 0))
                     .item(button(
-                        "从当前数据库生成".into(),
+                        tr("从当前数据库生成").into(),
                         I::Database,
                         Action::Reverse,
                         0,
                     ))
                     .item(button(
-                        "选择表生成…".into(),
+                        tr("选择表生成…").into(),
                         I::ListChecks,
                         Action::Subset,
                         0,
                     ))
                     .item(
-                        button("合并最新库结构".into(), I::RefreshCw, Action::Refresh, 0)
-                            .disabled(empty),
+                        button(
+                            tr("合并最新库结构").into(),
+                            I::RefreshCw,
+                            Action::Refresh,
+                            0,
+                        )
+                        .disabled(empty),
                     )
                     .item(button(
-                        "导入 SQL 或 JSON…".into(),
+                        tr("导入 SQL 或 JSON…").into(),
                         I::FileUp,
                         Action::Import,
                         0,
                     ))
                     .item(button(
-                        "另存为副本".into(),
+                        tr("另存为副本").into(),
                         I::CopyPlus,
                         Action::SaveCopy,
                         0,
                     ));
                 if !docs.is_empty() {
-                    menu = menu.separator().label("本地模型");
+                    menu = menu.separator().label(tr("本地模型"));
                     for (i, name) in docs.iter().enumerate() {
                         menu = menu.item(button(name.clone(), I::Network, Action::Open, i))
                     }
                 }
                 menu.separator()
-                    .label("导出")
-                    .item(button("模型 JSON".into(), I::Braces, Action::Json, 0))
-                    .item(button("SVG 矢量图".into(), I::FileDown, Action::Svg, 0).disabled(empty))
-                    .item(button("PNG 图片".into(), I::FileDown, Action::Png, 0).disabled(empty))
-                    .item(button("PDF 文档".into(), I::FileDown, Action::Pdf, 0).disabled(empty))
+                    .label(tr("导出"))
+                    .item(button(tr("模型 JSON").into(), I::Braces, Action::Json, 0))
+                    .item(
+                        button(tr("SVG 矢量图").into(), I::FileDown, Action::Svg, 0)
+                            .disabled(empty),
+                    )
+                    .item(
+                        button(tr("PNG 图片").into(), I::FileDown, Action::Png, 0).disabled(empty),
+                    )
+                    .item(
+                        button(tr("当前图页 PDF…").into(), I::FileDown, Action::Pdf, 0)
+                            .disabled(empty),
+                    )
+                    .item(
+                        button(tr("全部图页 PDF…").into(), I::FileDown, Action::AllPdf, 0)
+                            .disabled(!has_sheets),
+                    )
                     .separator()
                     .item(
-                        button("移除已保存模型…".into(), I::Trash, Action::Remove, 0)
+                        button(tr("移除已保存模型…").into(), I::Trash, Action::Remove, 0)
                             .disabled(!can_delete)
                             .danger(),
                     )
@@ -437,13 +512,16 @@ impl Studio {
                 .items_center()
                 .justify_center()
                 .gap_2()
-                .child(caption("正在准备模型工作区"))
+                .child(caption(tr("正在准备模型工作区")))
                 .when(self.busy.is_none(), |r| {
                     r.child(
-                        tool("retry-model", I::RefreshCw, "重新加载")
+                        tool("retry-model", I::RefreshCw, tr("重新加载"))
                             .on_click(cx.listener(|s, _, _, cx| s.init_model(cx))),
                     )
                 });
+        }
+        if let Some(inspector) = &self.model.inspector {
+            return self.diagram_inspector(inspector, cx);
         }
         self.model.reset_inputs(w, cx);
         let m = &self.model;
@@ -452,18 +530,24 @@ impl Studio {
             .px_2()
             .child(self.model_menu(cx))
             .child(separator());
-        for (i, (stage, label)) in Stage::ALL.into_iter().enumerate() {
+        for (stage, label) in Stage::ALL {
             let title = if compact && stage == Stage::Sql {
                 "SQL"
             } else if compact && stage == Stage::Standards {
-                "设置"
+                tr("设置")
             } else {
-                label
+                tr(label)
             };
             top = top.child(
-                chip(("model-page", i))
+                Button::new(SharedString::from(format!("model-page-{stage:?}")))
+                    .small()
+                    .ghost()
+                    .label(title)
+                    .accessibility_label(label)
+                    .disabled(self.busy.is_some())
+                    .selected(stage == m.stage)
+                    .toggled(stage == m.stage)
                     .when(stage == m.stage, |e| e.bg(selected()).text_color(accent()))
-                    .child(title)
                     .on_click(cx.listener(move |s, _, _, cx| s.model_stage(stage, cx))),
             );
         }
@@ -471,7 +555,7 @@ impl Studio {
         top = top
             .child(div().flex_1())
             .child(
-                icon_btn("undo-model", I::Undo2, "撤销模型修改")
+                icon_btn("undo-model", I::Undo2, tr("撤销模型修改"))
                     .disabled(disabled || m.history.is_empty())
                     .on_click(cx.listener(|s, _, _, cx| {
                         s.model.undo(false);
@@ -480,7 +564,7 @@ impl Studio {
                     })),
             )
             .child(
-                icon_btn("redo-model", I::Redo2, "重做")
+                icon_btn("redo-model", I::Redo2, tr("重做"))
                     .disabled(disabled || m.redo.is_empty())
                     .on_click(cx.listener(|s, _, _, cx| {
                         s.model.undo(true);
@@ -489,7 +573,7 @@ impl Studio {
                     })),
             )
             .child(
-                action_btn("save-model", I::Save, "保存")
+                action_btn("save-model", I::Save, tr("保存"))
                     .disabled(disabled)
                     .on_click(cx.listener(|s, _, _, cx| s.save_model(false, cx))),
             );
@@ -497,16 +581,16 @@ impl Studio {
         if m.pending_delete {
             out = out.child(
                 toolbar()
-                    .child(caption("移除本地保存的模型？当前内容会保留为草稿。"))
+                    .child(caption(tr("移除本地保存的模型？当前内容会保留为草稿。")))
                     .child(div().flex_1())
-                    .child(
-                        tool("keep-model", I::X, "取消").on_click(cx.listener(|s, _, _, cx| {
+                    .child(tool("keep-model", I::X, tr("取消")).on_click(cx.listener(
+                        |s, _, _, cx| {
                             s.model.pending_delete = false;
                             cx.notify()
-                        })),
-                    )
+                        },
+                    )))
                     .child(
-                        tool("remove-model", I::Trash, "确认移除")
+                        tool("remove-model", I::Trash, tr("确认移除"))
                             .on_click(cx.listener(|s, _, _, cx| s.persist_model(true, cx))),
                     ),
             )
@@ -514,19 +598,19 @@ impl Studio {
         match m.stage {
             Stage::Subset => out.child(self.table_picker(cx)).child(
                 footer()
-                    .child(caption("仅读取选中表的结构，外部关联将在脚本中提示。").truncate())
+                    .child(caption(tr("仅读取选中表的结构，外部关联将在脚本中提示。")).truncate())
                     .child(div().flex_1())
                     .child(
-                        tool("model-subset-cancel", I::X, "取消")
+                        tool("model-subset-cancel", I::X, tr("取消"))
                             .on_click(cx.listener(|s, _, _, cx| s.model_stage(Stage::Diagram, cx))),
                     )
                     .child(
-                        tool("model-subset-merge", I::RefreshCw, "合并")
+                        tool("model-subset-merge", I::RefreshCw, tr("合并"))
                             .disabled(disabled || self.picker.empty() || m.doc.entities.is_empty())
                             .on_click(cx.listener(|s, _, _, cx| s.read_subset(true, cx))),
                     )
                     .child(
-                        action_btn("model-subset-read", I::Network, "生成新模型")
+                        action_btn("model-subset-read", I::Network, tr("生成新模型"))
                             .disabled(disabled || self.picker.empty())
                             .on_click(cx.listener(|s, _, _, cx| s.read_subset(false, cx))),
                     ),

@@ -1,26 +1,32 @@
 //! Form controls for an existing column. Both the row pencil and field
 //! selector use the same capability list and validation as the SQL renderer.
-use super::*;
-use crate::db::schema::TableColumn;
+use super::{ddl::Suggest, *};
+use crate::{
+    db::schema::TableColumn,
+    i18n::{tf, tr},
+    studio::assistant::fill,
+};
 
 fn label(action: FieldAction) -> &'static str {
     match action {
-        FieldAction::Rename => "重命名",
-        FieldAction::Type => "更改类型",
-        FieldAction::RequireValue => "设为非空",
-        FieldAction::AllowNull => "允许空值",
-        FieldAction::SetDefault => "设置默认值",
-        FieldAction::DropDefault => "移除默认值",
+        FieldAction::Rename => tr("重命名"),
+        FieldAction::Type => tr("更改类型"),
+        FieldAction::RequireValue => tr("设为非空"),
+        FieldAction::AllowNull => tr("允许空值"),
+        FieldAction::SetDefault => tr("设置默认值"),
+        FieldAction::DropDefault => tr("移除默认值"),
+        FieldAction::Comment => tr("修改注释"),
     }
 }
 fn hint(action: FieldAction) -> &'static str {
     match action {
-        FieldAction::Rename => "保留字段内容。依赖此字段的查询可能需要同步更新。",
-        FieldAction::Type => "更改类型可能导致转换失败或精度损失，请先确认现有数据。",
-        FieldAction::RequireValue => "请先处理已有的 NULL 值，否则数据库可能拒绝变更。",
-        FieldAction::AllowNull => "取消非空约束，允许新记录将此字段留空。",
-        FieldAction::SetDefault => "仅影响后续写入。文本默认值使用单引号。",
-        FieldAction::DropDefault => "后续写入时不再自动使用原有默认值。",
+        FieldAction::Rename => tr("保留字段内容。依赖此字段的查询可能需要同步更新。"),
+        FieldAction::Type => tr("更改类型可能导致转换失败或精度损失，请先确认现有数据。"),
+        FieldAction::RequireValue => tr("请先处理已有的 NULL 值，否则数据库可能拒绝变更。"),
+        FieldAction::AllowNull => tr("取消非空约束，允许新记录将此字段留空。"),
+        FieldAction::SetDefault => tr("仅影响后续写入。文本默认值使用单引号。"),
+        FieldAction::DropDefault => tr("后续写入时不再自动使用原有默认值。"),
+        FieldAction::Comment => tr("只更改说明文字，不影响数据。留空则清除注释。"),
     }
 }
 
@@ -33,6 +39,129 @@ impl Workspace {
                 .iter()
                 .any(|change| change.original_name() == col.name)
             && !FieldAction::choices(kind, col).is_empty()
+    }
+
+    /// Fields without a comment that can still be changed in this draft.
+    fn uncommented_fields(&self, kind: &DatabaseKind, schema: &TableSchema) -> Vec<String> {
+        schema
+            .columns
+            .iter()
+            .filter(|c| {
+                c.comment.as_deref().is_none_or(str::is_empty)
+                    && self.can_edit_field(kind, c)
+                    && FieldAction::choices(kind, c).contains(&FieldAction::Comment)
+            })
+            .map(|c| c.name.clone())
+            .collect()
+    }
+
+    pub(super) fn suggest_comments_button(
+        &self,
+        kind: &DatabaseKind,
+        schema: Option<&TableSchema>,
+        cx: &Context<Self>,
+    ) -> Option<Button> {
+        let count = self.uncommented_fields(kind, schema?).len();
+        let service = crate::ai::host_label(&self.settings_snapshot.ai_endpoint).ok()?;
+        let (label, waiting) = match self.ddl_form.suggest {
+            Suggest::Idle => (tr("用 AI 补充注释…").to_owned(), false),
+            Suggest::Confirm => (
+                tf!(
+                    "发送 {count} 个字段的结构到 {service}",
+                    "Send the structure of {count} columns to {service}"
+                ),
+                false,
+            ),
+            Suggest::Waiting { .. } => (tr("停止等待").to_owned(), true),
+        };
+        (count > 0 || waiting).then(|| {
+            Button::new("suggest-comments")
+                .xsmall()
+                .ghost()
+                .icon(glyph(
+                    if waiting { I::CircleStop } else { I::Sparkles },
+                    13.,
+                ))
+                .label(label)
+                .tooltip(tr(
+                    "只发送表名、字段名、类型和键，不发送数据。结果会先加入草稿"
+                ))
+                .on_click(cx.listener(|s, _, _, cx| s.suggest_comments(cx)))
+        })
+    }
+
+    fn suggest_comments(&mut self, cx: &mut Context<Self>) {
+        match self.ddl_form.suggest {
+            Suggest::Idle => {
+                self.ddl_form.suggest = Suggest::Confirm;
+                cx.notify();
+                return;
+            }
+            Suggest::Waiting { .. } => {
+                self.ddl_form.suggest = Suggest::Idle;
+                *self.notice.lock() = tr("已停止等待回复").into();
+                cx.notify();
+                return;
+            }
+            Suggest::Confirm => (),
+        }
+        let table = self.fields.ddl_table.read(cx).value();
+        let schema = self
+            .schema
+            .lock()
+            .clone()
+            .filter(|s| s.name == table.as_str());
+        let (Some(active), Some(schema)) = (&self.active, schema) else {
+            return;
+        };
+        let kind = active.config.kind.clone();
+        let columns = self.uncommented_fields(&kind, &schema);
+        let settings = self.settings_snapshot.clone();
+        let token = tokio_util::sync::CancellationToken::new();
+        self.ddl_form.suggest = Suggest::Waiting {
+            _cancel: token.clone().drop_guard(),
+        };
+        *self.notice.lock() = tr("正在等待模型回复…").into();
+        cx.notify();
+        let runtime = self.runtime.clone();
+        cx.spawn(async move |this, cx| {
+            let request = (kind.clone(), schema.clone(), token.clone());
+            let result = runtime
+                .run(async move {
+                    let (kind, schema, token) = request;
+                    fill::comments(&kind, &schema, &columns, &settings, &token).await
+                })
+                .await
+                .and_then(|r| r);
+            let _ = this.update(cx, |s, cx| {
+                // Closing or reopening the designer drops the guard, which cancels the token.
+                if token.is_cancelled() {
+                    return;
+                }
+                let staged = result.map(|list| {
+                    list.iter()
+                        .filter(|(name, text)| {
+                            s.ddl_draft
+                                .stage_change(&kind, &schema, name, FieldAction::Comment, text)
+                                .is_ok()
+                        })
+                        .count()
+                });
+                s.ddl_form.suggest = Suggest::Idle;
+                *s.notice.lock() = match staged {
+                    Ok(count) => tf!(
+                        "已暂存 {count} 条注释，请核对后执行",
+                        "{count} comments staged. Check them before you run"
+                    ),
+                    Err(error) => tf!(
+                        "补充注释失败 · {error:#}",
+                        "Could not add comments · {error:#}"
+                    ),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(super) fn begin_field_edit(
@@ -67,7 +196,11 @@ impl Workspace {
         let value = match action {
             FieldAction::Rename => col.name.clone(),
             FieldAction::Type => col.data_type.clone(),
-            _ => String::new(),
+            FieldAction::Comment => col.comment.clone().unwrap_or_default(),
+            FieldAction::RequireValue
+            | FieldAction::AllowNull
+            | FieldAction::SetDefault
+            | FieldAction::DropDefault => String::new(),
         };
         self.ddl_field_edit = Some((name.to_owned(), action));
         let field = &self.fields.ddl_column;
@@ -77,13 +210,19 @@ impl Workspace {
         });
         if matches!(
             action,
-            FieldAction::Rename | FieldAction::Type | FieldAction::SetDefault
+            FieldAction::Rename
+                | FieldAction::Type
+                | FieldAction::SetDefault
+                | FieldAction::Comment
         ) {
             window.focus(field.read(cx).presentation().focus_handle(), cx);
         } else if let Some(focus) = &self.workspace_focus {
             window.focus(focus, cx);
         }
-        *self.notice.lock() = format!("正在修改字段 {name} · 尚未写入数据库");
+        *self.notice.lock() = tf!(
+            "正在修改字段 {name} · 尚未写入数据库",
+            "Modifying column {name} · not written to the database yet"
+        );
         cx.notify();
     }
 
@@ -159,10 +298,11 @@ impl Workspace {
                 menu
             });
         let input_title = match action {
-            FieldAction::Type => Some("目标数据类型"),
-            FieldAction::Rename => Some("新字段名"),
-            FieldAction::SetDefault => Some("新默认值"),
-            _ => None,
+            FieldAction::Type => Some(tr("目标数据类型")),
+            FieldAction::Rename => Some(tr("新字段名")),
+            FieldAction::SetDefault => Some(tr("新默认值")),
+            FieldAction::Comment => Some(tr("新注释")),
+            FieldAction::RequireValue | FieldAction::AllowNull | FieldAction::DropDefault => None,
         };
         column()
             .gap_2()
@@ -174,14 +314,14 @@ impl Workspace {
                         column()
                             .gap_1()
                             .w(px(183.))
-                            .child(field_label("已有字段"))
+                            .child(field_label(tr("已有字段")))
                             .child(fields),
                     )
                     .child(
                         column()
                             .gap_1()
                             .w(px(137.))
-                            .child(field_label("操作"))
+                            .child(field_label(tr("操作")))
                             .child(if one_action {
                                 row()
                                     .h(px(32.))
@@ -203,11 +343,11 @@ impl Workspace {
                     .when(input_title.is_none(), |r| r.child(div().flex_1()))
                     .child(stage)
                     .child(
-                        icon_btn("cancel-field-edit", I::X, "返回新增字段")
+                        icon_btn("cancel-field-edit", I::X, tr("返回新增字段"))
                             .size(px(31.))
                             .on_click(cx.listener(|s, _, w, cx| {
                                 s.reset_field_editor(w, cx);
-                                *s.notice.lock() = "已返回新增字段".into();
+                                *s.notice.lock() = tr("已返回新增字段").into();
                             })),
                     ),
             )

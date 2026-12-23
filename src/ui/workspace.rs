@@ -1,6 +1,7 @@
 use tracing::info;
 
 use super::*;
+use crate::i18n::tf;
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -382,7 +383,10 @@ impl Render for Workspace {
                             })
                             .await;
                         if let Err(error) = result {
-                            *notice.lock() = format!("保存布局失败 · {error}");
+                            *notice.lock() = tf!(
+                                "保存布局失败 · {error}",
+                                "Could not save the layout · {error}"
+                            );
                             let _ = this.update(cx, |_, cx| cx.notify());
                         }
                     })
@@ -414,6 +418,7 @@ impl Render for Workspace {
                 let _ = owner.update(cx, |s, cx| s.finish_table_change(name, change, w, cx));
             });
         }
+        self.prepare_file_dialog(window, cx);
         if let Some(name) = self
             .import_proposal
             .as_mut()
@@ -469,6 +474,10 @@ impl Render for Workspace {
                 &self.fields.history_filter,
                 &self.fields.palette,
                 &self.fields.ddl_table,
+                &self.fields.text_widths,
+                &self.fields.text_skip,
+                &self.fields.text_null,
+                &self.fields.profile_name,
                 &self.fields.filter,
             ] {
                 let palette = &self.fields.palette == field;
@@ -601,7 +610,10 @@ impl Render for Workspace {
                             workspace.snippet_entries = snippets;
                         }
                         Err(error) => {
-                            *workspace.notice.lock() = format!("加载查询历史失败 · {error}");
+                            *workspace.notice.lock() = tf!(
+                                "加载查询历史失败 · {error}",
+                                "Could not load the query history · {error}"
+                            );
                         }
                     }
                     cx.notify();
@@ -614,7 +626,9 @@ impl Render for Workspace {
             .get_or_insert_with(|| cx.focus_handle())
             .clone();
         let overlay = self.has_overlay();
-        if window.focused(cx).is_none() || self.overlay_was_open && !overlay {
+        if window.focused(cx).is_none()
+            || self.overlay_was_open && !overlay && !self.has_tool_focus(window, cx)
+        {
             window.focus(&focus, cx);
             if !overlay && self.editing_cell.is_some() {
                 window.focus(

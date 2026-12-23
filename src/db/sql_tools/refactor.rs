@@ -8,7 +8,11 @@ use sqlparser::ast::{
 };
 
 use super::*;
-use crate::db::{quote_identifier, schema::TableSchema};
+use crate::{
+    db::{quote_identifier, schema::TableSchema},
+    engine::TableName,
+    i18n::{tf, tr},
+};
 
 pub struct Relation {
     pub name: String,
@@ -23,12 +27,19 @@ pub struct Relation {
 impl Relation {
     pub fn source(&self, kind: &Db, namespace: &str) -> Result<String> {
         if let Some(schema) = &self.schema {
-            if *kind == Db::SqlServer {
+            if matches!(kind.rules().text.table_name, TableName::WithSchema(_)) {
                 return Ok(format!("{schema}.{}", self.name));
             }
             ensure!(
-                schema == namespace || *kind == Db::Sqlite && schema.eq_ignore_ascii_case("main"),
-                "请切换到 {schema} 后再展开字段"
+                schema == namespace
+                    || matches!(
+                        kind.rules().text.table_name,
+                        TableName::Within(name) if schema.eq_ignore_ascii_case(name)
+                    ),
+                tf!(
+                    "请切换到 {schema} 后再展开字段",
+                    "Switch to {schema} before you expand the columns"
+                )
             );
         }
         Ok(self.name.clone())
@@ -55,7 +66,7 @@ pub struct Query {
     merged: bool,
 }
 fn folded(kind: &Db, word: &str, quoted: bool) -> String {
-    if *kind == Db::Postgres && quoted {
+    if kind.rules().lexical.quoted_case && quoted {
         word.into()
     } else {
         word.to_ascii_lowercase()
@@ -63,7 +74,7 @@ fn folded(kind: &Db, word: &str, quoted: bool) -> String {
 }
 
 fn field_name(kind: &Db, id: &Ident) -> String {
-    if *kind == Db::Postgres && id.quote_style.is_none() {
+    if kind.rules().lexical.quoted_case && id.quote_style.is_none() {
         id.value.to_ascii_lowercase()
     } else {
         id.value.clone()
@@ -71,7 +82,7 @@ fn field_name(kind: &Db, id: &Ident) -> String {
 }
 
 fn parse(sql: &str, kind: &Db) -> Result<Vec<Statement>> {
-    Ok(Parser::new(dialect(kind))
+    Ok(Parser::new(kind.engine().parser())
         .with_recursion_limit(64)
         .try_with_sql(sql)?
         .parse_statements()?)
@@ -79,24 +90,27 @@ fn parse(sql: &str, kind: &Db) -> Result<Vec<Statement>> {
 
 impl Query {
     pub fn analyze(sql: String, kind: &Db) -> Result<Self> {
-        ensure!(sql.len() <= 256 * 1024, "请只选择一条不超过 256 KiB 的查询");
-        let statements = parse(&sql, kind).context("请先选择完整的 SELECT 语句")?;
+        ensure!(
+            sql.len() <= 256 * 1024,
+            tr("请只选择一条不超过 256 KiB 的查询")
+        );
+        let statements = parse(&sql, kind).context(tr("请先选择完整的 SELECT 语句"))?;
         let [Statement::Query(query)] = statements.as_slice() else {
-            bail!("请选择一条 SELECT 查询");
+            bail!(tr("请选择一条 SELECT 查询"));
         };
         let SetExpr::Select(select) = query.body.as_ref() else {
-            bail!("请分别选择联合查询中的 SELECT 语句");
+            bail!(tr("请分别选择联合查询中的 SELECT 语句"));
         };
         ensure!(
             query.with.is_none() && select.into.is_none() && !select.from.is_empty(),
-            "请选择包含 FROM 表名的独立 SELECT 语句"
+            tr("请选择包含 FROM 表名的独立 SELECT 语句")
         );
         let input = scan(&sql, kind)?;
         ensure!(
             !input
                 .iter()
                 .any(|i| i.trivia() && meaningful_comment(&sql[i.bytes.clone()])),
-            "请先核对含执行提示的查询"
+            tr("请先核对含执行提示的查询")
         );
         let code = input.iter().filter(|i| !i.trivia()).collect::<Vec<_>>();
         let count = |value: &str| {
@@ -104,14 +118,14 @@ impl Query {
         };
         ensure!(
             count("SELECT") == 1,
-            "嵌套查询请单独选中要修改的 SELECT 语句"
+            tr("嵌套查询请单独选中要修改的 SELECT 语句")
         );
         let merged = count("USING") + count("NATURAL") > 0;
         let find = |loc: Location| {
             code.iter()
                 .find(|t| t.start == loc)
                 .map(|t| t.bytes.clone())
-                .context("无法匹配源文本位置")
+                .context(tr("无法匹配源文本位置"))
         };
         let mut declarations = BTreeSet::new();
         let mut tables: Vec<Relation> = vec![];
@@ -128,20 +142,20 @@ impl Query {
                 ..
             } = table
             else {
-                bail!("仅可重构直接引用表或视图的查询");
+                bail!(tr("仅可重构直接引用表或视图的查询"));
             };
             ensure!(
                 alias
                     .as_ref()
                     .is_none_or(|a| a.columns.is_empty() && a.at.is_none()),
-                "暂不支持带字段列表的别名"
+                tr("暂不支持带字段列表的别名")
             );
             let names = name
                 .0
                 .iter()
-                .map(|n| n.as_ident().context("需要静态表名"))
+                .map(|n| n.as_ident().context(tr("需要静态表名")))
                 .collect::<Result<Vec<_>>>()?;
-            ensure!((1..=2).contains(&names.len()), "仅支持当前库中的表");
+            ensure!((1..=2).contains(&names.len()), tr("仅支持当前库中的表"));
             for id in &names {
                 declarations.insert(find(id.span.start)?.start);
             }
@@ -152,7 +166,7 @@ impl Query {
             let key = folded(kind, &def.value, def.quote_style.is_some());
             ensure!(
                 by_name.insert(key, tables.len()).is_none(),
-                "存在重复表名，请给每张表起不同别名"
+                tr("存在重复表名，请给每张表起不同别名")
             );
             tables.push(Relation {
                 name: field_name(kind, id),
@@ -200,9 +214,11 @@ impl Query {
                     SelectItemQualifiedWildcardKind::ObjectName(name),
                     options,
                 ) if name.0.len() == 1 => {
-                    let id = name.0[0].as_ident().context("无法识别通配符前的表名")?;
+                    let id = name.0[0].as_ident().context(tr("无法识别通配符前的表名"))?;
                     let key = folded(kind, &id.value, id.quote_style.is_some());
-                    let index = *by_name.get(&key).context("未找到通配符对应的表名或别名")?;
+                    let index = *by_name
+                        .get(&key)
+                        .context(tr("未找到通配符对应的表名或别名"))?;
                     (Some(index), options)
                 }
                 _ => continue,
@@ -214,10 +230,10 @@ impl Query {
                     && opts.opt_replace.is_none()
                     && opts.opt_rename.is_none()
                     && opts.opt_alias.is_none(),
-                "暂不展开带选项的通配符"
+                tr("暂不展开带选项的通配符")
             );
             let bytes = find(opts.wildcard_token.0.span.start)?;
-            ensure!(&sql[bytes.clone()] == "*", "无法定位通配符");
+            ensure!(&sql[bytes.clone()] == "*", tr("无法定位通配符"));
             stars.push(Star { bytes, relation });
         }
         Ok(Query {
@@ -232,27 +248,123 @@ impl Query {
     pub fn wildcard_count(&self) -> usize {
         self.stars.len()
     }
+
+    /// Wrap this query into a CTE: `WITH <cte_name> AS (...) SELECT * FROM <cte_name>;`.
+    pub fn extract_to_cte(&self, cte_name: &str) -> Result<String> {
+        let name = cte_name.trim();
+        ensure!(
+            !name.is_empty() && !name.chars().any(char::is_control),
+            tr("请输入有效的 CTE 名称")
+        );
+        ensure!(
+            !self
+                .tables
+                .iter()
+                .any(|t| t.name.eq_ignore_ascii_case(name) || t.symbol().eq_ignore_ascii_case(name)),
+            tr("CTE 名称与已有表名或别名重复")
+        );
+        let quoted = quote_identifier(&self.kind, name);
+        let inner = self.sql.trim().trim_end_matches(';').trim();
+        let indented = inner
+            .lines()
+            .map(|line| format!("    {line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let out = format!("WITH {quoted} AS (\n{indented}\n)\nSELECT * FROM {quoted};");
+        parse(&out, &self.kind).context(tr("无法验证生成的 CTE 语句"))?;
+        Ok(out)
+    }
+
+    /// Qualify unambiguous unqualified column identifiers using loaded table schemas.
+    pub fn qualify_columns(&self, schemas: &BTreeMap<usize, TableSchema>) -> Result<String> {
+        let mut column_owners: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for (idx, table) in self.tables.iter().enumerate() {
+            let schema = schemas.get(&idx).with_context(|| {
+                tf!(
+                    "尚未读取 {} 的字段",
+                    "The columns of {} have not been read",
+                    table.name
+                )
+            })?;
+            for col in &schema.columns {
+                column_owners
+                    .entry(col.name.to_ascii_lowercase())
+                    .or_default()
+                    .push(idx);
+            }
+        }
+        let input = scan(&self.sql, &self.kind)?;
+        let code = input.iter().filter(|i| !i.trivia()).collect::<Vec<_>>();
+        let mut edits: Vec<(Range<usize>, String)> = Vec::new();
+        for (i, tok) in code.iter().enumerate() {
+            let Token::Word(word) = &tok.token else {
+                continue;
+            };
+            if word.quote_style.is_none() && word.keyword != sqlparser::keywords::Keyword::NoKeyword
+            {
+                continue;
+            }
+            if i > 0
+                && (matches!(code[i - 1].token, Token::Period)
+                    || matches!(
+                        &code[i - 1].token,
+                        Token::Word(w)
+                            if w.value.eq_ignore_ascii_case("AS")
+                                || w.value.eq_ignore_ascii_case("FROM")
+                                || w.value.eq_ignore_ascii_case("JOIN")
+                    ))
+            {
+                continue;
+            }
+            if self.tables.iter().any(|t| t.at(tok.bytes.start)) {
+                continue;
+            }
+            if code
+                .get(i + 1)
+                .is_some_and(|next| matches!(next.token, Token::Period | Token::LParen))
+            {
+                continue;
+            }
+            let key = word.value.to_ascii_lowercase();
+            let Some(owners) = column_owners.get(&key) else {
+                continue;
+            };
+            if owners.len() == 1 {
+                let table = &self.tables[owners[0]];
+                edits.push((
+                    tok.bytes.clone(),
+                    format!("{}.{}", table.qualifier, &self.sql[tok.bytes.clone()]),
+                ));
+            }
+        }
+        let mut out = self.sql.clone();
+        for (range, replacement) in edits.into_iter().rev() {
+            out.replace_range(range, &replacement);
+        }
+        parse(&out, &self.kind).context(tr("无法验证限定列后的 SQL"))?;
+        Ok(out)
+    }
+
     pub fn rename(&self, index: usize, name: &str) -> Result<String> {
-        let table = self.tables.get(index).context("请先选择要修改的表别名")?;
-        ensure!(table.alias.is_some(), "仅可重命名显式或隐式表别名");
+        let table = self
+            .tables
+            .get(index)
+            .context(tr("请先选择要修改的表别名"))?;
+        ensure!(table.alias.is_some(), tr("仅可重命名显式或隐式表别名"));
         ensure!(
             !table.ambiguous,
-            "存在同名的独立标识符或多级引用，请先消除歧义"
+            tr("存在同名的独立标识符或多级引用，请先消除歧义")
         );
         let name = name.trim();
         ensure!(
             !name.is_empty() && !name.chars().any(char::is_control),
-            "请输入新别名"
+            tr("请输入新别名")
         );
         ensure!(
-            match self.kind {
-                Db::Postgres => name.len() <= 63,
-                Db::Mysql => name.chars().count() <= 64,
-                _ => name.encode_utf16().count() <= 128,
-            },
-            "新别名过长"
+            self.kind.rules().text.name_limit.allows(name),
+            tr("新别名过长")
         );
-        ensure!(!self.tables.iter().any(|t|t.symbol().eq_ignore_ascii_case(name)||t.name.eq_ignore_ascii_case(name)),"新别名与已有表名或别名重复");
+        ensure!(!self.tables.iter().any(|t|t.symbol().eq_ignore_ascii_case(name)||t.name.eq_ignore_ascii_case(name)),tr("新别名与已有表名或别名重复"));
         let replacement = quote_identifier(&self.kind, name);
         let mut edits = table.references.clone();
         edits.push(table.definition.clone());
@@ -261,38 +373,30 @@ impl Query {
         for range in edits.into_iter().rev() {
             out.replace_range(range, &replacement);
         }
-        parse(&out, &self.kind).context("无法验证重命名后的 SQL")?;
+        parse(&out, &self.kind).context(tr("无法验证重命名后的 SQL"))?;
         Ok(out)
     }
 
-    pub fn required_tables(&self) -> BTreeSet<usize> {
-        let mut required = BTreeSet::new();
-        for star in &self.stars {
-            match star.relation {
-                Some(i) => {
-                    required.insert(i);
-                }
-                None => required.extend(0..self.tables.len()),
-            }
-        }
-        required
-    }
     pub fn expand(&self, schemas: &BTreeMap<usize, TableSchema>) -> Result<String> {
-        ensure!(!self.stars.is_empty(), "当前查询没有可展开的投影通配符");
+        ensure!(!self.stars.is_empty(), tr("当前查询没有可展开的投影通配符"));
         let mut result = self.sql.clone();
         for star in self.stars.iter().rev() {
             ensure!(
                 star.relation.is_some() || !self.merged,
-                "USING 或 NATURAL JOIN 会合并同名字段，请用表别名限定 *"
+                tr("USING 或 NATURAL JOIN 会合并同名字段，请用表别名限定 *")
             );
             let mut fields = Vec::new();
             for (i, table) in self.tables.iter().enumerate() {
                 if star.relation.is_some_and(|n| n != i) {
                     continue;
                 }
-                let schema = schemas
-                    .get(&i)
-                    .with_context(|| format!("尚未读取 {} 的字段", table.name))?;
+                let schema = schemas.get(&i).with_context(|| {
+                    tf!(
+                        "尚未读取 {} 的字段",
+                        "The columns of {} have not been read",
+                        table.name
+                    )
+                })?;
                 let mut included = 0;
                 for field in &schema.columns {
                     if field.extra.split_whitespace().any(|p| {
@@ -309,15 +413,22 @@ impl Query {
                     fields.push(field);
                     included += 1;
                 }
-                ensure!(included > 0, "{} 没有可展开的列", table.name);
+                ensure!(
+                    included > 0,
+                    tf!(
+                        "{} 没有可展开的列",
+                        "{} has no columns to expand",
+                        table.name
+                    )
+                );
             }
             result.replace_range(star.bytes.clone(), &fields.join(", "));
         }
         ensure!(
             result.len() <= 2 * 1024 * 1024,
-            "展开结果过长，请减少通配符"
+            tr("展开结果过长，请减少通配符")
         );
-        parse(&result, &self.kind).context("无法验证展开后的 SQL")?;
+        parse(&result, &self.kind).context(tr("无法验证展开后的 SQL"))?;
         Ok(result)
     }
 }
@@ -325,7 +436,7 @@ impl Query {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::{DatabaseDriver, sqlite::SqliteDriver};
+    use crate::{db::DatabaseDriver, engine::sqlite::driver::SqliteDriver};
 
     #[tokio::test]
     async fn caret_ranges_fix_alias_in_exact_scope_and_expand_projection_only() -> Result<()> {
@@ -383,26 +494,87 @@ mod tests {
         );
         assert!(q.tables[0].source(pg, "other").is_err());
     }
+
+    #[test]
+    fn test_should_extract_cte_and_qualify_unambiguous_columns() -> Result<()> {
+        let pg = &Db::Postgres;
+        let q = Query::analyze(
+            "SELECT id, email, total FROM users u JOIN orders o ON o.user_id = id".into(),
+            pg,
+        )?;
+        let col = |name: &str| crate::db::schema::TableColumn {
+            name: name.into(),
+            data_type: "text".into(),
+            nullable: true,
+            default_value: None,
+            primary_key: false,
+            extra: String::new(),
+            comment: None,
+        };
+        let schemas = BTreeMap::from([
+            (
+                0,
+                TableSchema {
+                    name: "users".into(),
+                    columns: vec![col("id"), col("email")],
+                    indexes: vec![],
+                    foreign_keys: vec![],
+                    ddl: String::new(),
+                },
+            ),
+            (
+                1,
+                TableSchema {
+                    name: "orders".into(),
+                    columns: vec![col("id"), col("user_id"), col("total")],
+                    indexes: vec![],
+                    foreign_keys: vec![],
+                    ddl: String::new(),
+                },
+            ),
+        ]);
+        let qualified = q.qualify_columns(&schemas)?;
+        // `id` is ambiguous across users & orders, so it stays unqualified.
+        assert_eq!(
+            qualified,
+            "SELECT id, u.email, o.total FROM users u JOIN orders o ON o.user_id = id"
+        );
+        let cte = q.extract_to_cte("joined_orders")?;
+        assert!(cte.starts_with("WITH \"joined_orders\" AS ("));
+        assert!(cte.ends_with(")\nSELECT * FROM \"joined_orders\";"));
+        assert!(q.extract_to_cte("users").is_err());
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 #[tokio::test]
 #[ignore = "Requires a disposable Docker relational database"]
 async fn live_sql_editing_equivalence() -> Result<()> {
+    use crate::{config::connection::DatabaseKind, studio::checks::named};
+
     let db = crate::studio::checks::scratch("TABULA_TEST_STUDIO_URI").await?;
     db.driver
-        .execute_object_sql(
+        .execute_object_sql(&named(
+            &db.kind,
             "CREATE TABLE qa_items (id INTEGER PRIMARY KEY, title VARCHAR(50), amount \
              DECIMAL(12,2))",
-        )
+        ))
         .await?;
     db.driver
-        .execute_object_sql(
+        .execute_object_sql(&named(
+            &db.kind,
             "INSERT INTO qa_items VALUES (1,'香港  订单',15.20),(2,'O''Connor',60.00)",
-        )
+        ))
         .await?;
-    let sql = "SELECT  q.*,  q.amount * 2 AS gross, 'q.title' AS literal_text \n FROM qa_items AS \
-               q /* 保留原注释 */\n   WHERE q.id > 0 ORDER BY q.id";
+    // Oracle does not accept AS in front of a table alias.
+    let sql = if db.kind == DatabaseKind::Oracle {
+        "SELECT  q.*,  q.\"amount\" * 2 AS gross, 'q.title' AS literal_text \n FROM \"qa_items\"  \
+         q /* 保留原注释 */\n   WHERE q.\"id\" > 0 ORDER BY q.\"id\""
+    } else {
+        "SELECT  q.*,  q.amount * 2 AS gross, 'q.title' AS literal_text \n FROM qa_items AS q /* \
+         保留原注释 */\n   WHERE q.id > 0 ORDER BY q.id"
+    };
     let query = Query::analyze(sql.into(), &db.kind)?;
     let schema = db.schema("qa_items").await?;
     let rows = db.rows(sql).await?;
@@ -421,8 +593,20 @@ async fn live_sql_editing_equivalence() -> Result<()> {
                 .eq(result.columns.iter().map(|c| &c.name))
         );
     }
-    if db.kind == Db::Mysql {
+    if db.kind.is_mysql_family() {
         let sql = "SELECT 2  /*! + 3 */  AS n, '/*! */' AS markers,  6 - - 1 AS seven";
+        assert_eq!(
+            db.rows(sql).await?.rows,
+            db.rows(&minify(sql, &db.kind)?).await?.rows
+        );
+    } else if db.kind == DatabaseKind::Oracle {
+        let sql =
+            "SELECT /*+ FULL(d) */  q'[it's;   /* */]' AS raw_text,  6 - - 1 AS seven  FROM dual d";
+        let small = minify(sql, &db.kind)?;
+        assert!(small.contains("/*+ FULL(d) */"), "{small}");
+        assert_eq!(db.rows(sql).await?.rows, db.rows(&small).await?.rows);
+    } else if db.kind == DatabaseKind::SqlServer {
+        let sql = "SELECT  N'it''s;  /* */' AS [raw  text],  6 - - 1 AS seven  -- note\n";
         assert_eq!(
             db.rows(sql).await?.rows,
             db.rows(&minify(sql, &db.kind)?).await?.rows
@@ -434,6 +618,8 @@ async fn live_sql_editing_equivalence() -> Result<()> {
             db.rows(&minify(sql, &db.kind)?).await?.rows
         );
     }
-    db.driver.execute_object_sql("DROP TABLE qa_items").await?;
+    db.driver
+        .execute_object_sql(&named(&db.kind, "DROP TABLE qa_items"))
+        .await?;
     Ok(())
 }

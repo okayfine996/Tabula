@@ -1,6 +1,9 @@
 //! Per-type colors with a live example and a compact, accessible swatch grid.
 use super::*;
-use crate::config::palette::{CellColors, Shade};
+use crate::{
+    config::palette::{CellColors, Shade},
+    i18n::tr,
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(in crate::ui) enum Family {
@@ -111,7 +114,7 @@ impl Shade {
 impl Workspace {
     fn set_palette(&mut self, palette: CellColors, cx: &mut Context<Self>) {
         self.settings_snapshot.cell_colors = palette;
-        self.save_display_settings(self.follow_system_theme, "无法保存数据颜色", cx);
+        self.save_display_settings(self.follow_system_theme, tr("无法保存数据颜色"), cx);
         cx.notify();
     }
 
@@ -122,16 +125,16 @@ impl Workspace {
                 row()
                     .h(px(32.))
                     .gap_1()
-                    .child(div().flex_1().font_semibold().child("数据类型颜色"))
+                    .child(div().flex_1().font_semibold().child(tr("数据类型颜色")))
                     .child(
-                        tool("palette-distinct", I::Palette, "彩色预设")
+                        tool("palette-distinct", I::Palette, tr("彩色预设"))
                             .disabled(colors == CellColors::DISTINCT)
                             .on_click(
                                 cx.listener(|s, _, _, cx| s.set_palette(CellColors::DISTINCT, cx)),
                             ),
                     )
                     .child(
-                        tool("palette-reset", I::RotateCcw, "恢复默认")
+                        tool("palette-reset", I::RotateCcw, tr("恢复默认"))
                             .disabled(colors == CellColors::default())
                             .on_click(
                                 cx.listener(|s, _, _, cx| s.set_palette(CellColors::default(), cx)),
@@ -144,10 +147,11 @@ impl Workspace {
                     .mb_3()
                     .text_xs()
                     .text_color(muted())
-                    .child("首项为自动配色，所选颜色会随深浅主题调整。"),
+                    .child(tr("首项为自动配色，所选颜色会随深浅主题调整。")),
             )
             .child(rule());
         for (family, name, example) in Family::ROWS {
+            let name = tr(name);
             let selected_shade = *family.setting(&mut colors);
             let mut item = row()
                 .h(px(42.))
@@ -171,7 +175,7 @@ impl Workspace {
                 );
             for (shade, label) in Shade::OPTIONS {
                 let active = selected_shade == shade;
-                let title = format!("{name} · {label}");
+                let title = format!("{name} · {}", tr(label));
                 let mark = if let Some(color) = shade.resolve() {
                     dot(color).size(px(14.)).into_any_element()
                 } else {

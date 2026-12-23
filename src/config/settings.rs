@@ -11,8 +11,11 @@ use anyhow::{Context, Result};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
-use super::palette::CellColors;
-use crate::local_file::{MIB, read_text, write_limited};
+use super::{dictionary::Template, palette::CellColors};
+use crate::{
+    i18n::tr,
+    local_file::{MIB, read_text, write_limited},
+};
 
 const SETTINGS_LIMIT: u64 = MIB;
 const LAYOUT_LIMIT: u64 = 8 * MIB;
@@ -42,6 +45,9 @@ pub struct AppSettings {
     pub ai_keyless: bool,
     pub shortcut_overrides: BTreeMap<String, String>,
     pub vim_mode_enabled: bool,
+    pub locale: crate::i18n::Locale,
+    #[serde(rename = "dictionaryTemplate")]
+    pub(crate) dictionary_template: Template,
 }
 impl Default for AppSettings {
     fn default() -> Self {
@@ -62,6 +68,8 @@ impl Default for AppSettings {
             ai_keyless: false,
             shortcut_overrides: BTreeMap::new(),
             vim_mode_enabled: false,
+            locale: crate::i18n::Locale::ZhCn,
+            dictionary_template: Template::default(),
         }
     }
 }
@@ -77,7 +85,7 @@ fn load_for_edit() -> Result<AppSettings> {
         return Ok(AppSettings::default());
     }
     let text = read_text(&path, SETTINGS_LIMIT)?;
-    toml::from_str(&text).context("无法解析设置，已保留原文件")
+    toml::from_str(&text).context(tr("无法解析设置，已保留原文件"))
 }
 
 pub fn load() -> AppSettings {
@@ -116,6 +124,7 @@ pub fn save_if_current(
     current.grid_row_height = settings.grid_row_height;
     current.cell_colors = settings.cell_colors;
     current.result_panel_height = settings.result_panel_height;
+    current.locale = settings.locale;
     save_unlocked(&current)
 }
 
@@ -145,6 +154,14 @@ pub fn set_shortcut_overrides(overrides: BTreeMap<String, String>) -> Result<()>
     let _guard = SETTINGS_WRITE_LOCK.get_or_init(|| Mutex::new(())).lock();
     let mut settings = load_for_edit()?;
     settings.shortcut_overrides = overrides;
+    save_unlocked(&settings)
+}
+
+pub(crate) fn set_dictionary_template(template: Template) -> Result<()> {
+    template.validate()?;
+    let _guard = SETTINGS_WRITE_LOCK.get_or_init(|| Mutex::new(())).lock();
+    let mut settings = load_for_edit()?;
+    settings.dictionary_template = template;
     save_unlocked(&settings)
 }
 

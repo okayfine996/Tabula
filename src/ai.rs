@@ -3,6 +3,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
+use crate::i18n::{tf, tr};
+
 const MAX_SQL_CHARS: usize = 64_000;
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 const ANTHROPIC_VERSION: &str = "2023-06-01";
@@ -58,13 +60,13 @@ pub async fn complete(
         || messages.is_empty()
         || messages.last().is_none_or(|m| m.content.trim().is_empty())
     {
-        bail!("请填写模型名和问题");
+        bail!(tr("请填写模型名和问题"));
     }
     let key = api_key.map(str::trim).filter(|k| !k.is_empty());
     let (provider, endpoint) = endpoint_for(base_url)?;
     let local = is_local(base_url);
     if !local && key.is_none() {
-        bail!("请先在 AI 设置中保存该服务的 API 密钥");
+        bail!(tr("请先在 AI 设置中保存该服务的 API 密钥"));
     }
     if system.chars().count()
         + messages
@@ -73,7 +75,7 @@ pub async fn complete(
             .sum::<usize>()
         > MAX_SQL_CHARS
     {
-        bail!("发送内容超过 64,000 个字符，请减少表结构或关闭对话历史");
+        bail!(tr("发送内容超过 64,000 个字符，请减少表结构或关闭对话历史"));
     }
     let mut builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(90))
@@ -92,7 +94,7 @@ pub async fn complete(
             request.json(&json!({"model":model,"stream":false,"messages":history}))
         }
         Provider::Anthropic => request
-            .header("x-api-key", key.context("未配置 API 密钥")?)
+            .header("x-api-key", key.context(tr("未配置 API 密钥"))?)
             .header("anthropic-version", ANTHROPIC_VERSION)
             .json(&json!({"model":model,"max_tokens":4096,"system":system,"messages":messages})),
     };
@@ -100,31 +102,34 @@ pub async fn complete(
         .send()
         .await
         .map_err(|e| e.without_url())
-        .context("请求 AI 服务失败")?;
+        .context(tr("请求 AI 服务失败"))?;
     let status = response.status();
     if response
         .content_length()
         .is_some_and(|length| length > MAX_RESPONSE_BYTES as u64)
     {
-        bail!("模型回复超过 1 MiB");
+        bail!(tr("模型回复超过 1 MiB"));
     }
     let mut body = Vec::new();
     while let Some(chunk) = response
         .chunk()
         .await
         .map_err(|e| e.without_url())
-        .context("读取模型回复失败")?
+        .context(tr("读取模型回复失败"))?
     {
         if body.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
-            bail!("模型回复超过 1 MiB");
+            bail!(tr("模型回复超过 1 MiB"));
         }
         body.extend_from_slice(&chunk);
     }
     if !status.is_success() {
         // Some gateways echo the request, including its authorization header.
-        bail!("服务返回 HTTP {status}，请检查服务地址、密钥和模型名称");
+        bail!(tf!(
+            "服务返回 HTTP {status}，请检查服务地址、密钥和模型名称",
+            "The service returned HTTP {status}. Check the service address, key and model name"
+        ));
     }
-    let payload: Value = serde_json::from_slice(&body).context("AI 服务返回的 JSON 无效")?;
+    let payload: Value = serde_json::from_slice(&body).context(tr("AI 服务返回的 JSON 无效"))?;
     let content = match provider {
         Provider::ChatCompletions => payload
             .pointer("/choices/0/message/content")
@@ -144,7 +149,7 @@ pub async fn complete(
     }
     .map(|content| content.trim().to_owned())
     .filter(|content| !content.is_empty())
-    .context("模型没有返回可用内容")?;
+    .context(tr("模型没有返回可用内容"))?;
     Ok(content)
 }
 
@@ -288,7 +293,7 @@ pub fn contains_credential(text: &str) -> bool {
         .as_ref()
         .map(|pattern| pattern.is_match(text))
         .unwrap_or(true)
-        || crate::db::redis::draft_has_credentials(text)
+        || crate::engine::redis::driver::draft_has_credentials(text)
 }
 
 #[cfg(test)]

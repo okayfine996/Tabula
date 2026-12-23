@@ -16,6 +16,8 @@ icons = ["icons/tabula.png", "icons/tabula.ico", "icons/tabula.icns"]
 formats = ["all"]
 
 [macos]
+# Merged into the generated Info.plist.
+info-plist-path = "packaging/macos-info.plist"
 # Sign the assembled app and its resources locally. Public releases need
 # a Developer ID identity and notarization.
 signing-identity = "-"

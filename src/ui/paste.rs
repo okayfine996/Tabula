@@ -3,6 +3,7 @@
 use anyhow::{Result, ensure};
 
 use super::{results::GridRange, *};
+use crate::i18n::{tf, tr};
 
 /// Spreadsheet text can contain a quoted tab, line break, doubled quote or
 /// a completely empty row. Skipping an empty record would shift later edits.
@@ -13,13 +14,13 @@ fn spreadsheet(text: &str, max_rows: usize, max_columns: usize) -> Result<Vec<Ve
     loop {
         ensure!(
             rows.len() < max_rows,
-            "粘贴范围超过当前页，请缩小范围或使用文件导入"
+            tr("粘贴范围超过当前页，请缩小范围或使用文件导入")
         );
-        ensure!(row.len() < max_columns, "粘贴范围超过可见列数");
+        ensure!(row.len() < max_columns, tr("粘贴范围超过可见列数"));
         let mut value = String::new();
         if chars.next_if_eq(&'"').is_some() {
             loop {
-                let c = chars.next().context("引号未闭合，请检查粘贴的表格")?;
+                let c = chars.next().context(tr("引号未闭合，请检查粘贴的表格"))?;
                 if c == '"' && chars.next_if_eq(&'"').is_none() {
                     break;
                 }
@@ -27,7 +28,7 @@ fn spreadsheet(text: &str, max_rows: usize, max_columns: usize) -> Result<Vec<Ve
             }
             ensure!(
                 matches!(chars.peek(), None | Some('\t' | '\r' | '\n')),
-                "引号后存在多余内容"
+                tr("引号后存在多余内容")
             );
         } else {
             while let Some(c) = chars.next_if(|c| !matches!(c, '\t' | '\r' | '\n')) {
@@ -45,7 +46,7 @@ fn spreadsheet(text: &str, max_rows: usize, max_columns: usize) -> Result<Vec<Ve
         ensure!(
             rows.first()
                 .is_none_or(|first: &Vec<String>| first.len() == row.len()),
-            "粘贴数据的列数不一致"
+            tr("粘贴数据的列数不一致")
         );
         rows.push(std::mem::take(&mut row));
         if chars.peek().is_none() {
@@ -78,13 +79,13 @@ fn stage(
     let start = selection
         .first
         .checked_sub(page.offset)
-        .context("请在当前页选择起始单元格")?;
+        .context(tr("请在当前页选择起始单元格"))?;
     let remaining = (page.result.rows.len() + drafts.inserts.len()).saturating_sub(start);
     let left = page
         .order
         .iter()
         .position(|&i| Some(&i) == selection.columns.first())
-        .context("选区已隐藏，请重新选择")?;
+        .context(tr("选区已隐藏，请重新选择"))?;
     let matrix = spreadsheet(text, remaining, page.order.len() - left)?;
     let scalar = matrix.len() == 1 && matrix[0].len() == 1;
     let selected_rows = selection.last.saturating_sub(selection.first) + 1;
@@ -94,18 +95,18 @@ fn stage(
     } else {
         (matrix.len(), matrix[0].len())
     };
-    ensure!(height <= remaining, "选区超过当前页");
+    ensure!(height <= remaining, tr("选区超过当前页"));
     ensure!(
         selected_rows * selected_cols == 1 || (height, width) == (selected_rows, selected_cols),
-        "粘贴数据大小与选区不符，请只选左上角或选择同样大小的区域"
+        tr("粘贴数据大小与选区不符，请只选左上角或选择同样大小的区域")
     );
     let target = page
         .order
         .get(left..left + width)
-        .context("选区包含隐藏列，请重新选择")?;
+        .context(tr("选区包含隐藏列，请重新选择"))?;
     ensure!(
         selected_cols == 1 || target == selection.columns,
-        "列布局已变化，请重新选择"
+        tr("列布局已变化，请重新选择")
     );
     let names = Arc::new(
         page.result
@@ -117,12 +118,17 @@ fn stage(
     let fields = target
         .iter()
         .map(|&i| {
-            let name = names.get(i).context("无效的列位置")?;
+            let name = names.get(i).context(tr("无效的列位置"))?;
             page.schema
                 .columns
                 .iter()
                 .find(|f| &f.name == name)
-                .with_context(|| format!("缺少字段 {name}，请刷新表结构"))
+                .with_context(|| {
+                    tf!(
+                        "缺少字段 {name}，请刷新表结构",
+                        "Column {name} is missing. Refresh the table structure"
+                    )
+                })
         })
         .collect::<Result<Vec<_>>>()?;
     let mut count = 0;
@@ -131,8 +137,11 @@ fn stage(
         let row = selection.first + y;
         ensure!(
             !drafts.deletions.contains_key(&row),
-            "第 {} 行已标记删除",
-            row + 1
+            tf!(
+                "第 {} 行已标记删除",
+                "Row {} is marked for deletion",
+                row + 1
+            )
         );
         let local = start + y;
         let insert_index = local.checked_sub(page.result.rows.len());
@@ -146,14 +155,19 @@ fn stage(
         let mut changed = false;
         for (x, (&col, field)) in target.iter().zip(&fields).enumerate() {
             let input = if scalar { &matrix[0][0] } else { &matrix[y][x] };
-            let previous = values.get(col).context("字段数量已变化，请刷新后重试")?;
+            let previous = values
+                .get(col)
+                .context(tr("字段数量已变化，请刷新后重试"))?;
             let next = parse_grid_input(input, previous, page.kind, Some(field))
-                .with_context(|| format!("第 {} 行 · {}", row + 1, field.name))?;
+                .with_context(|| tf!("第 {} 行 · {}", "Row {} · {}", row + 1, field.name))?;
             ensure!(
                 field.nullable || !matches!(next, DbValue::Null),
-                "第 {} 行 · {} 不能为空",
-                row + 1,
-                field.name
+                tf!(
+                    "第 {} 行 · {} 不能为空",
+                    "Row {} · {} cannot be null",
+                    row + 1,
+                    field.name
+                )
             );
             let implicit = insert_index.is_some_and(|i| !drafts.inserts[i].explicit_values[col]);
             if next == *previous && !implicit {
@@ -206,7 +220,7 @@ fn stage(
     Ok(Pasted {
         drafts,
         count,
-        first: first.context("没有可粘贴的数据")?,
+        first: first.context(tr("没有可粘贴的数据"))?,
         range: GridRange {
             first: selection.first,
             last: selection.first + height - 1,
@@ -225,7 +239,7 @@ impl Workspace {
             return;
         }
         let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) else {
-            *self.notice.lock() = "剪贴板中没有文本".into();
+            *self.notice.lock() = tr("剪贴板中没有文本").into();
             cx.notify();
             return;
         };
@@ -255,17 +269,21 @@ impl Workspace {
                 );
                 self.selected_grid_range = Some(pasted.range);
                 self.focus_grid(w, cx);
-                *self.notice.lock() = format!("已粘贴 {} 个单元格 · 尚未提交", pasted.count);
+                *self.notice.lock() = tf!(
+                    "已粘贴 {} 个单元格 · 尚未提交",
+                    "{} cells pasted · not committed yet",
+                    pasted.count
+                );
             }
-            Ok(_) => *self.notice.lock() = "内容未改变".into(),
-            Err(error) => *self.notice.lock() = format!("未粘贴 · {error:#}"),
+            Ok(_) => *self.notice.lock() = tr("内容未改变").into(),
+            Err(error) => *self.notice.lock() = tf!("未粘贴 · {error:#}", "Not pasted · {error:#}"),
         }
         cx.notify();
     }
     fn prepare_paste(&self, text: &str) -> Result<(Pasted, Vec<usize>, Vec<String>)> {
         ensure!(
             self.grid_query && !self.grid_is_read_only(),
-            "请打开可写数据表"
+            tr("请打开可写数据表")
         );
         ensure!(
             !self.has_overlay()
@@ -273,24 +291,29 @@ impl Workspace {
                 && !self.is_importing
                 && !self.is_running
                 && self.export_cancel.is_none(),
-            "请先完成当前操作"
+            tr("请先完成当前操作")
         );
         let range = self
             .selected_grid_range
             .as_ref()
-            .context("请先选择粘贴位置")?;
+            .context(tr("请先选择粘贴位置"))?;
         let schema = self.schema.lock();
-        let schema = schema.as_ref().context("请先加载表结构")?;
+        let schema = schema.as_ref().context(tr("请先加载表结构"))?;
         let results = self.results.lock();
         let result = results
             .get(self.selected_result)
-            .context("请先加载表数据")?;
+            .context(tr("请先加载表数据"))?;
         let order =
             results::column_order(&result.columns, &self.hidden_columns, &self.frozen_columns);
         let page = GridPage {
             result,
             schema,
-            kind: &self.active.as_ref().context("请先连接数据库")?.config.kind,
+            kind: &self
+                .active
+                .as_ref()
+                .context(tr("请先连接数据库"))?
+                .config
+                .kind,
             order: &order,
             offset: self.page_offset as usize,
         };

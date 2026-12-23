@@ -1,4 +1,5 @@
 use super::*;
+use crate::i18n::tr;
 
 impl Studio {
     fn add_criterion(&mut self, w: &mut Window, cx: &mut Context<Self>) {
@@ -26,17 +27,17 @@ impl Studio {
         let mut conditions = section().gap_2().flex_shrink_0().child(
             row()
                 .gap_2()
-                .child(heading(I::ListFilter, "匹配条件"))
+                .child(heading(I::ListFilter, tr("匹配条件")))
                 .child(div().flex_1())
                 .child(choice(
                     "mongo-and",
                     130.,
                     if q.any {
-                        "满足任一条件"
+                        tr("满足任一条件")
                     } else {
-                        "满足所有条件"
+                        tr("满足所有条件")
                     },
-                    vec!["满足所有条件".into(), "满足任一条件".into()],
+                    vec![tr("满足所有条件").into(), tr("满足任一条件").into()],
                     cx,
                     |s, i, _, _| s.mongo.q.any = i == 1,
                 )),
@@ -63,12 +64,14 @@ impl Studio {
                             cond.value.clone()
                         },
                     ))
-                    .child(icon_btn(("del-filter", i), I::Trash, "移除条件").on_click(
-                        cx.listener(move |s, _, _, cx| {
-                            s.mongo.q.criteria.remove(i);
-                            cx.notify()
-                        }),
-                    )),
+                    .child(
+                        icon_btn(("del-filter", i), I::Trash, tr("移除条件")).on_click(
+                            cx.listener(move |s, _, _, cx| {
+                                s.mongo.q.criteria.remove(i);
+                                cx.notify()
+                            }),
+                        ),
+                    ),
             );
         }
         let arg = value(&m.path, cx);
@@ -76,12 +79,12 @@ impl Studio {
             .child(
                 row()
                     .gap_2()
-                    .child(field(&m.path, "字段路径", 0.))
+                    .child(field(&m.path, tr("字段路径"), 0.))
                     .child(choice(
                         "mongo-operator",
                         if compact { 101. } else { 118. },
-                        OPERATORS[m.op].1,
-                        OPERATORS.iter().map(|op| op.1.into()).collect(),
+                        tr(OPERATORS[m.op].1),
+                        OPERATORS.iter().map(|op| tr(op.1).into()).collect(),
                         cx,
                         |s, i, _, _| {
                             s.mongo.op = i;
@@ -96,31 +99,31 @@ impl Studio {
                     .child(choice(
                         "mongo-type",
                         88.,
-                        if m.text { "文本" } else { "JSON" },
-                        vec!["文本".into(), "JSON".into()],
+                        if m.text { tr("文本") } else { "JSON" },
+                        vec![tr("文本").into(), "JSON".into()],
                         cx,
                         |s, i, _, _| s.mongo.text = i == 0,
                     ))
-                    .child(field(&m.arg, "比较值", 0.))
+                    .child(field(&m.arg, tr("比较值"), 0.))
                     .child(
-                        tool("add-condition", I::Plus, "添加")
+                        tool("add-condition", I::Plus, tr("添加"))
                             .disabled(arg.trim().is_empty())
                             .on_click(cx.listener(|s, _, w, cx| s.add_criterion(w, cx))),
                     ),
             )
             .child(caption(if m.text {
-                "文本按原样匹配。数字、数组、布尔或 ObjectId 可切换到 JSON。"
+                tr("文本按原样匹配。数字、数组、布尔或 ObjectId 可切换到 JSON。")
             } else {
-                r#"输入 JSON 值，如 120、true、["杭州","南京"] 或 {"$oid":"…"}。"#
+                tr(r#"输入 JSON 值，如 120、true、["杭州","南京"] 或 {"$oid":"…"}。"#)
             }));
         let mut advanced = section()
             .gap_3()
             .flex_shrink_0()
-            .child(heading(I::Braces, "查询选项"));
+            .child(heading(I::Braces, tr("查询选项")));
         for (label, input, hint) in [
-            ("筛选", &m.filter, "filter"),
-            ("字段", &m.fields, "projection"),
-            ("排序", &m.sort, "sort"),
+            (tr("筛选"), &m.filter, "filter"),
+            (tr("字段"), &m.fields, "projection"),
+            (tr("排序"), &m.sort, "sort"),
         ] {
             advanced = advanced.child(
                 row()

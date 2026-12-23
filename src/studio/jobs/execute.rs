@@ -5,11 +5,14 @@ use tokio_util::sync::CancellationToken;
 use super::*;
 use crate::{
     db::{PageQueryRequest, QueryResultSet},
-    export, import,
+    engine::{DataModel, Transport},
+    export,
+    i18n::{tf, tr},
+    import,
     local_file::publish,
     studio::{
         changes::{Destination, Plan},
-        check_cancel, model, mongo, monitor, redis, synthesis,
+        check_cancel, compare, model, mongo, monitor, redis, synthesis,
     },
 };
 
@@ -70,14 +73,14 @@ async fn stream_table(
         let len = page.rows.len() as u64;
         writer.page(&page, cancel)?;
         offset += len;
-        ensure!(offset <= count, "导出过程中行数变化，未生成文件");
+        ensure!(offset <= count, tr("导出过程中行数变化，未生成文件"));
         if len < 1000 || offset == count {
             break;
         }
     }
     ensure!(
         offset == count && count == db.driver.count_rows(table, None).await?,
-        "数据行数与导出前不一致，未生成文件"
+        tr("数据行数与导出前不一致，未生成文件")
     );
     check_cancel(cancel)?;
     writer.finish()?;
@@ -85,12 +88,17 @@ async fn stream_table(
 }
 
 async fn backup(db: &Source, folder: &Path, cancel: &CancellationToken) -> Result<String> {
-    match db.kind {
-        Db::Redis => {
+    match db.kind.info().model {
+        DataModel::KeyValue => {
             let data = redis::archive::backup(db, "*", &folder.join("keys.tredis"), cancel).await?;
-            Ok(format!("{} 个键 · 跳过 {}", data.keys, data.skipped))
+            Ok(tf!(
+                "{} 个键 · 跳过 {}",
+                "{} keys · {} skipped",
+                data.keys,
+                data.skipped
+            ))
         }
-        Db::MongoDb => {
+        DataModel::Document => {
             let names = db.driver.list_tables(&db.namespace).await?;
             let info = mongo::archive::export(
                 db,
@@ -101,20 +109,21 @@ async fn backup(db: &Source, folder: &Path, cancel: &CancellationToken) -> Resul
                 cancel,
             )
             .await?;
-            Ok(format!(
+            Ok(tf!(
                 "{} 个集合 · {} 份文档 · {} 条提示",
+                "{} collections · {} documents · {} notices",
                 info.collections.len(),
                 info.documents,
                 info.notes.len()
             ))
         }
-        Db::Sqlite => {
+        _ if db.kind.info().transport == Transport::File => {
             db.driver
                 .snapshot_sqlite(folder.join("database.sqlite"), cancel.clone())
                 .await?;
-            Ok("SQLite 文件快照".into())
+            Ok(tr("SQLite 文件快照").into())
         }
-        _ => {
+        DataModel::Relational | DataModel::Analytical | DataModel::Bridge => {
             let (_, tables, rows) = export::dump_database_sql(
                 db.driver.as_ref(),
                 db.kind.clone(),
@@ -125,7 +134,10 @@ async fn backup(db: &Source, folder: &Path, cancel: &CancellationToken) -> Resul
                 Arc::default(),
             )
             .await?;
-            Ok(format!("SQL 脚本 · {tables} 个对象 · {rows} 行"))
+            Ok(tf!(
+                "SQL 脚本 · {tables} 个对象 · {rows} 行",
+                "SQL script · {tables} objects · {rows} rows"
+            ))
         }
     }
 }
@@ -136,26 +148,32 @@ async fn import_data(
     path: &Path,
     cancel: &CancellationToken,
 ) -> Result<String> {
-    ensure!(path.is_file(), "导入文件不存在");
+    ensure!(path.is_file(), tr("导入文件不存在"));
     let file = path.to_owned();
     let (data, _) =
         tokio::task::spawn_blocking(move || import::load_file(&file, Default::default())).await??;
     let schema = dest.db.schema(table).await?;
-    let mut used = std::collections::BTreeSet::new();
-    for header in &data.columns {
-        ensure!(used.insert(header), "导入文件存在重名字段");
-        ensure!(
-            schema
-                .columns
-                .iter()
-                .any(|f| f.name == *header && !import::is_non_importable_column(&dest.db.kind, f)),
-            "文件字段 {header} 无法映射到可写列，已停止导入"
-        );
-    }
+    let mapping = import::default_mapping(&dest.db.kind, &data.columns, &schema);
+    let columns = data
+        .columns
+        .iter()
+        .zip(mapping)
+        .map(|(header, target)| {
+            target.with_context(|| {
+                tf!(
+                    "文件字段 {header} 无法映射到可写列，已停止导入",
+                    "File column {header} cannot be mapped to a writable column, so the import \
+                     stopped"
+                )
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let unique = columns.iter().collect::<std::collections::BTreeSet<_>>();
+    ensure!(unique.len() == columns.len(), tr("导入文件存在重名字段"));
     let mut plan = Plan::new(dest, schema, None);
     for row in &data.rows {
         check_cancel(cancel)?;
-        plan.insert(&data.columns, row)?;
+        plan.insert(&columns, row)?;
     }
     write(plan, cancel).await
 }
@@ -184,29 +202,26 @@ pub(super) async fn run(
 ) -> Result<String> {
     check_cancel(cancel)?;
     let source = &step.source;
-    let writer = match &step.action {
-        Action::Transfer { target, .. } => target,
-        _ => source,
-    };
+    let writer = step.action.target().unwrap_or(source);
     step.action.validate(&source.kind)?;
     ensure!(
         !step.action.writes() || !provider.readonly(writer)?,
-        "目标连接只读"
+        tr("目标连接只读")
     );
     let db = provider.open(source).await?;
-    ensure!(db.kind == source.kind, "连接类型变化");
+    ensure!(db.kind == source.kind, tr("连接类型变化"));
     db.driver.ensure_can_reopen()?;
     check_cancel(cancel)?;
     match &step.action {
         Action::Backup => backup(&db, folder, cancel).await,
         Action::Export { table, format } => {
             let count = stream_table(&db, table, *format, folder, cancel).await?;
-            Ok(format!("{count} 行 · {}", format.label()))
+            Ok(tf!("{count} 行 · {}", "{count} rows · {}", format.label()))
         }
         Action::Query { sql, format } => {
             let data = tokio::select! {
                 out=db.driver.execute_sql(sql)=>out?,
-                _=cancel.cancelled()=>{let _=db.driver.cancel_running_query().await;bail!("已停止查询")}
+                _=cancel.cancelled()=>{let _=db.driver.cancel_running_query().await;bail!(tr("已停止查询"))}
             };
             let mut rows = 0usize;
             let mut files = 0;
@@ -221,28 +236,35 @@ pub(super) async fn run(
                 rows += page.rows.len();
                 files += 1;
             }
-            ensure!(files > 0, "查询没有可导出的结果集");
-            Ok(format!("{files} 份结果 · {rows} 行"))
+            ensure!(files > 0, tr("查询没有可导出的结果集"));
+            Ok(tf!(
+                "{files} 份结果 · {rows} 行",
+                "{files} results · {rows} rows"
+            ))
         }
         Action::Dictionary => {
             let report = crate::studio::compare::live(&db, source.label.clone(), cancel).await?;
             ensure!(
                 report.failures.is_empty(),
-                "{} 个对象未能读取，已停止导出",
-                report.failures.len()
+                tf!(
+                    "{} 个对象未能读取，已停止导出",
+                    "{} objects could not be read, so the export stopped",
+                    report.failures.len()
+                )
             );
             publish(
                 folder.join("dictionary.json"),
                 serde_json::to_vec_pretty(&report)?,
             )
             .await?;
-            publish(folder.join("dictionary.html"), report.to_html()).await?;
+            let template = crate::config::settings::load().dictionary_template;
+            publish(folder.join("dictionary.html"), report.to_html(&template)).await?;
             Ok(report.stats())
         }
         Action::Metrics => {
             let report = monitor::read(&db, monitor::Topic::Summary).await?;
             publish(folder.join("metrics.csv"), report.csv()?).await?;
-            Ok(format!("{} 行", report.rows.len()))
+            Ok(tf!("{} 行", "{} rows", report.rows.len()))
         }
         Action::Model => {
             let doc = model::Document::reverse(&db, source.label.clone(), cancel).await?;
@@ -254,7 +276,7 @@ pub(super) async fn run(
         Action::Dashboard => {
             let mut board = provider.board(source)?;
             board.validate()?;
-            ensure!(!board.pages.is_empty(), "所选连接没有已保存的看板");
+            ensure!(!board.pages.is_empty(), tr("所选连接没有已保存的看板"));
             let mut objects = db.driver.list_tables(&db.namespace).await?;
             objects.extend(db.driver.list_views(&db.namespace).await?);
             let mut updated = 0;
@@ -266,7 +288,11 @@ pub(super) async fn run(
                 )
                 .await?;
             }
-            Ok(format!("{} 页 · 刷新 {updated} 幅图表", board.pages.len()))
+            Ok(tf!(
+                "{} 页 · 刷新 {updated} 幅图表",
+                "{} pages · {updated} charts refreshed",
+                board.pages.len()
+            ))
         }
         Action::Transfer { target, options } => {
             let target_db = if source.id == target.id {
@@ -274,14 +300,18 @@ pub(super) async fn run(
             } else {
                 provider.open(target).await?
             };
-            ensure!(target_db.kind == target.kind, "目标连接类型变化");
+            ensure!(target_db.kind == target.kind, tr("目标连接类型变化"));
             let plan = options
                 .prepare(&db, destination(target_db, target, provider)?, cancel)
                 .await?;
             ensure!(
                 plan.warnings.is_empty(),
-                "传输存在需要确认的提示，请在多表传输中检查 · {}",
-                plan.warnings.first().cloned().unwrap_or_default()
+                tf!(
+                    "传输存在需要确认的提示，请在多表传输中检查 · {}",
+                    "The transfer has notices that need confirmation. Check them in multi-table \
+                     transfer · {}",
+                    plan.warnings.first().cloned().unwrap_or_default()
+                )
             );
             check_cancel(cancel)?;
             if !plan.empty() {
@@ -334,7 +364,7 @@ pub(super) async fn run(
                 cancel,
             )
             .await?;
-            Ok(format!("{} 份文档", info.documents))
+            Ok(tf!("{} 份文档", "{} documents", info.documents))
         }
         Action::MongoImport { collection, path } => {
             let file = path.clone();
@@ -347,7 +377,124 @@ pub(super) async fn run(
             let report = checked
                 .restore(&db, collection, false, false, provider.readonly(source)?)
                 .await?;
-            Ok(format!("{} 份文档", report.documents))
+            Ok(tf!("{} 份文档", "{} documents", report.documents))
+        }
+        Action::Script { sql } => {
+            let sets = command(&db, sql, cancel).await?;
+            Ok(tf!("已执行 · {} 份结果", "Done · {} results", sets.len()))
+        }
+        Action::SqlFile { path, destructive } => {
+            ensure!(path.is_file(), tr("SQL 文件不存在"));
+            let (progress, _) = tokio::sync::watch::channel(0);
+            let count = crate::restore::restore_sql_file(
+                path.clone(),
+                db.driver.clone(),
+                db.kind.clone(),
+                progress,
+                cancel.clone(),
+                *destructive,
+            )
+            .await;
+            settle(&db).await?;
+            Ok(tf!("{} 条语句", "{} statements", count?))
+        }
+        Action::Structure { target, alter } => {
+            let target_db = if source.id == target.id {
+                db.clone()
+            } else {
+                provider.open(target).await?
+            };
+            ensure!(target_db.kind == target.kind, tr("目标连接类型变化"));
+            structure(
+                &db,
+                source.label.clone(),
+                destination(target_db, target, provider)?,
+                *alter,
+                cancel,
+            )
+            .await
+        }
+        Action::Maintain { task, table } => {
+            let (sql, _) = task.sql(&db, table)?;
+            let sets = command(&db, &sql, cancel).await?;
+            let mut rows = 0;
+            for (index, page) in sets.iter().enumerate() {
+                if page.columns.is_empty() {
+                    continue;
+                }
+                let name = format!("maintenance-{:02}", index + 1);
+                let format = Format::Stream(export::StreamFormat::Csv);
+                let mut writer = Writer::new(format, &db, folder, &name)?;
+                writer.page(page, cancel)?;
+                writer.finish()?;
+                rows += page.rows.len();
+            }
+            Ok(tf!(
+                "{} · {rows} 行结果",
+                "{} · {rows} result rows",
+                task.title()
+            ))
         }
     }
+}
+
+/// Runs statements and stops them on the server when the job is cancelled.
+async fn command(
+    db: &Source,
+    sql: &str,
+    cancel: &CancellationToken,
+) -> Result<Vec<QueryResultSet>> {
+    let result = tokio::select! {
+        result = db.driver.execute_sql(sql) => result,
+        () = cancel.cancelled() => {
+            db.driver.cancel_running_query().await.context(tr("无法停止正在执行的语句"))?;
+            bail!(tr("已停止执行"))
+        }
+    };
+    settle(db).await?;
+    result
+}
+
+/// A script must not leave its transaction to the next step.
+async fn settle(db: &Source) -> Result<()> {
+    if db.driver.editor_transaction().is_open() {
+        db.driver.execute_sql("ROLLBACK").await?;
+        bail!(tr("脚本没有结束自己的事务，已回滚"));
+    }
+    Ok(())
+}
+
+async fn structure(
+    source: &Source,
+    label: String,
+    target: Destination,
+    alter: bool,
+    cancel: &CancellationToken,
+) -> Result<String> {
+    let left = compare::live(source, label, cancel).await?;
+    let right = compare::live(&target.db, target.label.clone(), cancel).await?;
+    for report in [&left, &right] {
+        ensure!(
+            report.failures.is_empty(),
+            tf!(
+                "{} 个对象未能读取，已停止同步",
+                "{} objects could not be read, so the sync stopped",
+                report.failures.len()
+            )
+        );
+    }
+    let plan =
+        compare::sync::Plan::build_with_options(target, &left, &right, None, alter, false, cancel)?;
+    check_cancel(cancel)?;
+    if plan.steps.is_empty() {
+        return Ok(tr("结构一致").into());
+    }
+    let picked = (0..plan.steps.len()).collect();
+    let tables = plan.apply(&picked).await?;
+    Ok(tf!(
+        "{} 项变更 · {} 张表",
+        "{} changes · {} tables",
+        plan.steps.len(),
+        tables.len()
+    ))
 }

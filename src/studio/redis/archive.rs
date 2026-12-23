@@ -9,6 +9,7 @@ use std::{
 use anyhow::Context;
 
 use super::*;
+use crate::i18n::{tf, tr};
 
 const MAGIC: &[u8] = b"TABULA-REDIS\x01";
 const MAX_KEY: usize = 1024 * 1024;
@@ -35,7 +36,7 @@ pub async fn backup(
     cancel: &CancellationToken,
 ) -> Result<Report> {
     let nodes = driver(db)?.primaries().await?;
-    let mut temp = tempfile::NamedTempFile::new_in(path.parent().context("备份目录不可用")?)?;
+    let mut temp = tempfile::NamedTempFile::new_in(path.parent().context(tr("备份目录不可用"))?)?;
     let mut out = BufWriter::new(&mut temp);
     let mut hash = Sha256::new();
     append(&mut out, &mut hash, MAGIC)?;
@@ -62,13 +63,13 @@ pub async fn backup(
             cursor = next;
             for key in keys {
                 check_cancel(cancel)?;
-                ensure!(key.len() <= MAX_KEY, "键名超过 1 MiB");
+                ensure!(key.len() <= MAX_KEY, tr("键名超过 1 MiB"));
                 if !seen.insert(<[u8; 32]>::from(Sha256::digest(&key))) {
                     continue;
                 }
                 ensure!(
                     seen.len() <= MAX_KEYS,
-                    "单次备份上限为 100 万个键，请缩小 MATCH 范围"
+                    tr("单次备份上限为 100 万个键，请缩小 MATCH 范围")
                 );
                 let (data, ttl, now): (Option<Vec<u8>>, i64, (i64, i64)) = pipe()
                     .atomic()
@@ -83,12 +84,12 @@ pub async fn backup(
                     report.skipped += 1;
                     continue;
                 };
-                ensure!(data.len() <= MAX_DUMP, "单个键的 DUMP 大于 256 MiB");
+                ensure!(data.len() <= MAX_DUMP, tr("单个键的 DUMP 大于 256 MiB"));
                 let expires = if ttl > 0 {
                     report.expiring += 1;
                     timestamp(now)?
                         .checked_add(ttl)
-                        .context("过期时间超出范围")?
+                        .context(tr("过期时间超出范围"))?
                 } else {
                     0
                 };
@@ -104,7 +105,7 @@ pub async fn backup(
             }
         }
     }
-    ensure!(report.keys > 0, "没有匹配的键，未写入文件");
+    ensure!(report.keys > 0, tr("没有匹配的键，未写入文件"));
     append(&mut out, &mut hash, &u32::MAX.to_le_bytes())?;
     append(&mut out, &mut hash, &(report.keys as u64).to_le_bytes())?;
     out.write_all(&hash.finalize())?;
@@ -124,7 +125,7 @@ struct Record {
 }
 fn fixed<const N: usize>(r: &mut impl Read) -> Result<[u8; N]> {
     let mut data = [0; N];
-    r.read_exact(&mut data).context("备份被截断")?;
+    r.read_exact(&mut data).context(tr("备份被截断"))?;
     Ok(data)
 }
 
@@ -137,7 +138,7 @@ fn record(r: &mut impl Read) -> Result<Option<Record>> {
     let expires = i64::from_le_bytes(fixed(r)?);
     ensure!(
         key as usize <= MAX_KEY && (10..=MAX_DUMP).contains(&bytes) && expires >= 0,
-        "无效的 Redis 备份记录"
+        tr("无效的 Redis 备份记录")
     );
     let mut name = vec![0; key as usize];
     let mut data = vec![0; bytes];
@@ -169,7 +170,7 @@ impl Snapshot {
         let meta = source.metadata()?;
         ensure!(
             meta.is_file() && meta.len() >= 64 && meta.len() <= 64 * 1024 * 1024 * 1024,
-            "请提供有效的 Redis 备份文件（最大 64 GiB）"
+            tr("请提供有效的 Redis 备份文件（最大 64 GiB）")
         );
         // Copy exactly what was validated into a private, anonymous file.
         let mut file = tempfile::tempfile()?;
@@ -185,13 +186,13 @@ impl Snapshot {
         }
         ensure!(
             <[u8; 32]>::from(hash.finalize()) == fixed::<32>(&mut source)?,
-            "备份校验失败，请检查文件完整性"
+            tr("备份校验失败，请检查文件完整性")
         );
         file.rewind()?;
         let mut input = BufReader::new(&file);
         ensure!(
             fixed::<{ MAGIC.len() }>(&mut input)? == MAGIC,
-            "请选择 Tabula 的 Redis 备份"
+            tr("请选择 Tabula 的 Redis 备份")
         );
         let mut report = Report {
             keys: 0,
@@ -205,7 +206,7 @@ impl Snapshot {
             check_cancel(cancel)?;
             ensure!(
                 unique.insert(<[u8; 32]>::from(Sha256::digest(&r.name))),
-                "备份包含重复键"
+                tr("备份包含重复键")
             );
             report.keys += 1;
             if r.expires > 0 {
@@ -214,13 +215,13 @@ impl Snapshot {
             if examples.len() < 100 {
                 examples.push((label(&r.name, 120), r.data.len(), r.expires > 0))
             }
-            ensure!(report.keys <= MAX_KEYS, "备份超过键数上限");
+            ensure!(report.keys <= MAX_KEYS, tr("备份超过键数上限"));
         }
         ensure!(
             report.keys > 0
                 && u64::from_le_bytes(fixed(&mut input)?) == report.keys as u64
                 && input.stream_position()? == meta.len() - 32,
-            "备份记录数量异常"
+            tr("备份记录数量异常")
         );
         drop(input);
         file.seek(SeekFrom::Start(MAGIC.len() as u64))?;
@@ -231,7 +232,7 @@ impl Snapshot {
         })
     }
     pub async fn restore(self, db: &Source, prefix: &str, readonly: bool) -> Result<Report> {
-        ensure!(!readonly, "当前连接为只读");
+        ensure!(!readonly, tr("当前连接为只读"));
         let nodes = driver(db)?.primaries().await?;
         let mut input = BufReader::new(self.file);
         let mut keys = 0;
@@ -261,7 +262,10 @@ impl Snapshot {
                     }
                 }
                 Err(e) if e.code() == Some("BUSYKEY") => skipped += 1,
-                Err(e) => bail!("恢复中断，已恢复 {keys} 个键，跳过 {skipped} 个键 · {e}"),
+                Err(e) => bail!(tf!(
+                    "恢复中断，已恢复 {keys} 个键，跳过 {skipped} 个键 · {e}",
+                    "The restore was interrupted. {keys} keys restored, {skipped} skipped · {e}"
+                )),
             }
         }
         Ok(Report {

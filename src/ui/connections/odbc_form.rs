@@ -1,4 +1,5 @@
 use super::*;
+use crate::i18n::{tf, tr};
 
 impl Workspace {
     pub(in crate::ui) fn list_odbc_sources(&mut self, cx: &mut Context<Self>) {
@@ -7,16 +8,23 @@ impl Workspace {
         self.odbc_sources.clear();
         cx.spawn(async move |this, cx| {
             let result = runtime
-                .run(crate::db::odbc::sources())
+                .run(crate::engine::odbc::driver::sources())
                 .await
                 .and_then(|v| v);
             let _ = this.update(cx, |s, cx| {
-                if revision != s.form_revision || s.connection_form_kind != 7 {
+                if revision != s.form_revision
+                    || s.connection_form_kind.info().form != FormKind::Dsn
+                {
                     return;
                 }
                 match result {
                     Ok(sources) => s.odbc_sources = sources,
-                    Err(e) => s.overlay_feedback = Some(format!("读取 DSN 列表失败 · {e}")),
+                    Err(e) => {
+                        s.overlay_feedback = Some(tf!(
+                            "读取 DSN 列表失败 · {e}",
+                            "Could not read the DSN list · {e}"
+                        ))
+                    }
                 }
                 cx.notify();
             });
@@ -32,10 +40,10 @@ impl Workspace {
         let user = value(&self.fields.connection_user, cx);
         let password = value(&self.fields.connection_password, cx);
         uri.set_username(&user.trim().replace('%', "%25"))
-            .map_err(|_| anyhow::anyhow!("用户名无效"))?;
+            .map_err(|_| anyhow::anyhow!(tr("用户名无效")))?;
         if !password.is_empty() {
             uri.set_password(Some(&password.replace('%', "%25")))
-                .map_err(|_| anyhow::anyhow!("密码无效"))?;
+                .map_err(|_| anyhow::anyhow!(tr("密码无效")))?;
         }
         let schema = value(&self.fields.connection_host, cx);
         if !schema.trim().is_empty() {
@@ -53,9 +61,9 @@ impl Workspace {
             .small()
             .h(px(32.))
             .label(if n == 0 {
-                "暂无 DSN".into()
+                tr("暂无 DSN").into()
             } else {
-                format!("选择 · {n}")
+                tf!("选择 · {n}", "Select · {n}")
             })
             .dropdown_caret(true)
             .disabled(n == 0)
@@ -86,37 +94,37 @@ impl Workspace {
                 row()
                     .items_end()
                     .gap_2()
-                    .child(field("数据源名称（DSN）", &self.fields.connection_database))
-                    .child(
-                        div()
-                            .w(px(151.))
-                            .child(field("默认 Schema（可选）", &self.fields.connection_host)),
-                    )
+                    .child(field(
+                        tr("数据源名称（DSN）"),
+                        &self.fields.connection_database,
+                    ))
+                    .child(div().w(px(151.)).child(field(
+                        tr("默认 Schema（可选）"),
+                        &self.fields.connection_host,
+                    )))
                     .child(picker)
                     .child(
-                        icon_btn("reload-odbc-source", I::RefreshCw, "刷新系统数据源")
+                        icon_btn("reload-odbc-source", I::RefreshCw, tr("刷新系统数据源"))
                             .on_click(cx.listener(|s, _, _, cx| s.list_odbc_sources(cx))),
                     ),
             )
             .child(
                 row()
                     .gap_3()
-                    .child(field("用户名", &self.fields.connection_user))
+                    .child(field(tr("用户名"), &self.fields.connection_user))
                     .child(field(
                         if self.prompt_password {
-                            "密码（仅本次）"
+                            tr("密码（仅本次）")
                         } else if edit {
-                            "密码（同一 DSN 和用户可留空）"
+                            tr("密码（同一 DSN 和用户可留空）")
                         } else {
-                            "密码"
+                            tr("密码")
                         },
                         &self.fields.connection_password,
                     )),
             )
-            .child(
-                div().text_size(px(12.)).text_color(muted()).child(
-                    "主机、驱动和 TLS 在系统数据源中配置。更改 DSN 或用户名后请重新输入密码。",
-                ),
-            )
+            .child(div().text_size(px(12.)).text_color(muted()).child(tr(
+                "主机、驱动和 TLS 在系统数据源中配置。更改 DSN 或用户名后请重新输入密码。",
+            )))
     }
 }

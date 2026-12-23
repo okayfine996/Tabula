@@ -33,12 +33,14 @@ Tabula 是用 Rust 和 GPUI Kit 构建的原生数据库客户端。左侧浏览
 | 数据源 | 使用方式 |
 | --- | --- |
 | SQLite | 本地文件和内存数据库，表数据、结构、编辑、导入导出 |
-| PostgreSQL | 切换数据库和 Schema，执行 SQL、编辑数据、查看结构与执行计划（另见 [调试器文档](docs/postgres-debugger.md)） |
-| MySQL / MariaDB | 通过 MySQL 协议连接，查看结构、查询和编辑事务表 |
-| SQL Server | TDS 连接，查询、分页和结构浏览 |
+| PostgreSQL | 切换数据库和 Schema，执行 SQL、编辑数据、查看结构与执行计划（另见 [调试器文档](docs/postgres-debugger.md)）；支持 LDAP、PAM 和 [Kerberos](docs/kerberos.md) 登录 |
+| MySQL / MariaDB | 通过 MySQL 协议连接，查看结构、查询和编辑事务表。TiDB 可按 MySQL 连接，但没有触发器、存储过程等 TiDB 本身不支持的对象 |
+| Oracle | 原生直连，无需安装客户端，也支持 ORDS HTTPS 和 ODBC；可编辑数据、设计表、导入导出、运行 Data Pump 和调试 PL/SQL（另见 [调试器文档](docs/oracle-debugger.md)） |
+| Snowflake | 纯 Rust SQL REST API v2（`/api/v2/statements`）驱动，支持 TLS、轮询与类型映射；仅通过模拟服务器测试 |
+| SQL Server | 通过 TDS 使用 SQL 登录名连接；`GO` 批次、数据编辑、表与对象设计、结构和数据同步、导入导出、服务器备份、执行计划与监控 |
 | ClickHouse | 通过 HTTP 接口查询及浏览对象 |
-| Redis | 查看键并执行 Redis 命令 |
-| MongoDB | 浏览集合，使用 JSON 命令文档查询 |
+| Redis | 查看键并执行 Redis 命令。Valkey 可按 Redis 连接 |
+| MongoDB | 浏览集合，使用 JSON 命令文档查询；支持 [Kerberos](docs/kerberos.md) 登录 |
 | ODBC | 通用 ODBC 连接（详见 [ODBC 文档](docs/odbc.md)） |
 
 对象类型、执行计划、DDL、事务和转储能力取决于数据源。PostgreSQL 和 MySQL 系列的交互式 SQL 使用独立会话，表格浏览和导入使用单独的数据库连接。控制台里的临时表及未提交事务不可用作表格编辑的目标。SQLite 侧栏指向 `main` 库。
@@ -72,12 +74,15 @@ SQLite 直接读取连接的自动提交状态。PostgreSQL 和 MySQL 系列根�
 ## 编辑和传输数据
 
 - **SQL 工作区**支持语法高亮、表和列补全、查找替换、格式化、多结果集、脚本打开和另存、收藏、片段及历史记录。可以拖动标签分屏，拖动编辑器与结果之间的分隔线调整高度，双击分隔线恢复默认高度。
-- **表格**支持分页、原始 WHERE 条件和可视化条件、组合排序、固定列、隐藏列和列宽调整。点击行号选中一行，右键可复制为 TSV、CSV、JSON、Markdown 或 INSERT 语句。
+- **表格**支持分页、原始 WHERE 条件和可视化条件、组合排序、固定列、隐藏列和列宽调整，可把筛选、排序和列布局存为表配置。点击行号选中一行，右键可复制为 TSV、CSV、JSON、Markdown 或 INSERT 语句。
 - **批量粘贴**以当前可见列为准。选一个起始格，或选择与粘贴数据同样大小的区域。单个值可以填充整个选区。任一格验证失败会取消整次粘贴。输入 `NULL` 代表数据库空值，文本 `\NULL` 代表字符串 `NULL`。编辑二进制值时使用十六进制。
 - **写回**使用原主键定位行。没有完整主键的记录不能直接更新或删除。单行更新或删除若命中零行或多行，客户端会中止该批事务。其他用户并发更新同一主键时仍可能覆盖已有内容，请在提交前核对数据。
 - **检查器**可以折叠 JSON、查看时间和十六进制、预览支持的图片、分页读取长内容，或将完整单元格另存为文件。
 - **导入**可读取 CSV、JSON，支持 UTF-8、GBK、列映射和冲突处理。从文件建表时根据前 100 行推断类型，先创建表，再核对映射并导入。
-- **导出**区分当前结果、当前页和整表。可用格式包括 CSV、JSON、NDJSON、SQL 和 XLSX。转储可选结构、数据或两者。还原脚本可能已经部分执行，建议先在空库验证。逻辑转储不保证所有表来自同一时间点，也不覆盖全部服务端对象、用户与权限。
+- **导出**区分当前结果、当前页和整表。可用格式包括 CSV、JSON、NDJSON、SQL 和 XLSX。转储可选结构、数据或两者，并支持 `.sql.gz` 流式还原（带解压体积上限保护）。还原脚本可能已经部分执行，建议先在空库验证。逻辑转储不保证所有表来自同一时间点，也不覆盖全部服务端对象、用户与权限。
+- **连接与隧道**：支持 `/` 多级连接分组与拖拽、颜色标记、同一连接下的多套连接配置、HTTP `CONNECT` / SOCKS5 代理与 HTTP 隧道（`rustls` + `aws-lc-rs`），以及不含明文密码的 Navicat `.ncx` XML 导入/导出。
+- **界面语言**：支持中文和英文，在设置中切换后立即生效。
+- **建模、图表与自动化**：数据建模支持 Crow's Foot / IDEF1X / UML / Simple 记号、批注与双向 DDL 同步；交互式图表支持点击交叉筛选；数据字典支持导出 Markdown、HTML 与 PDF；数据画像与跨引擎搜索；支持 cron 调度与无头 CLI 批处理（`tabula list-jobs` / `tabula run-job`）。
 
 ## 常用快捷键
 

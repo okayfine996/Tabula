@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use anyhow::ensure;
 use dbtools::{
-    jobs::{self as engine, Action, Binding, Format, Job, Schedule, Status, Step},
+    jobs::{self as engine, Action, Binding, Format, Job, Notify, Schedule, Status, Step},
     library::Snapshot,
 };
 
@@ -10,8 +10,10 @@ use super::{
     mongo::{field, value},
     *,
 };
+use crate::i18n::{tf, tr};
 mod editor;
 mod history;
+mod mail;
 mod panel;
 mod provider;
 use editor::Edit;
@@ -24,6 +26,7 @@ enum Screen {
     Delete,
     Start(bool),
     Discard(Option<usize>),
+    Mail,
 }
 pub(super) struct Jobs {
     hub: engine::Hub,
@@ -32,6 +35,8 @@ pub(super) struct Jobs {
     name: Entity<InputState>,
     folder: Entity<InputState>,
     time: Entity<InputState>,
+    recipients: Entity<InputState>,
+    mail: Option<mail::MailForm>,
     mode: usize,
     screen: Screen,
     queued: Option<Step>,
@@ -70,9 +75,11 @@ impl Jobs {
             screen: Screen::Setup,
             queued: None,
             editing: None,
-            name: text_input("任务名称", "", w, cx),
-            folder: text_input("输出目录", "", w, cx),
+            name: text_input(tr("任务名称"), "", w, cx),
+            folder: text_input(tr("输出目录"), "", w, cx),
             time: text_input("08:30", "", w, cx),
+            recipients: text_input("name@example.com", "", w, cx),
+            mail: None,
             mode: 0,
             acknowledged: false,
             generation: 0,
@@ -84,10 +91,13 @@ impl Jobs {
         self.acknowledged = false;
     }
     fn snapshot(&self, cx: &App) -> anyhow::Result<Job> {
-        let mut job = self.current.clone().context("请先建立任务")?;
+        let mut job = self.current.clone().context(tr("请先建立任务"))?;
         job.name = value(&self.name, cx).trim().into();
         job.output = PathBuf::from(value(&self.folder, cx).trim());
         job.schedule = Schedule::parse(self.mode, &value(&self.time, cx))?;
+        if let Some(notify) = &mut job.notify {
+            notify.to = dbtools::mail::recipients(&value(&self.recipients, cx))?;
+        }
         Ok(job)
     }
     fn unsaved(&self, cx: &App) -> bool {
@@ -114,6 +124,9 @@ impl Jobs {
             cx,
         );
         set(&self.time, job.schedule.field(), w, cx);
+        let to = job.notify.as_ref().map(|n| n.to.join(", "));
+        set(&self.recipients, to.unwrap_or_default(), w, cx);
+        self.mail = None;
         self.current = Some(job);
         self.screen = Screen::Setup;
         self.editing = None;
@@ -129,11 +142,11 @@ impl Jobs {
         while self
             .library
             .as_ref()
-            .is_some_and(|l| l.data.iter().any(|j| j.name == format!("任务 {n}")))
+            .is_some_and(|l| l.data.iter().any(|j| j.name == tf!("任务 {n}", "Job {n}")))
         {
             n += 1;
         }
-        Job::new(format!("任务 {n}"), default_output())
+        Job::new(tf!("任务 {n}", "Job {n}"), default_output())
     }
 }
 
@@ -199,7 +212,7 @@ impl Studio {
         {
             job.steps.push(step);
             self.jobs.screen = Screen::Setup;
-            self.message = Some("已添加到当前任务，请检查步骤并保存".into());
+            self.message = Some(tr("已添加到当前任务，请检查步骤并保存").into());
         }
     }
     pub(super) fn init_jobs(&mut self, w: &mut Window, cx: &mut Context<Self>) {
@@ -228,7 +241,7 @@ impl Studio {
         })
         .detach();
         if self.jobs.library.is_some() {
-            if self.jobs.screen != Screen::Step {
+            if !matches!(self.jobs.screen, Screen::Step | Screen::Mail) {
                 self.jobs.screen = Screen::Setup
             }
             self.add_queued_step(w, cx);
@@ -236,7 +249,7 @@ impl Studio {
         }
         let handle = w.window_handle();
         self.run(
-            "正在读取本地任务",
+            tr("正在读取本地任务"),
             move |_| async move { engine::library()?.load::<Vec<Job>>() },
             move |s, library, cx| {
                 let initial = if s.jobs.queued.is_some() {
@@ -266,9 +279,18 @@ impl Studio {
         let result = self.jobs.snapshot(cx).and_then(|job| {
             ensure!(
                 !armed || job.schedule != Schedule::Manual,
-                "请先设置运行周期"
+                tr("请先设置运行周期")
             );
             self.provider(&job, armed)?;
+            if job.notify.is_some() {
+                ensure!(
+                    dbtools::mail::library()?
+                        .load::<Option<dbtools::mail::Server>>()?
+                        .data
+                        .is_some(),
+                    tr("请先设置邮件服务器")
+                );
+            }
             Ok(())
         });
         match result {
@@ -310,12 +332,12 @@ impl Studio {
                     .data
                     .iter()
                     .any(|j| j.name == job.name && j.id != job.id),
-                "名称已存在，请换一个名称"
+                tr("名称已存在，请换一个名称")
             );
             let launch = if let Some(armed) = start {
                 ensure!(
                     !job.writes() || self.jobs.acknowledged,
-                    "请先确认写入步骤和目标"
+                    tr("请先确认写入步骤和目标")
                 );
                 Some((armed, self.provider(&job, armed)?))
             } else {
@@ -339,7 +361,7 @@ impl Studio {
         let handle = w.window_handle();
         self.writing = true;
         self.run(
-            "正在保存本地任务",
+            tr("正在保存本地任务"),
             move |_| async move { engine::library()?.save(library) },
             move |s, library, cx| {
                 let first = (!library.data.is_empty()).then_some(0);
@@ -372,7 +394,7 @@ impl Studio {
                         }
                     }
                 } else {
-                    s.message = Some(format!("已保存「{}」", job.name));
+                    s.message = Some(tf!("已保存「{}」", "\"{}\" saved", job.name));
                 }
             },
             cx,
@@ -399,12 +421,16 @@ impl Studio {
                     let label = state
                         .error
                         .or_else(|| state.history.front().map(|h| h.label()))
-                        .unwrap_or_else(|| "已停止".into());
+                        .unwrap_or_else(|| tr("已停止").into());
                     *ws.notice.lock() = format!("{} · {label}", job.name);
                     if job.writes() && !ws.grid_locked() {
                         ws.reload_catalog(false, cx);
                     }
-                    if let Some(s) = &ws.studio {
+                    for s in ws
+                        .studio
+                        .iter()
+                        .chain(ws.tools.values().map(|entry| &entry.tool))
+                    {
                         s.update(cx, |_, cx| cx.notify());
                     }
                     cx.notify();
@@ -426,9 +452,9 @@ impl Studio {
             multiple: false,
             prompt: Some(
                 if directory {
-                    "选择输出目录"
+                    tr("选择输出目录")
                 } else {
-                    "选择导入文件"
+                    tr("选择导入文件")
                 }
                 .into(),
             ),

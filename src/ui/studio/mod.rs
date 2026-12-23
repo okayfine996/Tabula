@@ -1,14 +1,20 @@
-//! Database tools share a modal workspace and their own GPUI render state.
+//! Database tools can run in an overlay, a workspace tab or a native window.
 use tokio_util::sync::CancellationToken;
 
 use super::*;
-use crate::{local_file::write_atomic, studio as dbtools};
+use crate::{
+    engine::DataModel,
+    i18n::{tf, tr},
+    local_file::write_atomic,
+    studio as dbtools,
+};
 mod access;
 mod builder;
 mod charts;
 mod compare;
 mod data;
 mod dictionary;
+pub(super) mod host;
 mod maintenance;
 mod model;
 mod monitor;
@@ -16,7 +22,9 @@ mod object;
 mod picker;
 mod profile;
 mod review;
+pub(super) use assistant::Preset;
 pub(super) use model::Drafts;
+pub(super) use transfer::CopiedTable;
 mod assistant;
 mod bulk;
 mod debugger;
@@ -32,7 +40,7 @@ mod search;
 mod synthesis;
 mod transfer;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Page {
     Query,
     Dictionary,
@@ -49,8 +57,11 @@ pub(super) enum Page {
     Model,
     Mongo,
     Documents,
+    MongoDesign,
+    GridFs,
     MongoBackup,
     Redis,
+    RedisDiagnostics,
     Channels,
     RedisBackup,
     Bulk,
@@ -74,7 +85,11 @@ impl Page {
             | Self::Synthesis
             | Self::MongoBackup
             | Self::RedisBackup => 1,
-            Self::Monitor | Self::Access | Self::Maintenance | Self::Jobs => 3,
+            Self::Monitor
+            | Self::RedisDiagnostics
+            | Self::Access
+            | Self::Maintenance
+            | Self::Jobs => 3,
             _ => 0,
         }
     }
@@ -87,6 +102,8 @@ impl Page {
         Self::RedisBackup,
         Self::Mongo,
         Self::Documents,
+        Self::MongoDesign,
+        Self::GridFs,
         Self::Query,
         Self::Assistant,
         Self::Dictionary,
@@ -102,6 +119,7 @@ impl Page {
         Self::Debugger,
         Self::Jobs,
         Self::Monitor,
+        Self::RedisDiagnostics,
         Self::Access,
         Self::Maintenance,
         Self::Model,
@@ -113,189 +131,192 @@ impl Page {
     pub(super) fn info(self) -> (&'static str, I, &'static str) {
         match self {
             Self::Dictionary => (
-                "数据字典",
+                tr("数据字典"),
                 I::BookOpen,
                 "data dictionary 元数据 数据库文档 导出 HTML Markdown",
             ),
             Self::Profile => (
-                "数据剖析",
+                tr("数据剖析"),
                 I::ScanLine,
                 "data profile 空值率 数值统计 柱状图 字段分布",
             ),
             Self::Transfer => (
-                "传输与同步",
+                tr("传输与同步"),
                 I::ArrowLeftRight,
                 "data transfer synchronization 跨库 复制 数据比较 结构同步",
             ),
             Self::Compare => (
-                "结构比较",
+                tr("结构比较"),
                 I::TableColumnsSplit,
                 "structure compare schema snapshot 数据库结构同步 迁移 快照",
             ),
             Self::Synthesis => (
-                "生成与脱敏",
+                tr("生成与脱敏"),
                 I::Blend,
                 "test generate data masking 测试数据 脱敏 生成器",
             ),
             Self::Charts => (
-                "图表分析",
+                tr("图表分析"),
                 I::ChartColumn,
                 "BI dashboard 图表 可视化 报表 chart 饼图 透视",
             ),
-            Self::Dashboard => ("本地看板", I::LayoutGrid, "BI dashboard 仪表盘 看板 报告"),
+            Self::Dashboard => (
+                tr("本地看板"),
+                I::LayoutGrid,
+                "BI dashboard 仪表盘 看板 报告",
+            ),
             Self::Objects => (
-                "对象设计",
+                tr("对象设计"),
                 I::Boxes,
                 "object manager 表 视图 索引 触发器 函数 过程 存储过程 事件 序列 数据库 SQL 定义",
             ),
             Self::Monitor => (
-                "服务器监控",
+                tr("服务器监控"),
                 I::Activity,
                 "server monitor 活动会话 锁 等待 指标 状态 会话 日志 命令 进程 参数",
             ),
             Self::Access => (
-                "用户与权限",
+                tr("用户与权限"),
                 I::ShieldCheck,
-                "security 用户 管理 角色 权限 审查 成员 GRANT REVOKE",
+                "security 用户 管理 角色 权限 审查 成员 GRANT REVOKE ACL 密码",
             ),
             Self::Maintenance => (
-                "维护与备份",
+                tr("维护与备份"),
                 I::HardDrive,
                 "backup 数据库 备份 恢复 校验 完整性 维护 巡检 ANALYZE VACUUM",
             ),
             Self::Model => (
-                "模型设计",
+                tr("模型设计"),
                 I::Network,
                 "ERD model database 模型设计 正向 反向工程 关系图 字段 术语 PDF",
             ),
             Self::Mongo => (
-                "查询与聚合",
+                tr("查询与聚合"),
                 I::Workflow,
                 "MongoDB find aggregate builder pipeline mongodb 筛选 聚合管道",
             ),
             Self::Documents => (
-                "文档与结构",
+                tr("文档与结构"),
                 I::Braces,
-                "MongoDB JSON 树 结构分析 集合 文档编辑 索引 schema",
+                "MongoDB JSON 树 表格 结构分析 集合 字段 文档编辑 索引 schema mongosh",
+            ),
+            Self::MongoDesign => (
+                tr("集合设计"),
+                I::Layers,
+                "MongoDB 索引 TTL JSON Schema 校验规则 视图 validator collMod view",
+            ),
+            Self::GridFs => (
+                tr("GridFS 文件"),
+                I::FolderOpen,
+                "MongoDB GridFS 文件版本 存储桶 上传 下载 重命名 删除",
             ),
             Self::MongoBackup => (
-                "导入与备份",
+                tr("导入与备份"),
                 I::DatabaseBackup,
                 "MongoDB mongodump mongorestore mongoimport mongoexport 导入导出 BSON 备份 恢复",
             ),
             Self::Redis => (
-                "键管理",
+                tr("键管理"),
                 I::KeyRound,
-                "Redis key cache 新建编辑删除 重命名 TTL 过期 hash 值 字符串",
+                "Redis key cache 新建编辑删除 重命名 TTL 过期 hash 值 字符串 位图 bitmap \
+                 HyperLogLog GEO 地理位置 消费组 JSON",
+            ),
+            Self::RedisDiagnostics => (
+                tr("Redis 诊断"),
+                I::Activity,
+                "Redis big keys memory usage 大键 内存占用 慢日志 slowlog monitor 实时命令",
             ),
             Self::Channels => (
-                "发布与订阅",
+                tr("发布与订阅"),
                 I::Network,
                 "Redis pubsub subscribe psubscribe publish 频道 模式",
             ),
             Self::RedisBackup => (
-                "备份与脚本",
+                tr("备份与脚本"),
                 I::DatabaseBackup,
                 "Redis DUMP RESTORE 键备份 恢复 命令文件 执行脚本",
             ),
             Self::Bulk => (
-                "多表传输",
+                tr("多表传输"),
                 I::Layers,
                 "multi table copy data migration 批量复制 表同步 外键 跨库",
             ),
             Self::Jobs => (
-                "批处理",
+                tr("批处理"),
                 I::Clock,
                 "batch jobs task schedule 本地任务 定时 自动化 计划 运行记录",
             ),
             Self::Refactor => (
-                "SQL 重构",
+                tr("SQL 重构"),
                 I::Braces,
                 "SQL 重构 别名 通配符 字段 展开星号 rename alias wildcard refactor",
             ),
             Self::Groups => (
-                "收藏与分组",
+                tr("收藏与分组"),
                 I::Star,
                 "对象收藏 虚拟分组 favorites groups folders",
             ),
             Self::Assistant => (
-                "SQL 助手",
+                tr("SQL 助手"),
                 I::Sparkles,
                 "AI chat 对话 解释 优化 多模型 审阅 生成 智能",
             ),
             Self::External => (
-                "ODBC 导入",
+                tr("ODBC 导入"),
                 I::Plug,
                 "数据源 DSN 读取 从其他数据库导入 Oracle Snowflake Access",
             ),
             Self::Debugger => (
-                "函数调试",
+                tr("函数调试"),
                 I::Bug,
-                "debugger debug plpgsql PL/pgSQL 存储过程 函数 断点 调试",
+                "debugger debug plpgsql PL/pgSQL plsql PL/SQL 存储过程 函数 断点 调试",
             ),
             Self::Search => (
-                "全库搜索",
+                tr("全库搜索"),
                 I::ScanSearch,
                 "database search 查找数据 定义 字段",
             ),
             Self::Query => (
-                "查询与视图",
+                tr("查询与视图"),
                 I::Workflow,
                 "visual query builder create view",
             ),
         }
     }
     pub(super) fn supported(self, kind: &DatabaseKind) -> bool {
-        if *kind == DatabaseKind::Odbc {
-            return matches!(
-                self,
-                Self::Dictionary
-                    | Self::Profile
-                    | Self::Groups
-                    | Self::Charts
-                    | Self::Dashboard
-                    | Self::Monitor
-                    | Self::Assistant
-            );
-        }
+        let model = kind.info().model;
         match self {
-            Self::Dictionary => !matches!(kind, DatabaseKind::Redis),
-            Self::Profile => true,
-            Self::Transfer => dbtools::relational(kind),
-            Self::Compare => dbtools::relational(kind),
-            Self::Synthesis => dbtools::relational(kind),
-            Self::Charts => true,
-            Self::Dashboard => true,
-            Self::Objects => dbtools::relational(kind) || *kind == DatabaseKind::Clickhouse,
-            Self::Monitor => true,
-            Self::Access => matches!(
-                kind,
-                DatabaseKind::Mysql
-                    | DatabaseKind::Postgres
-                    | DatabaseKind::SqlServer
-                    | DatabaseKind::Clickhouse
-            ),
-            Self::Maintenance => !matches!(kind, DatabaseKind::MongoDb | DatabaseKind::Redis),
-            Self::Model => dbtools::relational(kind),
-            Self::Mongo => *kind == DatabaseKind::MongoDb,
-            Self::Documents => *kind == DatabaseKind::MongoDb,
-            Self::MongoBackup => *kind == DatabaseKind::MongoDb,
-            Self::Redis => *kind == DatabaseKind::Redis,
-            Self::Channels => *kind == DatabaseKind::Redis,
-            Self::RedisBackup => *kind == DatabaseKind::Redis,
-            Self::Bulk => dbtools::relational(kind),
-            Self::Jobs => true,
-            Self::Refactor => dbtools::relational(kind),
-            Self::Groups => true,
-            Self::Assistant => dbtools::relational(kind) || *kind == DatabaseKind::Clickhouse,
-            Self::External => dbtools::relational(kind),
-            Self::Debugger => *kind == DatabaseKind::Postgres,
-            Self::Query | Self::Search => dbtools::relational(kind),
+            Self::Profile | Self::Groups | Self::Charts | Self::Dashboard | Self::Monitor => true,
+            Self::Dictionary => model != DataModel::KeyValue,
+            Self::Assistant => kind.is_sql(),
+            Self::Query | Self::Search => kind.has_tables(),
+            Self::Maintenance | Self::Jobs => model != DataModel::Bridge,
+            Self::Transfer
+            | Self::Compare
+            | Self::Synthesis
+            | Self::Model
+            | Self::Bulk
+            | Self::Refactor
+            | Self::External => dbtools::relational(kind),
+            Self::Objects => kind.engine().objects().is_some(),
+            Self::Access => !kind.is_sql() || kind.engine().accounts().is_some(),
+            Self::Mongo
+            | Self::GridFs
+            | Self::MongoDesign
+            | Self::Documents
+            | Self::MongoBackup => model == DataModel::Document,
+            Self::Redis | Self::Channels | Self::RedisBackup | Self::RedisDiagnostics => {
+                model == DataModel::KeyValue
+            }
+            Self::Debugger => dbtools::debugger::supported(kind),
         }
     }
 }
 
 pub(super) struct Studio {
+    home: AnyWindowHandle,
+    place: host::Place,
+    pane_size: Option<Size<Pixels>>,
     owner: WeakEntity<Workspace>,
     focus: FocusHandle,
     active: Active,
@@ -322,13 +343,14 @@ pub(super) struct Studio {
     compare: compare::Compare,
     synthesis: synthesis::Synthesis,
     charts: charts::Charts,
-    preview: Option<(String, Entity<EditorState>)>,
+    preview: Option<(&'static str, String, Entity<EditorState>)>,
     object: object::Objects,
     monitor: monitor::Monitor,
     access: access::Access,
     maintenance: maintenance::Maintenance,
     model: model::Model,
     mongo: mongo::Mongo,
+    gridfs: mongo::gridfs::Browser,
     documents: documents::Documents,
     mongo_backup: mongo_backup::MongoBackup,
     redis: redis::Redis,
@@ -371,7 +393,7 @@ impl Workspace {
             return;
         }
         if self.editing_cell.is_some() || self.grid_locked() {
-            *self.notice.lock() = "请先完成正在进行的操作".into();
+            *self.notice.lock() = tr("请先完成正在进行的操作").into();
             cx.notify();
             return;
         }
@@ -403,6 +425,9 @@ impl Workspace {
         self.studio = Some(cx.new(|cx| {
             let model = model::Model::new(&active.config, self.model_drafts.clone(), w, cx);
             let mut panel = Studio {
+                home: w.window_handle(),
+                place: host::Place::Quick,
+                pane_size: None,
                 focus: cx.focus_handle(),
                 active,
                 owner,
@@ -415,6 +440,7 @@ impl Workspace {
                 prefer_result,
                 page,
                 hidden_groups: BTreeSet::new(),
+                gridfs: mongo::gridfs::Browser::new(&table, w, cx),
                 objects,
                 views,
                 table,
@@ -488,33 +514,20 @@ impl Studio {
     fn ns(&self) -> &str {
         self.active.config.catalog_namespace()
     }
-    fn close(&self, cx: &mut Context<Self>) {
-        if self.may_close() {
-            let _ = self.owner.update(cx, |workspace, cx| {
-                workspace.studio = None;
-                cx.notify();
-            });
-        }
-    }
-    fn to_editor(&self, sql: String, execute: bool, w: &mut Window, cx: &mut Context<Self>) {
+    fn to_editor(&self, sql: String, execute: bool, _: &mut Window, cx: &mut Context<Self>) {
         if !self.may_close() {
             return;
         }
-        let _ = self.owner.update(cx, |workspace, cx| {
-            workspace.studio = None;
-            cx.notify();
-            if !workspace
-                .active
-                .as_ref()
-                .is_some_and(|active| Arc::ptr_eq(&active.driver, &self.active.driver))
-            {
-                *workspace.notice.lock() = "连接已经切换，请重新生成查询".into();
-                return;
-            }
+        self.handoff(cx, move |workspace, w, cx| {
+            anyhow::ensure!(
+                !workspace.grid_locked() && workspace.editing_cell.is_none(),
+                tr("请先完成主窗口中的操作")
+            );
             workspace.open_sql_copy(&sql, w, cx);
             if execute {
                 workspace.run_query(cx, sql, QueryIntent::Editor, false);
             }
+            Ok(())
         });
     }
 
@@ -542,23 +555,39 @@ impl Studio {
     }
     fn change_page(&mut self, page: Page, w: &mut Window, cx: &mut Context<Self>) {
         if self.debugger.live() {
-            self.error = Some("切换工具前请先停止调试".into());
+            self.error = Some(tr("切换工具前请先停止调试").into());
             cx.notify();
             return;
         }
-        if self.redis.drafting() || self.documents.drafting() {
-            self.error = Some("请先提交修改或取消编辑".into());
+        if self.redis.drafting()
+            || self.documents.drafting()
+            || self.access.drafting()
+            || self.model_editing()
+        {
+            self.error = Some(tr("请先提交修改或取消编辑").into());
             cx.notify();
             return;
         }
         if self.busy.is_some() || !page.supported(self.kind()) {
             return;
         }
+        if self.page == Page::Access && self.page != page {
+            self.access.leave();
+        }
         if self.page == Page::Jobs && self.page != page {
             self.jobs.leave();
         }
-        if self.page == Page::Channels && self.page != page {
+        if matches!(self.page, Page::Channels | Page::RedisDiagnostics) && self.page != page {
             self.redis.stop();
+        }
+        if self.page == Page::Redis && page != self.page {
+            self.dismiss_redis_detail(w, cx);
+        }
+        if self.page == Page::GridFs && page != self.page {
+            self.cancel_file_change(w, cx);
+        }
+        if self.page == Page::Charts && page != self.page {
+            self.dismiss_chart_editor(w, cx);
         }
         if self.page == Page::Dashboard && page != self.page {
             self.charts.leave_dashboard();
@@ -571,6 +600,9 @@ impl Studio {
         }
         self.hidden_groups.remove(&page.group());
         self.page = page;
+        if self.place == host::Place::Window {
+            w.set_window_title(&self.window_title());
+        }
         self.review = None;
         w.focus(&self.focus, cx);
         self.error = None;
@@ -598,9 +630,11 @@ impl Studio {
             Page::Model => self.init_model(cx),
             Page::Mongo => self.init_mongo(cx),
             Page::Documents => self.init_documents(cx),
+            Page::MongoDesign => self.init_design(cx),
+            Page::GridFs => self.init_files(cx),
             Page::MongoBackup => self.init_mongo_backup(),
             Page::Redis => self.init_redis(cx),
-            Page::Channels => {}
+            Page::Channels | Page::RedisDiagnostics => {}
             Page::RedisBackup => {}
             Page::Bulk => self.init_bulk(w, cx),
             Page::Jobs => self.init_jobs(w, cx),
@@ -657,11 +691,25 @@ impl Studio {
         })
         .detach();
     }
+    pub(super) fn dismiss_detail(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.busy.is_none()
+            && (self.dismiss_model_inspector(w, cx)
+                || self.dismiss_chart_editor(w, cx)
+                || (self.page == Page::Access && self.dismiss_account(w, cx))
+                || (self.page == Page::Redis && self.dismiss_redis_detail(w, cx))
+                || (self.page == Page::GridFs && self.cancel_file_change(w, cx))
+                || (self.page == Page::Documents && self.cancel_field(w, cx))
+                || (self.page == Page::Mongo && self.close_inspection(w, cx))
+                || (self.page == Page::MongoDesign && self.back_from_design(w, cx)))
+    }
+
     pub(super) fn may_close(&self) -> bool {
         self.busy.is_none()
             && !self.debugger.live()
             && !self.documents.drafting()
             && !self.redis.drafting()
+            && !self.access.drafting()
+            && !self.model_editing()
     }
 }
 fn text_input(
@@ -709,14 +757,22 @@ fn choice(
     cx: &Context<Studio>,
     handler: impl Fn(&mut Studio, usize, &mut Window, &mut Context<Studio>) + 'static,
 ) -> AnyElement {
+    let button = Button::new(id).small().h(px(30.)).w(px(width));
+    choose(button, width, title.into(), values, cx, handler)
+}
+
+fn choose(
+    button: Button,
+    width: f32,
+    title: SharedString,
+    values: Vec<String>,
+    cx: &Context<Studio>,
+    handler: impl Fn(&mut Studio, usize, &mut Window, &mut Context<Studio>) + 'static,
+) -> AnyElement {
     let owner = cx.weak_entity();
-    let title = title.into();
     let selected = title.clone();
     let handler = Rc::new(handler);
-    Button::new(id)
-        .small()
-        .h(px(30.))
-        .w(px(width))
+    button
         .label(title)
         .dropdown_caret(true)
         .disabled(values.is_empty())
@@ -776,6 +832,8 @@ fn section() -> Div {
 fn blank(icon: I, title: &str, description: &str) -> Div {
     column()
         .flex_1()
+        .min_h_0()
+        .overflow_hidden()
         .items_center()
         .justify_center()
         .gap_2()
@@ -791,132 +849,20 @@ impl Render for Studio {
         if self.page == Page::Synthesis {
             self.ensure_rule_inputs(w, cx);
         }
-        let width = (f32::from(w.viewport_size().width) - 48.).min(1140.);
-        let height = (f32::from(w.viewport_size().height) - 56.).min(782.);
-        let compact = width < 965.;
+        let (width, height) = self.frame_size(w);
+        let tab = self.place == host::Place::Tab;
+        let compact = width < if tab { 795. } else { 965. };
+        let narrow = tab && width < 398.;
         let title = self.page.info();
         let connection = &self.active.config;
         let short = height < 652.;
-        let mut nav = column().px_2().py_1();
-        for (group, name) in ["查询与设计", "数据处理", "分析", "管理"]
-            .into_iter()
-            .enumerate()
-        {
-            let pages = Page::ALL
-                .iter()
-                .copied()
-                .enumerate()
-                .filter(|(_, p)| p.group() == group && p.supported(self.kind()));
-            if pages.clone().next().is_none() {
-                continue;
-            }
-            let collapsed = self.hidden_groups.contains(&group);
-            nav = nav.child(
-                row()
-                    .id(("tool-section", group))
-                    .h(px(if short { 24. } else { 31. }))
-                    .w_full()
-                    .px_2()
-                    .gap_1()
-                    .flex_shrink_0()
-                    .cursor_pointer()
-                    .font_medium()
-                    .text_size(px(11.))
-                    .text_color(muted())
-                    .hover(|r| r.text_color(ink()))
-                    .child(name)
-                    .child(div().flex_1())
-                    .child(glyph(
-                        if collapsed {
-                            I::ChevronRight
-                        } else {
-                            I::ChevronDown
-                        },
-                        12.,
-                    ))
-                    .on_click(cx.listener(move |s, _, _, cx| {
-                        if !s.hidden_groups.remove(&group) {
-                            s.hidden_groups.insert(group);
-                        }
-                        cx.notify()
-                    })),
-            );
-            if collapsed {
-                continue;
-            }
-            for (i, page) in pages {
-                let (label, icon, _) = page.info();
-                let active = page == self.page;
-                nav = nav.child(
-                    row()
-                        .id(("tool-page", i))
-                        .px_2()
-                        .flex_shrink_0()
-                        .rounded(px(6.))
-                        .text_size(px(13.))
-                        .font_medium()
-                        .cursor_pointer()
-                        .whitespace_nowrap()
-                        .text_color(subtext())
-                        .when(!active, |r| r.hover(|r| r.bg(hover()).text_color(ink())))
-                        .w_full()
-                        .h(px(if short { 29. } else { 33. }))
-                        .gap_2()
-                        .when(active, |item| item.bg(selected()).text_color(accent()))
-                        .child(glyph(icon, 15.))
-                        .child(label)
-                        .on_click(cx.listener(move |s, _, w, cx| s.change_page(page, w, cx))),
-                );
-            }
-        }
-        let nav = column()
-            .w(px(if compact { 150. } else { 171. }))
-            .h_full()
-            .flex_shrink_0()
-            .bg(panel())
-            .border_r_1()
-            .border_color(line())
-            .child(
-                row()
-                    .h(px(54.))
-                    .px_4()
-                    .gap_2()
-                    .border_b_1()
-                    .border_color(line())
-                    .flex_shrink_0()
-                    .child(glyph(I::LayoutGrid, 17.).text_color(accent()))
-                    .child(div().text_size(px(15.)).font_semibold().child("数据库工具")),
-            )
-            .child(scroll_body(nav))
-            .when(!short, |nav| {
-                nav.child(
-                    column()
-                        .flex_shrink_0()
-                        .p_3()
-                        .gap_1()
-                        .border_t_1()
-                        .border_color(line())
-                        .child(
-                            row()
-                                .gap_2()
-                                .child(dot(environment_color(&connection.environment)))
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .font_medium()
-                                        .child(connection.name.clone()),
-                                ),
-                        )
-                        .child(caption(database_name(connection).to_owned()).truncate()),
-                )
-            });
         let connection_title = format!("{} · {}", connection.name, database_name(connection));
         let body = if let Some(review) = &self.review {
             self.review_body(review, compact, cx)
         } else {
             match self.page {
                 Page::Dictionary => self.dictionary_body(compact, cx),
-                Page::Profile => self.profile_body(compact, cx),
+                Page::Profile => self.profile_body(compact, width, cx),
                 Page::Transfer => self.transfer_body(compact, cx),
                 Page::Compare => self.compare_body(compact, w, cx),
                 Page::Synthesis => self.synthesis_body(compact, cx),
@@ -929,9 +875,12 @@ impl Render for Studio {
                 Page::Model => self.model_body(compact, w, cx),
                 Page::Mongo => self.mongo_body(compact, w, cx),
                 Page::Documents => self.documents_body(compact, w, cx),
+                Page::MongoDesign => self.design_body(compact, w, cx),
+                Page::GridFs => self.files_body(compact, cx),
                 Page::MongoBackup => self.mongo_backup_body(compact, cx),
                 Page::Redis => self.redis_body(compact, w, cx),
                 Page::Channels => self.channels_body(compact, cx),
+                Page::RedisDiagnostics => self.redis_diagnostics(compact, cx),
                 Page::RedisBackup => self.redis_backup_body(compact, cx),
                 Page::Bulk => self.bulk_body(compact, w, cx),
                 Page::Jobs => self.jobs_body(compact, w, cx),
@@ -944,105 +893,133 @@ impl Render for Studio {
                 Page::Query => self.builder_body(compact, cx),
             }
         };
+        let body = self.fit_page(body);
         let top = row()
-            .px_4()
-            .h(px(54.))
+            .when(!narrow, |r| r.px_4())
+            .when(narrow, |r| r.px_1())
+            .h(px(if tab { 44. } else { 54. }))
             .gap_2()
             .border_b_1()
             .border_color(line())
             .flex_shrink_0()
-            .child(div().font_semibold().text_size(px(16.)).child(title.0))
-            .when(short && self.busy.is_none(), |r| {
-                r.child(separator())
-                    .child(caption(connection_title).max_w(px(255.)).truncate())
+            .when(!tab, |r| {
+                r.child(div().font_semibold().text_size(px(16.)).child(title.0))
             })
+            .when(tab, |r| r.child(self.page_button(narrow, cx)))
+            .when(
+                ((!tab && short) || (tab && width >= 565.)) && self.busy.is_none(),
+                |r| {
+                    r.child(separator()).child(
+                        caption(connection_title)
+                            .min_w_0()
+                            .max_w(px(243.))
+                            .truncate(),
+                    )
+                },
+            )
             .child(div().flex_1())
-            .when(self.active.config.read_only, |b| {
-                b.child(caption("只读连接"))
+            .when(self.active.config.read_only && !narrow, |b| {
+                b.child(caption(tr("只读连接")))
             })
             .when_some(self.busy.as_ref(), |bar, (msg, token)| {
                 let cancel = token.clone();
                 bar.child(glyph(I::Loader, 15.).text_color(accent()))
-                    .child(caption(msg.clone()))
+                    .when(!narrow, |r| r.child(caption(msg.clone()).truncate()))
                     .when(!self.writing, |bar| {
                         bar.child(
-                            tool("cancel-task", I::CircleStop, "停止")
-                                .disabled(token.is_cancelled())
-                                .on_click(cx.listener(move |_, _, _, cx| {
+                            tool(
+                                "cancel-task",
+                                I::CircleStop,
+                                if self.can_pause_transfer() {
+                                    tr("暂停")
+                                } else {
+                                    tr("停止")
+                                },
+                            )
+                            .disabled(token.is_cancelled())
+                            .on_click(cx.listener(
+                                move |_, _, _, cx| {
                                     cancel.cancel();
                                     cx.notify()
-                                })),
+                                },
+                            )),
                         )
                     })
+            });
+        let top = self.mount_controls(top, narrow, cx);
+        let right = column()
+            .h_full()
+            .flex_1()
+            .overflow_hidden()
+            .child(top)
+            .when_some(self.message.as_ref(), |body, text| {
+                body.child(
+                    row()
+                        .px_4()
+                        .h(px(32.))
+                        .gap_2()
+                        .bg(selected())
+                        .text_color(accent())
+                        .flex_shrink_0()
+                        .child(glyph(I::CircleCheck, 14.))
+                        .child(div().flex_1().truncate().child(text.clone()))
+                        .child(icon_btn("clear-tool-msg", I::X, tr("关闭提示")).on_click(
+                            cx.listener(|s, _, _, cx| {
+                                s.message = None;
+                                cx.notify()
+                            }),
+                        )),
+                )
             })
-            .child(
-                icon_btn("close-studio", I::X, "关闭工具  Esc")
-                    .disabled(!self.may_close())
-                    .on_click(cx.listener(|s, _, _, cx| s.close(cx))),
-            );
-        let right =
-            column()
-                .h_full()
-                .flex_1()
-                .overflow_hidden()
-                .child(top)
-                .when_some(self.message.as_ref(), |body, text| {
-                    body.child(
-                        row()
-                            .px_4()
-                            .h(px(32.))
-                            .gap_2()
-                            .bg(selected())
-                            .text_color(accent())
-                            .flex_shrink_0()
-                            .child(glyph(I::CircleCheck, 14.))
-                            .child(div().flex_1().truncate().child(text.clone()))
-                            .child(icon_btn("clear-tool-msg", I::X, "关闭提示").on_click(
-                                cx.listener(|s, _, _, cx| {
-                                    s.message = None;
-                                    cx.notify()
-                                }),
-                            )),
-                    )
-                })
-                .when_some(self.error.as_ref(), |body, error| {
-                    body.child(
-                        row()
-                            .min_h(px(32.))
-                            .px_3()
-                            .py_1()
-                            .bg(faint_danger())
-                            .gap_2()
-                            .text_color(danger())
-                            .flex_shrink_0()
-                            .child(glyph(I::CircleAlert, 15.))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .max_h(px(58.))
-                                    .overflow_y_scrollbar()
-                                    .child(error.clone()),
-                            )
-                            .child(icon_btn("clear-tool-error", I::X, "关闭提示").on_click(
-                                cx.listener(|s, _, _, cx| {
-                                    s.error = None;
-                                    cx.notify()
-                                }),
-                            )),
-                    )
-                })
-                .child(body);
-        row()
-            .track_focus(&self.focus)
-            .w(px(width))
-            .h(px(height))
+            .when_some(self.error.as_ref(), |body, error| {
+                body.child(
+                    row()
+                        .min_h(px(32.))
+                        .px_3()
+                        .py_1()
+                        .bg(faint_danger())
+                        .gap_2()
+                        .text_color(danger())
+                        .flex_shrink_0()
+                        .child(glyph(I::CircleAlert, 15.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .max_h(px(58.))
+                                .overflow_y_scrollbar()
+                                .child(error.clone()),
+                        )
+                        .child(icon_btn("clear-tool-error", I::X, tr("关闭提示")).on_click(
+                            cx.listener(|s, _, _, cx| {
+                                s.error = None;
+                                cx.notify()
+                            }),
+                        )),
+                )
+            })
+            .child(body);
+        let root = row()
+            .when(self.place == host::Place::Quick, |r| {
+                r.w(px(width)).h(px(height))
+            })
+            .when(self.place != host::Place::Quick, |r| r.size_full())
             .text_size(px(13.))
             .bg(paper())
             .text_color(ink())
             .overflow_hidden()
-            .child(nav)
-            .child(right)
+            .when(!tab, |r| r.child(self.navigation(compact, short, cx)))
+            .child(right);
+        self.tool_root(root, cx)
     }
+}
+
+fn byte_label(bytes: u64) -> String {
+    for (size, unit) in [(1u64 << 30, "GiB"), (1 << 20, "MiB"), (1 << 10, "KiB")] {
+        if bytes >= size {
+            return format!("{:.1} {unit}", bytes as f64 / size as f64);
+        }
+    }
+    format!("{bytes} B")
 }
 
 fn table_header() -> Div {
@@ -1088,6 +1065,15 @@ fn toolbar() -> Div {
 
 impl Studio {
     fn save_text(&mut self, name: &str, text: String, cx: &mut Context<Self>) {
+        self.save_file(name, move || Ok(text.into_bytes()), cx);
+    }
+
+    fn save_file(
+        &mut self,
+        name: &str,
+        generate: impl FnOnce() -> anyhow::Result<Vec<u8>> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
         if self.busy.is_some() {
             return;
         }
@@ -1102,15 +1088,17 @@ impl Studio {
                 };
                 let label = path.display().to_string();
                 runtime
-                    .run_blocking(move || write_atomic(&path, text.as_bytes()))
+                    .run_blocking(move || write_atomic(&path, &generate()?))
                     .await?;
                 Ok::<_, anyhow::Error>(Some(label))
             }
             .await;
             let _ = this.update(cx, |s, cx| {
                 match result {
-                    Ok(Some(label)) => s.message = Some(format!("已保存到 {label}")),
-                    Err(e) => s.error = Some(format!("保存失败 · {e:#}")),
+                    Ok(Some(label)) => {
+                        s.message = Some(tf!("已保存到 {label}", "Saved to {label}"))
+                    }
+                    Err(e) => s.error = Some(tf!("保存失败 · {e:#}", "Could not save · {e:#}")),
                     _ => {}
                 }
                 cx.notify();
@@ -1122,8 +1110,24 @@ impl Studio {
 impl Studio {
     fn sql_preview(&mut self, code: &str, w: &mut Window, cx: &mut Context<Self>) -> Div {
         let language = crate::sql_highlighting::language_for(self.kind());
-        if self.preview.as_ref().is_none_or(|(old, _)| old != code) {
+        self.code_preview(code, language, tr("命令预览"), w, cx)
+    }
+
+    fn code_preview(
+        &mut self,
+        code: &str,
+        language: &'static str,
+        label: &'static str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        if self
+            .preview
+            .as_ref()
+            .is_none_or(|(lang, old, _)| *lang != language || old != code)
+        {
             self.preview = Some((
+                language,
                 code.into(),
                 cx.new(|cx| {
                     EditorState::new(w, cx)
@@ -1133,8 +1137,8 @@ impl Studio {
                 }),
             ));
         }
-        let Some((_, editor)) = &self.preview else {
-            return div().child("无法打开命令预览");
+        let Some((_, _, editor)) = &self.preview else {
+            return div().child(tr("无法打开命令预览"));
         };
         div().flex_1().min_h_0().p_2().child(
             Editor::new(editor)
@@ -1142,25 +1146,29 @@ impl Studio {
                 .bordered(false)
                 .appearance(false)
                 .h(relative(1.))
-                .aria_label("命令预览")
+                .aria_label(label)
                 .text_size(px(13.))
                 .line_height(relative(1.55)),
         )
     }
     fn sql_actions(&self, sql: Option<String>, file: &'static str, cx: &Context<Self>) -> Div {
-        let nosql = matches!(self.kind(), DatabaseKind::MongoDb | DatabaseKind::Redis);
+        let nosql = !self.kind().is_sql();
         let disabled = sql.is_none() || self.busy.is_some();
         let open = sql.unwrap_or_default();
         let save = open.clone();
         let copy = open.clone();
         footer()
-            .child(caption("在查询编辑器中核对后执行").truncate())
+            .child(caption(tr("在查询编辑器中核对后执行")).truncate())
             .child(div().flex_1())
             .child(
                 icon_btn(
                     "copy-tool-sql",
                     I::Copy,
-                    if nosql { "复制命令" } else { "复制 SQL" },
+                    if nosql {
+                        tr("复制命令")
+                    } else {
+                        tr("复制 SQL")
+                    },
                 )
                 .disabled(disabled)
                 .on_click(
@@ -1171,13 +1179,17 @@ impl Studio {
                 tool(
                     "save-tool-sql",
                     I::Download,
-                    if nosql { "保存命令" } else { "保存 SQL" },
+                    if nosql {
+                        tr("保存命令")
+                    } else {
+                        tr("保存 SQL")
+                    },
                 )
                 .disabled(disabled)
                 .on_click(cx.listener(move |s, _, _, cx| s.save_text(file, save.clone(), cx))),
             )
             .child(
-                action_btn("edit-tool-sql", I::SquareTerminal, "在查询中打开")
+                action_btn("edit-tool-sql", I::SquareTerminal, tr("在查询中打开"))
                     .disabled(disabled)
                     .on_click(
                         cx.listener(move |s, _, w, cx| s.to_editor(open.clone(), false, w, cx)),

@@ -5,7 +5,10 @@ use std::ops::Range;
 use anyhow::{Context as _, Result, ensure};
 
 use super::{BYTES_PER_PAGE, DatabaseKind, DbValue, TEXT_PER_PAGE, files::Format};
-use crate::db::schema::TableColumn;
+use crate::{
+    db::schema::TableColumn,
+    i18n::{tf, tr},
+};
 
 #[derive(Clone, Copy)]
 pub(super) enum Content<'a> {
@@ -130,7 +133,7 @@ pub(super) fn unhex(input: &str) -> Result<Vec<u8>> {
         .collect::<String>();
     ensure!(
         hex.len().is_multiple_of(2) && hex.is_ascii(),
-        "每个字节需要两位十六进制数字"
+        tr("每个字节需要两位十六进制数字")
     );
     (0..hex.len())
         .step_by(2)
@@ -138,10 +141,13 @@ pub(super) fn unhex(input: &str) -> Result<Vec<u8>> {
             let pair = &hex[i..i + 2];
             ensure!(
                 pair.as_bytes().iter().all(u8::is_ascii_hexdigit),
-                "第 {} 字节不是有效的十六进制数",
-                i / 2 + 1
+                tf!(
+                    "第 {} 字节不是有效的十六进制数",
+                    "Byte {} is not a valid hex number",
+                    i / 2 + 1
+                )
             );
-            u8::from_str_radix(pair, 16).context("十六进制数字无效")
+            u8::from_str_radix(pair, 16).context(tr("十六进制数字无效"))
         })
         .collect()
 }

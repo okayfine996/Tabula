@@ -3,6 +3,7 @@ use anyhow::{Result, ensure};
 use super::*;
 use crate::{
     db::{quote_identifier, schema::ForeignKeySchema},
+    i18n::{tf, tr},
     studio::{builder::Comparison, short_value},
 };
 
@@ -19,7 +20,7 @@ async fn options(
     needle: &str,
 ) -> Result<Vec<(DbValue, String)>> {
     if let Some(ns) = fk.referenced_schema.as_ref().filter(|s| !s.is_empty())
-        && matches!(db.kind, DatabaseKind::Postgres | DatabaseKind::Mysql)
+        && db.kind.rules().text.qualified
     {
         db.namespace = ns.to_owned()
     }
@@ -30,14 +31,14 @@ async fn options(
             .iter()
             .filter(|c| c.primary_key)
             .collect::<Vec<_>>();
-        ensure!(pk.len() == 1, "无法推断被引用的单列主键");
+        ensure!(pk.len() == 1, tr("无法推断被引用的单列主键"));
         &pk[0].name
     } else {
         &fk.referenced_column
     };
     ensure!(
         schema.columns.iter().any(|c| c.name == *key),
-        "被引用的字段不存在"
+        tr("被引用的字段不存在")
     );
     let column = quote_identifier(&db.kind, key);
     let mut columns = vec![column.clone()];
@@ -47,8 +48,8 @@ async fn options(
         "label",
         "display_name",
         "code",
-        "名称",
-        "标题",
+        tr("名称"),
+        tr("标题"),
     ]
     .into_iter()
     .find_map(|name| {
@@ -61,11 +62,7 @@ async fn options(
     }
     let mut source = db.object(&schema.name);
     if !needle.is_empty() {
-        let ty = match db.kind {
-            DatabaseKind::Mysql => "CHAR",
-            DatabaseKind::SqlServer => "NVARCHAR(MAX)",
-            _ => "TEXT",
-        };
+        let ty = db.kind.rules().text.cast_text;
         let filter = Comparison::Contains.sql(&db.kind, needle, false)?;
         let filters = columns
             .iter()
@@ -97,7 +94,7 @@ impl Records {
         let Some(fk) = self.page.fk(col).cloned() else {
             return;
         };
-        let needle = input("按键值或名称搜索", w, cx);
+        let needle = input(tr("按键值或名称搜索"), w, cx);
         w.focus(needle.read(cx).presentation().focus_handle(), cx);
         cx.subscribe(&needle, |s, _, e: &InputEvent, cx| {
             if matches!(e, InputEvent::PressEnter { .. }) {
@@ -188,14 +185,16 @@ impl Records {
             .overflow_hidden()
             .child(
                 bar()
-                    .child(tool("fk-back", I::ArrowLeft, "返回").on_click(cx.listener(
-                        |s, _, _, cx| {
-                            s.lookup = None;
-                            s.busy = false;
-                            s.error = None;
-                            cx.notify()
-                        },
-                    )))
+                    .child(
+                        tool("fk-back", I::ArrowLeft, tr("返回")).on_click(cx.listener(
+                            |s, _, _, cx| {
+                                s.lookup = None;
+                                s.busy = false;
+                                s.error = None;
+                                cx.notify()
+                            },
+                        )),
+                    )
                     .child(div().font_medium().child(format!(
                         "{} → {}.{}",
                         view.fk.column, view.fk.referenced_table, view.fk.referenced_column
@@ -208,19 +207,23 @@ impl Records {
                         div().flex_1().child(
                             Input::new(&view.needle)
                                 .disabled(self.busy)
-                                .aria_label("筛选外键值"),
+                                .aria_label(tr("筛选外键值")),
                         ),
                     )
                     .child(
-                        action_btn("fk-search", I::Search, "搜索")
+                        action_btn("fk-search", I::Search, tr("搜索"))
                             .disabled(self.busy)
                             .on_click(cx.listener(|s, _, _, cx| s.load_lookup(cx))),
                     ),
             )
             .child(bar().h(px(33.)).bg(panel()).child(note(if self.busy {
-                "加载中…".into()
+                tr("加载中…").into()
             } else {
-                format!("{} 个候选值 · 最多显示 100 条", view.values.len())
+                tf!(
+                    "{} 个候选值 · 最多显示 100 条",
+                    "{} candidates · at most 100 shown",
+                    view.values.len()
+                )
             })))
             .child(
                 div()

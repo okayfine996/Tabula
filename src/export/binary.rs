@@ -15,6 +15,7 @@ use parquet::{
 use tokio_util::sync::CancellationToken;
 
 use super::{DbValue, QueryResultSet, StreamFormat, export_checkpoint};
+use crate::i18n::{tf, tr};
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 enum CellType {
@@ -114,15 +115,20 @@ impl Binary {
                 Encoder::Parquet(Box::new(SerializedFileWriter::new(file, schema, props)?))
             }
             StreamFormat::Dbf => {
-                ensure!(types.len() <= 255, "DBF 最多支持 255 列");
+                ensure!(types.len() <= 255, tr("DBF 最多支持 255 列"));
                 let mut builder = dbase::TableWriterBuilder::with_encoding(dbase::Unicode);
                 for (c, kind) in result.columns.iter().zip(&types) {
                     ensure!(
                         !c.name.contains('\0') && c.name.trim() == c.name,
-                        "DBF 不接受含空字符或首尾空格的字段名"
+                        tr("DBF 不接受含空字符或首尾空格的字段名")
                     );
                     let field = dbase::FieldName::try_from(c.name.as_str()).map_err(|_| {
-                        anyhow::anyhow!("DBF 字段名最多 11 字节，请用列别名缩短 {}", c.name)
+                        anyhow::anyhow!(tf!(
+                            "DBF 字段名最多 11 字节，请用列别名缩短 {}",
+                            "A DBF column name has at most 11 bytes. Shorten {} with a column \
+                             alias",
+                            c.name
+                        ))
                     })?;
                     builder = match kind {
                         CellType::Boolean => builder.add_logical_field(field),
@@ -154,7 +160,7 @@ impl Binary {
                     for (i, kind) in self.types.iter().enumerate() {
                         export_checkpoint(cancel, None)?;
                         let field = &result.columns[i].name;
-                        let mut col = group.next_column()?.context("Parquet 字段数量不匹配")?;
+                        let mut col = group.next_column()?.context(tr("Parquet 字段数量不匹配"))?;
                         let levels = chunk
                             .iter()
                             .map(|row| i16::from(!matches!(row[i], DbValue::Null)))
@@ -164,10 +170,12 @@ impl Binary {
                             .map(|row| &row[i])
                             .filter(|v| !matches!(v, DbValue::Null));
                         let mismatch = || {
-                            anyhow::anyhow!(
+                            anyhow::anyhow!(tf!(
                                 "字段 {field} 的值与首批类型不一致，请在 SQL \
-                                 中转换为统一类型后导出"
-                            )
+                                 中转换为统一类型后导出",
+                                "The values of column {field} do not match the type of the first \
+                                 batch. Convert them to one type in SQL before you export"
+                            ))
                         };
                         let count = match kind {
                             CellType::Boolean => {
@@ -230,7 +238,7 @@ impl Binary {
                         };
                         ensure!(
                             count == levels.iter().filter(|&&l| l != 0).count(),
-                            "Parquet 写入列不完整"
+                            tr("Parquet 写入列不完整")
                         );
                         col.close()?;
                     }
@@ -243,7 +251,7 @@ impl Binary {
             }
             Encoder::Dbf(writer) => {
                 for row in result.rows.iter() {
-                    ensure!(self.written < u32::MAX as u64, "DBF 记录数超过限制");
+                    ensure!(self.written < u32::MAX as u64, tr("DBF 记录数超过限制"));
                     let mut record = dbase::Record::default();
                     for ((c, kind), v) in result.columns.iter().zip(&self.types).zip(row) {
                         let value = match (kind, v) {
@@ -251,15 +259,23 @@ impl Binary {
                             (CellType::Boolean, DbValue::Bool(b)) => {
                                 dbase::FieldValue::Logical(Some(*b))
                             }
-                            (CellType::Boolean, _) => bail!("DBF 逻辑值类型不匹配 · {}", c.name),
+                            (CellType::Boolean, _) => bail!(tf!(
+                                "DBF 逻辑值类型不匹配 · {}",
+                                "A DBF logical value has the wrong type · {}",
+                                c.name
+                            )),
                             (_, DbValue::Null) => dbase::FieldValue::Character(None),
                             _ => {
                                 let s = v.display();
                                 ensure!(
                                     s.len() <= 254 && !s.contains('\0'),
-                                    "DBF 第 {} 行的 {} 含空字符或超过 254 字节，请改用 Parquet",
-                                    self.written + 1,
-                                    c.name
+                                    tf!(
+                                        "DBF 第 {} 行的 {} 含空字符或超过 254 字节，请改用 Parquet",
+                                        "DBF row {}, column {} has null characters or exceeds 254 \
+                                         bytes. Use Parquet instead",
+                                        self.written + 1,
+                                        c.name
+                                    )
                                 );
                                 dbase::FieldValue::Character(Some(s))
                             }

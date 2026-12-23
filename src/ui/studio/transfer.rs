@@ -1,15 +1,21 @@
 use dbtools::{
     Source,
     changes::Destination,
-    transfer::{Mapping, Method, Request, by_name},
+    transfer::{Mapping, Method, Request, by_name, free_name, stream::Progress},
 };
 use zeroize::Zeroizing;
 
 use super::*;
+use crate::{
+    db::carried_name,
+    engine,
+    i18n::{tf, tr},
+    state::RawQueryLogger,
+};
 
 pub(super) fn connection_label(c: &ConnectionConfig) -> String {
     let database = database_name(c);
-    let schema = if c.kind == DatabaseKind::Postgres {
+    let schema = if c.kind.spans_schemas() {
         c.schema
             .as_deref()
             .filter(|s| !s.is_empty())
@@ -36,6 +42,8 @@ pub(super) struct Transfer {
     update: bool,
     delete: bool,
     limit: usize,
+    streamed: bool,
+    batch: u32,
 }
 impl Transfer {
     pub fn new(w: &mut Window, cx: &mut Context<Studio>) -> Self {
@@ -46,12 +54,12 @@ impl Transfer {
             secret: cx.new(|cx| {
                 InputState::new(w, cx)
                     .masked(true)
-                    .placeholder("目标连接密码")
+                    .placeholder(tr("目标连接密码"))
             }),
             target: None,
             tables: vec![],
             existing: String::new(),
-            name: text_input("新表名", "", w, cx),
+            name: text_input(tr("新表名"), "", w, cx),
             left: None,
             right: None,
             mapping: vec![],
@@ -59,6 +67,8 @@ impl Transfer {
             update: true,
             delete: false,
             limit: 10_000,
+            streamed: false,
+            batch: 1000,
         }
     }
     pub fn note_created(&mut self, name: &str) {
@@ -79,11 +89,12 @@ impl Transfer {
         self.mapping.clear();
         self.right = None;
     }
-    fn use_target(&mut self, target: Destination, tables: Vec<String>) {
+    fn use_target(&mut self, source: &DatabaseKind, target: Destination, tables: Vec<String>) {
         self.reset_target();
+        let from = carried_name(source, &target.db.kind, &self.from);
         self.existing = tables
             .iter()
-            .find(|t| **t == self.from)
+            .find(|t| **t == from)
             .or_else(|| tables.first())
             .cloned()
             .unwrap_or_default();
@@ -91,7 +102,118 @@ impl Transfer {
         self.target = Some(target);
     }
 }
+/// A table remembered by `复制表`, to be pasted into this or another connection.
+#[derive(Clone)]
+pub(in crate::ui) struct CopiedTable {
+    pub config: ConnectionConfig,
+    pub table: String,
+}
+
+async fn open_source(
+    config: &ConnectionConfig,
+    password: Option<Zeroizing<String>>,
+    logger: RawQueryLogger,
+) -> anyhow::Result<Source> {
+    anyhow::ensure!(
+        !config.lacks_file(),
+        tr("请选择已存在的 SQLite 文件。独立的内存库只能在当前连接中使用")
+    );
+    let driver = engine::open(config, password, !config.prompt_password, logger).await?;
+    let namespace = dbtools::namespace(config, driver.as_ref()).await?;
+    Ok(Source {
+        driver,
+        kind: config.kind.clone(),
+        namespace,
+    })
+}
+
+impl Workspace {
+    pub(in crate::ui) fn copy_table(&mut self, table: String, cx: &mut Context<Self>) {
+        let Some(active) = &self.active else { return };
+        *self.notice.lock() = tf!(
+            "已复制表 {table}，可在任一关系数据库连接中粘贴",
+            "Table {table} copied. You can paste it in any relational database connection"
+        );
+        self.copied_table = Some(CopiedTable {
+            config: active.config.clone(),
+            table,
+        });
+        cx.notify();
+    }
+
+    /// The copied table, when the active connection can receive it.
+    pub(in crate::ui) fn pasteable_table(&self) -> Option<&CopiedTable> {
+        let active = self.active.as_ref()?;
+        (dbtools::relational(&active.config.kind) && !active.config.read_only)
+            .then_some(self.copied_table.as_ref()?)
+    }
+
+    pub(in crate::ui) fn paste_table(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(copied) = self.pasteable_table().cloned() else {
+            return;
+        };
+        self.show_tool(Page::Transfer, None, w, cx);
+        if let Some(studio) = self.studio.clone() {
+            studio.update(cx, |s, cx| s.paste_table(copied, cx));
+        }
+    }
+}
+
 impl Studio {
+    fn paste_table(&mut self, copied: CopiedTable, cx: &mut Context<Self>) {
+        if self.busy.is_some() || self.page != Page::Transfer {
+            return;
+        }
+        let CopiedTable { config, table } = copied;
+        let local = (config.id == self.active.config.id
+            && config.database == self.active.config.database
+            && config.schema == self.active.config.schema)
+            .then(|| self.source());
+        if local.is_none() && (config.prompt_password || config.is_demo) {
+            self.error = Some(tf!(
+                "{} 不能在后台重新打开，请切换到该连接，再用「数据传输」选择目标",
+                "{} cannot be reopened in the background. Switch to that connection, then select \
+                 the target in data transfer",
+                config.name
+            ));
+            cx.notify();
+            return;
+        }
+        let logger = self.state.raw_query_logger(config.name.clone());
+        let target = self.active_destination();
+        let progress = self.watch_transfer(tr("正在读取源表"), cx);
+        self.run(
+            tf!("正在准备粘贴 {table}", "Preparing to paste {table}"),
+            move |cancel| async move {
+                let source = match local {
+                    Some(source) => source,
+                    None => open_source(&config, None, logger).await?,
+                };
+                dbtools::check_cancel(&cancel)?;
+                let name = free_name(&source.kind, &target.db, &table).await?;
+                let request = Request::copy(table, name);
+                let schema = source.schema(&request.from).await?;
+                if dbtools::transfer::stream::pageable(&source.kind, &target.db.kind, &schema) {
+                    let stream = request
+                        .prepare_stream(source, target, 1000, &progress, &cancel)
+                        .await?;
+                    Ok((Some(stream), None))
+                } else {
+                    let plan = request.prepare(&source, target, &cancel).await?;
+                    Ok((None, Some(plan)))
+                }
+            },
+            |s, (stream, plan), _| {
+                if let Some(stream) = stream {
+                    s.review_stream(stream);
+                } else if let Some(plan) = plan {
+                    s.review_plan(plan);
+                }
+            },
+            cx,
+        );
+    }
+
     pub(super) fn init_transfer(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.transfer.config.is_some() {
             if self.page == Page::Transfer
@@ -125,7 +247,11 @@ impl Studio {
                 .filter(|t| !self.views.contains(*t))
                 .cloned()
                 .collect();
-            self.transfer.use_target(self.active_destination(), tables);
+            self.transfer.use_target(
+                &self.active.config.kind.clone(),
+                self.active_destination(),
+                tables,
+            );
         }
         self.transfer.config = Some(config);
         self.load_mapping(cx);
@@ -157,49 +283,20 @@ impl Studio {
         };
         self.transfer.reset_target();
         self.run(
-            "正在读取目标库",
+            tr("正在读取目标库"),
             move |cancel| async move {
-                if config.kind == DatabaseKind::Sqlite {
-                    let path = config.sqlite_path.as_deref().unwrap_or_default();
-                    anyhow::ensure!(
-                        !path.is_empty()
-                            && path != ":memory:"
-                            && std::path::Path::new(path).is_file(),
-                        "请选择已存在的 SQLite 文件。独立的内存库无法作为持久目标"
-                    );
-                }
-                let driver = super::super::connections::open_driver(
-                    &config,
-                    password,
-                    !config.prompt_password,
-                    logger,
-                )
-                .await?;
+                let db = open_source(&config, password, logger).await?;
                 dbtools::check_cancel(&cancel)?;
-                let namespace = if config.kind == DatabaseKind::Postgres
-                    && config.catalog_namespace().is_empty()
-                {
-                    driver
-                        .current_schema()
-                        .await?
-                        .context("当前连接没有可用的 PostgreSQL 架构")?
-                } else {
-                    config.catalog_namespace().into()
-                };
-                let tables = driver.list_tables(&namespace).await?;
-                let db = Source {
-                    driver,
-                    kind: config.kind.clone(),
-                    namespace,
-                };
+                let tables = db.driver.list_tables(&db.namespace).await?;
                 let target = Destination {
                     db,
                     label: connection_label(&config),
                     read_only: config.read_only,
                 };
+                let wanted = carried_name(&src.kind, &target.db.kind, &from);
                 let selected = tables
                     .iter()
-                    .find(|t| **t == from)
+                    .find(|t| **t == wanted)
                     .or_else(|| tables.first());
                 let pair = if let Some(name) = selected
                     && !from.is_empty()
@@ -209,10 +306,10 @@ impl Studio {
                     None
                 };
                 dbtools::check_cancel(&cancel)?;
-                Ok((target, tables, pair))
+                Ok((src.kind, target, tables, pair))
             },
-            |s, (target, tables, pair), _| {
-                s.transfer.use_target(target, tables);
+            |s, (kind, target, tables, pair), _| {
+                s.transfer.use_target(&kind, target, tables);
                 if let Some((left, right)) = pair {
                     s.assign_mapping(left, right);
                 }
@@ -248,7 +345,7 @@ impl Studio {
         }
         let source = self.source();
         self.run(
-            "正在读取字段",
+            tr("正在读取字段"),
             move |cancel| async move {
                 let left = source.schema(&from).await?;
                 dbtools::check_cancel(&cancel)?;
@@ -278,13 +375,72 @@ impl Studio {
             limit: t.limit,
         };
         let source = self.source();
+        if t.streamed && t.method != Method::Sync {
+            let batch = t.batch;
+            let progress = self.watch_transfer(tr("正在校验"), cx);
+            self.run(
+                tr("正在读取分批预览"),
+                move |cancel| async move {
+                    req.prepare_stream(source, dest, batch, &progress, &cancel)
+                        .await
+                },
+                |s, stream, _| s.review_stream(stream),
+                cx,
+            );
+            return;
+        }
         self.run(
-            "正在比较数据",
+            tr("正在比较数据"),
             move |cancel| async move { req.prepare(&source, dest, &cancel).await },
             |s, p, _| s.review_plan(p),
             cx,
         )
     }
+    pub(super) fn watch_transfer(
+        &self,
+        label: &'static str,
+        cx: &mut Context<Self>,
+    ) -> Arc<Progress> {
+        let progress = Arc::new(Progress::default());
+        let watch = Arc::downgrade(&progress);
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(180))
+                    .await;
+                let Some(p) = watch.upgrade() else {
+                    break;
+                };
+                let (done, total) = p.status();
+                if this
+                    .update(cx, |s, cx| {
+                        let Some((message, cancel)) = &mut s.busy else {
+                            return false;
+                        };
+                        *message = if cancel.is_cancelled() {
+                            tr("正在等待当前批次结束…").into()
+                        } else if total == 0 {
+                            format!("{label}…")
+                        } else {
+                            tf!(
+                                "{label}  {done} / {total} 行",
+                                "{label}  {done} / {total} rows"
+                            )
+                        };
+                        cx.notify();
+                        true
+                    })
+                    .ok()
+                    != Some(true)
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+        progress
+    }
+
     pub(super) fn endpoint_controls(&self, compact: bool, cx: &Context<Self>) -> Div {
         let t = &self.transfer;
         let comparing = self.page == Page::Compare;
@@ -307,21 +463,21 @@ impl Studio {
                 .child(heading(
                     I::ArrowLeftRight,
                     if comparing {
-                        "比较方向"
+                        tr("比较方向")
                     } else {
-                        "传输方向"
+                        tr("传输方向")
                     },
                 ))
                 .child(div().flex_1())
                 .when(c.read_only, |b| {
-                    b.child(caption("目标只读 · 可比较和导出").text_color(warning()))
+                    b.child(caption(tr("目标只读 · 可比较和导出")).text_color(warning()))
                 }),
         );
         let width = if compact { 278. } else { 360. };
         content = content.child(
             row()
                 .gap_2()
-                .child(caption("来源").w(px(46.)))
+                .child(caption(tr("来源")).w(px(46.)))
                 .child(
                     cell(
                         width,
@@ -335,9 +491,9 @@ impl Studio {
                 )
                 .when(full, |r| {
                     r.child(caption(if bulk {
-                        "所选源表"
+                        tr("所选源表")
                     } else {
-                        "全部表与视图"
+                        tr("全部表与视图")
                     }))
                 })
                 .when(!full, |r| {
@@ -345,7 +501,7 @@ impl Studio {
                         "source-name",
                         if compact { 211. } else { 270. },
                         if t.from.is_empty() {
-                            "选择源表".to_owned()
+                            tr("选择源表").to_owned()
                         } else {
                             t.from.clone()
                         },
@@ -367,7 +523,7 @@ impl Studio {
         );
         let dest = row()
             .gap_2()
-            .child(caption("目标").w(px(46.)))
+            .child(caption(tr("目标")).w(px(46.)))
             .child(choice(
                 "dest-profile",
                 width,
@@ -379,16 +535,16 @@ impl Studio {
         let dest = if t.target.is_some() {
             if full {
                 dest.child(caption(if bulk {
-                    "按表名匹配"
+                    tr("按表名匹配")
                 } else {
-                    "全部表与视图"
+                    tr("全部表与视图")
                 }))
             } else if !comparing && t.method == Method::Create {
                 dest.child(
                     div().w(px(if compact { 211. } else { 270. })).child(
                         Input::new(&t.name)
                             .small()
-                            .aria_label("新建目标表名")
+                            .aria_label(tr("新建目标表名"))
                             .disabled(self.busy.is_some()),
                     ),
                 )
@@ -397,7 +553,7 @@ impl Studio {
                     "target-name",
                     if compact { 211. } else { 270. },
                     if t.existing.is_empty() {
-                        "无可用目标表".into()
+                        tr("无可用目标表").into()
                     } else {
                         t.existing.clone()
                     },
@@ -414,11 +570,11 @@ impl Studio {
                 r.child(
                     div()
                         .w(px(160.))
-                        .child(Input::new(&t.secret).aria_label("目标密码").small()),
+                        .child(Input::new(&t.secret).aria_label(tr("目标密码")).small()),
                 )
             })
             .child(
-                tool("connect-target", I::Plug, "连接目标")
+                tool("connect-target", I::Plug, tr("连接目标"))
                     .disabled(self.busy.is_some())
                     .on_click(cx.listener(|s, _, w, cx| s.connect_destination(w, cx))),
             )
@@ -431,15 +587,16 @@ impl Studio {
         let source_width = if compact { 222. } else { 304. };
         let mut list = column().child(
             toolbar()
-                .child(heading(I::TableColumnsSplit, "字段映射"))
+                .child(heading(I::TableColumnsSplit, tr("字段映射")))
                 .child(div().flex_1())
-                .child(caption(format!(
+                .child(caption(tf!(
                     "已映射 {} / {}",
+                    "{} / {} mapped",
                     t.mapping.iter().filter(|m| m.source.is_some()).count(),
                     t.mapping.len()
                 )))
                 .child(
-                    tool("reset-mapping", I::RotateCcw, "按名称匹配")
+                    tool("reset-mapping", I::RotateCcw, tr("按名称匹配"))
                         .disabled(self.busy.is_some())
                         .on_click(cx.listener(|s, _, _, cx| s.load_mapping(cx))),
                 ),
@@ -447,14 +604,14 @@ impl Studio {
         let (Some(left), Some(right)) = (&t.left, &t.right) else {
             return list;
         };
-        let mut source = vec!["跳过这个字段".to_string()];
+        let mut source = vec![tr("跳过这个字段").to_string()];
         source.extend(left.columns.iter().map(|c| c.name.clone()));
         list = list.child(
             table_header()
-                .child(cell(source_width, "来源字段"))
+                .child(cell(source_width, tr("来源字段")))
                 .child(cell(22., ""))
-                .child(cell(0., "目标字段"))
-                .child(cell(148., "目标类型")),
+                .child(cell(0., tr("目标字段")))
+                .child(cell(148., tr("目标类型"))),
         );
         for (i, m) in t.mapping.iter().enumerate() {
             let Some(field) = right.columns.iter().find(|col| col.name == m.target) else {
@@ -466,7 +623,9 @@ impl Studio {
                     .child(choice(
                         ("transfer-col", i),
                         source_width,
-                        m.source.clone().unwrap_or_else(|| "跳过这个字段".into()),
+                        m.source
+                            .clone()
+                            .unwrap_or_else(|| tr("跳过这个字段").into()),
                         source.clone(),
                         cx,
                         move |s, j, _, _| {
@@ -504,9 +663,9 @@ impl Studio {
         let t = &self.transfer;
         let mut modes = toolbar();
         for (i, (mode, label)) in [
-            (Method::Create, "复制到新表"),
-            (Method::Append, "追加到已有表"),
-            (Method::Sync, "比较与同步"),
+            (Method::Create, tr("复制到新表")),
+            (Method::Append, tr("追加到已有表")),
+            (Method::Sync, tr("比较与同步")),
         ]
         .into_iter()
         .enumerate()
@@ -526,18 +685,57 @@ impl Studio {
                     })),
             );
         }
-        let limits = [1000, 10_000, 50_000, 100_000];
-        modes = modes
-            .child(div().flex_1())
-            .child(caption("每表上限"))
-            .child(choice(
-                "transfer-max",
-                126.,
-                format!("{} 行", t.limit),
-                limits.iter().map(|n| format!("{n} 行")).collect(),
+        let stream = t.streamed && t.method != Method::Sync;
+        modes = modes.child(div().flex_1());
+        if t.method != Method::Sync {
+            modes = modes.child(
+                switch("transfer-stream", tr("按主键分批"), stream).on_click(cx.listener(
+                    |s, _, _, cx| {
+                        if s.busy.is_none() {
+                            s.transfer.streamed = !s.transfer.streamed;
+                            s.error = None;
+                            s.message = None;
+                            cx.notify();
+                        }
+                    },
+                )),
+            );
+        }
+        if stream {
+            let batches = [250, 500, 1000, 2000, 5000];
+            modes = modes.child(choice(
+                "transfer-size",
+                130.,
+                tf!("每批 {} 行", "{} rows per batch", t.batch),
+                batches
+                    .iter()
+                    .map(|n| tf!("每批 {n} 行", "{n} rows per batch"))
+                    .collect(),
                 cx,
-                move |s, i, _, _| s.transfer.limit = limits[i],
+                move |s, i, _, _| {
+                    if let Some(&n) = batches.get(i) {
+                        s.transfer.batch = n
+                    }
+                },
             ));
+        } else {
+            let limits = [1000, 10_000, 50_000, 100_000];
+            modes = modes.child(choice(
+                "transfer-max",
+                if compact { 146. } else { 156. },
+                tf!("上限 {} 行", "At most {} rows", t.limit),
+                limits
+                    .iter()
+                    .map(|n| tf!("上限 {n} 行", "At most {n} rows"))
+                    .collect(),
+                cx,
+                move |s, i, _, _| {
+                    if let Some(&n) = limits.get(i) {
+                        s.transfer.limit = n
+                    }
+                },
+            ));
+        }
         let ready = match t.method {
             Method::Create => !t.name.read(cx).value().trim().is_empty(),
             Method::Sync | Method::Append => !t.existing.is_empty() && !t.mapping.is_empty(),
@@ -548,9 +746,9 @@ impl Studio {
         if t.method == Method::Sync {
             let mut options = row().gap_2();
             for (i, (label, on)) in [
-                ("新增缺失行", t.insert),
-                ("更新不同的行", t.update),
-                ("删除目标独有行", t.delete),
+                (tr("新增缺失行"), t.insert),
+                (tr("更新不同的行"), t.update),
+                (tr("删除目标独有行"), t.delete),
             ]
             .into_iter()
             .enumerate()
@@ -574,24 +772,22 @@ impl Studio {
             }
             body = body.child(
                 section()
-                    .child(heading(I::GitMerge, "同步规则"))
+                    .child(heading(I::GitMerge, tr("同步规则")))
                     .child(options)
-                    .child(caption(
-                        "按目标表完整主键比较，未映射的列保留原值。\
-                         源和目标必须能在上限内完整读取。",
-                    )),
+                    .child(caption(tr("按目标表完整主键比较，未映射的列保留原值。\
+                                       源和目标必须能在上限内完整读取。"))),
             );
         }
         if t.method == Method::Create {
             body = body.child(
                 section()
-                    .child(heading(I::Table2, "新表结构"))
-                    .child(caption(
-                        "根据源字段创建新表并复制数据，保留主键和非空约束，可在预览中核对类型。",
-                    ))
-                    .child(caption(
-                        "索引、触发器、外键和默认值需要单独迁移。目标名称必须尚未使用。",
-                    )),
+                    .child(heading(I::Table2, tr("新表结构")))
+                    .child(caption(tr(
+                        "根据源字段创建新表并复制数据，保留主键和非空约束，可在预览中核对类型。"
+                    )))
+                    .child(caption(tr(
+                        "索引、触发器、外键和默认值需要单独迁移。目标名称必须尚未使用。"
+                    ))),
             );
         } else if t.target.is_some() {
             body = body.child(self.mapping_rows(compact, cx));
@@ -604,14 +800,26 @@ impl Studio {
             .child(
                 footer()
                     .child(
-                        caption("预览期间不会写入目标库。超过上限时停止。")
-                            .flex_1()
-                            .truncate(),
+                        caption(if stream {
+                            tr("逐批校验全部数据，确认后分批提交。需要源表有主键。")
+                        } else {
+                            tr("预览期间不会写入目标库。超过上限时停止。")
+                        })
+                        .flex_1()
+                        .truncate(),
                     )
                     .child(
-                        action_btn("transfer-preview", I::ListChecks, "比较并预览")
-                            .disabled(!ready)
-                            .on_click(cx.listener(|s, _, _, cx| s.prepare_transfer(cx))),
+                        action_btn(
+                            "transfer-preview",
+                            I::ListChecks,
+                            if stream {
+                                tr("校验并预览")
+                            } else {
+                                tr("比较并预览")
+                            },
+                        )
+                        .disabled(!ready)
+                        .on_click(cx.listener(|s, _, _, cx| s.prepare_transfer(cx))),
                     ),
             )
     }

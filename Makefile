@@ -1,6 +1,11 @@
 build:
 	@cargo build --workspace
 
+# Optional nightly with rustc-codegen-cranelift-preview and the project's MSRV.
+CRANELIFT_TOOLCHAIN ?= nightly-2026-12-19
+build-cranelift:
+	@cargo +$(CRANELIFT_TOOLCHAIN) --config .cargo/cranelift.toml build --workspace --locked
+
 check:
 	@cargo check --workspace --all-targets --all-features
 
@@ -16,8 +21,15 @@ test:
 	@if [ -f src/lib.rs ]; then cargo test --workspace --all-features --doc; fi
 
 # Separate from 'test' because these suites download and start real servers.
+# Suites that run at the same time. Each one starts its own servers, and several Oracle
+# containers at once can slow the checks down until they time out.
+DOCKER_JOBS ?= 1
+
 test-docker:
-	@python3 scripts/docker-tests.py --pairs --topologies --pg-debugger --secure $(if $(PSQLODBC_DRIVER),--odbc-postgres-driver "$$PSQLODBC_DRIVER")
+	@python3 scripts/docker-tests.py --jobs $(DOCKER_JOBS) --pairs --topologies --pg-debugger --secure --mail --accounts --kerberos $(if $(PSQLODBC_DRIVER),--odbc-postgres-driver "$$PSQLODBC_DRIVER")
+
+test-docker-redis:
+	@python3 scripts/docker-tests.py redis redis-json --topologies
 
 test-docker-secure:
 	@python3 scripts/docker-tests.py --secure
@@ -64,4 +76,4 @@ release:
 update-submodule:
 	@git submodule update --init --recursive --remote
 
-.PHONY: build check fmt lint test test-docker test-docker-secure audit ci doc-backend check-agent-sync release update-submodule
+.PHONY: build build-cranelift check fmt lint test test-docker test-docker-redis test-docker-secure audit ci doc-backend check-agent-sync release update-submodule

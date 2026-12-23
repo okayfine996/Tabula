@@ -1,4 +1,5 @@
 use super::*;
+use crate::i18n::{tf, tr};
 
 impl Mongo {
     fn reset_stage(
@@ -71,9 +72,9 @@ impl Studio {
                 self.mongo.q.aggregate = true;
                 self.mongo.reset_stage(0, None, w, cx);
                 self.message = Some(if old == 0 {
-                    "已转换为聚合管道".into()
+                    tr("已转换为聚合管道").into()
                 } else {
-                    "已将筛选和排序置于现有管道之前".into()
+                    tr("已将筛选和排序置于现有管道之前").into()
                 });
                 self.error = None
             }
@@ -92,7 +93,7 @@ impl Studio {
         }
         let m = &self.mongo;
         let Some(editor) = &m.stage_editor else {
-            return column().child("无法打开聚合阶段编辑器");
+            return column().child(tr("无法打开聚合阶段编辑器"));
         };
         let n = m.q.stages.len();
         let mut stages = column().gap_1().p_2();
@@ -111,7 +112,11 @@ impl Studio {
                         } else {
                             I::Square
                         },
-                        if stage.enabled { "停用" } else { "启用" },
+                        if stage.enabled {
+                            tr("停用")
+                        } else {
+                            tr("启用")
+                        },
                     )
                     .on_click(cx.listener(move |s, _, _, cx| {
                         let a = &mut s.mongo.q.stages[i];
@@ -125,7 +130,7 @@ impl Studio {
                         .when(!stage.enabled, |r| r.text_color(muted())),
                 )
                 .child(
-                    icon_btn(("up-stage", i), I::ArrowUp, "上移")
+                    icon_btn(("up-stage", i), I::ArrowUp, tr("上移"))
                         .disabled(i == 0)
                         .on_click(cx.listener(move |s, _, _, cx| {
                             s.mongo.swap_stage(i, i.saturating_sub(1));
@@ -133,7 +138,7 @@ impl Studio {
                         })),
                 )
                 .child(
-                    icon_btn(("down-stage", i), I::ArrowDown, "下移")
+                    icon_btn(("down-stage", i), I::ArrowDown, tr("下移"))
                         .disabled(i + 1 >= n)
                         .on_click(cx.listener(move |s, _, _, cx| {
                             s.mongo.swap_stage(i, i + 1);
@@ -141,7 +146,7 @@ impl Studio {
                         })),
                 )
                 .child(
-                    icon_btn(("remove-stage", i), I::Trash, "移除").on_click(cx.listener(
+                    icon_btn(("remove-stage", i), I::Trash, tr("移除")).on_click(cx.listener(
                         move |s, _, w, cx| {
                             let m = &mut s.mongo;
                             m.q.stages.remove(i);
@@ -174,7 +179,22 @@ impl Studio {
                             .text_color(muted())
                             .child(cell(0., expr).text_xs())
                             .child(
-                                icon_btn(("stage-edit", i), I::Pencil, "编辑此阶段").on_click(
+                                icon_btn(
+                                    SharedString::from(format!("preview-stage-{}", i + 1)),
+                                    I::Eye,
+                                    tr("预览至此阶段"),
+                                )
+                                .disabled(
+                                    !stage.enabled
+                                        || self.busy.is_some()
+                                        || m.q.collection.is_empty(),
+                                )
+                                .on_click(
+                                    cx.listener(move |s, _, w, cx| s.inspect_stage(i, w, cx)),
+                                ),
+                            )
+                            .child(
+                                icon_btn(("stage-edit", i), I::Pencil, tr("编辑此阶段")).on_click(
                                     cx.listener(move |s, _, w, cx| {
                                         if let Some(k) =
                                             STAGES.iter().position(|(op, _, _)| *op == key)
@@ -195,9 +215,12 @@ impl Studio {
             .h_full()
             .border_r_1()
             .border_color(line())
-            .child(table_header().child(cell(0., format!("执行顺序 · {n} 个阶段"))));
+            .child(table_header().child(cell(
+                0.,
+                tf!("执行顺序 · {n} 个阶段", "Execution order · {n} stages"),
+            )));
         left = left.child(if n == 0 {
-            blank(I::Layers, "管道为空", "在右侧配置并添加第一个阶段")
+            blank(I::Layers, tr("管道为空"), tr("在右侧配置并添加第一个阶段"))
         } else {
             scroll_body(stages)
         });
@@ -210,10 +233,10 @@ impl Studio {
                     .child(choice(
                         "stage-type",
                         if compact { 192. } else { 238. },
-                        format!("{} · {}", STAGES[m.stage].0, STAGES[m.stage].1),
+                        format!("{} · {}", STAGES[m.stage].0, tr(STAGES[m.stage].1)),
                         STAGES
                             .iter()
-                            .map(|(k, n, _)| format!("{k} · {n}"))
+                            .map(|(k, n, _)| format!("{k} · {}", tr(n)))
                             .collect(),
                         cx,
                         |s, i, w, cx| {
@@ -223,21 +246,23 @@ impl Studio {
                     ))
                     .child(div().flex_1())
                     .when(m.edited.is_some(), |r| {
-                        r.child(icon_btn("cancel-edit-stage", I::X, "取消编辑").on_click(
-                            cx.listener(|s, _, w, cx| {
-                                s.mongo.reset_stage(0, None, w, cx);
-                                cx.notify()
-                            }),
-                        ))
+                        r.child(
+                            icon_btn("cancel-edit-stage", I::X, tr("取消编辑")).on_click(
+                                cx.listener(|s, _, w, cx| {
+                                    s.mongo.reset_stage(0, None, w, cx);
+                                    cx.notify()
+                                }),
+                            ),
+                        )
                     })
                     .child(
                         tool(
                             "append-stage",
                             if m.edited.is_some() { I::Save } else { I::Plus },
                             if m.edited.is_some() {
-                                "更新"
+                                tr("更新")
                             } else {
-                                "添加阶段"
+                                tr("添加阶段")
                             },
                         )
                         .on_click(cx.listener(|s, _, w, cx| {
@@ -253,12 +278,12 @@ impl Studio {
                         .h(relative(1.))
                         .bordered(false)
                         .appearance(false)
-                        .aria_label("阶段 JSON 参数")
+                        .aria_label(tr("阶段 JSON 参数"))
                         .text_size(px(13.))
                         .line_height(relative(1.6)),
                 ),
             )
-            .child(table_header().child(cell(0., "输入阶段参数 · 点击添加或更新后生效")));
+            .child(table_header().child(cell(0., tr("输入阶段参数 · 点击添加或更新后生效"))));
         div()
             .flex()
             .flex_row()

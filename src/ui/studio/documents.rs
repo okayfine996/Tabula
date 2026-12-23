@@ -1,17 +1,29 @@
-use dbtools::mongo::{self as docs, Batch, Mutation, Profile, Write};
-use mongodb::bson::Document;
+use gpui_kit::component::Selectable as _;
+use mongodb::bson::{Bson, Document};
 
 use super::{
     mongo::{field, value},
     *,
 };
+use crate::{
+    i18n::{tf, tr},
+    studio::mongo::{self as docs, Batch, Mutation, Profile, Write},
+};
+
+mod fields;
+mod table;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Tree,
+    Table,
     Json,
     Analysis,
-    Index,
+}
+enum Load {
+    Filter,
+    Page(usize),
+    AfterWrite(usize, String),
 }
 pub(super) struct Documents {
     name: String,
@@ -26,14 +38,13 @@ pub(super) struct Documents {
     profile: Option<Profile>,
     samples: usize,
     field_filter: Entity<InputState>,
+    field: Option<fields::Draft>,
+    columns: table::Columns,
+    first_column: usize,
+    column_filter: Entity<InputState>,
     editor: Option<Entity<EditorState>>,
     editing: Option<Write>,
     pending: Option<Mutation>,
-    index_name: Entity<InputState>,
-    keys: Entity<InputState>,
-    ttl: Entity<InputState>,
-    unique: bool,
-    sparse: bool,
     new_name: Entity<InputState>,
     creating: bool,
 }
@@ -41,7 +52,7 @@ impl Documents {
     pub(super) fn new(w: &mut Window, cx: &mut Context<Studio>) -> Self {
         Self {
             name: String::new(),
-            filter: text_input("筛选 JSON，例如 {\"city\":\"杭州\"}", "", w, cx),
+            filter: text_input(tr("筛选 JSON，例如 {\"city\":\"杭州\"}"), "", w, cx),
             loaded_filter: String::new(),
             mode: Mode::Tree,
             batch: None,
@@ -51,21 +62,20 @@ impl Documents {
             folded: BTreeSet::new(),
             profile: None,
             samples: 500,
-            field_filter: text_input("筛选字段路径", "", w, cx),
+            field_filter: text_input(tr("筛选字段路径"), "", w, cx),
+            field: None,
+            columns: table::Columns::default(),
+            first_column: 0,
+            column_filter: text_input(tr("筛选列名"), "", w, cx),
             editor: None,
             editing: None,
             pending: None,
-            index_name: text_input("索引名", "", w, cx),
-            keys: text_input(r#"{"city": 1, "total": -1}"#, "", w, cx),
-            ttl: text_input("过期秒数，可留空", "", w, cx),
-            unique: false,
-            sparse: false,
-            new_name: text_input("集合名称", "", w, cx),
+            new_name: text_input(tr("集合名称"), "", w, cx),
             creating: false,
         }
     }
     pub(super) fn drafting(&self) -> bool {
-        self.editing.is_some()
+        self.editing.is_some() || self.field.is_some()
     }
     fn current(&self) -> Option<&Document> {
         self.batch.as_ref()?.docs.get(self.selected)
@@ -73,6 +83,7 @@ impl Documents {
     fn select(&mut self, i: usize) {
         self.selected = i;
         self.folded.clear();
+        self.field = None;
         self.editor = None;
         self.editing = None;
         self.pending = None
@@ -82,11 +93,17 @@ impl Documents {
             .and_then(|d| docs::editor_json(d).ok())
             .unwrap_or_default()
     }
+    pub(in crate::ui::studio) fn remove_view(&mut self, name: &str) {
+        if self.name == name {
+            self.assign(String::new());
+        }
+    }
     fn assign(&mut self, name: String) {
         self.name = name;
         self.profile = None;
         self.batch = None;
         self.previous.clear();
+        self.first_column = 0;
         self.offset = 0;
         self.select(0)
     }
@@ -102,25 +119,42 @@ impl Studio {
             self.documents.assign(self.table.clone())
         }
         if !self.documents.name.is_empty() && self.documents.batch.is_none() {
-            self.read_documents(0, None, cx)
+            self.read_documents(Load::Filter, cx)
         }
     }
-    fn read_documents(&mut self, offset: usize, message: Option<String>, cx: &mut Context<Self>) {
+    fn read_documents(&mut self, load: Load, cx: &mut Context<Self>) {
         if self.busy.is_some() || self.documents.drafting() {
             return;
         }
         let db = self.source();
         let d = &self.documents;
         let name = d.name.clone();
-        let filter = if offset == 0 && message.is_none() {
-            value(&d.filter, cx)
-        } else {
-            d.loaded_filter.clone()
+        let (offset, filter, message) = match load {
+            Load::Filter => (0, value(&d.filter, cx), None),
+            Load::Page(offset) => (offset, d.loaded_filter.clone(), None),
+            Load::AfterWrite(offset, message) => (offset, d.loaded_filter.clone(), Some(message)),
         };
+        let previous_id = message
+            .as_ref()
+            .and_then(|_| d.current()?.get("_id").cloned());
+        let previous_row = d.selected;
+        let feedback = message.clone();
         self.run(
-            "读取文档",
+            tr("读取文档"),
             move |cancel| async move {
-                let batch = docs::browse(&db, &name, &filter, offset, &cancel).await?;
+                let batch = docs::browse(&db, &name, &filter, offset, &cancel)
+                    .await
+                    .with_context(|| {
+                        feedback.map_or_else(
+                            || tr("读取文档失败").to_owned(),
+                            |ok| {
+                                tf!(
+                                    "{ok}。重新加载失败，请刷新列表",
+                                    "{ok}. Could not reload. Refresh the list"
+                                )
+                            },
+                        )
+                    })?;
                 Ok((batch, filter))
             },
             move |s, (batch, filter), _| {
@@ -133,11 +167,20 @@ impl Studio {
                     d.previous.pop();
                 }
                 d.offset = offset;
-                d.select(0);
+                let selected = previous_id.map_or(0, |id| {
+                    batch
+                        .docs
+                        .iter()
+                        .position(|doc| doc.get("_id") == Some(&id))
+                        .unwrap_or_else(|| previous_row.min(batch.docs.len().saturating_sub(1)))
+                });
+                d.select(selected);
                 if d.loaded_filter != filter {
+                    d.first_column = 0;
                     d.profile = None
                 }
                 d.loaded_filter = filter;
+                d.columns = table::Columns::from_batch(&batch);
                 d.batch = Some(batch);
                 s.message = message;
             },
@@ -151,7 +194,7 @@ impl Studio {
         let name = d.name.clone();
         let filter = value(&d.filter, cx);
         self.run(
-            "抽取样本并统计字段",
+            tr("抽取样本并统计字段"),
             move |cancel| async move { docs::analyze(&db, &name, &filter, n, &cancel).await },
             |s, p, _| {
                 s.documents.profile = Some(p);
@@ -195,7 +238,10 @@ impl Studio {
                 .default_value(initial)
         }));
         if op == Write::Delete {
+            w.focus(&self.focus, cx);
             self.prepare_document(cx)
+        } else if let Some(editor) = &d.editor {
+            w.focus(editor.read(cx).presentation().focus_handle(), cx);
         }
         cx.notify()
     }
@@ -222,19 +268,32 @@ impl Studio {
             return;
         };
         let db = self.source();
-        let read_only = self.active.config.read_only;
+        let read_only = self.active.config.read_only || self.views.contains(&m.name);
+        let offset = match m.action {
+            Write::Insert => 0,
+            Write::Delete
+                if self
+                    .documents
+                    .batch
+                    .as_ref()
+                    .is_some_and(|b| b.docs.len() == 1) =>
+            {
+                self.documents.previous.last().copied().unwrap_or_default()
+            }
+            _ => self.documents.offset,
+        };
         self.writing = true;
         self.run(
             m.action.label(),
             move |_| async move { m.apply(&db, read_only).await },
-            |s, message, cx| {
+            move |s, message, cx| {
                 let d = &mut s.documents;
-                d.select(0);
+                d.select(d.selected);
                 d.profile = None;
-                d.batch = None;
                 let name = d.name.clone();
                 s.data_changed(&name, cx);
-                s.read_documents(0, Some(message), cx);
+                s.read_documents(Load::AfterWrite(offset, message), cx);
+                s.documents.batch = None;
             },
             cx,
         )
@@ -248,7 +307,7 @@ impl Studio {
                 .child(separator())
                 .child(cell(0., d.name.clone()))
                 .when(confirm, |r| {
-                    r.child(caption("请核对本次写入").text_color(warning()))
+                    r.child(caption(tr("请核对本次写入")).text_color(warning()))
                 }),
         );
         if let Some(editor) = &d.editor {
@@ -261,7 +320,7 @@ impl Studio {
                         .bordered(false)
                         .text_size(px(13.))
                         .line_height(relative(1.6))
-                        .aria_label("扩展 JSON 文档"),
+                        .aria_label(tr("扩展 JSON 文档")),
                 ),
             )
         }
@@ -270,15 +329,15 @@ impl Studio {
             footer()
                 .child(
                     caption(match op {
-                        Write::Delete => "删除后无法撤销",
-                        Write::Replace => "原始文档变化时停止写入",
-                        Write::Insert => "可省略 _id，自动分配",
+                        Write::Delete => tr("删除后无法撤销"),
+                        Write::Replace => tr("原始文档变化时停止写入"),
+                        Write::Insert => tr("可省略 _id，自动分配"),
                     })
                     .truncate(),
                 )
                 .child(div().flex_1())
                 .child(
-                    tool("doc-discard", I::X, "取消")
+                    tool("doc-discard", I::X, tr("取消"))
                         .disabled(busy)
                         .on_click(cx.listener(|s, _, _, cx| {
                             s.documents.select(s.documents.selected);
@@ -288,7 +347,7 @@ impl Studio {
                 )
                 .when(confirm && op != Write::Delete, |f| {
                     f.child(
-                        tool("doc-back", I::ArrowLeft, "继续编辑")
+                        tool("doc-back", I::ArrowLeft, tr("继续编辑"))
                             .disabled(busy)
                             .on_click(cx.listener(|s, _, _, cx| {
                                 s.documents.pending = None;
@@ -307,12 +366,12 @@ impl Studio {
                         },
                         if confirm {
                             match op {
-                                Write::Delete => "确认删除",
-                                Write::Replace => "确认替换",
-                                Write::Insert => "确认插入",
+                                Write::Delete => tr("确认删除"),
+                                Write::Replace => tr("确认替换"),
+                                Write::Insert => tr("确认插入"),
                             }
                         } else {
-                            "检查文档"
+                            tr("检查文档")
                         },
                     )
                     .disabled(busy || self.active.config.read_only)
@@ -331,70 +390,104 @@ impl Studio {
         let closed = &self.documents.folded;
         let nodes = docs::tree(doc, closed);
         let mut rows = column();
-        let count = nodes.len();
-        for (i, node) in nodes.into_iter().enumerate() {
-            let path = node.path;
-            let copy = path.clone();
-            let container = node.container;
-            let collapsed = closed.contains(&path);
-            rows = rows.child(
-                table_row()
-                    .id(("tree-node", i))
-                    .h(px(33.))
-                    .gap_1()
-                    .when(container, |r| r.cursor_pointer().hover(|r| r.bg(hover())))
-                    .child(
-                        row()
-                            .w(relative(0.36))
-                            .min_w_0()
-                            .gap_1()
-                            .pl(px(node.depth.min(7) as f32 * 13.))
-                            .child(div().w(px(14.)).when(container, |b| {
-                                b.child(glyph(
-                                    if collapsed {
-                                        I::ChevronRight
-                                    } else {
-                                        I::ChevronDown
-                                    },
-                                    14.,
-                                ))
-                            }))
-                            .child(cell(0., node.name).font_semibold()),
-                    )
-                    .child(cell(84., node.kind).text_color(muted()).text_xs())
-                    .child(cell(0., node.value).text_color(if container { muted() } else { ink() }))
-                    .child(
-                        icon_btn(("copy-doc-path", i), I::Copy, "复制路径").on_click(cx.listener(
-                            move |_, _, _, cx| {
-                                cx.stop_propagation();
-                                cx.write_to_clipboard(copy.clone().into())
-                            },
-                        )),
-                    )
-                    .on_click(cx.listener(move |s, _, _, cx| {
-                        if !container {
-                            return;
-                        }
-                        let fold = &mut s.documents.folded;
-                        if !fold.remove(&path) {
-                            fold.insert(path.clone());
-                        }
-                        cx.notify()
-                    })),
-            )
+        let cropped = nodes.cropped;
+        for node in nodes.rows {
+            rows = rows.child(self.tree_row(node, cx));
         }
-        if count >= 1000 {
-            rows = rows
-                .child(table_row().child(caption("树视图最多显示 1,000 个节点，可切换至 JSON。")))
+        if cropped {
+            rows = rows.child(table_row().child(caption(tr(
+                "已省略部分过深或过长的字段，可切到 JSON 查看完整文档。"
+            ))))
         }
         scroll_body(rows)
     }
-    fn doc_browser(&mut self, compact: bool, w: &mut Window, cx: &mut Context<Self>) -> Div {
+    fn doc_actions(&self, cx: &Context<Self>) -> Div {
+        let d = &self.documents;
+        let readonly = self.active.config.read_only || self.views.contains(&d.name);
+        let readonly = readonly || self.busy.is_some();
+        table_header()
+            .gap_1()
+            .px_2()
+            .when(d.mode == Mode::Table, |r| {
+                r.child(self.doc_pager(cx)).child(separator())
+            })
+            .child(cell(
+                0.,
+                tf!("文档 {}", "Document {}", d.offset + d.selected + 1),
+            ))
+            .child(
+                icon_btn("doc-add-field", I::Plus, tr("添加字段…"))
+                    .disabled(readonly || d.current().is_none())
+                    .on_click(cx.listener(|s, _, w, cx| s.add_field(w, cx))),
+            )
+            .child(
+                tool("edit-doc", I::Braces, tr("编辑…"))
+                    .disabled(readonly)
+                    .on_click(
+                        cx.listener(|s, _, w, cx| s.start_document(Write::Replace, false, w, cx)),
+                    ),
+            )
+            .child(
+                icon_btn("clone-doc", I::CopyPlus, tr("复制为新文档…"))
+                    .disabled(readonly)
+                    .on_click(
+                        cx.listener(|s, _, w, cx| s.start_document(Write::Insert, true, w, cx)),
+                    ),
+            )
+            .child(icon_btn("copy-doc", I::Copy, tr("复制 JSON")).on_click(
+                cx.listener(|s, _, _, cx| cx.write_to_clipboard(s.documents.json().into())),
+            ))
+            .child(
+                icon_btn("delete-doc", I::Trash, tr("删除文档"))
+                    .disabled(readonly)
+                    .on_click(
+                        cx.listener(|s, _, w, cx| s.start_document(Write::Delete, false, w, cx)),
+                    ),
+            )
+    }
+
+    fn doc_pager(&self, cx: &Context<Self>) -> Div {
         let d = &self.documents;
         let len = d.batch.as_ref().map_or(0, |b| b.docs.len());
         let more = d.batch.as_ref().is_some_and(|b| b.more);
         let next = d.offset + len;
         let prev = d.previous.last().copied().unwrap_or(0);
+        table_header()
+            .w(rems(10.))
+            .px_2()
+            .gap_1()
+            .child(
+                icon_btn("doc-prev", I::ChevronLeft, tr("上一页"))
+                    .disabled(d.offset == 0)
+                    .on_click(
+                        cx.listener(move |s, _, _, cx| s.read_documents(Load::Page(prev), cx)),
+                    ),
+            )
+            .child(
+                cell(
+                    0.,
+                    if len > 0 {
+                        format!("{} – {next}", d.offset + 1)
+                    } else {
+                        tr("0 条").into()
+                    },
+                )
+                .text_center(),
+            )
+            .child(
+                icon_btn("doc-next", I::ChevronRight, tr("下一页"))
+                    .disabled(!more)
+                    .on_click(
+                        cx.listener(move |s, _, _, cx| s.read_documents(Load::Page(next), cx)),
+                    ),
+            )
+    }
+    fn doc_browser(&mut self, compact: bool, w: &mut Window, cx: &mut Context<Self>) -> Div {
+        let d = &self.documents;
+        if d.mode == Mode::Table {
+            return self.document_table(compact, cx);
+        }
+        let mode = d.mode;
         let mut list = column().p_1().gap_1();
         if let Some(batch) = &d.batch {
             for (i, item) in batch.docs.iter().enumerate() {
@@ -402,15 +495,10 @@ impl Studio {
                     .iter()
                     .find(|(k, v)| {
                         k.as_str() != "_id"
-                            && matches!(
-                                v,
-                                mongodb::bson::Bson::String(_)
-                                    | mongodb::bson::Bson::Int32(_)
-                                    | mongodb::bson::Bson::Int64(_)
-                            )
+                            && matches!(v, Bson::String(_) | Bson::Int32(_) | Bson::Int64(_))
                     })
                     .map(|(k, v)| format!("{k} · {}", docs::short(v, 52)))
-                    .unwrap_or_else(|| format!("文档 {}", d.offset + i + 1));
+                    .unwrap_or_else(|| tf!("文档 {}", "Document {}", d.offset + i + 1));
                 let id = item
                     .get("_id")
                     .map(|v| docs::short(v, 52))
@@ -441,72 +529,11 @@ impl Studio {
             .flex_shrink_0()
             .border_r_1()
             .border_color(line())
-            .child(
-                table_header()
-                    .px_2()
-                    .gap_1()
-                    .child(
-                        icon_btn("doc-prev", I::ChevronLeft, "上一页")
-                            .disabled(d.offset == 0)
-                            .on_click(
-                                cx.listener(move |s, _, _, cx| s.read_documents(prev, None, cx)),
-                            ),
-                    )
-                    .child(
-                        cell(
-                            0.,
-                            if len > 0 {
-                                format!("{} – {next}", d.offset + 1)
-                            } else {
-                                "0 条".into()
-                            },
-                        )
-                        .text_center(),
-                    )
-                    .child(
-                        icon_btn("doc-next", I::ChevronRight, "下一页")
-                            .disabled(!more)
-                            .on_click(
-                                cx.listener(move |s, _, _, cx| s.read_documents(next, None, cx)),
-                            ),
-                    ),
-            )
+            .child(self.doc_pager(cx))
             .child(scroll_body(list));
-        let readonly = self.active.config.read_only || self.views.contains(&d.name);
-        let missing = d.current().is_none();
-        let mode = d.mode;
         let mut right = column().h_full().flex_1().min_w_0();
-        if !missing {
-            right = right.child(
-                table_header()
-                    .gap_1()
-                    .px_2()
-                    .child(cell(0., format!("文档 {}", d.offset + d.selected + 1)))
-                    .child(
-                        tool("edit-doc", I::Pencil, "编辑")
-                            .disabled(readonly)
-                            .on_click(cx.listener(|s, _, w, cx| {
-                                s.start_document(Write::Replace, false, w, cx)
-                            })),
-                    )
-                    .child(
-                        tool("clone-doc", I::CopyPlus, "复制为新文档")
-                            .disabled(readonly)
-                            .on_click(cx.listener(|s, _, w, cx| {
-                                s.start_document(Write::Insert, true, w, cx)
-                            })),
-                    )
-                    .child(icon_btn("copy-doc", I::Copy, "复制 JSON").on_click(
-                        cx.listener(|s, _, _, cx| cx.write_to_clipboard(s.documents.json().into())),
-                    ))
-                    .child(
-                        icon_btn("delete-doc", I::Trash, "删除文档")
-                            .disabled(readonly)
-                            .on_click(cx.listener(|s, _, w, cx| {
-                                s.start_document(Write::Delete, false, w, cx)
-                            })),
-                    ),
-            );
+        if d.current().is_some() {
+            right = right.child(self.doc_actions(cx));
         }
         let body = if let Some(doc) = d.current() {
             if mode == Mode::Tree {
@@ -516,7 +543,11 @@ impl Studio {
                 self.sql_preview(&text, w, cx)
             }
         } else {
-            blank(I::Braces, "没有文档", "请检查筛选条件，或新增文档。")
+            blank(
+                I::Braces,
+                tr("没有文档"),
+                tr("请检查筛选条件，或新增文档。"),
+            )
         };
         div()
             .flex()
@@ -530,8 +561,8 @@ impl Studio {
         let d = &self.documents;
         let mut out = column().flex_1().min_h_0().child(
             toolbar()
-                .child(field(&d.field_filter, "筛选字段路径", 0.))
-                .child(caption("最多取样"))
+                .child(field(&d.field_filter, tr("筛选字段路径"), 0.))
+                .child(caption(tr("最多取样")))
                 .child(choice(
                     "sample-docs",
                     92.,
@@ -547,15 +578,15 @@ impl Studio {
                     },
                 ))
                 .child(
-                    tool("analyze-now", I::ScanLine, "分析结构")
+                    tool("analyze-now", I::ScanLine, tr("分析结构"))
                         .on_click(cx.listener(|s, _, _, cx| s.analyze_documents(cx))),
                 ),
         );
         let Some(p) = &d.profile else {
             return out.child(blank(
                 I::ScanLine,
-                "字段分布",
-                "读取筛选结果中的前 N 条，统计嵌套路径与值类型。",
+                tr("字段分布"),
+                tr("读取筛选结果中的前 N 条，统计嵌套路径与值类型。"),
             ));
         };
         let mut list = column();
@@ -591,94 +622,27 @@ impl Studio {
         }
         out = out.child(
             table_header()
-                .child(cell(0., "字段路径"))
-                .child(cell(126., "BSON 类型"))
-                .child(cell(116., "文档覆盖率"))
-                .child(cell(53., "含空值"))
-                .child(cell(0., "示例")),
+                .child(cell(0., tr("字段路径")))
+                .child(cell(126., tr("BSON 类型")))
+                .child(cell(116., tr("文档覆盖率")))
+                .child(cell(53., tr("含空值")))
+                .child(cell(0., tr("示例"))),
         );
         out.child(scroll_body(list))
             .child(table_header().child(cell(
                 0.,
-                format!(
+                tf!(
                     "{} 条文档 · {} 个字段路径{}",
+                    "{} documents · {} field paths{}",
                     p.sample,
                     p.fields.len(),
                     if p.cropped {
-                        " · 部分深层路径已省略"
+                        tr(" · 部分深层路径已省略")
                     } else {
                         ""
                     }
                 ),
             )))
-    }
-    fn index_body(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Div {
-        let d = &self.documents;
-        let sql = docs::index_command(
-            &d.name,
-            &value(&d.keys, cx),
-            &value(&d.index_name, cx),
-            d.unique,
-            d.sparse,
-            &value(&d.ttl, cx),
-        );
-        let ttl = !value(&d.ttl, cx).trim().is_empty();
-        let mut out = column().flex_1().min_h_0().child(
-            section()
-                .flex_shrink_0()
-                .child(
-                    row()
-                        .gap_2()
-                        .child(heading(I::Layers, "新建索引"))
-                        .child(div().flex_1())
-                        .child(tool("list-indexes-doc", I::List, "查看现有索引").on_click(
-                            cx.listener(|s, _, w, cx| {
-                                if let Ok(sql) = docs::editor_json(
-                                    &mongodb::bson::doc! {"listIndexes":&s.documents.name},
-                                ) {
-                                    s.to_editor(sql, true, w, cx)
-                                }
-                            }),
-                        )),
-                )
-                .child(
-                    row()
-                        .gap_2()
-                        .child(field(&d.index_name, "索引名", 168.))
-                        .child(field(&d.keys, "有序索引键", 0.)),
-                )
-                .child(
-                    row()
-                        .gap_2()
-                        .child(switch("doc-unique", "唯一", d.unique).on_click(cx.listener(
-                            |s, _, _, cx| {
-                                s.documents.unique = !s.documents.unique;
-                                cx.notify()
-                            },
-                        )))
-                        .child(switch("doc-sparse", "稀疏", d.sparse).on_click(cx.listener(
-                            |s, _, _, cx| {
-                                s.documents.sparse = !s.documents.sparse;
-                                cx.notify()
-                            },
-                        )))
-                        .child(div().flex_1())
-                        .child(caption("TTL"))
-                        .child(field(&d.ttl, "过期秒数", 172.)),
-                )
-                .when(ttl, |b| {
-                    b.child(
-                        caption("TTL 会自动删除已到期的文档，请核对日期字段及过期时间。")
-                            .text_color(warning()),
-                    )
-                }),
-        );
-        let body = match &sql {
-            Ok(text) => self.sql_preview(text, w, cx),
-            Err(e) => blank(I::Braces, "索引命令预览", &format!("{e:#}")),
-        };
-        out = out.child(body);
-        out.child(self.sql_actions(sql.ok(), "index.json", cx))
     }
     pub(super) fn documents_body(
         &mut self,
@@ -687,6 +651,9 @@ impl Studio {
         cx: &mut Context<Self>,
     ) -> Div {
         let d = &self.documents;
+        if let Some(f) = &d.field {
+            return self.field_body(f, cx);
+        }
         if let Some(op) = d.editing {
             return self.edit_document_body(op, cx);
         }
@@ -696,7 +663,7 @@ impl Studio {
                 "doc-collection",
                 if compact { 130. } else { 185. },
                 if d.name.is_empty() {
-                    "选择集合".into()
+                    tr("选择集合").into()
                 } else {
                     d.name.clone()
                 },
@@ -706,11 +673,11 @@ impl Studio {
                     let d = &mut s.documents;
                     d.assign(s.objects[i].clone());
                     d.mode = Mode::Tree;
-                    s.read_documents(0, None, cx)
+                    s.read_documents(Load::Filter, cx)
                 },
             ))
             .child(
-                icon_btn("new-collection", I::Plus, "新建集合")
+                icon_btn("new-collection", I::Plus, tr("新建集合"))
                     .disabled(self.active.config.read_only)
                     .on_click(cx.listener(|s, _, _, cx| {
                         s.documents.creating = !s.documents.creating;
@@ -718,19 +685,22 @@ impl Studio {
                     })),
             )
             .child(separator());
-        for (i, (kind, name)) in [
-            (Mode::Tree, "树形"),
-            (Mode::Json, "JSON"),
-            (Mode::Analysis, "结构分析"),
-            (Mode::Index, "索引"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        for (kind, id, name) in [
+            (Mode::Tree, "doc-tree", tr("树形")),
+            (Mode::Table, "doc-table", tr("表格")),
+            (Mode::Json, "doc-json", "JSON"),
+            (Mode::Analysis, "doc-analysis", tr("结构分析")),
+        ] {
             bar = bar.child(
-                chip(("doc-type", i))
+                Button::new(id)
+                    .small()
+                    .ghost()
+                    .px_2()
+                    .selected(d.mode == kind)
+                    .toggled(d.mode == kind)
+                    .disabled(self.busy.is_some())
                     .when(d.mode == kind, |r| r.bg(selected()).text_color(accent()))
-                    .child(name)
+                    .label(name)
                     .on_click(cx.listener(move |s, _, _, cx| {
                         if s.busy.is_some() {
                             return;
@@ -748,62 +718,93 @@ impl Studio {
                     })),
             )
         }
-        bar = bar.child(div().flex_1()).child(
-            action_btn("doc-new", I::Plus, "文档")
-                .disabled(
-                    d.name.is_empty()
-                        || self.active.config.read_only
-                        || self.views.contains(&d.name),
-                )
-                .on_click(cx.listener(|s, _, w, cx| s.start_document(Write::Insert, false, w, cx))),
-        );
+        bar = bar
+            .child(
+                tool("doc-index", I::Layers, tr("设计…"))
+                    .tooltip(tr("管理索引、校验规则和视图"))
+                    .disabled(d.name.is_empty() || self.busy.is_some())
+                    .on_click(cx.listener(|s, _, w, cx| {
+                        s.design_collection(s.documents.name.clone(), w, cx)
+                    })),
+            )
+            .child(div().flex_1())
+            .child(
+                action_btn("doc-new", I::Plus, tr("文档"))
+                    .disabled(
+                        d.name.is_empty()
+                            || self.active.config.read_only
+                            || self.views.contains(&d.name),
+                    )
+                    .on_click(
+                        cx.listener(|s, _, w, cx| s.start_document(Write::Insert, false, w, cx)),
+                    ),
+            );
         let mut out = column().size_full().child(bar);
         if d.creating {
-            out = out.child(toolbar().child(field(&d.new_name, "集合名称", 0.)).child(
-                tool("doc-create-collection", I::SquareTerminal, "在查询中打开").on_click(
-                    cx.listener(|s, _, w, cx| {
-                        let name = value(&s.documents.new_name, cx);
-                        match docs::collection(&name)
-                            .and_then(|_| docs::editor_json(&mongodb::bson::doc! {"create":name}))
-                        {
-                            Ok(text) => s.to_editor(text, false, w, cx),
-                            Err(e) => {
-                                s.error = Some(format!("{e:#}"));
-                                cx.notify()
+            out = out.child(
+                toolbar()
+                    .child(field(&d.new_name, tr("集合名称"), 0.))
+                    .child(
+                        tool(
+                            "doc-create-collection",
+                            I::SquareTerminal,
+                            tr("在查询中打开"),
+                        )
+                        .on_click(cx.listener(|s, _, w, cx| {
+                            let name = value(&s.documents.new_name, cx);
+                            match docs::collection(&name).and_then(|_| {
+                                docs::editor_json(&mongodb::bson::doc! {"create":name})
+                            }) {
+                                Ok(text) => s.to_editor(text, false, w, cx),
+                                Err(e) => {
+                                    s.error = Some(format!("{e:#}"));
+                                    cx.notify()
+                                }
                             }
-                        }
-                    }),
-                ),
-            ))
+                        })),
+                    ),
+            )
         }
         if d.name.is_empty() {
             return out.child(blank(
                 I::Layers,
-                "当前库没有集合",
-                "点击集合选择器旁的加号，创建第一个集合。",
+                tr("当前库没有集合"),
+                tr("点击集合选择器旁的加号，创建第一个集合。"),
             ));
         }
-        if d.mode != Mode::Index {
-            out = out.child(
-                toolbar()
-                    .h(px(45.))
-                    .child(field(&d.filter, "JSON 筛选条件", 0.))
-                    .child(
-                        tool("doc-read", I::RefreshCw, "应用筛选").on_click(cx.listener(
-                            |s, _, _, cx| {
-                                if s.documents.mode == Mode::Analysis {
-                                    s.analyze_documents(cx)
-                                } else {
-                                    s.read_documents(0, None, cx)
+        out = out.child(
+            toolbar()
+                .h(px(45.))
+                .child(field(&d.filter, tr("JSON 筛选条件"), 0.))
+                .child(
+                    tool("doc-shell", I::SquareTerminal, "mongosh…")
+                        .tooltip(tr("在查询编辑器中打开当前筛选的 mongosh 简写"))
+                        .disabled(self.busy.is_some())
+                        .on_click(cx.listener(|s, _, w, cx| {
+                            let d = &s.documents;
+                            match docs::shell_query(&d.name, &value(&d.filter, cx)) {
+                                Ok(text) => s.to_editor(text, false, w, cx),
+                                Err(e) => {
+                                    s.error = Some(format!("{e:#}"));
+                                    cx.notify();
                                 }
-                            },
-                        )),
-                    ),
-            );
-        }
+                            }
+                        })),
+                )
+                .child(
+                    tool("doc-read", I::RefreshCw, tr("应用筛选")).on_click(cx.listener(
+                        |s, _, _, cx| {
+                            if s.documents.mode == Mode::Analysis {
+                                s.analyze_documents(cx)
+                            } else {
+                                s.read_documents(Load::Filter, cx)
+                            }
+                        },
+                    )),
+                ),
+        );
         match d.mode {
             Mode::Analysis => out.child(self.doc_profile(cx)),
-            Mode::Index => out.child(self.index_body(w, cx)),
             _ => out.child(self.doc_browser(compact, w, cx)),
         }
     }

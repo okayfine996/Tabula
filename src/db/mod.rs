@@ -1,31 +1,34 @@
-pub mod clickhouse;
+pub mod console;
 pub mod ddl;
 pub mod demo;
 pub mod erd;
 pub mod explain;
-pub mod mongodb;
-pub mod network;
-pub mod odbc;
-pub mod redis;
+pub(crate) mod http_tunnel;
+pub(crate) mod proxy;
 pub mod schema;
 pub mod schema_diff;
 pub mod sql_splitter;
 pub mod sql_tools;
-pub mod sqlite;
-pub mod sqlserver;
 pub mod ssh_tunnel;
 pub mod transaction;
 pub mod value;
-use std::sync::Arc;
+use std::{future::Future, sync::Arc, time::Duration};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use async_trait::async_trait;
 use schema::TableSchema;
 use serde::{Deserialize, Serialize};
 pub use transaction::Transaction;
 use value::DbValue;
 
-use crate::config::connection::DatabaseKind;
+use crate::{
+    config::connection::DatabaseKind,
+    engine::TableName,
+    i18n::{tf, tr},
+};
+
+/// How long to wait for a server to end a statement that ran too long.
+const CANCEL_WAIT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerInfo {
@@ -52,15 +55,12 @@ impl QueryResultSet {
     }
 }
 
-fn batch_step(
-    result: Result<QueryResultSet>,
-    index: usize,
-    total: usize,
-) -> Result<QueryResultSet> {
+pub(crate) fn batch_step<T>(result: Result<T>, index: usize, total: usize) -> Result<T> {
     if total > 1 {
         result.map_err(|error| {
-            error.context(format!(
+            error.context(tf!(
                 "第 {} 条语句执行失败（共 {total} 条），先前的语句可能已生效",
+                "Statement {} failed (of {total}). Earlier statements may have taken effect",
                 index + 1
             ))
         })
@@ -80,93 +80,56 @@ pub struct PageQueryRequest {
 }
 /// Quote one identifier. Column and index names may contain literal dots.
 pub(crate) fn quote_identifier(kind: &DatabaseKind, name: &str) -> String {
-    match kind {
-        DatabaseKind::Mysql => format!("`{}`", name.replace('`', "``")),
-        DatabaseKind::SqlServer => format!("[{}]", name.replace(']', "]]")),
-        _ => format!("\"{}\"", name.replace('"', "\"\"")),
+    kind.rules().quote(name)
+}
+
+/// Quote text as a plain string literal that the engine reads back unchanged.
+pub(crate) fn string_literal(kind: &DatabaseKind, value: &str) -> String {
+    kind.rules().string(value)
+}
+
+/// The name under which the catalog of `kind` lists `table`.
+pub(crate) fn listed_name(kind: &DatabaseKind, table: &str) -> String {
+    kind.rules().listed_name(table)
+}
+
+/// The name that a table listed as `table` in `from` gets in `to`. A schema is part of the name
+/// only between engines that list it. Others would keep it as literal text.
+pub(crate) fn carried_name(from: &DatabaseKind, to: &DatabaseKind, table: &str) -> String {
+    let with_schema =
+        |kind: &DatabaseKind| matches!(kind.rules().text.table_name, TableName::WithSchema(_));
+    match (with_schema(from), with_schema(to)) {
+        (true, false) => table
+            .split_once('.')
+            .map_or(table, |(_, name)| name)
+            .to_owned(),
+        // The dot of a bare name is part of the name.
+        (false, true) if table.contains('.') => match to.rules().text.table_name {
+            TableName::WithSchema(schema) => format!("{schema}.{table}"),
+            TableName::Bare | TableName::Within(_) => table.to_owned(),
+        },
+        _ => listed_name(to, table),
     }
 }
 
 /// The explorer lists permanent objects. In a SQLite session a temporary table
 /// can hide a permanent table with the same name in an unqualified statement.
 pub(crate) fn table_identifier(kind: &DatabaseKind, table: &str) -> String {
-    match kind {
-        DatabaseKind::Sqlite => format!("main.{}", quote_identifier(kind, table)),
-        DatabaseKind::SqlServer => table
-            .split('.')
-            .map(|part| quote_identifier(kind, part))
-            .collect::<Vec<_>>()
-            .join("."),
-        _ => quote_identifier(kind, table),
-    }
+    kind.rules().table(table)
 }
 
 pub fn page_query_sql(kind: &DatabaseKind, request: &PageQueryRequest) -> String {
-    let quote = |name: &str| quote_identifier(kind, name);
-    let table = if *kind == DatabaseKind::Postgres
-        && let Some(schema) = request.schema.as_deref()
-    {
-        format!("{}.{}", quote(schema), quote(&request.table))
-    } else {
-        table_identifier(kind, &request.table)
-    };
-    let filter = request
-        .where_clause
-        .as_ref()
-        .map(|clause| format!(" WHERE {clause}"))
-        .unwrap_or_default();
-    let order = if request.order_by.is_empty() {
-        String::new()
-    } else {
-        format!(
-            " ORDER BY {}",
-            request
-                .order_by
-                .iter()
-                .map(|(column, descending)| format!(
-                    "{} {}",
-                    quote(column),
-                    if *descending { "DESC" } else { "ASC" }
-                ))
-                .collect::<Vec<_>>()
-                .join(", ")
-        )
-    };
-    if *kind == crate::config::connection::DatabaseKind::SqlServer {
-        let order = if order.is_empty() {
-            " ORDER BY (SELECT NULL)".to_string()
-        } else {
-            order
-        };
-        return format!(
-            "SELECT * FROM {table}{filter}{order} OFFSET {} ROWS FETCH NEXT {} ROWS ONLY",
-            request.offset, request.limit
-        );
-    }
-    format!(
-        "SELECT * FROM {}{filter}{order} LIMIT {} OFFSET {}",
-        table, request.limit, request.offset
-    )
+    kind.rules().page(request)
 }
 pub fn count_query_sql(kind: &DatabaseKind, table: &str, where_clause: Option<&str>) -> String {
-    let table = table_identifier(kind, table);
-    let count = if *kind == DatabaseKind::SqlServer {
-        "COUNT_BIG"
-    } else {
-        "COUNT"
-    };
-    let filter = where_clause
-        .filter(|c| !c.trim().is_empty())
-        .map(|c| format!(" WHERE {c}"))
-        .unwrap_or_default();
-    format!("SELECT {count}(*) FROM {table}{filter}")
+    kind.rules().count(table, where_clause)
 }
 
 #[derive(Debug)]
 pub(crate) struct StaleRow;
 impl std::fmt::Display for StaleRow {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("没有匹配的行，记录可能已被修改或删除，请刷新后确认")
+        f.write_str(tr("没有匹配的行，记录可能已被修改或删除，请刷新后确认"))
     }
 }
 impl std::error::Error for StaleRow {}
@@ -184,7 +147,11 @@ pub(crate) fn ensure_staged_row_was_affected(sql: &str, affected: u64) -> Result
         match affected {
             1 => {}
             0 => return Err(StaleRow.into()),
-            _ => anyhow::bail!("单行修改匹配了 {affected} 行，已中止提交，请检查主键和表结构"),
+            _ => anyhow::bail!(tf!(
+                "单行修改匹配了 {affected} 行，已中止提交，请检查主键和表结构",
+                "A change to one row matched {affected} rows, so the commit was aborted. Check \
+                 the primary key and the table structure"
+            )),
         }
     }
     Ok(())
@@ -201,10 +168,17 @@ pub trait DatabaseDriver: Send + Sync {
     fn postgres_pool(&self) -> Option<&sqlx::PgPool> {
         None
     }
+    /// Native MySQL protocol only. Account changes use dedicated sessions.
+    fn mysql_pool(&self) -> Option<&sqlx::MySqlPool> {
+        None
+    }
     fn mongo_database(&self) -> Option<::mongodb::Database> {
         None
     }
-    fn redis(&self) -> Option<&redis::RedisDriver> {
+    fn redis(&self) -> Option<&crate::engine::redis::driver::RedisDriver> {
+        None
+    }
+    fn oracle(&self) -> Option<&crate::engine::oracle::driver::OracleDriver> {
         None
     }
     fn editor_transaction(&self) -> Transaction {
@@ -214,7 +188,7 @@ pub trait DatabaseDriver: Send + Sync {
     fn ensure_can_reopen(&self) -> Result<()> {
         anyhow::ensure!(
             !self.editor_transaction().is_open(),
-            "请先提交或回滚当前 SQL 事务"
+            tr("请先提交或回滚当前 SQL 事务")
         );
         Ok(())
     }
@@ -223,7 +197,7 @@ pub trait DatabaseDriver: Send + Sync {
         _destination: std::path::PathBuf,
         _cancel: tokio_util::sync::CancellationToken,
     ) -> Result<u64> {
-        anyhow::bail!("当前驱动不支持 SQLite 文件快照")
+        anyhow::bail!(tr("当前驱动不支持 SQLite 文件快照"))
     }
     async fn ping(&self) -> Result<ServerInfo>;
     async fn list_databases(&self) -> Result<Vec<String>>;
@@ -284,4 +258,199 @@ pub trait DatabaseDriver: Send + Sync {
         Ok(None)
     }
     async fn cancel_running_query(&self) -> Result<()>;
+}
+
+/// Pings the server at an interval so that idle connections and tunnels are not closed. Ends when
+/// the driver is dropped.
+pub(crate) fn keep_alive(driver: &Arc<dyn DatabaseDriver>, every: Duration) {
+    let driver = Arc::downgrade(driver);
+    // Detached on purpose: the weak reference bounds its lifetime.
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(every).await;
+            let Some(driver) = driver.upgrade() else {
+                return;
+            };
+            if let Err(error) = driver.ping().await {
+                tracing::debug!(%error, "keep-alive ping failed");
+            }
+        }
+    });
+}
+
+/// Keeps local HTTP tunnel and outbound proxy forwarders alive for the exact
+/// lifetime of the wrapped database driver, and applies the query timeout.
+pub(crate) struct DriverWithTransport {
+    inner: Arc<dyn DatabaseDriver>,
+    query_timeout: Option<Duration>,
+    _http_tunnel: Option<http_tunnel::HttpTunnel>,
+    _proxy: Option<proxy::ProxyForwarder>,
+}
+
+impl DriverWithTransport {
+    /// Wrap `inner` so the supplied forwarders remain bound until the driver drops.
+    pub(crate) fn new(
+        inner: Arc<dyn DatabaseDriver>,
+        http_tunnel: Option<http_tunnel::HttpTunnel>,
+        proxy: Option<proxy::ProxyForwarder>,
+    ) -> Self {
+        Self {
+            inner,
+            query_timeout: None,
+            _http_tunnel: http_tunnel,
+            _proxy: proxy,
+        }
+    }
+
+    /// Cancel statements from the editor and the data grid after `limit`.
+    pub(crate) fn with_query_timeout(mut self, limit: Option<Duration>) -> Self {
+        self.query_timeout = limit;
+        self
+    }
+
+    async fn limited<T>(&self, work: impl Future<Output = Result<T>> + Send) -> Result<T> {
+        let Some(limit) = self.query_timeout else {
+            return work.await;
+        };
+        tokio::pin!(work);
+        if let Ok(done) = tokio::time::timeout(limit, &mut work).await {
+            return done;
+        }
+        let cancelled = self.inner.cancel_running_query().await;
+        // Read the reply so that the connection is ready for the next statement.
+        let ended = tokio::time::timeout(CANCEL_WAIT, &mut work).await;
+        if let Ok(Ok(done)) = ended {
+            return Ok(done);
+        }
+        let seconds = limit.as_secs();
+        cancelled.with_context(|| {
+            tf!(
+                "查询超过 {seconds} 秒，且无法取消",
+                "The query ran longer than {seconds} seconds and cannot be canceled"
+            )
+        })?;
+        anyhow::ensure!(
+            ended.is_ok(),
+            tf!(
+                "查询超过 {seconds} 秒，服务器尚未响应取消请求",
+                "The query ran longer than {seconds} seconds and the server has not responded to \
+                 the cancel request"
+            )
+        );
+        anyhow::bail!(tf!(
+            "查询超过 {seconds} 秒，已取消",
+            "The query ran longer than {seconds} seconds and was canceled"
+        ))
+    }
+}
+
+#[async_trait]
+impl DatabaseDriver for DriverWithTransport {
+    fn sql_dialect(&self) -> Option<&DatabaseKind> {
+        self.inner.sql_dialect()
+    }
+    fn postgres_pool(&self) -> Option<&sqlx::PgPool> {
+        self.inner.postgres_pool()
+    }
+    fn mysql_pool(&self) -> Option<&sqlx::MySqlPool> {
+        self.inner.mysql_pool()
+    }
+    fn mongo_database(&self) -> Option<::mongodb::Database> {
+        self.inner.mongo_database()
+    }
+    fn redis(&self) -> Option<&crate::engine::redis::driver::RedisDriver> {
+        self.inner.redis()
+    }
+    fn oracle(&self) -> Option<&crate::engine::oracle::driver::OracleDriver> {
+        self.inner.oracle()
+    }
+    fn editor_transaction(&self) -> Transaction {
+        self.inner.editor_transaction()
+    }
+    fn ensure_can_reopen(&self) -> Result<()> {
+        self.inner.ensure_can_reopen()
+    }
+    async fn snapshot_sqlite(
+        &self,
+        destination: std::path::PathBuf,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Result<u64> {
+        self.inner.snapshot_sqlite(destination, cancel).await
+    }
+    async fn ping(&self) -> Result<ServerInfo> {
+        self.inner.ping().await
+    }
+    async fn list_databases(&self) -> Result<Vec<String>> {
+        self.inner.list_databases().await
+    }
+    async fn list_schemas(&self) -> Result<Vec<String>> {
+        self.inner.list_schemas().await
+    }
+    async fn current_schema(&self) -> Result<Option<String>> {
+        self.inner.current_schema().await
+    }
+    async fn list_tables(&self, database: &str) -> Result<Vec<String>> {
+        self.inner.list_tables(database).await
+    }
+    async fn list_views(&self, database: &str) -> Result<Vec<String>> {
+        self.inner.list_views(database).await
+    }
+    async fn list_indexes(&self, database: &str) -> Result<Vec<String>> {
+        self.inner.list_indexes(database).await
+    }
+    async fn list_functions(&self, database: &str) -> Result<Vec<String>> {
+        self.inner.list_functions(database).await
+    }
+    async fn describe_table(&self, database: &str, table: &str) -> Result<TableSchema> {
+        self.inner.describe_table(database, table).await
+    }
+    async fn describe_for_dump(
+        &self,
+        namespace: &str,
+        table: &str,
+        include_data: bool,
+    ) -> Result<(TableSchema, Vec<String>)> {
+        self.inner
+            .describe_for_dump(namespace, table, include_data)
+            .await
+    }
+    async fn describe_view(&self, database: &str, view: &str) -> Result<String> {
+        self.inner.describe_view(database, view).await
+    }
+    async fn execute_sql(&self, sql: &str) -> Result<Vec<QueryResultSet>> {
+        self.limited(self.inner.execute_sql(sql)).await
+    }
+    async fn execute_object_sql(&self, sql: &str) -> Result<Vec<QueryResultSet>> {
+        self.inner.execute_object_sql(sql).await
+    }
+    async fn explain_query(
+        &self,
+        kind: &DatabaseKind,
+        sql: &str,
+        analyze: bool,
+    ) -> Result<Vec<QueryResultSet>> {
+        self.inner.explain_query(kind, sql, analyze).await
+    }
+    async fn execute_transaction(&self, statements: &[String]) -> Result<u64> {
+        self.inner.execute_transaction(statements).await
+    }
+    async fn ensure_atomic_import_target(&self, table: &str) -> Result<()> {
+        self.inner.ensure_atomic_import_target(table).await
+    }
+    fn supports_transactions(&self) -> bool {
+        self.inner.supports_transactions()
+    }
+    async fn query_page(&self, req: PageQueryRequest) -> Result<QueryResultSet> {
+        self.limited(self.inner.query_page(req)).await
+    }
+    async fn count_rows(&self, table: &str, where_clause: Option<&str>) -> Result<u64> {
+        self.limited(self.inner.count_rows(table, where_clause))
+            .await
+    }
+    async fn estimate_rows(&self, table: &str) -> Result<Option<u64>> {
+        self.inner.estimate_rows(table).await
+    }
+    async fn cancel_running_query(&self) -> Result<()> {
+        self.inner.cancel_running_query().await
+    }
 }

@@ -3,23 +3,21 @@ use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
 use super::*;
-use crate::config::connection::ConnectionInput;
+use crate::{
+    config::connection::ConnectionInput,
+    engine::{self, FormKind, SshAccess, open_with_access},
+    i18n::{list_separator, tf, tr},
+};
 mod odbc_form;
 mod redis_form;
+mod service_form;
 mod ssh_form;
+mod tunnel_form;
 pub(super) use redis_form::RedisForm;
+pub(super) use service_form::{OracleForm, SnowflakeForm};
 pub(super) use ssh_form::{ConnectionPage, SshForm};
+pub(super) use tunnel_form::TunnelForm;
 
-const ENGINES: [(&str, DatabaseKind, &str); 8] = [
-    ("SQLite", DatabaseKind::Sqlite, ""),
-    ("PostgreSQL", DatabaseKind::Postgres, "5432"),
-    ("MySQL / MariaDB", DatabaseKind::Mysql, "3306"),
-    ("ClickHouse", DatabaseKind::Clickhouse, "8123"),
-    ("Redis", DatabaseKind::Redis, "6379"),
-    ("SQL Server", DatabaseKind::SqlServer, "1433"),
-    ("MongoDB", DatabaseKind::MongoDb, "27017"),
-    ("ODBC", DatabaseKind::Odbc, ""),
-];
 const TLS_MODES: [&str; 6] = [
     "prefer",
     "require",
@@ -28,118 +26,6 @@ const TLS_MODES: [&str; 6] = [
     "disable",
     "no-verify",
 ];
-
-#[derive(Debug)]
-enum SshAccess {
-    Saved,
-    Provided(Option<SecretString>),
-}
-
-impl SshAccess {
-    async fn resolve(self, config: &ConnectionConfig) -> anyhow::Result<Option<SecretString>> {
-        let Some(slot) = config
-            .ssh_tunnel
-            .as_ref()
-            .and_then(|t| t.auth.keyring_slot())
-        else {
-            return Ok(None);
-        };
-        let value = match self {
-            Self::Provided(value) => value,
-            Self::Saved => {
-                let id = config.id.clone();
-                tokio::task::spawn_blocking(move || {
-                    keyring::get_ssh_secret_if_present(&id, slot)
-                        .map(|secret| secret.map(SecretString::from))
-                })
-                .await?
-                .context("无法从系统密钥库读取 SSH 凭据")?
-            }
-        };
-        if slot == "password" {
-            anyhow::ensure!(
-                value
-                    .as_ref()
-                    .is_some_and(|v| !v.expose_secret().is_empty()),
-                "请填写 SSH 密码"
-            );
-        }
-        Ok(value)
-    }
-}
-
-pub(super) async fn open_driver(
-    config: &ConnectionConfig,
-    password: Option<Zeroizing<String>>,
-    saved: bool,
-    logger: crate::state::RawQueryLogger,
-) -> anyhow::Result<Arc<dyn DatabaseDriver>> {
-    open_with_access(config, password, saved, SshAccess::Saved, logger).await
-}
-
-async fn open_with_access(
-    config: &ConnectionConfig,
-    password: Option<Zeroizing<String>>,
-    saved: bool,
-    ssh: SshAccess,
-    logger: crate::state::RawQueryLogger,
-) -> anyhow::Result<Arc<dyn DatabaseDriver>> {
-    if config.kind == DatabaseKind::Sqlite {
-        let db = if config.is_demo {
-            crate::db::demo::open().await?
-        } else {
-            let path = config
-                .sqlite_path
-                .clone()
-                .unwrap_or_else(|| ":memory:".into());
-            let read_only = config.read_only;
-            tokio::task::spawn_blocking(move || SqliteDriver::open_with_access(&path, read_only))
-                .await??
-        };
-        return Ok(Arc::new(db.with_query_logger(logger)));
-    }
-    let secret = if password.is_none() && saved {
-        let cfg = config.clone();
-        tokio::task::spawn_blocking(move || get_database_password(&cfg)).await??
-    } else {
-        password
-    };
-    let password = secret.as_ref().map(|v| v.as_str());
-    let ssh = ssh.resolve(config).await?;
-    let driver: Arc<dyn DatabaseDriver> = match config.kind {
-        DatabaseKind::Odbc => Arc::new(
-            crate::db::odbc::OdbcDriver::connect(config, password)
-                .await?
-                .with_query_logger(logger),
-        ),
-        DatabaseKind::Redis => Arc::new(
-            crate::db::redis::RedisDriver::connect(config, password, ssh.as_ref())
-                .await?
-                .with_query_logger(logger),
-        ),
-        DatabaseKind::Clickhouse => Arc::new(
-            crate::db::clickhouse::ClickHouseDriver::connect(config, password, ssh.as_ref())
-                .await?
-                .with_query_logger(logger),
-        ),
-        DatabaseKind::MongoDb => Arc::new(
-            crate::db::mongodb::MongoDriver::connect(config, password, ssh.as_ref())
-                .await?
-                .with_query_logger(logger),
-        ),
-        DatabaseKind::SqlServer => Arc::new(
-            crate::db::sqlserver::SqlServerDriver::connect(config, password, ssh.as_ref())
-                .await?
-                .with_query_logger(logger),
-        ),
-        _ => Arc::new(
-            NetworkDriver::connect(config, password, ssh.as_ref())
-                .await?
-                .with_query_logger(logger),
-        ),
-    };
-    Ok(driver)
-}
 
 pub(super) fn watch_form_input(input: &Entity<InputState>, cx: &mut Context<Workspace>) {
     cx.subscribe(input, |s, _, event: &InputEvent, cx| {
@@ -170,6 +56,15 @@ fn value(input: &Entity<InputState>, cx: &App) -> String {
     input.read(cx).value().to_string()
 }
 
+/// Profiles outlive the connection they belong to, as connections in the same folder.
+fn without_parent(mut profile: ConnectionConfig, removed: &ConnectionConfig) -> ConnectionConfig {
+    if profile.profile_of.as_deref() == Some(removed.id.as_str()) {
+        profile.profile_of = None;
+        profile.folder = removed.folder.clone();
+    }
+    profile
+}
+
 impl Workspace {
     pub(super) fn focus_name(&self, w: &mut Window, cx: &mut Context<Self>) {
         {
@@ -179,7 +74,7 @@ impl Workspace {
     }
     pub(super) fn new_connection(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let Ok(config) = ConnectionConfig::from_uri("", "postgres://localhost:5432") else {
-            *self.notice.lock() = "无法初始化连接表单".into();
+            *self.notice.lock() = tr("无法初始化连接表单").into();
             cx.notify();
             return;
         };
@@ -187,23 +82,27 @@ impl Workspace {
         self.editing_connection_id = None;
         cx.notify();
     }
-    fn choose_engine(&mut self, ix: usize, w: &mut Window, cx: &mut Context<Self>) {
+    fn choose_engine(&mut self, kind: &DatabaseKind, w: &mut Window, cx: &mut Context<Self>) {
         self.form_revision += 1;
         self.form_test = None;
-        let was_odbc = self.connection_form_kind == 7;
-        self.connection_form_kind = ix as u8;
-        self.redis_form = (ix == 4).then(|| RedisForm::new(None, w, cx));
+        let info = kind.info();
+        let is_dsn = info.form == FormKind::Dsn;
+        let was_dsn = self.connection_form_kind.info().form == FormKind::Dsn;
+        self.connection_form_kind = kind.clone();
+        self.redis_form = (info.form == FormKind::Redis).then(|| RedisForm::new(None, w, cx));
+        self.oracle_form = (info.form == FormKind::Oracle).then(|| OracleForm::new(None));
+        self.snowflake_form =
+            (info.form == FormKind::Snowflake).then(|| SnowflakeForm::new(None, w, cx));
         self.overlay_feedback = None;
         self.connection_ssl_mode = 0;
         self.connection_page = ConnectionPage::General;
         self.ssh_form = SshForm::new(None, w, cx);
+        self.tunnel_form = TunnelForm::new(None, w, cx);
         let set = |input: &Entity<InputState>, v: &str, w: &mut Window, cx: &mut Context<Self>| {
             input.update(cx, |s, cx| s.set_value(v.to_owned(), w, cx));
         };
-        let Some((_, _, default_port)) = ENGINES.get(ix) else {
-            return;
-        };
-        set(&self.fields.connection_port, default_port, w, cx);
+        let port = info.port.map(|port| port.to_string()).unwrap_or_default();
+        set(&self.fields.connection_port, &port, w, cx);
         set(&self.fields.connection_schema, "", w, cx);
         for field in [
             &self.fields.connection_password,
@@ -213,29 +112,33 @@ impl Workspace {
         ] {
             set(field, "", w, cx);
         }
-        if was_odbc || ix == 7 {
+        if was_dsn || is_dsn {
             set(
                 &self.fields.connection_host,
-                if ix == 7 { "" } else { "localhost" },
+                if is_dsn { "" } else { "localhost" },
                 w,
                 cx,
             );
             set(&self.fields.connection_database, "", w, cx);
             set(&self.fields.connection_user, "", w, cx);
-            self.connection_form_read_only = ix == 7;
-            if ix == 7 {
+            self.connection_form_read_only = is_dsn;
+            if is_dsn {
                 self.list_odbc_sources(cx);
             }
         }
         if self.editing_connection_id.is_none() {
             set(
                 &self.fields.connection_environment,
-                if ix == 0 { "Local" } else { "Development" },
+                if info.form == FormKind::File {
+                    "Local"
+                } else {
+                    "Development"
+                },
                 w,
                 cx,
             );
         }
-        if ix == 0 && value(&self.fields.connection_path, cx).is_empty() {
+        if info.form == FormKind::File && value(&self.fields.connection_path, cx).is_empty() {
             set(&self.fields.connection_path, ":memory:", w, cx);
         }
         cx.notify();
@@ -243,15 +146,16 @@ impl Workspace {
 
     fn connection_input(&self, cx: &App) -> anyhow::Result<ConnectionInput> {
         let read = |input: &Entity<InputState>| value(input, cx).trim().to_owned();
+        let info = self.connection_form_kind.info();
         let uri = if self.form_uri_mode {
             let uri = read(&self.fields.uri);
-            anyhow::ensure!(!uri.is_empty(), "请粘贴数据库连接地址");
+            anyhow::ensure!(!uri.is_empty(), tr("请粘贴数据库连接地址"));
             uri
-        } else if self.connection_form_kind == 7 {
+        } else if info.form == FormKind::Dsn {
             self.odbc_uri(cx)?
-        } else if self.connection_form_kind == 0 {
+        } else if info.form == FormKind::File {
             let path = read(&self.fields.connection_path);
-            anyhow::ensure!(!path.is_empty(), "请选择 SQLite 文件或输入 :memory:");
+            anyhow::ensure!(!path.is_empty(), tr("请选择 SQLite 文件或输入 :memory:"));
             format!("sqlite:{}", path.replace('%', "%25"))
         } else {
             let tls = self.connection_ssl_mode;
@@ -260,22 +164,24 @@ impl Workspace {
                 .as_deref()
                 .and_then(|id| self.configs.iter().find(|c| c.id == id));
             let srv = current.is_some_and(|c| c.uri_scheme.as_deref() == Some("mongodb+srv"));
-            let scheme = match self.connection_form_kind {
-                1 => "postgres",
-                2 => "mysql",
-                3 if matches!(tls, 0 | 4) => "clickhouse",
-                3 => "clickhouses",
-                4 if matches!(tls, 0 | 4) => "redis",
-                4 => "rediss",
-                5 => "sqlserver",
-                6 if srv => "mongodb+srv",
-                _ => "mongodb",
+            let encrypted = match info.form {
+                FormKind::Oracle => {
+                    matches!(tls, 1..=3 | 5)
+                        && self.oracle_form.as_ref().is_some_and(OracleForm::ords)
+                }
+                FormKind::Mongo => srv,
+                FormKind::File
+                | FormKind::Dsn
+                | FormKind::Server
+                | FormKind::Redis
+                | FormKind::Snowflake => !matches!(tls, 0 | 4),
             };
+            let scheme = info.scheme(encrypted);
             let host = read(&self.fields.connection_host);
-            anyhow::ensure!(!host.is_empty(), "请填写主机地址");
+            anyhow::ensure!(!host.is_empty(), tr("请填写主机地址"));
             anyhow::ensure!(
                 !host.contains(['/', '@', '?', '#']) && !host.contains(char::is_whitespace),
-                "主机地址格式不正确"
+                tr("主机地址格式不正确")
             );
             let host = if matches!(
                 host.parse::<std::net::IpAddr>(),
@@ -286,44 +192,51 @@ impl Workspace {
                 host
             };
             let mut url = url::Url::parse(&format!("{scheme}://localhost"))?;
-            url.set_host(Some(&host)).context("主机地址格式不正确")?;
+            url.set_host(Some(&host))
+                .context(tr("主机地址格式不正确"))?;
             let port = read(&self.fields.connection_port);
             if !port.is_empty() && !srv {
                 let port = port
                     .parse::<u16>()
                     .ok()
                     .filter(|p| *p > 0)
-                    .context("端口应为 1 到 65535 之间的整数")?;
+                    .context(tr("端口应为 1 到 65535 之间的整数"))?;
                 url.set_port(Some(port))
-                    .map_err(|_| anyhow::anyhow!("端口不可用"))?;
+                    .map_err(|_| anyhow::anyhow!(tr("端口不可用")))?;
             }
             let username = read(&self.fields.connection_user);
             if !username.is_empty() {
                 url.set_username(&username.replace('%', "%25"))
-                    .map_err(|_| anyhow::anyhow!("用户名不可用"))?;
+                    .map_err(|_| anyhow::anyhow!(tr("用户名不可用")))?;
             }
             let password = Zeroizing::new(value(&self.fields.connection_password, cx));
             if !password.is_empty() {
                 url.set_password(Some(&password.replace('%', "%25")))
-                    .map_err(|_| anyhow::anyhow!("密码不可用"))?;
+                    .map_err(|_| anyhow::anyhow!(tr("密码不可用")))?;
             }
             url.set_path(&read(&self.fields.connection_database).replace('%', "%25"));
             {
                 let mut pairs = url.query_pairs_mut();
-                if self.connection_form_kind == 1 {
+                if info.has_schemas() {
                     let schema = read(&self.fields.connection_schema);
                     if !schema.is_empty() {
                         pairs.append_pair("schema", &schema);
                     }
                 }
-                if self.connection_form_kind == 4
+                if info.form == FormKind::Redis
                     && let Some(form) = &self.redis_form
                 {
                     for (k, v) in form.options(cx) {
                         pairs.append_pair(k, &v);
                     }
                 }
-                if self.connection_form_kind == 6 {
+                if let Some(form) = &self.oracle_form {
+                    pairs.extend_pairs(form.options(&read(&self.fields.connection_database))?);
+                }
+                if let Some(form) = &self.snowflake_form {
+                    pairs.extend_pairs(form.options(cx));
+                }
+                if info.form == FormKind::Mongo {
                     if let Some(options) = current.and_then(|c| c.uri_options.as_ref()) {
                         for (key, value) in url::form_urlencoded::parse(options.as_bytes()) {
                             if !matches!(
@@ -367,7 +280,9 @@ impl Workspace {
                 } else {
                     pairs.append_pair(
                         "sslmode",
-                        TLS_MODES.get(usize::from(tls)).context("无效的 TLS 模式")?,
+                        TLS_MODES
+                            .get(usize::from(tls))
+                            .context(tr("无效的 TLS 模式"))?,
                     );
                     for (key, field) in [
                         ("sslrootcert", &self.fields.connection_ssl_ca),
@@ -390,14 +305,14 @@ impl Workspace {
         let mut name = read(&self.fields.connection_name);
         let mut input = ConnectionConfig::parse_input(name.clone(), &uri)?;
         let config = &input.config;
-        if !matches!(config.kind, DatabaseKind::Sqlite | DatabaseKind::Odbc) {
+        if config.kind.info().is_networked() {
             anyhow::ensure!(
                 config.host.as_deref().is_some_and(|host| !host.is_empty()),
-                "请填写主机地址"
+                tr("请填写主机地址")
             );
         }
         if name.is_empty() {
-            name = if config.kind == DatabaseKind::Odbc {
+            name = if config.kind.info().form == FormKind::Dsn {
                 config.database.clone()
             } else {
                 config.host.clone()
@@ -409,9 +324,9 @@ impl Workspace {
                         .map(|v| v.to_string_lossy().into_owned())
                 })
             })
-            .unwrap_or_else(|| format!("{} {}", engine_name(&config.kind), self.configs.len()));
+            .unwrap_or_else(|| format!("{} {}", config.kind.info().name, self.configs.len()));
             if name == ":memory:" {
-                name = "SQLite 内存数据库".into();
+                name = tr("SQLite 内存数据库").into();
             }
         }
         input.config.name = name.clone();
@@ -421,12 +336,16 @@ impl Workspace {
     fn parse_uri(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let result = self.connection_input(cx).and_then(|input| {
             let config = &input.config;
+            let info = config.kind.info();
             anyhow::ensure!(
-                (config.schema.is_none()
-                    || matches!(config.kind, DatabaseKind::Odbc | DatabaseKind::Postgres))
-                    && (config.uri_options.is_none() || config.kind == DatabaseKind::Redis)
+                (config.schema.is_none() || info.has_schemas())
+                    && (config.uri_options.is_none()
+                        || matches!(
+                            info.form,
+                            FormKind::Redis | FormKind::Oracle | FormKind::Snowflake
+                        ))
                     && config.uri_scheme.as_deref() != Some("mongodb+srv"),
-                "此 URI 带有扩展选项，请直接使用 URI 模式保存以保留全部参数"
+                tr("此 URI 带有扩展选项，请直接使用 URI 模式保存以保留全部参数")
             );
             Ok(input)
         });
@@ -463,6 +382,11 @@ impl Workspace {
                 ssh_secret,
             }) if test => {
                 config.read_only = self.connection_form_read_only;
+                if let Err(err) = self.tunnel_form.apply_to(&mut config, cx) {
+                    self.overlay_feedback = Some(err.to_string());
+                    cx.notify();
+                    return;
+                }
                 let saved = self
                     .editing_connection_id
                     .as_ref()
@@ -517,7 +441,7 @@ impl Workspace {
         if form {
             self.form_test = Some(cancel.clone().drop_guard());
         } else {
-            *self.notice.lock() = "正在测试连接…".into();
+            *self.notice.lock() = tr("正在测试连接…").into();
         }
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -533,9 +457,9 @@ impl Workspace {
                                     && !tokio::fs::metadata(path).await.is_ok_and(|m| m.is_file())
                                 {
                                     if config.read_only {
-                                        anyhow::bail!("只读连接需要选择已经存在的数据库文件");
+                                        anyhow::bail!(tr("只读连接需要选择已经存在的数据库文件"));
                                     }
-                                    anyhow::bail!("文件不存在，保存并连接时将新建数据库");
+                                    anyhow::bail!(tr("文件不存在，保存并连接时将新建数据库"));
                                 }
                                 let driver = open_with_access(
                                     &config,
@@ -553,8 +477,9 @@ impl Workspace {
                 .await;
             let text = match result {
                 Ok(None) => return,
-                Ok(Some(Ok(Ok(info)))) => format!(
+                Ok(Some(Ok(Ok(info)))) => tf!(
                     "连接成功 · {} ms · {}",
+                    "Connection successful · {} ms · {}",
                     started.elapsed().as_millis(),
                     info.version
                         .split(" on ")
@@ -564,13 +489,17 @@ impl Workspace {
                         .take(68)
                         .collect::<String>()
                 ),
-                Ok(Some(Err(_))) => "连接超时，请检查主机和端口（5 秒）".to_owned(),
+                Ok(Some(Err(_))) => tr("连接超时，请检查主机和端口（5 秒）").to_owned(),
                 Ok(Some(Ok(Err(e)))) | Err(e) => {
                     let text = format!("{e:#}");
                     if crate::ai::contains_credential(&text) {
-                        "连接失败 · 检查连接参数和认证信息".to_owned()
+                        tr("连接失败 · 检查连接参数和认证信息").to_owned()
                     } else {
-                        format!("连接失败 · {}", text.chars().take(300).collect::<String>())
+                        tf!(
+                            "连接失败 · {}",
+                            "Connection failed · {}",
+                            text.chars().take(300).collect::<String>()
+                        )
                     }
                 }
             };
@@ -658,7 +587,9 @@ impl Workspace {
             .iter()
             .filter(|c| c.id != id && !c.is_demo)
             .cloned()
+            .map(|c| without_parent(c, &config))
             .collect::<Vec<_>>();
+        let removed = config.clone();
         let revision = self
             .connection_persist_revision
             .fetch_add(1, Ordering::Relaxed)
@@ -675,7 +606,7 @@ impl Workspace {
                         return Ok(None);
                     }
                     let mut failures = Vec::new();
-                    if config.kind != DatabaseKind::Sqlite
+                    if config.kind.info().has_login()
                         && let Err(e) = keyring::delete_password(&id)
                     {
                         failures.push(e.to_string());
@@ -694,14 +625,22 @@ impl Workspace {
                 *s.notice.lock() = match result {
                     Ok(Some(failures)) => {
                         s.configs.retain(|c| c.id != removed_id);
+                        for profile in &mut s.configs {
+                            *profile = without_parent(profile.clone(), &removed);
+                        }
                         if failures.is_empty() {
-                            "连接已移除".into()
+                            tr("连接已移除").into()
                         } else {
-                            format!("连接已移除，未能清理部分凭据 · {}", failures.join(" · "))
+                            tf!(
+                                "连接已移除，未能清理部分凭据 · {}",
+                                "Connection removed, but some credentials could not be cleared · \
+                                 {}",
+                                failures.join(" · ")
+                            )
                         }
                     }
-                    Ok(None) => "连接列表已更新，请重试".into(),
-                    Err(e) => format!("无法移除连接 · {e}"),
+                    Ok(None) => tr("连接列表已更新，请重试").into(),
+                    Err(e) => tf!("无法移除连接 · {e}", "Cannot remove the connection · {e}"),
                 };
                 cx.notify();
             });
@@ -712,9 +651,10 @@ impl Workspace {
 
     pub(super) fn connection_dialog(&self, h: f32, cx: &mut Context<Self>) -> Div {
         let edit = self.editing_connection_id.is_some();
-        let kind = self.connection_form_kind as usize;
+        let kind = &self.connection_form_kind;
+        let info = kind.info();
         let uri = self.form_uri_mode;
-        let sqlite = kind == 0;
+        let sqlite = info.form == FormKind::File;
         let engines = column()
             .w(px(172.))
             .flex_shrink_0()
@@ -730,27 +670,28 @@ impl Workspace {
                     .py_1()
                     .text_size(px(12.))
                     .text_color(muted())
-                    .child("数据库类型"),
+                    .child(tr("数据库类型")),
             )
-            .children(ENGINES.iter().enumerate().map(|(ix, (name, engine, _))| {
-                chip(("engine", ix))
+            .children(engine::ALL.iter().map(|engine| {
+                let name = engine.info().name;
+                chip(format!("engine-{name}"))
                     .h(px(if h < 645. { 30. } else { 35. }))
                     .gap_2()
-                    .when(!uri && kind == ix, |b| {
+                    .when(!uri && kind == engine, |b| {
                         b.bg(selected()).text_color(accent())
                     })
                     .child(engine_icon(engine))
-                    .child(*name)
+                    .child(name)
                     .on_click(cx.listener(move |s, _, w, cx| {
-                        if s.editing_connection_id.is_some() && s.connection_form_kind != ix as u8 {
+                        if s.editing_connection_id.is_some() && s.connection_form_kind != *engine {
                             s.overlay_feedback =
-                                Some("更换数据库类型请新建连接，以免复用现有凭据".into());
+                                Some(tr("更换数据库类型请新建连接，以免复用现有凭据").into());
                             cx.notify();
                             return;
                         }
                         s.form_uri_mode = false;
-                        if s.connection_form_kind != ix as u8 {
-                            s.choose_engine(ix, w, cx);
+                        if s.connection_form_kind != *engine {
+                            s.choose_engine(engine, w, cx);
                         }
                         cx.notify();
                     }))
@@ -762,7 +703,7 @@ impl Workspace {
                         .gap_2()
                         .when(uri, |b| b.bg(selected()).text_color(accent()))
                         .child(glyph(I::Link, 16.))
-                        .child("连接 URI")
+                        .child(tr("连接 URI"))
                         .on_click(cx.listener(|s, _, w, cx| {
                             s.form_uri_mode = true;
                             s.form_revision += 1;
@@ -773,29 +714,33 @@ impl Workspace {
                         })),
                 )
             });
-        let network = !uri && !sqlite && kind != 7;
+        let network = !uri && info.is_networked();
         let mut form = column().px_5().py_4().gap(px(11.)).child(
             row()
                 .gap_3()
-                .child(field("连接名称", &self.fields.connection_name))
-                .child(field("分组（可选）", &self.fields.folder)),
+                .child(field(tr("连接名称"), &self.fields.connection_name))
+                .child(field(tr("分组（可选）"), &self.fields.folder)),
         );
         if uri {
-            let help = concat!(
-                "支持 MySQL、MariaDB、PostgreSQL、SQLite、Redis、ClickHouse、MongoDB、SQL Server \
-                 和 ODBC。",
-                "可直接保存包含 SSH 和 TLS 选项的 URI。"
+            let names = engine::ALL
+                .iter()
+                .map(|kind| kind.info().name)
+                .collect::<Vec<_>>()
+                .join(list_separator());
+            let help = tf!(
+                "支持 {names}。可直接保存包含 SSH 和 TLS 选项的 URI。",
+                "Supports {names}. A URI with SSH and TLS options can be saved directly."
             );
             form = form
-                .child(row().child(field("数据库连接地址", &self.fields.uri)))
+                .child(row().child(field(tr("数据库连接地址"), &self.fields.uri)))
                 .child(div().text_size(px(12.)).text_color(muted()).child(help))
                 .child(
                     row().child(
-                        tool("parse-uri", I::ListFilter, "解析到表单")
+                        tool("parse-uri", I::ListFilter, tr("解析到表单"))
                             .on_click(cx.listener(|s, _, w, cx| s.parse_uri(w, cx))),
                     ),
                 );
-        } else if kind == 7 {
+        } else if info.form == FormKind::Dsn {
             form = form.child(self.odbc_fields(edit, cx));
         } else if sqlite {
             form = form
@@ -803,13 +748,13 @@ impl Workspace {
                     row()
                         .items_end()
                         .gap_2()
-                        .child(field("数据库文件", &self.fields.connection_path))
+                        .child(field(tr("数据库文件"), &self.fields.connection_path))
                         .child(
-                            tool("sqlite-picker", I::FolderOpen, "浏览")
+                            tool("sqlite-picker", I::FolderOpen, tr("浏览"))
                                 .h(px(32.))
                                 .on_click(cx.listener(|s, _, w, cx| {
                                     s.choose_connection_file(
-                                        "打开 SQLite 数据库",
+                                        tr("打开 SQLite 数据库"),
                                         &s.fields.connection_path,
                                         true,
                                         w,
@@ -818,12 +763,19 @@ impl Workspace {
                                 })),
                         ),
                 )
-                .child(div().text_size(px(12.)).text_color(muted()).child(
-                    "输入新文件的完整路径可创建数据库。使用 :memory: 时，断开连接后数据会消失。",
-                ));
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(muted())
+                        .child(tr("输入新文件的完整路径可创建数据库。使用 :memory: \
+                                   时，断开连接后数据会消失。")),
+                );
         } else {
             if let Some(redis) = &self.redis_form {
                 form = form.child(redis.topology(cx));
+            }
+            if let Some(oracle) = &self.oracle_form {
+                form = form.child(oracle.fields(cx));
             }
             form = form
                 .child(
@@ -831,29 +783,29 @@ impl Workspace {
                         .gap_3()
                         .child(field(
                             match self.redis_form.as_ref().map(|f| f.mode) {
-                                Some(2) => "Sentinel 主机",
-                                Some(1) => "集群入口",
-                                _ => "主机",
+                                Some(2) => tr("Sentinel 主机"),
+                                Some(1) => tr("集群入口"),
+                                _ => tr("主机"),
                             },
                             &self.fields.connection_host,
                         ))
                         .child(
                             div()
                                 .w(px(115.))
-                                .child(field("端口", &self.fields.connection_port)),
+                                .child(field(tr("端口"), &self.fields.connection_port)),
                         ),
                 )
                 .child(
                     row()
                         .gap_3()
-                        .child(field("用户名", &self.fields.connection_user))
+                        .child(field(tr("用户名"), &self.fields.connection_user))
                         .child(field(
                             if self.prompt_password {
-                                "密码（仅本次）"
+                                tr("密码（仅本次）")
                             } else if edit {
-                                "密码（同一地址及账号可留空）"
+                                tr("密码（同一地址及账号可留空）")
                             } else {
-                                "密码"
+                                tr("密码")
                             },
                             &self.fields.connection_password,
                         )),
@@ -862,9 +814,14 @@ impl Workspace {
                     f.child(
                         row()
                             .gap_3()
-                            .child(field("默认数据库", &self.fields.connection_database))
-                            .when(kind == 1, |r| {
-                                r.child(field("默认模式", &self.fields.connection_schema))
+                            .child(field(
+                                self.oracle_form
+                                    .as_ref()
+                                    .map_or(tr("默认数据库"), OracleForm::database_label),
+                                &self.fields.connection_database,
+                            ))
+                            .when(info.has_schemas(), |r| {
+                                r.child(field(tr("默认模式"), &self.fields.connection_schema))
                             }),
                     )
                 });
@@ -873,12 +830,15 @@ impl Workspace {
             {
                 form = form.child(redis.extra(cx));
             }
+            if let Some(snowflake) = &self.snowflake_form {
+                form = form.child(snowflake.fields());
+            }
         }
         form = form.child(
             row()
                 .items_end()
                 .gap_3()
-                .child(field("环境标签", &self.fields.connection_environment))
+                .child(field(tr("环境标签"), &self.fields.connection_environment))
                 .when(!sqlite || uri, |r| {
                     r.child(
                         chip("session-only")
@@ -896,7 +856,7 @@ impl Workspace {
                                 },
                                 15.,
                             ))
-                            .child("每次输入密码")
+                            .child(tr("每次输入密码"))
                             .on_click(cx.listener(|s, _, _, cx| {
                                 s.prompt_password = !s.prompt_password;
                                 s.connection_settings_changed(cx);
@@ -919,7 +879,7 @@ impl Workspace {
                             },
                             15.,
                         ))
-                        .child("只读连接")
+                        .child(tr("只读连接"))
                         .on_click(cx.listener(|s, _, _, cx| {
                             s.connection_form_read_only = !s.connection_form_read_only;
                             cx.notify();
@@ -931,6 +891,14 @@ impl Workspace {
                 ConnectionPage::General => form,
                 ConnectionPage::Ssh => self.ssh_form.fields(edit, cx),
                 ConnectionPage::Tls => self.tls_fields(cx),
+                ConnectionPage::Tunnel => self.tunnel_form.tunnel_fields(cx),
+                ConnectionPage::Advanced => {
+                    let typed = uri
+                        .then(|| self.fields.uri.read(cx).value().to_string())
+                        .and_then(|text| ConnectionConfig::from_uri("", text.trim()).ok());
+                    let form_kind = typed.map_or_else(|| kind.clone(), |config| config.kind);
+                    self.tunnel_form.advanced_fields(&form_kind, cx)
+                }
             };
         }
         let height = (h - if self.overlay_feedback.is_some() {
@@ -938,12 +906,27 @@ impl Workspace {
         } else {
             164.
         })
-        .clamp(332., if kind == 4 && !uri { 570. } else { 438. });
+        .clamp(
+            332.,
+            if matches!(
+                info.form,
+                FormKind::Redis | FormKind::Oracle | FormKind::Snowflake
+            ) && !uri
+            {
+                570.
+            } else {
+                438.
+            },
+        );
         column()
             .w(px(708.))
             .child(self.modal_header(
                 I::DatabasePlus,
-                if edit { "编辑连接" } else { "新建连接" },
+                if edit {
+                    tr("编辑连接")
+                } else {
+                    tr("新建连接")
+                },
                 cx,
             ))
             .child(
@@ -968,7 +951,7 @@ impl Workspace {
                         .px_5()
                         .py_2()
                         .text_size(px(12.))
-                        .text_color(if msg.starts_with("连接成功") {
+                        .text_color(if msg.starts_with(tr("连接成功")) {
                             good()
                         } else {
                             danger()
@@ -990,9 +973,9 @@ impl Workspace {
                             "test-connection",
                             I::Activity,
                             if self.form_test.is_some() {
-                                "取消测试"
+                                tr("取消测试")
                             } else {
-                                "测试连接"
+                                tr("测试连接")
                             },
                         )
                         .on_click(cx.listener(|s, _, w, cx| {
@@ -1008,20 +991,20 @@ impl Workspace {
                         Button::new("cancel-connection")
                             .ghost()
                             .small()
-                            .label("取消")
+                            .label(tr("取消"))
                             .on_click(cx.listener(|s, _, w, cx| s.dismiss_overlay(w, cx))),
                     )
                     .child(
                         Button::new("save-connection")
                             .small()
                             .h(px(30.))
-                            .label("仅保存")
+                            .label(tr("仅保存"))
                             .on_click(
                                 cx.listener(|s, _, w, cx| s.submit_form(false, false, w, cx)),
                             ),
                     )
                     .child(
-                        action_btn("connect-now", I::Plug, "保存并连接")
+                        action_btn("connect-now", I::Plug, tr("保存并连接"))
                             .on_click(cx.listener(|s, _, w, cx| s.submit_form(false, true, w, cx))),
                     ),
             )
@@ -1073,13 +1056,13 @@ impl Workspace {
         let cfg = &request.config;
         let address = format!(
             "{}  ·  {}  ·  {}",
-            engine_name(&cfg.kind),
+            cfg.kind.info().name,
             cfg.host.as_deref().unwrap_or_default(),
             database_name(cfg)
         );
         column()
             .w(px(470.))
-            .child(self.modal_header(I::KeyRound, "输入数据库密码", cx))
+            .child(self.modal_header(I::KeyRound, tr("输入数据库密码"), cx))
             .child(
                 column()
                     .p_5()
@@ -1102,15 +1085,15 @@ impl Workspace {
                             div()
                                 .text_sm()
                                 .text_color(warning())
-                                .child("无法读取系统密钥库，请手动输入本次连接的密码。"),
+                                .child(tr("无法读取系统密钥库，请手动输入本次连接的密码。")),
                         )
                     })
-                    .child(field("密码", &self.fields.connection_password))
+                    .child(field(tr("密码"), &self.fields.connection_password))
                     .child(
                         div()
                             .text_xs()
                             .text_color(muted())
-                            .child("密码仅用于本次连接。无需密码的数据库可直接连接。"),
+                            .child(tr("密码仅用于本次连接。无需密码的数据库可直接连接。")),
                     ),
             )
             .child(
@@ -1123,7 +1106,7 @@ impl Workspace {
                         Button::new("cancel-login")
                             .ghost()
                             .small()
-                            .label("取消")
+                            .label(tr("取消"))
                             .on_click(cx.listener(|s, _, w, cx| s.dismiss_overlay(w, cx))),
                     )
                     .child(
@@ -1131,9 +1114,9 @@ impl Workspace {
                             "confirm-login",
                             I::Plug,
                             if request.test {
-                                "测试连接"
+                                tr("测试连接")
                             } else {
-                                "连接"
+                                tr("连接")
                             },
                         )
                         .on_click(cx.listener(|s, _, w, cx| s.confirm_login(w, cx))),

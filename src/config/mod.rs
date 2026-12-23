@@ -1,7 +1,12 @@
 pub mod connection;
 pub(crate) mod credentials;
+pub(crate) mod dictionary;
+pub(crate) mod exchange;
+pub(crate) mod http_tunnel;
 pub mod keyring;
+pub mod ncx;
 pub(crate) mod palette;
+pub(crate) mod proxy;
 pub mod redis;
 pub mod settings;
 pub(crate) mod ssh;

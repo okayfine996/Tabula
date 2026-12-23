@@ -17,6 +17,8 @@ import subprocess
 import sys
 import time
 import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlencode, urlsplit
 from pathlib import Path
 
@@ -27,13 +29,29 @@ IMAGES = {
     "mysql": ("mysql:8.4", 3306),
     "mariadb": ("mariadb:11.4", 3306),
     "mongodb": ("mongo:8.0", 27017),
+    "mongodb-replica": ("mongo:8.0", 27017),
     "redis": ("redis:7-alpine", 6379),
+    "redis-json": ("redis:8-alpine", 6379),
+    "valkey": ("valkey/valkey:8-alpine", 6379),
     "clickhouse": ("clickhouse/clickhouse-server:24.8-alpine", 8123),
+    "oracle": ("gvenzl/oracle-free:23-slim-faststart", 1521),
     "sqlserver": ("mcr.microsoft.com/mssql/server:2022-latest", 1433),
 }
-RELATIONAL = ("postgres", "mysql", "mariadb")
+MAIL_IMAGE = "axllent/mailpit:v1.35.1"
+RELATIONAL = ("postgres", "mysql", "mariadb", "oracle", "sqlserver")
+# Engines whose accounts and direct grants Tabula can edit.
+ACCOUNTS = ("postgres", "mysql", "mariadb")
 DEFAULT = tuple(e for e in IMAGES if e != "sqlserver")
 SQLCMD = "/opt/mssql-tools18/bin/sqlcmd"
+
+
+# The suite that the current thread runs. Its lines carry the name when several run at once.
+CURRENT = threading.local()
+
+
+def say(*parts):
+    label = getattr(CURRENT, "label", "")
+    print("\n".join(f"{label}{line}" for line in " ".join(map(str, parts)).splitlines()), flush=True)
 
 
 def docker(*args, env=None, timeout=120, check=True):
@@ -63,10 +81,13 @@ def configuration(engine, password):
     if engine == "postgres":
         return "postgresql", "qa", DATABASE, "?sslmode=disable", {
             "POSTGRES_USER": "qa", "POSTGRES_DB": DATABASE, "POSTGRES_PASSWORD": password,
-        }, [], ["pg_isready", "-h", "127.0.0.1", "-U", "qa", "-d", DATABASE]
+        }, ["-c", "shared_preload_libraries=pg_stat_statements"], ["pg_isready", "-h", "127.0.0.1", "-U", "qa", "-d", DATABASE]
     if engine in ("mysql", "mariadb"):
         cli = "mysql" if engine == "mysql" else "mariadb"
-        return engine, "root", DATABASE, "?sslmode=disable", {
+        # A new caching_sha2_password account must perform full authentication
+        # even when a prior readiness check has cached the root login.
+        tls = "?sslmode=require" if engine == "mysql" else "?sslmode=disable"
+        return engine, "root", DATABASE, tls, {
             "MYSQL_DATABASE": DATABASE, "MYSQL_ROOT_PASSWORD": password, "MYSQL_ROOT_HOST": "%",
         }, ["--log-bin-trust-function-creators=1"], [
             "sh", "-ec", 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" exec ' + cli +
@@ -79,10 +100,25 @@ def configuration(engine, password):
         }, [], ["sh", "-ec", 'test "$(cat /proc/1/comm)" = mongod && exec mongosh --quiet --eval '
                 "'db.getSiblingDB(\"admin\").auth(process.env.MONGO_INITDB_ROOT_USERNAME, "
                 "process.env.MONGO_INITDB_ROOT_PASSWORD); db.adminCommand({listDatabases:1,nameOnly:true})'"]
-    if engine == "redis":
-        return engine, "default", "0", "", {
+    if engine == "mongodb-replica":
+        # One member is enough for a primary. The key only authenticates members to each other.
+        start = ("head -c 300 /dev/urandom | base64 -w0 > /tmp/member.key; chmod 400 /tmp/member.key; "
+                 "chown mongodb /tmp/member.key; "
+                 "exec docker-entrypoint.sh mongod --replSet rs0 --bind_ip_all --keyFile /tmp/member.key")
+        probe = ("db.getSiblingDB('admin').auth(process.env.MONGO_INITDB_ROOT_USERNAME, "
+                 "process.env.MONGO_INITDB_ROOT_PASSWORD); "
+                 "try { rs.status() } catch (e) { if (e.codeName !== 'NotYetInitialized') throw e; "
+                 "rs.initiate({_id: 'rs0', members: [{_id: 0, host: '127.0.0.1:27017'}]}) } "
+                 "if (!db.hello().isWritablePrimary) quit(1)")
+        return "mongodb", "qa", DATABASE, "?authSource=admin&directConnection=true", {
+            "MONGO_INITDB_ROOT_USERNAME": "qa", "MONGO_INITDB_ROOT_PASSWORD": password,
+        }, ["sh", "-ec", start], ["sh", "-ec", 'test "$(cat /proc/1/comm)" = mongod && exec mongosh --quiet --eval "$0"',
+                                  probe]
+    if engine in ("redis", "redis-json", "valkey"):
+        modules = " --loadmodule /usr/local/lib/redis/modules/rejson.so" if engine == "redis-json" else ""
+        return "redis", "default", "0", "", {
             "REDISCLI_AUTH": password
-        }, ["sh", "-ec", "printf 'requirepass %s\\nsave \"\"\\n' \"$REDISCLI_AUTH\" | exec redis-server -"], [
+        }, ["sh", "-ec", "printf 'requirepass %s\\nsave \"\"\\n' \"$REDISCLI_AUTH\" | exec redis-server -" + modules], [
             "sh", "-ec", 'test "$(redis-cli ping)" = PONG']
     if engine == "clickhouse":
         return engine, "qa", DATABASE, "", {
@@ -90,6 +126,12 @@ def configuration(engine, password):
             "CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT": "1"
         }, [], ["sh", "-ec", 'exec clickhouse-client --database "$CLICKHOUSE_DB" --user "$CLICKHOUSE_USER" '
                 '--password "$CLICKHOUSE_PASSWORD" --query "SELECT 1"']
+    if engine == "oracle":
+        # The probe signs in as the account that the image creates last.
+        return engine, "qa", "FREEPDB1", "?mode=native", {
+            "ORACLE_PASSWORD": password, "APP_USER": "qa", "APP_USER_PASSWORD": password,
+        }, [], ["sh", "-ec", 'printf "whenever sqlerror exit 1\\nselect 1 from dual;\\n" | '
+                'sqlplus -s -L "$APP_USER/$APP_USER_PASSWORD@//127.0.0.1/FREEPDB1"']
     if engine == "sqlserver":
         if os.environ.get("ACCEPT_EULA") != "Y":
             raise RuntimeError("SQL Server requires explicit ACCEPT_EULA=Y. See Microsoft's licensing terms.")
@@ -129,7 +171,7 @@ exec docker-entrypoint.sh postgres -c shared_preload_libraries=plugin_debugger
         args.extend(["--platform", "linux/amd64"])
     for k in env:
         args.extend(["--env", k])
-    print(f"  Starting {image}", flush=True)
+    say(f"  Starting {image}")
     cid = docker(*args, image, *command, env=docker_env, timeout=600).stdout.strip()
     try:
         published = docker("port", cid, f"{port}/tcp").stdout.strip()
@@ -137,7 +179,7 @@ exec docker-entrypoint.sh postgres -c shared_preload_libraries=plugin_debugger
         if not match:
             raise RuntimeError("expected exactly one loopback binding")
         endpoint = match[1]
-        deadline = time.monotonic() + (180 if engine == "sqlserver" or debugger else 90)
+        deadline = time.monotonic() + (180 if engine in ("sqlserver", "oracle") or debugger else 90)
         consecutive = 0
         while time.monotonic() < deadline:
             if docker("inspect", "-f", "{{.State.Running}}", cid).stdout.strip() != "true":
@@ -154,6 +196,11 @@ exec docker-entrypoint.sh postgres -c shared_preload_libraries=plugin_debugger
             raise RuntimeError(f"{engine} did not become ready")
         if engine == "sqlserver":
             docker("exec", cid, *probe[:-1], "CREATE DATABASE [tabula_sandbox]")
+        if engine == "oracle":
+            grant = ("alter session set container = FREEPDB1;\n"
+                     "grant dba, alter system, create type, create materialized view, execute any procedure to qa;\n")
+            docker("exec", cid, "sh", "-ec",
+                   f"printf '%s' '{grant}' | sqlplus -s -L / as sysdba")
         if debugger:
             docker("exec", cid, "psql", "-U", user, "-d", db, "-v", "ON_ERROR_STOP=1",
                    "-c", 'CREATE SCHEMA "debug kit"; CREATE EXTENSION pldbgapi SCHEMA "debug kit"')
@@ -227,8 +274,14 @@ exec docker-entrypoint.sh postgres -c listen_addresses=127.0.0.1 -c ssl=on \
 def stop_owned(cid, name):
     if docker("inspect", "-f", "{{.Name}}", cid, check=False).stdout.strip() == "/" + name:
         docker("stop", "-t", "8", cid, check=False)
-        if docker("inspect", cid, check=False).returncode == 0:
-            docker("rm", "-f", "-v", cid)
+        # Containers started with --rm are already being removed at this point,
+        # and removing a large one takes a while.
+        docker("rm", "-f", "-v", cid, check=False)
+        deadline = time.monotonic() + 60
+        while docker("inspect", cid, check=False).returncode == 0:
+            if time.monotonic() > deadline:
+                raise RuntimeError(f"test container {name} could not be removed")
+            time.sleep(0.5)
 
 
 def wait_ready(cid, probe, seconds=180):
@@ -255,7 +308,7 @@ def secure_instance(directory):
             "--publish", "127.0.0.1::22"]
     for key in env:
         args.extend(["--env", key])
-    print("  Starting PostgreSQL 17 with ephemeral CA and restricted OpenSSH", flush=True)
+    say("  Starting PostgreSQL 17 with ephemeral CA and restricted OpenSSH")
     cid = docker(*args, "postgres:17-trixie", "sh", "-ec", SECURE_BOOT,
                  env={**os.environ, **env}, timeout=600).stdout.strip()
     try:
@@ -263,7 +316,7 @@ def secure_instance(directory):
             wait_ready(cid, probe)
         except RuntimeError:
             diagnostic = docker("logs", "--tail", "12", cid, check=False)
-            print(re.sub(r"Qa7[0-9a-f]{40}", "[redacted]", diagnostic.stdout + diagnostic.stderr))
+            say(re.sub(r"Qa7[0-9a-f]{40}", "[redacted]", diagnostic.stdout + diagnostic.stderr))
             raise
         endpoint = docker("port", cid, "22/tcp").stdout.strip()
         match = re.fullmatch(r"127\.0\.0\.1:(\d+)", endpoint)
@@ -297,7 +350,7 @@ def secure_instance(directory):
 def secure_mysql(pg, uri, directory):
     name = "tabula-secure-my-" + secrets.token_hex(6)
     _, _, db, _, env, _, probe = configuration("mysql", urlsplit(uri).password)
-    print("  Starting MySQL 8.4 behind the same SSH tunnel", flush=True)
+    say("  Starting MySQL 8.4 behind the same SSH tunnel")
     args = ["create", "--name", name, "--label", "dev.tabula=integration", "--network", "container:" + pg]
     for key in env:
         args.extend(["--env", key])
@@ -442,7 +495,7 @@ def redis_topology(mode):
         args += ["--env", key]
     for port in ports:
         args += ["--publish", f"127.0.0.1:{port}:{port}"]
-    print(f"  Starting {image} · {mode}", flush=True)
+    say(f"  Starting {image} · {mode}")
     cid = docker(*args, image, "sh", "-ec", REDIS_SETUP, env={**os.environ, **env}, timeout=600).stdout.strip()
     try:
         deadline = time.monotonic() + 50
@@ -460,10 +513,7 @@ def redis_topology(mode):
             port, options = c, "sentinel=tabula&sentinelAuth=same"
         yield f"redis://default:{password}@127.0.0.1:{port}/0?{options}"
     finally:
-        if docker("inspect", "-f", "{{.Name}}", cid, check=False).stdout.strip() == "/" + name:
-            docker("stop", "-t", "3", cid, check=False)
-            if docker("inspect", cid, check=False).returncode == 0:
-                docker("rm", "-f", "-v", cid)
+        stop_owned(cid, name)
 
 
 def topology_suite(binary, mode):
@@ -491,7 +541,10 @@ ByteaAsLongVarBinary=1
 BoolsAsChar=0
 UseDeclareFetch=1
 """)
+    # Drivers convert text with the process locale and fail on non-ASCII values in the C locale.
+    locale = "UTF-8" if sys.platform == "darwin" else "C.UTF-8"
     return {"ODBCSYSINI": str(base), "ODBCINI": str(config), "ODBCINSTINI": "odbcinst.ini",
+            "LC_ALL": "", "LC_CTYPE": locale,
             "TABULA_TEST_ODBC_DSN": "TabulaDocker"}
 
 
@@ -499,6 +552,251 @@ def odbc_suite(binary, driver):
     with instance("postgres") as uri, tempfile.TemporaryDirectory(prefix="tabula-dsn-") as home:
         return run_checks(binary, "postgres", uri, ["live_odbc_"],
                           extra_env=odbc_config(driver, uri, home))
+
+
+def certificates(directory):
+    """A private CA and a certificate for localhost, valid for this run only."""
+    def openssl(*args):
+        subprocess.run(["openssl", *args], cwd=directory, check=True, capture_output=True, text=True, timeout=30)
+    openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=Tabula test CA",
+            "-keyout", "ca.key", "-out", "ca.pem")
+    openssl("req", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=localhost", "-keyout", "server.key",
+            "-out", "server.csr")
+    (directory / "extensions").write_text(
+        "basicConstraints=CA:FALSE\nsubjectAltName=DNS:localhost\nextendedKeyUsage=serverAuth\n")
+    openssl("x509", "-req", "-in", "server.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-CAcreateserial",
+            "-days", "1", "-extfile", "extensions", "-out", "server.pem")
+
+
+def mail_suite(binary):
+    count = 0
+    for security, option in (("tls", "--smtp-require-tls"), ("starttls", "--smtp-require-starttls")):
+        name = "tabula-live-mail-" + secrets.token_hex(6)
+        password = "Qa7" + secrets.token_hex(20)
+        say(f"  Starting {MAIL_IMAGE} · {security}")
+        with tempfile.TemporaryDirectory(prefix="tabula-mail-") as tmp:
+            directory = Path(tmp)
+            certificates(directory)
+            mount = directory / "mail"
+            mount.mkdir()
+            for file in ("server.pem", "server.key"):
+                (directory / file).rename(mount / file)
+            (mount / "users").write_text(f"tabula:{password}\n")
+            cid = docker("create", "--name", name, "--label", "dev.tabula=integration",
+                         "--publish", "127.0.0.1::1025", "--publish", "127.0.0.1::8025", MAIL_IMAGE,
+                         "--smtp-auth-file", "/mail/users", "--smtp-tls-cert", "/mail/server.pem",
+                         "--smtp-tls-key", "/mail/server.key", option, "--smtp-disable-rdns",
+                         timeout=600).stdout.strip()
+            try:
+                docker("cp", str(mount), cid + ":/mail")
+                docker("start", cid)
+                wait_ready(cid, ["/mailpit", "readyz"], 60)
+                port = {p: docker("port", cid, f"{p}/tcp").stdout.strip().rsplit(":", 1)[1] for p in (1025, 8025)}
+                count += run_checks(binary, "mail", "", ["live_job_mail_notification"], extra_env={
+                    "TABULA_TEST_SMTP_PORT": port[1025], "TABULA_TEST_SMTP_API": port[8025],
+                    "TABULA_TEST_SMTP_SECURITY": security, "TABULA_TEST_SMTP_PASSWORD": password,
+                    "TABULA_TEST_SMTP_CA": str(directory / "ca.pem")})
+            finally:
+                stop_owned(cid, name)
+    return count
+
+
+# PostgreSQL asks a private OpenLDAP server for one account and PAM for the other.
+LDAP_BOOT = r"""
+export DEBIAN_FRONTEND=noninteractive
+apt-get -qq -o Acquire::Retries=2 update
+apt-get -qq -y install --no-install-recommends slapd ldap-utils
+mkdir -p /run/tabula /srv/ldap
+cat > /run/tabula/slapd.conf <<CONF
+include /etc/ldap/schema/core.schema
+modulepath /usr/lib/ldap
+moduleload back_mdb
+database mdb
+maxsize 10485760
+suffix "dc=qa"
+rootdn "cn=admin,dc=qa"
+rootpw $POSTGRES_PASSWORD
+directory /srv/ldap
+CONF
+slapd -f /run/tabula/slapd.conf -h ldap://127.0.0.1:389
+ldapadd -x -H ldap://127.0.0.1 -D cn=admin,dc=qa -w "$POSTGRES_PASSWORD" <<LDIF
+dn: dc=qa
+objectClass: dcObject
+objectClass: organization
+o: qa
+dc: qa
+
+dn: cn=ldapuser,dc=qa
+objectClass: person
+cn: ldapuser
+sn: ldapuser
+userPassword: $POSTGRES_PASSWORD
+LDIF
+useradd -M pamuser
+printf 'pamuser:%s\n' "$POSTGRES_PASSWORD" | chpasswd
+usermod -aG shadow postgres
+printf 'auth required pam_unix.so\naccount required pam_unix.so\n' > /etc/pam.d/tabula
+cat > /docker-entrypoint-initdb.d/accounts.sh <<'INIT'
+psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c 'CREATE ROLE ldapuser LOGIN' -c 'CREATE ROLE pamuser LOGIN'
+cat > "$PGDATA/pg_hba.conf" <<'HBA'
+local all all trust
+host all ldapuser all ldap ldapserver=127.0.0.1 ldapprefix="cn=" ldapsuffix=",dc=qa"
+host all pamuser all pam pamservice=tabula
+host all all all scram-sha-256
+HBA
+INIT
+exec docker-entrypoint.sh postgres
+"""
+
+MARIADB_PAM_BOOT = r"""
+useradd -M pamuser
+printf 'pamuser:%s\n' "$MYSQL_ROOT_PASSWORD" | chpasswd
+printf 'auth required pam_unix.so\naccount required pam_unix.so\n' > /etc/pam.d/tabula
+cat > /docker-entrypoint-initdb.d/accounts.sql <<'INIT'
+CREATE USER pamuser IDENTIFIED VIA pam USING 'tabula';
+GRANT SELECT ON tabula_sandbox.* TO pamuser;
+INIT
+exec docker-entrypoint.sh mariadbd --plugin-load-add=auth_pam --pam-use-cleartext-plugin=ON
+"""
+
+
+def accounts_suite(binary):
+    count = 0
+    for engine, image, boot, users, options in (
+            ("postgres", "postgres:17-trixie", LDAP_BOOT, "ldapuser,pamuser", ""),
+            # The server signs its own certificate, so only encryption can be required.
+            ("mariadb", IMAGES["mariadb"][0], MARIADB_PAM_BOOT, "pamuser", "?sslmode=no-verify")):
+        password = "Qa7" + secrets.token_hex(20)
+        scheme, user, db, _, env, _, probe = configuration(engine, password)
+        name = "tabula-live-accounts-" + secrets.token_hex(6)
+        say(f"  Starting {image} · {users}")
+        port = IMAGES[engine][1]
+        args = ["run", "--detach", "--name", name, "--label", "dev.tabula=integration",
+                "--publish", f"127.0.0.1::{port}"]
+        for key in env:
+            args.extend(["--env", key])
+        cid = docker(*args, image, "sh", "-ec", boot, env={**os.environ, **env}, timeout=600).stdout.strip()
+        try:
+            try:
+                wait_ready(cid, probe)
+            except RuntimeError:
+                log = docker("logs", "--tail", "20", cid, check=False)
+                say(re.sub(r"Qa7[0-9a-f]{40}", "[redacted]", log.stdout + log.stderr))
+                raise
+            endpoint = docker("port", cid, f"{port}/tcp").stdout.strip().rsplit(":", 1)[1]
+            count += run_checks(binary, engine, "", ["live_external_sign_in"], extra_env={
+                "TABULA_TEST_EXTERNAL_URI": f"{scheme}://{user}:{password}@127.0.0.1:{endpoint}/{db}{options}",
+                "TABULA_TEST_EXTERNAL_USERS": users})
+        finally:
+            stop_owned(cid, name)
+    return count
+
+
+# A private KDC next to PostgreSQL. Only its two loopback ports are published.
+KERBEROS_BOOT = r"""
+export DEBIAN_FRONTEND=noninteractive
+apt-get -qq -o Acquire::Retries=2 update
+apt-get -qq -y install --no-install-recommends krb5-kdc krb5-admin-server
+cat > /etc/krb5.conf <<CONF
+[libdefaults]
+default_realm = QA.TEST
+dns_lookup_kdc = false
+rdns = false
+[realms]
+QA.TEST = { kdc = 127.0.0.1 }
+CONF
+mkdir -p /etc/krb5kdc /srv/keys
+printf '%s\n%s\n' "$POSTGRES_PASSWORD" "$POSTGRES_PASSWORD" | kdb5_util create -s -r QA.TEST
+kadmin.local -q "addprinc -pw $POSTGRES_PASSWORD alice@QA.TEST" > /dev/null
+for service in postgres mongodb; do
+  kadmin.local -q "addprinc -randkey $service/localhost@QA.TEST"
+  kadmin.local -q "ktadd -k /srv/keys/$service $service/localhost@QA.TEST"
+done
+chown postgres /srv/keys/postgres
+krb5kdc
+cat > /docker-entrypoint-initdb.d/kerberos.sh <<'INIT'
+psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c 'CREATE ROLE alice LOGIN' -c 'CREATE ROLE bob LOGIN'
+cat > "$PGDATA/pg_hba.conf" <<'HBA'
+local all all trust
+host all qa all scram-sha-256
+host all all all gss include_realm=0 krb_realm=QA.TEST
+HBA
+INIT
+exec docker-entrypoint.sh postgres -c krb_server_keyfile=/srv/keys/postgres
+"""
+
+# MongoDB's community server has no Kerberos. Percona's build of the same server does.
+KERBEROS_MONGO_IMAGE = "percona/percona-server-mongodb:8.0"
+KERBEROS_MONGO_BOOT = r"""
+printf '%s' "$SERVICE_KEYS" | base64 -d > /tmp/mongodb.keytab
+chmod 600 /tmp/mongodb.keytab
+export KRB5_KTNAME=/tmp/mongodb.keytab
+exec /entrypoint.sh mongod --bind_ip_all --setParameter authenticationMechanisms=GSSAPI,SCRAM-SHA-256 --setParameter saslHostName=localhost
+"""
+
+
+@contextlib.contextmanager
+def service(label, image, ports, env, boot, probe):
+    name = f"tabula-live-{label}-" + secrets.token_hex(6)
+    args = ["run", "--detach", "--name", name, "--label", "dev.tabula=integration"]
+    for port in ports:
+        args.extend(["--publish", f"127.0.0.1::{port}"])
+    for key in env:
+        args.extend(["--env", key])
+    say(f"  Starting {image}")
+    cid = docker(*args, image, "sh", "-ec", boot, env={**os.environ, **env}, timeout=600).stdout.strip()
+    try:
+        try:
+            wait_ready(cid, probe)
+        except RuntimeError:
+            log = docker("logs", "--tail", "20", cid, check=False)
+            say(re.sub(r"Qa7[0-9a-f]{40}", "[redacted]", log.stdout + log.stderr))
+            raise
+        yield cid, [docker("port", cid, f"{p}/tcp").stdout.strip().rsplit(":", 1)[1] for p in ports]
+    finally:
+        stop_owned(cid, name)
+
+
+def kerberos_suite(binary):
+    password = "Qa7" + secrets.token_hex(20)
+    _, _, db, _, pg_env, _, pg_probe = configuration("postgres", password)
+    _, _, _, _, mongo_env, _, mongo_probe = configuration("mongodb", password)
+    count = 0
+    with tempfile.TemporaryDirectory(prefix="tabula-krb-") as home, \
+            service("kdc", "postgres:17-trixie", (5432, 88), pg_env, KERBEROS_BOOT, pg_probe) as (kdc, ports):
+        keys = docker("exec", kdc, "base64", "-w0", "/srv/keys/mongodb").stdout.strip()
+        home = Path(home)
+        # Heimdal, which macOS uses, needs the transport in the address. MIT reads the limit below.
+        transport = "tcp/" if sys.platform == "darwin" else ""
+        (home / "krb5.conf").write_text(
+            "[libdefaults]\ndefault_realm = QA.TEST\ndns_lookup_kdc = false\nrdns = false\n"
+            "dns_canonicalize_hostname = false\nudp_preference_limit = 1\n"
+            f"[realms]\nQA.TEST = {{\n  kdc = {transport}127.0.0.1:{ports[1]}\n}}\n"
+            "[domain_realm]\nlocalhost = QA.TEST\n")
+        env = {"KRB5_CONFIG": str(home / "krb5.conf"), "KRB5CCNAME": f"FILE:{home / 'tickets'}"}
+        stdin = ["--password-file=STDIN"] if sys.platform == "darwin" else []
+        subprocess.run(["kinit", *stdin, "alice@QA.TEST"], input=password + "\n", text=True,
+                       capture_output=True, check=True, timeout=30, env={**os.environ, **env})
+        with service("mongo", KERBEROS_MONGO_IMAGE, (27017,), {**mongo_env, "SERVICE_KEYS": keys},
+                     KERBEROS_MONGO_BOOT, mongo_probe) as (mongo, mongo_ports):
+            docker("exec", mongo, "sh", "-ec", "exec mongosh --quiet --eval '"
+                   'db.getSiblingDB("admin").auth(process.env.MONGO_INITDB_ROOT_USERNAME, '
+                   "process.env.MONGO_INITDB_ROOT_PASSWORD); "
+                   'db.getSiblingDB("$external").createUser({user: "alice@QA.TEST", '
+                   'roles: [{role: "read", db: "tabula_sandbox"}]})\'')
+            env.update({
+                "TABULA_TEST_KERBEROS_POSTGRES":
+                    f"postgresql://alice@localhost:{ports[0]}/{db}?sslmode=disable",
+                "TABULA_TEST_KERBEROS_MONGODB":
+                    f"mongodb://alice%40QA.TEST@localhost:{mongo_ports[0]}/{db}"
+                    "?authMechanism=GSSAPI&authSource=$external"})
+            for ticket in ("yes", "no"):
+                if ticket == "no":
+                    env["KRB5CCNAME"] = f"FILE:{home / 'empty'}"
+                say(f"  Ticket: {ticket}")
+                count += run_checks(binary, "kerberos", "", ["live_kerberos_"],
+                                    extra_env={**env, "TABULA_TEST_KERBEROS_TICKET": ticket})
+    return count
 
 
 def run_checks(binary, engine, uri, filters, destination=None, topology=None, extra_env=None):
@@ -517,45 +815,119 @@ def run_checks(binary, engine, uri, filters, destination=None, topology=None, ex
         # like a pass. Follow-up checks run only after a clean teardown.
         result = subprocess.run(
             [binary, "--ignored", "--test-threads=1", test],
-            cwd=ROOT, env=env, text=True, capture_output=True, timeout=180
+            cwd=ROOT, env=env, text=True, capture_output=True, timeout=300
         )
         output = re.sub(r"Qa7[0-9a-f]{40}", "[redacted]", result.stdout + result.stderr)
         passed = re.findall(r"^test ([\w:]+) \.\.\. ok$", output, re.M)
         if result.returncode or not passed:
             raise RuntimeError(f"{test} did not pass\n{output[-3000:]}")
         for name in passed:
-            print(f"    OK {name}", flush=True)
+            say(f"    OK {name}")
         count += len(passed)
     return count
 
 
 def suite(binary, engine):
+    image = engine
+    if engine in ("redis-json", "valkey"):
+        engine = "redis"
+    if engine == "mongodb-replica":
+        with instance(image) as uri:
+            return run_checks(binary, "mongodb", uri, ["live_admin_metrics_and_directory",
+                                                       "live_monitor_reads_statements_and_replication"],
+                              extra_env={"TABULA_TEST_REPLICA_SET": "rs0"})
     filters = ["live_admin_metrics_and_directory"]
+    if engine != "redis":
+        filters.append("live_monitor_reads_statements_and_replication")
     if engine in RELATIONAL or engine == "clickhouse":
-        filters.extend(["live_admin_disposable_role_and_table", "live_assistant_metadata_excludes"])
+        filters.extend(["live_admin_disposable_role_and_table", "live_assistant_metadata_excludes",
+                        "live_column_comments_change_nothing_else",
+                        "live_new_table_from_a_file", "live_model_table_from_scratch"])
     if engine in RELATIONAL:
-        filters.extend(["live_relational_object_designer", "live_file_exchange_and_masking",
-                        "live_model_reverse_forward_and_difference", "live_selected_structure_synchronization",
+        filters.extend(["live_file_exchange_and_masking",
+                        "live_model_reverse_forward_and_difference",
                         "live_sql_editing_equivalence", "live_stale_grid_writes", "live_cell_files",
-                        "test_should_match_live_dashboard_with_grouped_sql"])
+                        "test_should_match_live_dashboard_with_grouped_sql",
+                        "test_should_match_advanced_charts_to_live_sql"])
+    # Oracle covers the same ground with its own dialect under `oracle_driver_live_`.
+    if engine in ACCOUNTS or engine == "sqlserver":
+        filters.extend(["live_relational_object_designer", "live_selected_structure_synchronization",
+                        "live_column_changes_keep_defaults_and_comments"])
+    if engine in ACCOUNTS:
+        filters.extend(["live_connection_options",
+                        "test_should_manage_live_sql_logins_and_direct_grants",
+                        "test_should_release_live_sql_sessions_on_a_non_tokio_ui_thread"])
+    if engine in ("oracle", "sqlserver"):
+        filters.append("live_server_backup_round_trip")
+    if engine in RELATIONAL:
+        filters.extend(["live_extended_object_kinds", "live_identical_tables_need_no_changes"])
+    if engine == "oracle":
+        filters.append("live_oracle_logins_grants_and_system_privileges")
+        filters.extend(["live_oracle_debugger_steps_through_packages", "live_oracle_debugger_stops_targets"])
+    if engine in ("mysql", "mariadb"):
+        filters.append("live_mysql_statement_profile")
+    if engine == "postgres":
+        filters.append("test_should_enforce_live_postgres_row_security")
     if engine == "redis":
         filters.extend(["live_redis_odd_set_pages_and_binary_values", "live_redis_typed_edits_and_expiration",
                         "live_redis_pubsub_roundtrip", "live_redis_backup_restore_and_corruption",
-                        "live_redis_private_session"])
+                        "live_redis_private_session", "test_should_edit_live_bitmaps_sketches_geo_and_groups",
+                        "test_should_measure_live_redis_memory_and_capture_metadata",
+                        "test_should_manage_live_redis_users_and_permissions"])
+        if image == "redis-json":
+            filters.append("test_should_edit_and_inspect_live_redis_json")
     if engine == "mongodb":
         filters.extend(["live_mongodb_queries_documents_and_concurrent_changes",
-                        "live_mongodb_files_backup_and_restore"])
+                        "live_mongodb_files_backup_and_restore",
+                        "test_should_manage_live_gridfs_revisions_and_verify_binary_integrity",
+                        "test_should_execute_live_mongosh_shorthand_and_preserve_bson",
+                        "test_should_manage_live_mongo_indexes_validators_and_views",
+                        "test_should_manage_live_mongo_users_and_roles"])
+    if engine != "oracle":
+        filters.append("live_connects_through_a_proxy")
     filters.append(f"{engine}_driver_live_")
     filters.append("live_job_steps_and_artifacts")
-    with instance(engine) as uri:
-        return run_checks(binary, engine, uri, filters)
+    with instance(image) as uri:
+        return run_checks(binary, engine, uri, filters,
+                          extra_env={"TABULA_TEST_ACCOUNT_FIXTURE": engine,
+                                     **({"TABULA_TEST_REDIS_TOPOLOGY": "standalone"} if engine == "redis" else {})})
 
 
 def pair(binary, a, b):
     with instance(a) as uri, instance(b) as destination:
         return run_checks(binary, a, uri, ["live_cross_engine_transfer_and_sync",
                                              "live_multitable_copy_sync_and_conflict",
-                                             "live_job_cross_server_sequence"], destination)
+                                             "live_job_cross_server_sequence",
+                                             "test_should_stream_large_cross_engine_copy", "live_paste_picks_a_free_name"], destination)
+
+
+def run_job(binary, job, args, label=""):
+    """The number of checks that passed, or None after a failure."""
+    CURRENT.label = label
+    name = " → ".join(job)
+    say(name)
+    try:
+        if name == "secure":
+            return secure_suite(binary)
+        if name == "mail":
+            return mail_suite(binary)
+        if name == "accounts":
+            return accounts_suite(binary)
+        if name == "kerberos":
+            return kerberos_suite(binary)
+        if name == "pg-debugger":
+            with instance("postgres", debugger=True) as uri:
+                return run_checks(binary, "postgres", uri, ["live_pg_debugger_"],
+                                  extra_env={"TABULA_TEST_DEBUGGER_URI": uri})
+        if name == "odbc":
+            return odbc_suite(binary, args.odbc_postgres_driver)
+        if name in ("cluster", "sentinel"):
+            return topology_suite(binary, name)
+        return suite(binary, *job) if len(job) == 1 else pair(binary, *job)
+    except (RuntimeError, subprocess.SubprocessError) as err:
+        msg = err.stderr if isinstance(err, subprocess.CalledProcessError) else str(err)
+        say("  FAIL", name, re.sub(r"Qa7[0-9a-f]{40}", "[redacted]", msg))
+        return None
 
 
 def main():
@@ -565,14 +937,19 @@ def main():
     parser.add_argument("--pair", action="append", default=[], metavar="FROM:TO", help="run a specific pair")
     parser.add_argument("--topologies", action="store_true", help="test Redis Cluster and Sentinel, optionally with other suites")
     parser.add_argument("--secure", action="store_true", help="test SSH forwarding, host validation and TLS against PostgreSQL and MySQL")
+    parser.add_argument("--mail", action="store_true", help="test job notifications against a private SMTP server")
+    parser.add_argument("--accounts", action="store_true", help="test LDAP and PAM accounts of PostgreSQL and MariaDB")
+    parser.add_argument("--kerberos", action="store_true", help="test Kerberos tickets with PostgreSQL and MongoDB")
     parser.add_argument("--pg-debugger", action="store_true", help="run PL/pgSQL tests with a temporary Debian PostgreSQL + PGDG pldebugger")
     parser.add_argument("--odbc-postgres-driver", type=Path, metavar="PATH", help="test ODBC with a trusted psqlodbc driver library (unixODBC)")
+    parser.add_argument("--jobs", type=int, default=1, choices=range(1, 9), metavar="N",
+                        help="run up to N suites at the same time (each starts its own servers)")
     args = parser.parse_args()
     if args.odbc_postgres_driver:
         args.odbc_postgres_driver = args.odbc_postgres_driver.resolve()
         if not args.odbc_postgres_driver.is_file() or any(c in str(args.odbc_postgres_driver) for c in "\r\n"):
             parser.error("expected path to a psqlodbc shared library")
-    optional = args.secure or args.topologies or args.odbc_postgres_driver or args.pg_debugger
+    optional = args.secure or args.topologies or args.odbc_postgres_driver or args.pg_debugger or args.mail or args.accounts or args.kerberos
     engines = list(dict.fromkeys(args.engines or ([] if args.pair or (optional and not args.pairs) else DEFAULT)))
     if not set(engines).issubset(IMAGES):
         parser.error("unknown engine")
@@ -583,37 +960,28 @@ def main():
         parser.error("use a relational engine pair, e.g. postgres:mysql")
     docker("version", "--format", "{{.Server.Version}}")
     binary = test_binary()
-    passed = 0
-    failed = []
     jobs = [(e,) for e in engines] + list(dict.fromkeys(pairs))
     if args.topologies:
         jobs += [("cluster",), ("sentinel",)]
     if args.odbc_postgres_driver:
         jobs += [("odbc",)]
+    if args.mail:
+        jobs += [("mail",)]
+    if args.accounts:
+        jobs += [("accounts",)]
+    if args.kerberos:
+        jobs += [("kerberos",)]
     if args.secure:
         jobs += [("secure",)]
     if args.pg_debugger:
         jobs += [("pg-debugger",)]
-    for job in jobs:
-        name = " → ".join(job)
-        print(name, flush=True)
-        try:
-            if name == "secure":
-                passed += secure_suite(binary)
-            elif name == "pg-debugger":
-                with instance("postgres", debugger=True) as uri:
-                    passed += run_checks(binary, "postgres", uri, ["live_pg_debugger_"],
-                                         extra_env={"TABULA_TEST_DEBUGGER_URI": uri})
-            elif name == "odbc":
-                passed += odbc_suite(binary, args.odbc_postgres_driver)
-            elif name in ("cluster", "sentinel"):
-                passed += topology_suite(binary, name)
-            else:
-                passed += suite(binary, *job) if len(job) == 1 else pair(binary, *job)
-        except (RuntimeError, subprocess.SubprocessError) as err:
-            failed.append(name)
-            msg = err.stderr if isinstance(err, subprocess.CalledProcessError) else str(err)
-            print("  FAIL", name, re.sub(r"Qa7[0-9a-f]{40}", "[redacted]", msg), flush=True)
+    if args.jobs > 1:
+        with ThreadPoolExecutor(args.jobs) as pool:
+            results = list(pool.map(lambda job: run_job(binary, job, args, f"[{' → '.join(job)}] "), jobs))
+    else:
+        results = [run_job(binary, job, args) for job in jobs]
+    passed = sum(count or 0 for count in results)
+    failed = [" → ".join(job) for job, count in zip(jobs, results) if count is None]
     print(f"{passed} checks passed in completed suites. {len(failed)} failed suites.", flush=True)
     if failed:
         print("Failures:", ", ".join(failed))

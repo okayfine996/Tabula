@@ -8,6 +8,8 @@ use anyhow::Context as _;
 use tracing::{Level, error, warn};
 use tracing_subscriber::{filter::Targets, fmt, layer::SubscriberExt, util::SubscriberInitExt};
 
+use crate::i18n::tr;
+
 mod ai;
 #[cfg(target_os = "macos")]
 mod app_menu;
@@ -18,7 +20,9 @@ use gpui_kit::{
 };
 
 mod db;
+mod engine;
 mod export;
+mod i18n;
 mod import;
 mod local_file;
 mod perf_harness;
@@ -71,10 +75,71 @@ fn setup_logging() -> anyhow::Result<()> {
     Ok(())
 }
 
+fn run_cli(runtime: &runtime::AppRuntime, args: &[String]) -> Option<anyhow::Result<()>> {
+    use std::io::Write;
+    let first = args.first()?.as_str();
+    if matches!(first, "list-jobs" | "run-job") {
+        i18n::set_current(config::settings::load().locale);
+    }
+    match first {
+        "list-jobs" => Some((|| {
+            let jobs = studio::jobs::library()?
+                .load::<Vec<studio::jobs::Job>>()?
+                .data;
+            let mut out = io::stdout().lock();
+            for job in &jobs {
+                writeln!(out, "{}\t{}\t{}", job.id, job.name, job.schedule.label())?;
+            }
+            out.flush()?;
+            Ok(())
+        })()),
+        "run-job" => Some((|| {
+            let key = args
+                .iter()
+                .skip(1)
+                .find(|a| !a.starts_with("--"))
+                .context(tr("用法: tabula run-job <name-or-id> [--allow-write]"))?;
+            let allow_write = args.iter().any(|a| a == "--allow-write");
+            let jobs = studio::jobs::library()?
+                .load::<Vec<studio::jobs::Job>>()?
+                .data;
+            let job = studio::jobs::find_job(&jobs, key)?.clone();
+            let all = config::connection::load_connections()?;
+            let provider = std::sync::Arc::new(studio::jobs::HeadlessConnector {
+                all,
+                state: state::AppState::default(),
+            });
+            let hub = studio::jobs::Hub::default();
+            let run = runtime.block_on(hub.run_once(job, provider, allow_write))?;
+            let mut out = io::stdout().lock();
+            writeln!(out, "{}", run.label())?;
+            for event in &run.events {
+                writeln!(
+                    out,
+                    "  [{}] #{} {} ({} ms) {}",
+                    if event.ok { "OK" } else { "ERR" },
+                    event.step,
+                    event.title,
+                    event.elapsed_ms,
+                    event.note
+                )?;
+            }
+            out.flush()?;
+            anyhow::ensure!(run.ok, tr("任务执行未全部成功"));
+            Ok(())
+        })()),
+        _ => None,
+    }
+}
+
 fn main() -> anyhow::Result<()> {
     startup_trace::begin();
-    setup_logging().context("初始化本地日志失败")?;
+    setup_logging().context(tr("初始化本地日志失败"))?;
     let runtime = runtime::AppRuntime::new()?;
+    let cli_args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(result) = run_cli(&runtime, &cli_args) {
+        return result;
+    }
     let app = gpui_kit::application().with_assets(TabulaAssets);
     let (sender, links) = async_channel::bounded(4);
     for arg in std::env::args_os().skip(1) {
@@ -97,6 +162,7 @@ fn main() -> anyhow::Result<()> {
         gpui_kit::init(cx);
         cx.set_quit_mode(gpui_kit::QuitMode::LastWindowClosed);
         let mut settings = config::settings::load();
+        i18n::set_current(settings.locale);
         ui::initialize_theme(cx.window_appearance(), &mut settings, cx);
         #[cfg(target_os = "macos")]
         app_menu::init(cx);
@@ -116,6 +182,8 @@ fn main() -> anyhow::Result<()> {
             KeyBinding::new("ctrl-v", input::Paste, Some("TabulaResultGrid")),
             KeyBinding::new("cmd-c", input::Copy, Some("TabulaResultGrid")),
             KeyBinding::new("ctrl-c", input::Copy, Some("TabulaResultGrid")),
+            KeyBinding::new("cmd-f", ui::FindInGrid, Some("TabulaResultGrid")),
+            KeyBinding::new("ctrl-f", ui::FindInGrid, Some("TabulaResultGrid")),
         ]);
         if shortcuts::install(&settings.shortcut_overrides, cx).is_err() {
             warn!("快捷键设置无法加载，正在恢复默认值");

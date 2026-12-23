@@ -24,8 +24,8 @@
 - 恢复的 SQL 草稿先以无语法高亮状态绘制首帧，250 ms 后再安装 SQL 高亮器，避免首帧前同步编译 Tree-sitter 查询；用户新建查询时仍立即按活动连接方言启用高亮。
 - 数据库操作（连接、元数据拉取、SQL 执行、流式导出）通过 `AppRuntime::run()` 提交至 Tokio 执行，并经 oneshot 返回 GPUI；阻塞文件与配置操作通过 `run_blocking()` 转到 Tokio blocking pool。UI 为可取消任务持有 `CancellationToken`，通过 `select!` 响应用户停止操作并调用驱动取消接口。
 - **查询中断机制**：
-  - 查询任务取消后，对数据库发送驱动原生取消指令：SQLite `InterruptHandle::interrupt()`、PostgreSQL 执行 `pg_cancel_backend(pid)`、MySQL 执行 `KILL QUERY connection_id`、ClickHouse 使用 `KILL QUERY query_id`、SQL Server 使用管理连接执行 `KILL <spid>`。
-  - SQL Server 的 KILL 请求最多等待 800 ms；确认或超时后立即丢弃旧主会话与管理会话，再于后台并发重建，并持有会话锁直至重连完成，防止新查询使用已终止的会话。取消未获确认时 UI 会显示错误；重连失败写入 Raw Query Log。
+  - 查询任务取消后，对数据库发送驱动原生取消指令：SQLite `InterruptHandle::interrupt()`、PostgreSQL 执行 `pg_cancel_backend(pid)`、MySQL 执行 `KILL QUERY connection_id`、ClickHouse 使用 `KILL QUERY query_id`、SQL Server 在原会话上发送 TDS attention。
+  - SQL Server 等待取消确认最多 5 秒；未确认时丢弃会话并在下次操作时重新连接。丢失未提交的事务时会提示用户。
   - PostgreSQL / MySQL 取消仅尝试立即取得空闲池连接，并将取消命令限制在 800 ms；没有空闲连接或服务器未及时确认时，明确报告取消失败。ClickHouse 的同步 KILL 请求同样有 800 ms 上限。
   - Redis 无法中断已发送的命令；MongoDB `find` / `aggregate` 取消时释放活动游标并由驱动发送 `killCursors`，`count` 等单次命令无法取消并返回明确错误。
 
@@ -87,11 +87,11 @@
 
 - 使用 `tiberius` + Tokio TCP/compat 接入 SQL Server TDS，URI 支持 `sqlserver://` / `mssql://`，默认端口 1433；SQL Server 登录密码仍只从系统 Keychain 读取。TCP 建连和 TDS 登录分别设置 5 秒超时。TDS 日期、时间、日期时间及带偏移日期时间转换为可读 ISO 值，供数据网格、编辑器和 Cell Inspector 使用。
 - 切换目录数据库时发出的 `USE [database]` 与其他 TDS 查询一样写入 Raw Query Log，包含耗时、成功状态或错误信息。
-- 执行计划在同一 TDS 会话中通过独立批次依次启用 `SHOWPLAN_XML` / `STATISTICS XML`、执行原查询并关闭选项（避免 SQL Server 对 SHOWPLAN 的单语句批次限制）；关闭选项失败时重建主连接和管理连接。渲染器从各结果集中提取 Showplan XML 的 `RelOp` 树，显示物理/逻辑算子、估算行数和成本，并高亮表扫描/索引扫描。
+- 执行计划在编辑器会话中通过独立批次依次启用 `SHOWPLAN_XML` / `STATISTICS XML`、执行原查询并关闭选项；关闭选项失败时断开该会话，避免后续语句只返回计划而不执行。渲染器从各结果集中提取 Showplan XML 的 `RelOp` 树，显示物理/逻辑算子、估算行数和成本，并高亮表扫描/索引扫描。
 - 表格 Drop / Truncate 使用方括号标识符转义，并按 schema-qualified 名称引用；MongoDB / Redis 的集合与键不调用关系型表操作 SQL。
 - 支持列出数据库、Schema、表、视图、索引和函数；表结构查询从 `sys.*` 目录读取列、默认值、Identity 种子/步长、计算列、主键、索引及外键，并从 `MS_Description` 读取列注释。字符/二进制列长度、decimal/numeric 精度与小数位、时间类型小数秒精度均保留在类型名中；DDL 预览保留主键约束名与聚簇属性，并包含普通聚簇/非聚簇索引（含 INCLUDE、筛选条件）、扩展属性列注释和计算列定义，特殊索引类型附人工处理提示。分页使用 `OFFSET/FETCH`，统计使用 `COUNT_BIG`，查询按结果集返回。
 - TLS 使用系统信任根；`sslmode=prefer` 协商可用的加密，`require` / `verify-ca` / `verify-full` 强制 TLS 校验，可配置额外 CA 与客户端 PEM 证书/私钥。显式 `sslmode=disable` 才会关闭加密，`sslmode=no-verify` 可跳过证书校验。SSH 隧道通过 loopback TCP 转发，并保留 TDS 配置中的远端主机名用于服务端证书校验。客户端私钥须为未加密 PKCS#8/RSA/EC PEM；当前不支持 Windows 集成认证和命名实例/SQL Browser。
-- 驱动使用独立管理连接记录查询会话 ID，并通过 `KILL <spid>` 中断活动查询；KILL 请求最多等待 800 ms，主 TDS 会话与管理会话随后在后台并发重建，锁定期间新查询会等待可用会话。当前事务将随会话断开回滚，临时会话状态会丢失。SQL Server 需要 `ALTER ANY CONNECTION` 权限（Azure SQL Database 使用 `KILL DATABASE CONNECTION`）。事务仍在主连接使用 BEGIN/COMMIT/ROLLBACK；Schema Diff 仍限 PostgreSQL/MySQL，SQL Server 暂不生成 Schema Diff。
+- 每个连接使用两个 TDS 会话：SQL 编辑器独占一个，临时表、`SET` 选项与事务跨批次保留；对象浏览、数据网格与导入使用另一个，并以 10 秒 `LOCK_TIMEOUT` 避免被编辑器中未结束的事务长期阻塞。脚本按 `GO` 切分为真正的批次执行，`GO n` 重复执行 n 次。取消查询时发送 TDS attention，服务器在 5 秒内确认则会话与临时对象保留；未确认时丢弃该会话，下次操作重新连接。取消不需要额外权限。
 - SQL Server 单表与数据库 SQL Dump 对含 Identity 列的表，在该表 INSERT 语句前后生成 `SET IDENTITY_INSERT [schema].[table] ON/OFF`，使还原能保留原 Identity 值；每张表完成后关闭该选项，再开始下一张表。
 
 ## 2.8 MongoDB 文档驱动
@@ -110,8 +110,9 @@
 - `tabula` HostModule 提供 `currentRows()`（当前结果最多 1,000 行）、`maskRows()`、`generateMockRows()`、`formatCell()` 与 `registerCellFormatter()`。只有加载插件时才构造 `currentRows()` 快照，并按活动结果集、结果 Tab 和行列存储身份缓存；查询结果或网格页替换时主动失效并清空旧快照，避免相同行列数的新结果复用旧数据，也避免无结果时暴露之前的行。这样网格滚动等普通重绘不会反复复制 JSON。注册格式器仅能使用受限格式选项；总数上限 128，名称全局唯一。格式器应用到结果数据网格，不改写原始值或数据库数据。
 - 用户导出脱敏数据时，插件先调用 `currentRows()` / `maskRows()` 生成副本，再通过用户批准的文件 capability 自行写入目标文件。HostModule 不暴露数据库凭据、连接配置和系统 Keychain。
 - crates.io 的 `quickjs-jit-stdlib 0.14.1` 将 `rsa/sha2` feature 传给 RSA `0.10.0`，该 feature 已被移除且造成 Cargo 无法解析。项目在 `vendor/quickjs-jit-stdlib` 保留上游包，仅移除失效的 feature 引用；RSA 算法实现和 SSH 使用的 `rsa` 依赖均不修改。
-- `vendor/tiberius` 保留 0.12.3 上游 crate，并在 rustls TLS 构建器中增加客户端证书链与 PEM 私钥加载，以满足 SQL Server 双向 TLS；其余 TDS 协议实现未改动。
+- `vendor/tiberius` 保留 0.12.3 上游 crate，并作以下改动：rustls TLS 增加客户端证书与 PEM 私钥、可用于自签名 v1 证书的校验；新增 `src/batch.rs`，按批次返回结果集、影响行数与消息，支持 attention 取消并跟踪事务状态；支持 `sql_variant`、CLR 类型和 UTF-8 排序规则，修正 `money` 与大精度 `numeric` 的取值；协议异常返回错误而不再 panic。升级 tiberius 时需要重新加入这些改动。
 - `vendor/redis` 与 `vendor/mongodb` 为 loopback SSH 转发增加独立 TLS server name；SSH 转发默认保持证书链与主机名验证。显式选择 `no-verify` 时，Redis/MongoDB 驱动按 TLS insecure 模式关闭证书验证。
+- `vendor/sqlx-postgres` 保留 0.9.1 上游 crate，并在 `src/connection/gss.rs` 增加 GSSAPI 登录（认证消息 7 和 8），用系统的 Kerberos 票据登录并校验服务器身份；其余协议实现未改动。升级 sqlx 时需要重新加入此改动。
 - `vendor/quickjs-jit-sys` 保留 0.14.1 上游 crate，并补充 `aarch64-pc-windows-gnullvm` 绑定文件；该目标缺少上游预生成绑定，绑定按现有 AArch64 Windows ABI 生成配置供 LLVM-MinGW 编译。
 
 ## 2.10 快捷键自定义
@@ -281,7 +282,7 @@ Tabula/
     │   ├── network.rs         # PostgreSQL / MySQL 驱动
     │   ├── clickhouse.rs      # ClickHouse HTTP 驱动
     │   ├── redis.rs           # Redis 命令与键浏览驱动
-    │   ├── sqlserver.rs       # SQL Server TDS 驱动
+    │   ├── sqlserver/         # SQL Server TDS 驱动：会话、取值与系统目录
     │   ├── mongodb.rs         # MongoDB 文档驱动
     │   ├── ssh_tunnel.rs      # SSH 本地端口转发
     │   ├── schema.rs          # 结构元数据与 DDL 生成
@@ -327,18 +328,8 @@ pub enum DbValue {
 - PostgreSQL 结构查询读取 `is_identity` / `identity_generation` 与 `is_generated` / `generation_expression`，在 Extra 和重建 DDL 中保留 Identity 与 stored generated 列定义。
 
 ### 4.4 统一驱动抽象 (`DatabaseDriver`)
-```rust
-#[async_trait::async_trait]
-pub trait DatabaseDriver: Send + Sync {
-    async fn ping(&self) -> anyhow::Result<ServerInfo>;
-    async fn list_databases(&self) -> anyhow::Result<Vec<String>>;
-    async fn list_tables(&self, database: &str) -> anyhow::Result<Vec<TableSummary>>;
-    async fn describe_table(&self, database: &str, table: &str) -> anyhow::Result<TableSchema>;
-    async fn query_page(&self, req: PageQueryRequest) -> anyhow::Result<QueryResultSet>;
-    async fn execute_sql(&self, sql: &str) -> anyhow::Result<Vec<QueryResultSet>>;
-    async fn cancel_running_query(&self) -> anyhow::Result<()>;
-}
-```
+
+接口以 `src/db/mod.rs` 中的定义为准。新增或修改数据库支持时，遵循[数据库引擎架构](../specs/database-engine-design.md)。
 
 ## 5. Phase 1 (MVP v0.1) 实施顺序
 1. **骨架与基础设施**：`Cargo.toml` 依赖配置、`runtime.rs`、`config/`（含 URI 解析与 Keychain）、`db/value.rs`、`db/sql_splitter.rs`。
