@@ -25,7 +25,7 @@ Notarization secrets — provide **either** option 1 (recommended) **or** option
 | Option 2 (Apple ID) | `APPLE_PASSWORD` | An app-specific password of that account |
 | Option 2 (Apple ID) | `APPLE_TEAM_ID` | The team ID |
 
-When `APPLE_CERTIFICATE` exists, the workflow signs, notarizes and staples both `Tabula.app` and the `.dmg`, and stops if the signing secrets or notarization secrets are incomplete. This path has not run yet, because the signing certificate secrets are not yet configured.
+When `APPLE_CERTIFICATE` exists, the workflow signs, notarizes and staples both `Tabula.app` and the `.dmg`, and stops if the signing secrets or notarization secrets are incomplete.
 
 Windows packages are not signed. Signing needs a certificate, and `sign-command` in the `[windows]` section of `Packager.toml`.
 
