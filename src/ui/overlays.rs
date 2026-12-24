@@ -3,6 +3,13 @@ use crate::i18n::{reads_as_failure, tf, tr};
 
 type MakeAction = fn() -> Box<dyn Action>;
 
+#[derive(Clone, Copy)]
+pub(super) struct ClosingOverlay {
+    width: Pixels,
+    height: Pixels,
+    is_palette: bool,
+}
+
 #[derive(Clone)]
 enum Command {
     Connect(usize),
@@ -540,12 +547,20 @@ impl Workspace {
         }
     }
 
-    fn palette(&self, cx: &mut Context<Self>) -> Div {
+    fn palette(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let choices = self.choices(cx);
         let count = choices.len();
         let selected_index = self.palette_index.min(count.saturating_sub(1));
+        let highlight_y = motion::spring_px(
+            "palette-highlight-y",
+            px(8.0 + selected_index as f32 * 38.0),
+            window,
+            cx,
+        );
+        let scroll_y = self.palette_scroll.offset().y;
         let list = column()
             .id("command-list")
+            .relative()
             .max_h(px(312.))
             .p_2()
             .overflow_y_scroll()
@@ -562,13 +577,14 @@ impl Workspace {
                         let selected_row = ix == selected_index;
                         row()
                             .id(("command", ix))
+                            .relative()
                             .flex_shrink_0()
                             .h(px(38.))
                             .gap_2()
                             .px_3()
                             .rounded(px(6.))
                             .cursor_pointer()
-                            .when(selected_row, |r| r.bg(selected()).text_color(accent()))
+                            .when(selected_row, |r| r.text_color(accent()))
                             .when(!selected_row, |r| r.hover(|s| s.bg(hover())))
                             .child(glyph(choice.icon, 16.))
                             .child(div().truncate().flex_1().child(choice.name))
@@ -584,6 +600,23 @@ impl Workspace {
                             }))
                     }),
             );
+        let list_wrap = div()
+            .relative()
+            .max_h(px(312.))
+            .overflow_hidden()
+            .when(count > 0, |wrap| {
+                wrap.child(
+                    div()
+                        .absolute()
+                        .left(px(8.))
+                        .right(px(8.))
+                        .top(highlight_y + scroll_y)
+                        .h(px(38.))
+                        .rounded(px(6.))
+                        .bg(selected()),
+                )
+            })
+            .child(list);
         column()
             .w(px(540.))
             .child(
@@ -609,7 +642,7 @@ impl Workspace {
                     ),
             )
             .child(rule())
-            .child(list)
+            .child(list_wrap)
             .child(
                 row()
                     .px_4()
@@ -808,8 +841,111 @@ impl Workspace {
             )
     }
 
-    pub(super) fn overlay(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    pub(super) fn overlay_kind(&self) -> Option<&'static str> {
+        if self.close_warning.is_some() {
+            Some("close-warning")
+        } else if self.cell_detail.is_some() {
+            Some("cell-detail")
+        } else if self.records.is_some() {
+            Some("records")
+        } else if self.param_prompt.is_some() {
+            Some("param-prompt")
+        } else if self.studio.is_some() {
+            Some("studio")
+        } else if self.login_request.is_some() {
+            Some("login")
+        } else if self.status_detail.is_some() {
+            Some("status-detail")
+        } else if self.danger_pending || self.remove_connection_id.is_some() {
+            Some("confirm")
+        } else if self.grid_conflict.is_some() {
+            Some("grid-conflict")
+        } else if self.grid_sql_preview.is_some() {
+            Some("grid-preview")
+        } else if self.palette_open {
+            Some("palette")
+        } else if self.connection_form_open {
+            Some("connection-form")
+        } else if self.workspace_tools_open {
+            Some("settings")
+        } else if self.file_dialog.is_some() {
+            Some("file-dialog")
+        } else if self.import_proposal.is_some() {
+            Some("import-proposal")
+        } else if self.ddl_draft_open {
+            Some("ddl-draft")
+        } else if self.import_preview.is_some() {
+            Some("import-preview")
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn overlay(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<Div> {
+        let active_key = self.overlay_kind();
+        let has_overlay = active_key.is_some();
+        let backdrop = motion::presence("workspace-overlay-backdrop", has_overlay, window, cx);
+        if !backdrop.should_render() {
+            self.last_overlay.set(None);
+            return None;
+        }
+        let backdrop_color = if self.light_theme {
+            Rgba {
+                r: 0x14 as f32 / 255.0,
+                g: 0x23 as f32 / 255.0,
+                b: 0x37 as f32 / 255.0,
+                a: (0x45 as f32 / 255.0) * backdrop.progress,
+            }
+        } else {
+            Rgba {
+                r: 0x06 as f32 / 255.0,
+                g: 0x0a as f32 / 255.0,
+                b: 0x11 as f32 / 255.0,
+                a: (0x88 as f32 / 255.0) * backdrop.progress,
+            }
+        };
+        let layer = div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(backdrop_color);
+        // Never occlude while exiting so clicks, focus, and tests reach the workspace immediately.
+        let Some(key) = active_key else {
+            if let Some(closing) = self.last_overlay.get() {
+                let travel = if closing.is_palette { -10. } else { 14. };
+                let shell = div()
+                    .w(closing.width)
+                    .h(closing.height)
+                    .rounded(px(FRAME_RADIUS))
+                    .shadow_xl()
+                    .border_1()
+                    .border_color(line())
+                    .bg(paper())
+                    .opacity(backdrop.progress);
+                return Some(layer.child(motion::slide_offset(
+                    point(px(0.), px(travel * (1.0 - backdrop.progress))),
+                    shell.into_any_element(),
+                )));
+            }
+            return Some(layer);
+        };
         let h = f32::from(window.viewport_size().height);
+        let (est_w, est_h) = match key {
+            "palette" => (540., 380.),
+            "settings" => (686., (h - 90.).clamp(395., 510.)),
+            "confirm" => (510., 260.),
+            "status-detail" => (540., 260.),
+            "grid-preview" => (680., 440.),
+            "connection-form" => (640., 520.),
+            _ => (700., 460.),
+        };
+        self.last_overlay.set(Some(ClosingOverlay {
+            width: px(est_w),
+            height: px(est_h.min((h - 42.).max(120.))),
+            is_palette: key == "palette",
+        }));
         let dialog =
             if let Some(warning) = &self.close_warning {
                 self.close_dialog(warning, cx)
@@ -857,11 +993,11 @@ impl Workspace {
             } else if let Some(sql) = &self.grid_sql_preview {
                 self.grid_preview_dialog(sql.clone(), h, cx)
             } else if self.palette_open {
-                self.palette(cx)
+                self.palette(window, cx)
             } else if self.connection_form_open {
                 self.connection_dialog(h, cx)
             } else if self.workspace_tools_open {
-                self.settings_dialog(h, cx)
+                self.settings_dialog(h, window, cx)
             } else {
                 let (title, body) = if let Some(form) = &self.file_dialog {
                     (form.title(), self.file_dialog_body(form, h, cx))
@@ -881,7 +1017,7 @@ impl Workspace {
                         } else {
                             tr("修改表结构")
                         },
-                        self.render_ddl_designer_dock(h, cx),
+                        self.render_ddl_designer_dock(h, window, cx),
                     )
                 } else {
                     (
@@ -913,28 +1049,28 @@ impl Workspace {
                             ),
                     )
             };
-        div()
-            .absolute()
-            .inset_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .occlude()
-            .bg(rgba(if self.light_theme {
-                0x14233745
-            } else {
-                0x060a1188
-            }))
-            .child(
-                div()
-                    .rounded(px(FRAME_RADIUS))
-                    .max_h(px(h - 42.))
-                    .shadow_xl()
-                    .overflow_hidden()
-                    .border_1()
-                    .border_color(line())
-                    .bg(paper())
-                    .child(dialog),
-            )
+        let (duration, offset_y) = if key == "palette" {
+            (std::time::Duration::from_millis(180), px(-14.))
+        } else {
+            (std::time::Duration::from_millis(220), px(18.))
+        };
+        let card = div()
+            .rounded(px(FRAME_RADIUS))
+            .max_h(px(h - 42.))
+            .shadow_xl()
+            .overflow_hidden()
+            .border_1()
+            .border_color(line())
+            .bg(paper())
+            .child(dialog);
+        Some(layer.occlude().child(motion::enter_fade_slide(
+            SharedString::from(format!("overlay-card-{key}")),
+            card,
+            px(0.),
+            offset_y,
+            0.0,
+            duration,
+            cx,
+        )))
     }
 }

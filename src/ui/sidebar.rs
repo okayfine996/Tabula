@@ -6,11 +6,19 @@ use crate::{
 
 impl Render for SidebarDockPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.workspace
+        let content = self
+            .workspace
             .update(cx, |s, cx| {
                 s.sidebar(&self.object_scroll, &mut self.tree, window, cx)
             })
-            .unwrap_or_else(|_| div())
+            .unwrap_or_else(|_| div().into_any_element());
+        motion::panel_enter(
+            "sidebar-panel-enter",
+            div().size_full().child(content),
+            px(-24.),
+            px(0.),
+            cx,
+        )
     }
 }
 
@@ -225,72 +233,63 @@ impl Workspace {
         tree: &mut TreeCache,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Div {
+    ) -> AnyElement {
         let history = self.sidebar_history_tab;
-        let tabs = row()
+        let trailing = if !history {
+            icon_btn("refresh-objects", I::RefreshCw, tr("刷新数据库对象"))
+                .loading(self.object_catalog_loading)
+                .disabled(self.active.is_none() || self.object_catalog_loading)
+                .on_click(cx.listener(|s, _, _, cx| s.refresh_objects(cx)))
+        } else {
+            icon_btn("only-favorites", I::Star, tr("只看收藏"))
+                .when(self.history_favorites_only, |b| {
+                    b.text_color(warning()).bg(hover())
+                })
+                .on_click(cx.listener(|s, _, _, cx| {
+                    s.history_favorites_only = !s.history_favorites_only;
+                    cx.notify();
+                }))
+        };
+        let tabs = TabBar::new("sidebar-tabs")
+            .underline()
+            .small()
             .flex_shrink_0()
             .h(px(38.))
-            .px(px(12.))
-            .gap(px(18.))
-            .border_b_1()
-            .border_color(line())
-            .children(
-                [
-                    ("sidebar-databases", tr("数据库"), I::Database, false),
-                    ("sidebar-history", tr("历史"), I::ClockArrowLeft, true),
-                ]
-                .into_iter()
-                .map(|(id, title, icon, active)| {
-                    let selected = history == active;
-                    row()
-                        .id(id)
-                        .gap(px(6.))
-                        .px_1()
-                        .h_full()
-                        .cursor_pointer()
-                        .text_size(px(13.))
-                        .font_medium()
-                        .text_color(if selected { accent() } else { muted() })
-                        .border_b_2()
-                        .border_color(if selected { accent() } else { panel() })
-                        .hover(|s| s.text_color(accent()))
-                        .child(glyph(icon, 15.))
-                        .child(title)
-                        .on_click(cx.listener(move |s, _, _, cx| {
-                            s.sidebar_history_tab = active;
-                            cx.notify();
-                        }))
-                }),
+            .px_2()
+            .bg(panel())
+            .selected_index(usize::from(history))
+            .on_click(cx.listener(|s, ix: &usize, _, cx| {
+                s.sidebar_history_tab = *ix == 1;
+                cx.notify();
+            }))
+            .child(
+                Tab::new()
+                    .prefix(glyph(I::Database, 14.))
+                    .label(tr("数据库")),
             )
-            .child(div().flex_1())
-            .when(!history, |bar| {
-                bar.child(
-                    icon_btn("refresh-objects", I::RefreshCw, tr("刷新数据库对象"))
-                        .disabled(self.active.is_none() || self.object_catalog_loading)
-                        .on_click(cx.listener(|s, _, _, cx| s.refresh_objects(cx))),
-                )
-            })
-            .when(history, |bar| {
-                bar.child(
-                    icon_btn("only-favorites", I::Star, tr("只看收藏"))
-                        .when(self.history_favorites_only, |b| {
-                            b.text_color(warning()).bg(hover())
-                        })
-                        .on_click(cx.listener(|s, _, _, cx| {
-                            s.history_favorites_only = !s.history_favorites_only;
-                            cx.notify();
-                        })),
-                )
-            });
-        let mut sidebar = column()
+            .child(
+                Tab::new()
+                    .prefix(glyph(I::ClockArrowLeft, 14.))
+                    .label(tr("历史")),
+            )
+            .suffix(row().h_full().items_center().pr_1().child(trailing));
+        let shell = column()
             .size_full()
             .bg(panel())
             .text_color(ink())
             .overflow_hidden()
             .child(tabs);
         if history {
-            return sidebar.child(self.history_sidebar(cx));
+            return shell
+                .child(motion::enter_surface(
+                    ("sidebar-body", 1usize),
+                    self.history_sidebar(cx).flex_1().min_h_0(),
+                    window,
+                    cx,
+                ))
+                .into_any_element();
         }
+        let mut sidebar = column().flex_1().min_h_0().overflow_hidden();
         let active = self.active.as_ref().map(|a| &a.config);
         let mut connections = column().gap_1().py_2().px_2();
         let entries = connection_tree(&self.configs, &self.collapsed_connection_folders);
@@ -304,18 +303,19 @@ impl Workspace {
                 } => {
                     let target = full_path.clone();
                     let group = full_path.clone();
+                    let chevron = motion::chevron(
+                        SharedString::from(format!("folder-chevron-{full_path}")),
+                        !collapsed,
+                        13.,
+                        muted(),
+                        window,
+                        cx,
+                    );
                     connections = connections.child(
                         chip(format!("folder-{full_path}"))
                             .w_full()
                             .pl(px(8.0 + depth as f32 * 14.0))
-                            .child(glyph(
-                                if collapsed {
-                                    I::ChevronRight
-                                } else {
-                                    I::ChevronDown
-                                },
-                                13.,
-                            ))
+                            .child(chevron)
                             .child(glyph(I::Folder, 15.))
                             .child(div().truncate().child(label))
                             .on_click(cx.listener(move |s, _, _, cx| {
@@ -604,7 +604,7 @@ impl Workspace {
             sidebar.child(div().flex_1())
         };
         let owner = cx.entity();
-        sidebar.child(
+        let body = sidebar.child(
             row()
                 .flex_shrink_0()
                 .gap_1()
@@ -640,7 +640,15 @@ impl Workspace {
                             ))
                         }),
                 ),
-        )
+        );
+        shell
+            .child(motion::enter_surface(
+                ("sidebar-body", 0usize),
+                body,
+                window,
+                cx,
+            ))
+            .into_any_element()
     }
 
     fn connection_menu(owner: &Entity<Self>, index: usize, menu: PopupMenu, cx: &App) -> PopupMenu {
@@ -742,28 +750,26 @@ impl Workspace {
             .map(|(_, table)| table.to_owned());
         let owner = cx.entity();
         let model = self.active.as_ref().map(|a| a.config.kind.info().model);
-        let list = uniform_list("object-browser", nodes.len(), move |range, _, app| {
+        let list = uniform_list("object-browser", nodes.len(), move |range, window, app| {
             range
                 .map(|ix| match &nodes[ix] {
                     Node::Header(group, open, count) => {
                         let group = *group;
                         let owner = owner.clone();
+                        let chevron = motion::chevron(
+                            ("obj-group-chevron", group as usize),
+                            *open,
+                            13.,
+                            muted(),
+                            window,
+                            app,
+                        );
                         chip(("object-category", ix))
                             .w_full()
                             .h(px(30.))
                             .gap(px(7.))
                             .pl(px(13.))
-                            .child(
-                                glyph(
-                                    if *open {
-                                        I::ChevronDown
-                                    } else {
-                                        I::ChevronRight
-                                    },
-                                    13.,
-                                )
-                                .text_color(muted()),
-                            )
+                            .child(chevron)
                             .child(
                                 glyph(if *open { I::FolderOpen } else { I::Folder }, 15.)
                                     .text_color(muted()),

@@ -289,7 +289,7 @@ impl Workspace {
         .detach();
     }
 
-    fn titlebar(&self, window: &Window, cx: &mut Context<Self>) -> TitleBar {
+    fn titlebar(&self, window: &mut Window, cx: &mut Context<Self>) -> TitleBar {
         let compact = window.viewport_size().width < px(1070.);
         let owner = cx.entity();
         let db_owner = owner.clone();
@@ -466,15 +466,23 @@ impl Workspace {
                     .into_iter()
                     .map(|(id, icon, label, pos, open)| {
                         let owner = owner.clone();
+                        let t = motion::progress_bool(
+                            SharedString::from(format!("dock-toggle-{id}")),
+                            open,
+                            window,
+                            cx,
+                        );
                         icon_btn(id, icon, label)
-                            .when(open, |b| b.text_color(accent()).bg(selected()))
+                            .text_color(motion::mix_rgba(subtext(), accent(), t))
+                            .bg(motion::mix_rgba(rgba(0), selected(), t))
                             .on_click(move |_, w, app| {
                                 owner.update(app, |this, cx| this.toggle_panel(pos, w, cx))
                             })
                     }),
                 )
             })
-            .child(
+            .child({
+                let t = motion::progress_bool("dock-toggle-focus-window", focus, window, cx);
                 (if focus {
                     tool("focus-window", I::Minimize2, tr("退出专注"))
                 } else {
@@ -485,9 +493,10 @@ impl Workspace {
                     "Toggle focus mode  {}",
                     self.shortcut_hint("focus_mode", cx)
                 ))
-                .when(focus, |b| b.text_color(accent()).bg(selected()))
-                .on_click(cx.listener(|s, _, w, cx| s.toggle_focus(w, cx))),
-            )
+                .text_color(motion::mix_rgba(subtext(), accent(), t))
+                .bg(motion::mix_rgba(rgba(0), selected(), t))
+                .on_click(cx.listener(|s, _, w, cx| s.toggle_focus(w, cx)))
+            })
             .child(separator())
             .child(
                 icon_btn("preferences", I::Settings2, tr("设置"))
@@ -514,7 +523,7 @@ impl Workspace {
             .child(actions)
     }
 
-    fn status_bar(&self, cx: &mut Context<Self>) -> Div {
+    fn status_bar(&self, _window: &mut Window, cx: &mut Context<Self>) -> Div {
         let config = self.active.as_ref().map(|a| &a.config);
         let status = self.notice.lock().clone();
         let running = self
@@ -528,6 +537,7 @@ impl Workspace {
             s if s.starts_with(tr("正在连接 ")) => tr("正在连接…").to_owned(),
             other => other.to_owned(),
         };
+        let connecting = caption == tr("正在连接…");
         let read_only = config.is_some_and(|c| c.read_only);
         let safe = config.is_some_and(|c| c.safe_mode);
         row()
@@ -626,15 +636,26 @@ impl Workspace {
                     )
                 },
             )
+            .when(connecting, |bar| bar.child(motion::spinner(13., accent())))
             .when_some(running, |bar, ms| {
-                bar.child(tf!("正在执行  {ms} ms", "Running  {ms} ms"))
+                bar.child(
+                    row()
+                        .gap_1()
+                        .child(motion::spinner(13., accent()))
+                        .child(tf!("正在执行  {ms} ms", "Running  {ms} ms")),
+                )
             })
             .when(exporting, |bar| {
-                bar.child(tf!(
-                    "已处理 {} 行",
-                    "{} rows processed",
-                    self.export_progress.load(Ordering::Relaxed)
-                ))
+                bar.child(
+                    row()
+                        .gap_1()
+                        .child(motion::spinner(13., accent()))
+                        .child(tf!(
+                            "已处理 {} 行",
+                            "{} rows processed",
+                            self.export_progress.load(Ordering::Relaxed)
+                        )),
+                )
             })
             .when(exporting || self.restore_cancel.is_some(), |bar| {
                 bar.child(
@@ -696,6 +717,17 @@ impl Workspace {
     }
 
     pub(super) fn desktop(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let is_prod = self
+            .active
+            .as_ref()
+            .is_some_and(|a| production(&a.config.environment));
+        let prod_h = motion::spring_height(
+            "prod-banner",
+            if is_prod { px(3.) } else { px(0.) },
+            window,
+            cx,
+        );
+        let overlay = self.overlay(window, cx);
         column()
             .relative()
             .size_full()
@@ -704,12 +736,16 @@ impl Workspace {
             .text_color(ink())
             .text_size(px(13.))
             .child(self.titlebar(window, cx))
-            .when(
-                self.active
-                    .as_ref()
-                    .is_some_and(|a| production(&a.config.environment)),
-                |root| root.child(div().flex_shrink_0().w_full().h(px(3.)).bg(danger())),
-            )
+            .when(prod_h > px(0.05), |root| {
+                root.child(
+                    div()
+                        .flex_shrink_0()
+                        .w_full()
+                        .h(prod_h)
+                        .opacity((f32::from(prod_h) / 3.0).clamp(0.0, 1.0))
+                        .bg(danger()),
+                )
+            })
             .child(
                 div()
                     .flex_1()
@@ -717,13 +753,11 @@ impl Workspace {
                     .overflow_hidden()
                     .children(self.dock_area.clone()),
             )
-            .child(self.status_bar(cx))
-            .when(self.has_overlay(), |root| {
-                root.child(self.overlay(window, cx))
-            })
+            .child(self.status_bar(window, cx))
+            .children(overlay)
     }
 
-    pub(super) fn render_welcome(&self, cx: &mut Context<Self>) -> Div {
+    pub(super) fn render_welcome(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         if let Some(active) = &self.active {
             let config = &active.config;
             let writable = !config.read_only && active.driver.supports_transactions();
@@ -767,7 +801,20 @@ impl Workspace {
                             .child(config.name.clone()),
                     ),
                 )
-                .child(div().text_sm().text_color(muted()).child(detail))
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(muted())
+                        .when(self.object_catalog_loading, |d| {
+                            d.child(
+                                row()
+                                    .gap_2()
+                                    .child(motion::spinner(14., accent()))
+                                    .child(detail.clone()),
+                            )
+                        })
+                        .when(!self.object_catalog_loading, |d| d.child(detail)),
+                )
                 .child(
                     row()
                         .flex_wrap()
@@ -818,7 +865,12 @@ impl Workspace {
                 .items_center()
                 .justify_center()
                 .bg(paper())
-                .child(content);
+                .child(motion::enter_surface(
+                    ("welcome-state", 1usize),
+                    content,
+                    window,
+                    cx,
+                ));
         }
         let mut recent = Vec::new();
         for entry in &self.history_entries {
@@ -917,7 +969,12 @@ impl Workspace {
             .items_center()
             .justify_center()
             .bg(paper())
-            .child(content)
+            .child(motion::enter_surface(
+                ("welcome-state", 0usize),
+                content,
+                window,
+                cx,
+            ))
     }
 }
 
@@ -981,6 +1038,7 @@ impl Workspace {
             .when_some(target, |r, config| {
                 r.child(
                     action_btn("resume-object", I::Plug, tr("重新连接"))
+                        .loading(connecting)
                         .disabled(connecting)
                         .on_click(cx.listener(move |s, _, _, cx| {
                             if s.active.as_ref().is_some_and(|a| a.config.id == config.id) {

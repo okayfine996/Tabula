@@ -249,6 +249,7 @@ impl Render for Workspace {
             let (dock_area, skin) = DockSkin::dock_area("tabula-workspace", Some(2), window, cx);
             skin.set_toggle_button_visible(false, cx);
             skin.set_collapsed_tab_bar_visible(false, cx);
+            skin.set_tab_variant(TabVariant::Underline, cx);
             let sql_panels = self
                 .query_tabs
                 .iter()

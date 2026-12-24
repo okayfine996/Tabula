@@ -359,6 +359,7 @@ impl Workspace {
             .overflow_hidden()
             .child(
                 icon_btn("refresh-table", I::RefreshCw, tr("重新加载当前页"))
+                    .loading(self.is_running)
                     .disabled(locked)
                     .on_click(cx.listener(|s, _, _, cx| s.apply_filter(cx))),
             )
@@ -421,7 +422,7 @@ impl Workspace {
             .unwrap_or_default()
     }
 
-    fn grid_filters(&self, width: f32, cx: &mut Context<Self>) -> Option<Div> {
+    fn grid_filters(&self, width: f32, window: &mut Window, cx: &mut Context<Self>) -> Option<Div> {
         let kind = self.grid_kind();
         let language = kind.row_filter()?;
         let sql = kind.is_sql();
@@ -493,7 +494,7 @@ impl Workspace {
                     }))
                     .child(self.saved_filter_menu(cx)),
             );
-        if expanded {
+        if sql {
             let fields = self
                 .results
                 .lock()
@@ -551,29 +552,35 @@ impl Workspace {
                     }
                     menu
                 });
-            body = body.child(
-                row()
-                    .gap_2()
-                    .child(field_picker)
-                    .child(op_picker)
-                    .child(div().min_w_0().flex_1().when(op < 11, |r| {
-                        r.child(
-                            Input::new(&self.fields.condition_value)
-                                .small()
-                                .disabled(locked)
-                                .aria_label(if op == 10 {
-                                    tr("最小值, 最大值")
-                                } else {
-                                    tr("比较值")
-                                }),
-                        )
-                    }))
-                    .child(
-                        tool("add-condition", I::Plus, tr("添加条件"))
+            let condition_row = row()
+                .gap_2()
+                .child(field_picker)
+                .child(op_picker)
+                .child(div().min_w_0().flex_1().when(op < 11, |r| {
+                    r.child(
+                        Input::new(&self.fields.condition_value)
+                            .small()
                             .disabled(locked)
-                            .on_click(cx.listener(|s, _, _, cx| s.add_visual_condition(cx))),
-                    ),
-            );
+                            .aria_label(if op == 10 {
+                                tr("最小值, 最大值")
+                            } else {
+                                tr("比较值")
+                            }),
+                    )
+                }))
+                .child(
+                    tool("add-condition", I::Plus, tr("添加条件"))
+                        .disabled(locked)
+                        .on_click(cx.listener(|s, _, _, cx| s.add_visual_condition(cx))),
+                );
+            let tab_id = self.query_tabs[self.active_tab_index].state.entity_id();
+            body = body.child(motion::reveal(
+                ("grid-conditions", tab_id),
+                expanded,
+                condition_row,
+                window,
+                cx,
+            ));
         }
         if !self.visual_conditions.is_empty() {
             body = body.child(row().gap_1().flex_wrap().children(
@@ -923,28 +930,38 @@ impl Workspace {
             )
     }
 
-    pub(super) fn render_data_grid_dock(&self, width: f32, cx: &mut Context<Self>) -> Div {
+    pub(super) fn render_data_grid_dock(
+        &self,
+        width: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let active_tab = &self.query_tabs[self.active_tab_index];
+        let tab_id = active_tab.state.entity_id();
+        let show_draft_bar = self.editing_cell.is_some()
+            || self.has_grid_drafts()
+            || active_tab.edit_history.can_redo();
         column()
             .size_full()
             .bg(paper())
             .overflow_hidden()
             .child(self.grid_actions(width, cx))
-            .children(self.grid_filters(width, cx))
+            .children(self.grid_filters(width, window, cx))
             .child(
                 div()
                     .flex_1()
                     .min_h_0()
                     .overflow_hidden()
-                    .child(self.render_results(&self.query_tabs[self.active_tab_index], width, cx)),
+                    .child(self.render_results(active_tab, width, window, cx)),
             )
-            .when(
-                self.editing_cell.is_some()
-                    || self.has_grid_drafts()
-                    || self.query_tabs[self.active_tab_index]
-                        .edit_history
-                        .can_redo(),
-                |c| c.child(self.draft_bar(cx)),
-            )
+            .when(show_draft_bar, |c| {
+                c.child(motion::enter_surface(
+                    ("grid-draft-bar", tab_id),
+                    self.draft_bar(cx),
+                    window,
+                    cx,
+                ))
+            })
             .child(self.grid_footer(width, cx))
     }
     pub(super) fn selected_rows_for_copy(&self) -> Option<(Vec<String>, Vec<Vec<DbValue>>)> {

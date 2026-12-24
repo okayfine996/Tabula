@@ -1158,7 +1158,12 @@ impl Workspace {
             )
     }
 
-    pub(super) fn render_ddl_designer_dock(&self, height: f32, cx: &mut Context<Self>) -> Div {
+    pub(super) fn render_ddl_designer_dock(
+        &self,
+        height: f32,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         // The header, tab bar, primary action and status stay at the same
         // coordinates while switching between fields, indexes and preview.
         let list_height = ((height - 506.) / 34.).floor().clamp(3., 7.) * 34.;
@@ -1211,34 +1216,42 @@ impl Workspace {
             .as_ref()
             .and_then(|a| a.config.kind.engine().design())
             .is_some_and(|design| design.rules().has_keys);
-        let tabs = row()
+        let design_items = [
+            (0usize, I::Columns3, tr("字段")),
+            (1, I::ListOrdered, tr("索引")),
+            (2, I::Link2, tr("外键")),
+            (3, I::ShieldCheck, tr("检查约束")),
+            (4, I::SlidersHorizontal, tr("表选项")),
+            (5, I::FileCode, tr("SQL 预览")),
+        ]
+        .into_iter()
+        .filter(|(ix, _, _)| *ix != 2 || has_keys)
+        .collect::<Vec<_>>();
+        let design_map = design_items
+            .iter()
+            .map(|(ix, _, _)| *ix)
+            .collect::<Vec<_>>();
+        let design_selected = design_map.iter().position(|&ix| ix == section).unwrap_or(0);
+        let tabs = TabBar::new("ddl-design-tabs")
+            .underline()
+            .small()
             .h(px(36.))
-            .border_b_1()
-            .border_color(line())
-            .gap_1()
+            .bg(paper())
+            .selected_index(design_selected)
+            .on_click(cx.listener(move |s, pos: &usize, _, cx| {
+                let Some(&ix) = design_map.get(*pos) else {
+                    return;
+                };
+                if ix == 5 {
+                    s.sync_ddl_options(cx);
+                }
+                s.ddl_section = ix;
+                cx.notify();
+            }))
             .children(
-                [
-                    (I::Columns3, tr("字段")),
-                    (I::ListOrdered, tr("索引")),
-                    (I::Link2, tr("外键")),
-                    (I::ShieldCheck, tr("检查约束")),
-                    (I::SlidersHorizontal, tr("表选项")),
-                    (I::FileCode, tr("SQL 预览")),
-                ]
-                .into_iter()
-                .enumerate()
-                .filter(|(ix, _)| *ix != 2 || has_keys)
-                .map(|(ix, (icon, title))| {
-                    results::result_switch(("design", ix), section == ix, icon, title).on_click(
-                        cx.listener(move |s, _, _, cx| {
-                            if ix == 5 {
-                                s.sync_ddl_options(cx);
-                            }
-                            s.ddl_section = ix;
-                            cx.notify();
-                        }),
-                    )
-                }),
+                design_items
+                    .into_iter()
+                    .map(|(_, icon, title)| Tab::new().prefix(glyph(icon, 14.)).label(title)),
             );
         let content = match section {
             0 => self.design_fields(list_height, cx),

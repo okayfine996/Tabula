@@ -828,6 +828,7 @@ fn section() -> Div {
     column().p_4().gap_2().border_b_1().border_color(hairline())
 }
 fn blank(icon: I, title: &str, description: &str) -> Div {
+    let is_loading = matches!(icon, I::Loader);
     column()
         .flex_1()
         .min_h_0()
@@ -837,7 +838,13 @@ fn blank(icon: I, title: &str, description: &str) -> Div {
         .gap_2()
         .text_size(px(14.))
         .text_color(ink())
-        .child(glyph(icon, 26.).text_color(muted()))
+        .map(|col| {
+            if is_loading {
+                col.child(motion::spinner(26., accent()))
+            } else {
+                col.child(glyph(icon, 26.).text_color(muted()))
+            }
+        })
         .child(title.to_owned())
         .child(caption(description.to_owned()))
 }
@@ -891,7 +898,12 @@ impl Render for Studio {
                 Page::Query => self.builder_body(compact, cx),
             }
         };
-        let body = self.fit_page(body);
+        let body = motion::enter_surface(
+            ("studio-page", self.page as usize),
+            self.fit_page(body),
+            w,
+            cx,
+        );
         let top = row()
             .when(!narrow, |r| r.px_4())
             .when(narrow, |r| r.px_1())
@@ -921,7 +933,7 @@ impl Render for Studio {
             })
             .when_some(self.busy.as_ref(), |bar, (msg, token)| {
                 let cancel = token.clone();
-                bar.child(glyph(I::Loader, 15.).text_color(accent()))
+                bar.child(motion::spinner(15., accent()))
                     .when(!narrow, |r| r.child(caption(msg.clone()).truncate()))
                     .when(!self.writing, |bar| {
                         bar.child(
@@ -951,7 +963,7 @@ impl Render for Studio {
             .overflow_hidden()
             .child(top)
             .when_some(self.message.as_ref(), |body, text| {
-                body.child(
+                let banner =
                     row()
                         .px_4()
                         .h(px(32.))
@@ -966,8 +978,16 @@ impl Render for Studio {
                                 s.message = None;
                                 cx.notify()
                             }),
-                        )),
-                )
+                        ));
+                body.child(motion::enter_fade_slide(
+                    SharedString::from(format!("studio-msg-{text}")),
+                    banner,
+                    px(0.),
+                    px(-8.),
+                    0.0,
+                    std::time::Duration::from_millis(180),
+                    cx,
+                ))
             })
             .when_some(self.error.as_ref(), |body, error| {
                 body.child(

@@ -510,36 +510,46 @@ impl Workspace {
         if can_compare {
             tabs.push((I::GitCompare, tr("结构对比")));
         }
-        let strip = row()
+        let strip = TabBar::new("structure-tabs")
+            .underline()
+            .small()
             .h(px(38.))
-            .gap_1()
             .px_2()
-            .flex_shrink_0()
-            .border_b_1()
-            .border_color(line())
+            .bg(paper())
+            .selected_index(ix)
+            .on_click(cx.listener(|s, next: &usize, _, cx| {
+                let i = *next;
+                s.structure_tab = i;
+                if i == 4 && s.er_diagram.lock().is_none() {
+                    s.generate_er_diagram(cx);
+                }
+                if i == 5 {
+                    s.compare_table_across_schemas(cx);
+                }
+                cx.notify();
+            }))
             .children(tabs.into_iter().enumerate().map(|(i, (icon, text))| {
-                let count = schema.as_ref().and_then(|s| match i {
-                    0 => Some(s.columns.len()),
-                    1 => Some(s.indexes.len()),
-                    2 => Some(s.foreign_keys.len()),
-                    _ => None,
-                });
-                super::results::result_switch(("structure-tab", i), i == ix, icon, text)
-                    .when(width > 610., |r| {
-                        r.when_some(count, |r, count| {
-                            r.child(div().text_xs().text_color(muted()).child(count.to_string()))
-                        })
+                let count = schema
+                    .as_ref()
+                    .filter(|_| width > 610.)
+                    .and_then(|s| match i {
+                        0 => Some(s.columns.len()),
+                        1 => Some(s.indexes.len()),
+                        2 => Some(s.foreign_keys.len()),
+                        _ => None,
+                    });
+                Tab::new()
+                    .prefix(glyph(icon, 14.))
+                    .label(text)
+                    .when_some(count, |t, count| {
+                        t.suffix(
+                            div()
+                                .ml_1()
+                                .text_xs()
+                                .text_color(muted())
+                                .child(count.to_string()),
+                        )
                     })
-                    .on_click(cx.listener(move |s, _, _, cx| {
-                        s.structure_tab = i;
-                        if i == 4 && s.er_diagram.lock().is_none() {
-                            s.generate_er_diagram(cx);
-                        }
-                        if i == 5 {
-                            s.compare_table_across_schemas(cx);
-                        }
-                        cx.notify();
-                    }))
             }));
         let mut page = column()
             .size_full()
@@ -550,7 +560,7 @@ impl Workspace {
                 div()
                     .h(px(38.))
                     .flex_shrink_0()
-                    .child(strip.overflow_x_scrollbar()),
+                    .child(strip.w_full().menu(true)),
             );
         let content = if ix == 4 {
             self.relationships(width, cx)
@@ -571,17 +581,36 @@ impl Workspace {
             }
         } else {
             let status = self.notice.lock().clone();
-            blank(
-                I::TableProperties,
-                if reads_as_failure(&status) {
-                    tr("无法读取表结构")
-                } else {
-                    tr("正在读取表结构…")
-                },
-                &status,
-            )
+            let failed = reads_as_failure(&status);
+            if failed {
+                blank(I::TableProperties, tr("无法读取表结构"), &status)
+            } else {
+                column()
+                    .size_full()
+                    .justify_center()
+                    .items_center()
+                    .p_5()
+                    .gap_2()
+                    .child(motion::spinner(24., accent()))
+                    .child(
+                        div()
+                            .font_medium()
+                            .text_sm()
+                            .text_color(ink())
+                            .child(tr("正在读取表结构…")),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted())
+                            .max_w(px(440.))
+                            .child(status),
+                    )
+            }
         };
-        page = page.child(div().flex_1().min_h_0().overflow_hidden().child(content));
+        page = page.child(column().flex_1().min_h_0().overflow_hidden().child(
+            motion::enter_surface(("structure-subtab", ix), content, window, cx),
+        ));
         page
     }
 }
@@ -593,6 +622,7 @@ impl Workspace {
         &self,
         tab: &QueryTab,
         width: f32,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let Some((connection, table)) = tab.object() else {
@@ -676,7 +706,7 @@ impl Workspace {
                         .flex_1()
                         .min_h_0()
                         .overflow_hidden()
-                        .child(self.render_results(tab, width, cx)),
+                        .child(self.render_results(tab, width, window, cx)),
                 )
                 .child(
                     row()

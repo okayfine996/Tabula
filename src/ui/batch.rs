@@ -91,6 +91,7 @@ impl BatchReport {
         selected_index: usize,
         messages: bool,
         width: f32,
+        window: &mut Window,
         cx: &mut Context<Workspace>,
     ) -> Div {
         let count = self.tables.len();
@@ -131,7 +132,7 @@ impl BatchReport {
             let active = !messages && selected_index == index;
             if compact {
                 tabs = tabs.child(
-                    result_switch(("result", index), active, I::Table2, title)
+                    result_switch(("result", index), active, I::Table2, title, window, cx)
                         .on_click(cx.listener(move |s, _, _, cx| s.select_result(index, cx))),
                 );
             } else {
@@ -140,6 +141,7 @@ impl BatchReport {
                     title,
                     self.steps[index].rows,
                     active,
+                    window,
                     cx,
                 ));
             }
@@ -161,8 +163,15 @@ impl BatchReport {
             )
         } else {
             tabs.child(
-                result_switch("batch-report", messages, I::ListChecks, tr("执行记录"))
-                    .on_click(cx.listener(|s, _, _, cx| s.open_messages(cx))),
+                result_switch(
+                    "batch-report",
+                    messages,
+                    I::ListChecks,
+                    tr("执行记录"),
+                    window,
+                    cx,
+                )
+                .on_click(cx.listener(|s, _, _, cx| s.open_messages(cx))),
             )
         }
     }

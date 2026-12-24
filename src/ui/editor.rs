@@ -365,6 +365,7 @@ impl Workspace {
         tab: &QueryTab,
         viewport_width: f32,
         viewport_height: f32,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let editor = tab.state.clone();
@@ -425,16 +426,20 @@ impl Workspace {
                     });
                 },
             );
-        let results = self.render_results(tab, viewport_width, cx);
+        let results = self.render_results(tab, viewport_width, window, cx);
         let owner = cx.entity();
         column()
             .size_full()
             .bg(paper())
             .overflow_hidden()
             .child(self.editor_bar(viewport_width, cx))
-            .when(find_open, |body| {
-                body.child(self.render_find_replace_dock(cx))
-            })
+            .child(motion::reveal(
+                ("find-replace", editor.entity_id()),
+                find_open,
+                self.render_find_replace_dock(cx),
+                window,
+                cx,
+            ))
             .child({
                 let vim_owner = owner.clone();
                 let bracket_owner = owner.clone();

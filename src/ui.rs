@@ -23,6 +23,7 @@ use gpui_kit::{
         input::{Editor, EditorState, Input, InputEvent, InputState, Textarea, TextareaState},
         menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
         scroll::ScrollableElement,
+        tab::{Tab, TabBar, TabVariant},
     },
     prelude::FluentBuilder as _,
     *,
@@ -76,6 +77,7 @@ mod inspector;
 mod integrations;
 mod links;
 mod metadata;
+mod motion;
 mod overlays;
 mod panels;
 mod parameters;
@@ -563,20 +565,29 @@ impl Render for SqlEditorDockPanel {
                 };
                 let tab = &workspace.query_tabs[index];
                 if self.title == "Welcome" {
-                    workspace.render_welcome(cx)
+                    workspace.render_welcome(window, cx)
                 } else if index != workspace.active_tab_index && !tab.is_sql() {
-                    workspace.render_background_object(tab, width, cx)
+                    workspace.render_background_object(tab, width, window, cx)
                 } else if let Some(context) = &self.grid_context {
-                    workspace.render_grid_tab(context, width, cx)
+                    workspace.render_grid_tab(context, width, window, cx)
                 } else if let Some(context) = &self.structure_context {
                     workspace.render_structure_tab(context, width, window, cx)
                 } else {
-                    workspace.render_sql_console(tab, width, f32::from(bounds.height), cx)
+                    workspace.render_sql_console(tab, width, f32::from(bounds.height), window, cx)
                 }
             })
             .unwrap_or_else(|_| div().size_full());
         let panel = cx.weak_entity();
         let last_size = self.panel_size;
+        let content = motion::enter_fade_slide(
+            ("tab-panel-enter", editor_id),
+            content,
+            px(0.),
+            px(8.),
+            0.15,
+            std::time::Duration::from_millis(180),
+            cx,
+        );
         div()
             .size_full()
             .overflow_hidden()
@@ -883,6 +894,7 @@ pub fn initialize_theme(
         settings.light_theme
     };
     apply_theme(light, cx);
+    motion::apply_motion_preference(settings.motion, cx);
 }
 
 fn history_database_name(config: &ConnectionConfig) -> String {
@@ -1558,6 +1570,7 @@ pub struct Workspace {
     show_messages: bool,
     workspace_focus: Option<FocusHandle>,
     overlay_was_open: bool,
+    last_overlay: std::cell::Cell<Option<overlays::ClosingOverlay>>,
     running_editor: Option<EntityId>,
     result_panel_height: f32,
     light_theme: bool,
@@ -1795,6 +1808,7 @@ impl Workspace {
             show_messages: false,
             workspace_focus: None,
             overlay_was_open: false,
+            last_overlay: std::cell::Cell::new(None),
             running_editor: None,
             result_panel_height: settings.result_panel_height.min(800) as f32,
             light_theme: settings.light_theme,

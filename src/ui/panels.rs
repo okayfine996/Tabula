@@ -66,13 +66,104 @@ impl Focusable for RawLogDockPanel {
     }
 }
 impl Render for RawLogDockPanel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let entries = self.state.recent_raw_log(200);
-        column()
+        let rows = entries
+            .into_iter()
+            .enumerate()
+            .map(|(i, entry)| {
+                let success = entry.status == "success";
+                let key = (entry.connection.clone(), entry.sql.clone());
+                let expanded = self.expanded.as_ref() == Some(&key);
+                let query = entry.sql;
+                let copy = query.clone();
+                let caption = if expanded {
+                    query
+                } else {
+                    query.split_whitespace().collect::<Vec<_>>().join(" ")
+                };
+                let detail = entry.detail.unwrap_or_default();
+                let chevron =
+                    motion::chevron(("log-chevron", i), expanded, 13., soft_icon(), window, cx);
+                column()
+                    .flex_shrink_0()
+                    .border_b_1()
+                    .border_color(hairline())
+                    .when(expanded, |c| c.bg(stripe()))
+                    .child(
+                        row()
+                            .id(("log-row", i))
+                            .gap_2()
+                            .pl_3()
+                            .pr_2()
+                            .min_h(px(32.))
+                            .text_size(px(12.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(hover()))
+                            .child(chevron)
+                            .child(dot(if success { good() } else { danger() }))
+                            .child(
+                                div()
+                                    .w(px(105.))
+                                    .truncate()
+                                    .font_medium()
+                                    .child(entry.connection),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .font_family(mono_font())
+                                    .when(!expanded, |c| c.truncate())
+                                    .when(expanded, |c| c.py_2())
+                                    .text_color(if success { ink() } else { danger() })
+                                    .child(caption),
+                            )
+                            .child(
+                                div()
+                                    .text_right()
+                                    .w(px(65.))
+                                    .text_color(muted())
+                                    .child(tf!("{} 行", "{} rows", entry.rows)),
+                            )
+                            .child(
+                                div()
+                                    .text_right()
+                                    .w(px(62.))
+                                    .text_color(muted())
+                                    .child(duration_label(entry.elapsed_ms)),
+                            )
+                            .child(
+                                icon_btn(("copy-log", i), I::Copy, tr("复制 SQL"))
+                                    .size(px(24.))
+                                    .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        cx.write_to_clipboard(copy.clone().into());
+                                    }),
+                            )
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                s.expanded = (!expanded).then(|| key.clone());
+                                cx.notify();
+                            })),
+                    )
+                    .when(!detail.is_empty(), |c| {
+                        c.child(
+                            div()
+                                .px_4()
+                                .pb_2()
+                                .text_xs()
+                                .text_color(danger())
+                                .child(detail),
+                        )
+                    })
+            })
+            .collect::<Vec<_>>();
+        let is_empty = rows.is_empty();
+        let panel = column()
             .size_full()
             .bg(paper())
             .text_color(subtext())
-            .when(entries.is_empty(), |p| {
+            .when(is_empty, |p| {
                 p.child(
                     div()
                         .p_3()
@@ -81,101 +172,7 @@ impl Render for RawLogDockPanel {
                         .child(tr("连接数据库后，底层查询会显示在这里。")),
                 )
             })
-            .child(column().flex_1().overflow_y_scrollbar().children(
-                entries.into_iter().enumerate().map(|(i, entry)| {
-                    let success = entry.status == "success";
-                    let key = (entry.connection.clone(), entry.sql.clone());
-                    let expanded = self.expanded.as_ref() == Some(&key);
-                    let query = entry.sql;
-                    let copy = query.clone();
-                    let caption = if expanded {
-                        query
-                    } else {
-                        query.split_whitespace().collect::<Vec<_>>().join(" ")
-                    };
-                    let detail = entry.detail.unwrap_or_default();
-                    column()
-                        .flex_shrink_0()
-                        .border_b_1()
-                        .border_color(hairline())
-                        .when(expanded, |c| c.bg(stripe()))
-                        .child(
-                            row()
-                                .id(("log-row", i))
-                                .gap_2()
-                                .pl_3()
-                                .pr_2()
-                                .min_h(px(32.))
-                                .text_size(px(12.))
-                                .cursor_pointer()
-                                .hover(|s| s.bg(hover()))
-                                .child(
-                                    glyph(
-                                        if expanded {
-                                            I::ChevronDown
-                                        } else {
-                                            I::ChevronRight
-                                        },
-                                        13.,
-                                    )
-                                    .text_color(soft_icon()),
-                                )
-                                .child(dot(if success { good() } else { danger() }))
-                                .child(
-                                    div()
-                                        .w(px(105.))
-                                        .truncate()
-                                        .font_medium()
-                                        .child(entry.connection),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .font_family(mono_font())
-                                        .when(!expanded, |c| c.truncate())
-                                        .when(expanded, |c| c.py_2())
-                                        .text_color(if success { ink() } else { danger() })
-                                        .child(caption),
-                                )
-                                .child(
-                                    div()
-                                        .text_right()
-                                        .w(px(65.))
-                                        .text_color(muted())
-                                        .child(tf!("{} 行", "{} rows", entry.rows)),
-                                )
-                                .child(
-                                    div()
-                                        .text_right()
-                                        .w(px(62.))
-                                        .text_color(muted())
-                                        .child(duration_label(entry.elapsed_ms)),
-                                )
-                                .child(
-                                    icon_btn(("copy-log", i), I::Copy, tr("复制 SQL"))
-                                        .size(px(24.))
-                                        .on_click(move |_, _, cx| {
-                                            cx.stop_propagation();
-                                            cx.write_to_clipboard(copy.clone().into());
-                                        }),
-                                )
-                                .on_click(cx.listener(move |s, _, _, cx| {
-                                    s.expanded = (!expanded).then(|| key.clone());
-                                    cx.notify();
-                                })),
-                        )
-                        .when(!detail.is_empty(), |c| {
-                            c.child(
-                                div()
-                                    .px_4()
-                                    .pb_2()
-                                    .text_xs()
-                                    .text_color(danger())
-                                    .child(detail),
-                            )
-                        })
-                }),
-            ))
+            .child(column().flex_1().overflow_y_scrollbar().children(rows));
+        motion::panel_enter("raw-log-panel-enter", panel, px(0.), px(20.), cx)
     }
 }

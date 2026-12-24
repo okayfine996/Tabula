@@ -183,7 +183,7 @@ impl Render for CellInspectorDockPanel {
         let Some((cell, revision, hidden, editable, implicit, format)) = pick else {
             self.last_cell = None;
             self.change_thumbnail(None, window, cx);
-            return column()
+            let empty = column()
                 .size_full()
                 .p_4()
                 .items_center()
@@ -193,6 +193,18 @@ impl Render for CellInspectorDockPanel {
                 .child(glyph(I::PanelRight, 24.).text_color(soft_icon()))
                 .child(div().text_sm().child(tr("选择一个单元格")))
                 .child(div().text_xs().child(tr("在这里查看完整内容")));
+            return motion::panel_enter(
+                "inspector-panel-enter",
+                div().size_full().child(motion::enter_surface(
+                    ("inspector-state", 0usize),
+                    empty,
+                    window,
+                    cx,
+                )),
+                px(24.),
+                px(0.),
+                cx,
+            );
         };
         let name = cell.columns[cell.col].clone();
         let value = &cell.values.values()[cell.col];
@@ -225,7 +237,18 @@ impl Render for CellInspectorDockPanel {
             && let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw)
             && (json.is_object() || json.is_array())
         {
-            render_json_inspector(&json, None, String::new(), 0, &self.collapsed_json, weak)
+            render_json_inspector(
+                &json,
+                None,
+                String::new(),
+                0,
+                &JsonInspectorView {
+                    collapsed: &self.collapsed_json,
+                    panel: weak,
+                },
+                window,
+                cx,
+            )
         } else if pages > 1 && !matches!(value, DbValue::Bytes(_)) {
             div().child(raw)
         } else {
@@ -244,7 +267,7 @@ impl Render for CellInspectorDockPanel {
         } else {
             results::value_kind(value)
         };
-        column()
+        let populated = column()
             .size_full()
             .overflow_hidden()
             .bg(paper())
@@ -528,7 +551,19 @@ impl Render for CellInspectorDockPanel {
                                 )),
                         ),
                 )
-            })
+            });
+        motion::panel_enter(
+            "inspector-panel-enter",
+            div().size_full().child(motion::enter_surface(
+                ("inspector-state", 1usize),
+                populated,
+                window,
+                cx,
+            )),
+            px(24.),
+            px(0.),
+            cx,
+        )
     }
 }
 
@@ -589,13 +624,19 @@ pub(super) fn inspector_value(value: &DbValue, offset: usize) -> String {
     }
 }
 
+struct JsonInspectorView<'a> {
+    collapsed: &'a BTreeSet<String>,
+    panel: WeakEntity<CellInspectorDockPanel>,
+}
+
 fn render_json_inspector(
     value: &serde_json::Value,
     label: Option<String>,
     path: String,
     depth: usize,
-    collapsed: &BTreeSet<String>,
-    panel: WeakEntity<CellInspectorDockPanel>,
+    view: &JsonInspectorView<'_>,
+    window: &mut Window,
+    cx: &mut App,
 ) -> Div {
     let left = px(4. + depth.min(9) as f32 * 12.);
     let is_object = value.is_object();
@@ -623,12 +664,15 @@ fn render_json_inspector(
 
     let open = if is_object { "{" } else { "[" };
     let close = if is_object { "}" } else { "]" };
-    let is_collapsed = collapsed.contains(&path);
-    let marker = if is_collapsed {
-        I::ChevronRight
-    } else {
-        I::ChevronDown
-    };
+    let is_collapsed = view.collapsed.contains(&path);
+    let chevron = motion::chevron(
+        SharedString::from(format!("json-fold-{path}")),
+        !is_collapsed,
+        13.,
+        muted(),
+        window,
+        cx,
+    );
     let summary = if is_object {
         tf!(
             "{{ … }}  {} 个键",
@@ -642,7 +686,7 @@ fn render_json_inspector(
             value.as_array().map_or(0, |v| v.len())
         )
     };
-    let toggle_panel = panel.clone();
+    let toggle_panel = view.panel.clone();
     let toggle_path = path.clone();
     let mut container = div().flex().flex_col();
     let mut header = div()
@@ -660,11 +704,7 @@ fn render_json_inspector(
                 cx.notify();
             });
         })
-        .child(
-            div()
-                .pt(px(3.))
-                .child(glyph(marker, 13.).text_color(muted())),
-        );
+        .child(div().pt(px(3.)).child(chevron));
     if let Some(label) = label {
         header = header.child(div().text_color(info()).child(label));
     }
@@ -687,8 +727,9 @@ fn render_json_inspector(
                         Some(label),
                         child_path,
                         depth + 1,
-                        collapsed,
-                        panel.clone(),
+                        view,
+                        window,
+                        cx,
                     ));
                 }
             }
@@ -699,8 +740,9 @@ fn render_json_inspector(
                         Some(format!("[{index}]")),
                         format!("{path}/{index}"),
                         depth + 1,
-                        collapsed,
-                        panel.clone(),
+                        view,
+                        window,
+                        cx,
                     ));
                 }
             }

@@ -1,7 +1,5 @@
 //! An execution plan lives with the originating SQL tab. Folding a node on
 //! an unfocused split must not change the other tab.
-use results::result_switch;
-
 use super::*;
 use crate::{
     db::explain::outline::{Node, Operation, Plan},
@@ -158,6 +156,7 @@ impl Workspace {
         &self,
         tab: &QueryTab,
         width: f32,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
         let shared = &tab.execution_plan;
@@ -176,6 +175,11 @@ impl Workspace {
         let has_baseline = view.baseline.is_some();
         let diff = view.baseline.as_ref().map(|b| report.diff(b));
         let has_branches = report.nodes.iter().enumerate().any(|(i, n)| i < n.last);
+        let mode_ix = match view.mode {
+            PlanMode::Tree => 0,
+            PlanMode::Graph => 1,
+            PlanMode::Text => 2,
+        };
         let bar = row()
             .w_full()
             .h(px(41.))
@@ -185,50 +189,43 @@ impl Workspace {
             .border_b_1()
             .border_color(line())
             .child(
-                result_switch(
-                    "plan-tree",
-                    view.mode == PlanMode::Tree,
-                    I::Workflow,
-                    if compact {
-                        tr("计划").to_string()
-                    } else {
-                        tf!("执行计划  {}", "Explain plan  {}", report.nodes.len())
-                    },
-                )
-                .on_click(cx.listener(move |_, _, _, cx| {
-                    if let Some(v) = tree.lock().as_mut() {
-                        v.mode = PlanMode::Tree;
-                    }
-                    cx.notify()
-                })),
-            )
-            .child(
-                result_switch(
-                    "plan-graph",
-                    view.mode == PlanMode::Graph,
-                    I::GitFork,
-                    tr("流程图"),
-                )
-                .on_click(cx.listener(move |_, _, _, cx| {
-                    if let Some(v) = graph.lock().as_mut() {
-                        v.mode = PlanMode::Graph;
-                    }
-                    cx.notify()
-                })),
-            )
-            .child(
-                result_switch(
-                    "plan-details",
-                    view.mode == PlanMode::Text,
-                    I::Braces,
-                    tr("文本"),
-                )
-                .on_click(cx.listener(move |_, _, _, cx| {
-                    if let Some(v) = text.lock().as_mut() {
-                        v.mode = PlanMode::Text;
-                    }
-                    cx.notify()
-                })),
+                TabBar::new("plan-mode-tabs")
+                    .underline()
+                    .small()
+                    .h_full()
+                    .bg(paper())
+                    .selected_index(mode_ix)
+                    .on_click(cx.listener(move |_, ix: &usize, _, cx| {
+                        let target = match ix {
+                            1 => &graph,
+                            2 => &text,
+                            _ => &tree,
+                        };
+                        let mode = match ix {
+                            1 => PlanMode::Graph,
+                            2 => PlanMode::Text,
+                            _ => PlanMode::Tree,
+                        };
+                        if let Some(v) = target.lock().as_mut() {
+                            v.mode = mode;
+                        }
+                        cx.notify();
+                    }))
+                    .child(
+                        Tab::new()
+                            .prefix(glyph(I::Workflow, 14.))
+                            .label(if compact {
+                                tr("计划").to_string()
+                            } else {
+                                tf!("执行计划  {}", "Explain plan  {}", report.nodes.len())
+                            }),
+                    )
+                    .child(
+                        Tab::new()
+                            .prefix(glyph(I::GitFork, 14.))
+                            .label(tr("流程图")),
+                    )
+                    .child(Tab::new().prefix(glyph(I::Braces, 14.)).label(tr("文本"))),
             )
             .when(
                 view.mode == PlanMode::Tree && report.scans > 0 && width > 390.,

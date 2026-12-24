@@ -326,6 +326,7 @@ impl Workspace {
         &self,
         context: &GridTabContext,
         viewport_width: f32,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let connection_matches = self
@@ -337,7 +338,7 @@ impl Workspace {
         if !connection_matches || !selected_table_matches {
             return self.reconnect_object(&context.source, &context.table, cx);
         }
-        self.render_data_grid_dock(viewport_width, cx)
+        self.render_data_grid_dock(viewport_width, window, cx)
     }
 
     pub(super) fn render_structure_tab(

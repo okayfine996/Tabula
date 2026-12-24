@@ -25,7 +25,7 @@ use rusqlite::Connection;
 use tempfile::TempDir;
 use tokio::sync::Mutex;
 
-use super::{ShowAbout, Workspace, initialize_theme, plugins::PLUGIN_PANEL};
+use super::{ShowAbout, ToggleCommandPalette, Workspace, initialize_theme, plugins::PLUGIN_PANEL};
 use crate::{
     bind_workspace_keys,
     config::{connection::load_connections, dirs::project_dirs, settings::AppSettings},
@@ -772,6 +772,101 @@ async fn test_should_show_the_sample_store_in_the_chosen_language(cx: &mut TestA
         });
         assert!(kept);
         app.open_demo(cx)
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn test_should_dismiss_overlay_without_occluding_the_workspace(cx: &mut TestAppContext) {
+    with_cities(cx, |app, cx| {
+        app.act(cx, |window, cx| {
+            window.dispatch_action(Box::new(ToggleCommandPalette), cx)
+        })?;
+        app.act(cx, |_, cx| assert!(app.workspace.read(cx).has_overlay()))?;
+        // Dismiss with Escape and immediately click a control behind the fading backdrop.
+        app.act(cx, |window, cx| window.press("escape", cx))?;
+        app.act(cx, |_, cx| assert!(!app.workspace.read(cx).has_overlay()))?;
+        app.click("preferences", cx)?;
+        app.act(cx, |_, cx| {
+            assert!(app.workspace.read(cx).workspace_tools_open)
+        })?;
+        app.act(cx, |window, cx| window.press("escape", cx))?;
+        app.act(cx, |_, cx| {
+            assert!(!app.workspace.read(cx).workspace_tools_open)
+        })
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn test_should_reveal_and_collapse_find_and_grid_condition_bars(cx: &mut TestAppContext) {
+    with_cities(cx, |app, cx| {
+        // SQL editor Find & Replace bar.
+        app.click("editor-find", cx)?;
+        cx.executor().advance_clock(Duration::from_millis(500));
+        app.wait("find bar opens", cx, |window, _| {
+            window.try_find("find-next").is_some_and(|e| e.visible())
+        })?;
+        app.click("close-find", cx)?;
+        cx.executor().advance_clock(Duration::from_millis(500));
+        app.wait("find bar collapses", cx, |window, _| {
+            window.try_find("find-next").is_none()
+        })?;
+
+        // Data grid condition builder bar.
+        app.open_table("city", cx)?;
+        app.click("toggle-filter", cx)?;
+        cx.executor().advance_clock(Duration::from_millis(500));
+        app.wait("condition builder opens", cx, |window, _| {
+            window
+                .try_find("add-condition")
+                .is_some_and(|e| e.visible())
+        })?;
+        app.click("toggle-filter", cx)?;
+        cx.executor().advance_clock(Duration::from_millis(500));
+        app.wait("condition builder collapses", cx, |window, _| {
+            window.try_find("add-condition").is_none()
+        })
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn test_should_apply_motion_preference_setting(cx: &mut TestAppContext) {
+    with_cities(cx, |app, cx| {
+        app.click("preferences", cx)?;
+        app.wait("motion setting", cx, |window, _| {
+            window.try_find_by_label("动态效果 减弱").is_some()
+        })?;
+        app.act(cx, |window, cx| {
+            let reduced = window.find_by_label("动态效果 减弱").bounds().center();
+            click_position(window, reduced, cx);
+        })?;
+        app.act(cx, |_, cx| {
+            assert_eq!(
+                app.workspace.read(cx).settings_snapshot.motion,
+                crate::config::settings::MotionPreference::Reduced
+            );
+            assert!(cx.reduce_motion());
+        })?;
+        app.act(cx, |window, cx| {
+            let standard = window.find_by_label("动态效果 标准").bounds().center();
+            click_position(window, standard, cx);
+        })?;
+        app.act(cx, |_, cx| {
+            assert_eq!(
+                app.workspace.read(cx).settings_snapshot.motion,
+                crate::config::settings::MotionPreference::Standard
+            );
+            assert!(!cx.reduce_motion());
+        })?;
+        // Under reduced motion, opening and closing an overlay settles immediately.
+        app.act(cx, |window, cx| {
+            let reduced = window.find_by_label("动态效果 减弱").bounds().center();
+            click_position(window, reduced, cx);
+        })?;
+        app.act(cx, |window, cx| window.press("escape", cx))?;
+        app.act(cx, |_, cx| assert!(!app.workspace.read(cx).has_overlay()))
     })
     .await;
 }

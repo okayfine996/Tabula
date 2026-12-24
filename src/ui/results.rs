@@ -202,7 +202,11 @@ pub(super) fn result_switch(
     active: bool,
     icon: I,
     title: impl Into<SharedString>,
+    window: &mut Window,
+    cx: &mut App,
 ) -> Stateful<Div> {
+    let id: ElementId = id.into();
+    let t = motion::progress_bool((id.clone(), "active"), active, window, cx);
     row()
         .id(id)
         .h_full()
@@ -213,8 +217,8 @@ pub(super) fn result_switch(
         .font_medium()
         .cursor_pointer()
         .border_b_2()
-        .border_color(if active { accent() } else { paper() })
-        .text_color(if active { accent() } else { muted() })
+        .border_color(motion::mix_rgba(paper(), accent(), t))
+        .text_color(motion::mix_rgba(muted(), accent(), t))
         .hover(|s| s.text_color(ink()).bg(panel()))
         .child(glyph(icon, 15.))
         .child(title.into())
@@ -238,9 +242,10 @@ impl Workspace {
         label: String,
         count: u64,
         active: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        result_switch(("result", index), active, I::Table2, label)
+        result_switch(("result", index), active, I::Table2, label, window, cx)
             .child(
                 div()
                     .rounded(px(4.))
@@ -773,12 +778,13 @@ impl Workspace {
         &self,
         tab: &QueryTab,
         viewport_width: f32,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let grid = tab.grid_context.is_some();
         let focused = self.input.as_ref() == Some(&tab.state);
         let running = self.running_editor == Some(tab.state.entity_id());
-        if !grid && let Some(detail) = self.render_plan(tab, viewport_width, cx) {
+        if !grid && let Some(detail) = self.render_plan(tab, viewport_width, window, cx) {
             return detail;
         }
         let output = tab.output.lock().clone();
@@ -806,30 +812,55 @@ impl Workspace {
             .overflow_hidden();
         if !grid {
             let strip = if let Some(batch) = batch {
-                batch.switches(selected_index, message, viewport_width - 85., cx)
+                batch.switches(selected_index, message, viewport_width - 85., window, cx)
             } else {
-                let result = if let Some(r) = results.first().filter(|_| live > 0) {
-                    Self::result_tab(
-                        0,
-                        tr("结果").into(),
-                        r.reported_rows(),
-                        !message && !pinned,
-                        cx,
-                    )
-                } else {
-                    result_switch("empty", !message, I::Table2, tr("结果"))
-                        .on_click(cx.listener(|s, _, _, cx| s.select_result(0, cx)))
-                };
-                row()
+                let show_result_tab = !empty || !pinned;
+                let has_live_result = results
+                    .first()
+                    .filter(|_| live > 0)
+                    .map(|r| r.reported_rows());
+                let msg_ix = usize::from(show_result_tab);
+                let active_ix = if message { msg_ix } else { 0 };
+                let tab_bar = TabBar::new(("sql-result-tabs", tab.state.entity_id()))
+                    .underline()
+                    .small()
                     .h_full()
-                    .flex_1()
-                    .gap_1()
-                    .overflow_hidden()
-                    .when(!empty || !pinned, |r| r.child(result))
+                    .bg(paper())
+                    .selected_index(active_ix)
+                    .on_click(cx.listener(move |s, ix: &usize, _, cx| {
+                        if show_result_tab && *ix == 0 {
+                            s.select_result(0, cx);
+                        } else {
+                            s.open_messages(cx);
+                        }
+                    }))
+                    .when(show_result_tab, |bar| {
+                        let result_tab = Tab::new()
+                            .prefix(glyph(I::Table2, 14.))
+                            .label(tr("结果"))
+                            .when_some(has_live_result, |t, count| {
+                                t.suffix(
+                                    div()
+                                        .ml_1()
+                                        .rounded(px(4.))
+                                        .px(px(5.))
+                                        .bg(if !message && !pinned {
+                                            selected()
+                                        } else {
+                                            panel()
+                                        })
+                                        .text_size(px(11.))
+                                        .child(count.to_string()),
+                                )
+                            });
+                        bar.child(result_tab)
+                    })
                     .child(
-                        result_switch("messages", message, I::SquareTerminal, tr("消息"))
-                            .on_click(cx.listener(|s, _, _, cx| s.open_messages(cx))),
-                    )
+                        Tab::new()
+                            .prefix(glyph(I::SquareTerminal, 14.))
+                            .label(tr("消息")),
+                    );
+                row().h_full().flex_1().overflow_hidden().child(tab_bar)
             };
             top = top.child(strip);
             if !empty
@@ -864,29 +895,41 @@ impl Workspace {
             }
             body = body.child(top);
         }
+        let tab_mode_id = ElementId::NamedChild(
+            ElementId::from(("result-mode", tab.state.entity_id())).into(),
+            if message { "msg" } else { "grid" }.into(),
+        );
         if message {
-            if let Some(batch) = batch {
-                return body.child(batch.render(cx));
-            }
-            let cancelled = output.starts_with(tr("已取消查询"));
-            let (icon, color, title) = if empty && !output.is_empty() && !cancelled {
-                (I::CircleAlert, danger(), tr("查询失败"))
-            } else if empty {
-                (I::SquareTerminal, muted(), tr("执行消息"))
+            let content = if let Some(batch) = batch {
+                batch.render(cx)
             } else {
-                (I::CircleCheck, good(), tr("执行完成"))
-            };
-            return body.child(self.result_message(
-                icon,
-                color,
-                title,
-                if output.is_empty() {
-                    tr("尚未执行查询").into()
+                let cancelled = output.starts_with(tr("已取消查询"));
+                let (icon, color, title) = if empty && !output.is_empty() && !cancelled {
+                    (I::CircleAlert, danger(), tr("查询失败"))
+                } else if empty {
+                    (I::SquareTerminal, muted(), tr("执行消息"))
                 } else {
-                    output
-                },
-                cx,
-            ));
+                    (I::CircleCheck, good(), tr("执行完成"))
+                };
+                self.result_message(
+                    icon,
+                    color,
+                    title,
+                    if output.is_empty() {
+                        tr("尚未执行查询").into()
+                    } else {
+                        output
+                    },
+                    cx,
+                )
+            };
+            return body.child(
+                column()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .child(motion::enter_surface(tab_mode_id, content, window, cx)),
+            );
         }
         let Some(result) = current else {
             if grid && !output.is_empty() {
@@ -898,7 +941,8 @@ impl Workspace {
                     cx,
                 ));
             }
-            let (icon, title, description) = if grid || running {
+            let loading = grid || running;
+            let (icon, title, description) = if loading {
                 (I::Loader, tr("正在读取数据…"), String::new())
             } else if self.active.is_none() {
                 (
@@ -923,7 +967,13 @@ impl Workspace {
                     .justify_center()
                     .items_center()
                     .gap_2()
-                    .child(glyph(icon, 24.).text_color(soft_icon()))
+                    .map(|col| {
+                        if loading {
+                            col.child(motion::spinner(24., accent()))
+                        } else {
+                            col.child(glyph(icon, 24.).text_color(soft_icon()))
+                        }
+                    })
                     .child(
                         div()
                             .text_sm()
@@ -945,7 +995,18 @@ impl Workspace {
                 cx,
             ));
         }
-        body.child(self.result_grid(tab, &result, selected_index, viewport_width, cx))
+        let grid_el = self.result_grid(tab, &result, selected_index, viewport_width, cx);
+        if grid {
+            body.child(grid_el)
+        } else {
+            body.child(
+                column()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .child(motion::enter_surface(tab_mode_id, grid_el, window, cx)),
+            )
+        }
     }
 
     fn result_grid(
