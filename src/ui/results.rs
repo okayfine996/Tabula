@@ -186,7 +186,7 @@ pub(super) fn value_kind(value: &DbValue) -> &'static str {
 }
 
 fn status_color(value: &str) -> Option<Rgba> {
-    Some(match value {
+    Some(match value.to_ascii_lowercase().as_str() {
         "已完成" | "已付款" | "已支付" | "completed" | "paid" | "active" | "success" => {
             good()
         }

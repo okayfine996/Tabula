@@ -1,7 +1,10 @@
 use tracing::info;
 
 use super::*;
-use crate::i18n::tf;
+use crate::{
+    db::demo::{is_starter_sql, starter_sql},
+    i18n::tf,
+};
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -22,6 +25,11 @@ impl Render for Workspace {
                 .map(saved_object_tabs)
                 .unwrap_or_default();
             let mut drafts = std::mem::take(&mut self.restored_drafts);
+            for draft in &mut drafts {
+                if is_starter_sql(draft) {
+                    *draft = starter_sql().to_owned();
+                }
+            }
             let perf = self.perf_scroll_config.is_some();
             if perf && drafts.is_empty() {
                 drafts.push(String::new());
@@ -37,7 +45,7 @@ impl Render for Workspace {
                     self.dock_layout_state.is_some(),
                 );
             if demo && drafts.is_empty() && saved_objects.is_empty() {
-                drafts.push(crate::db::demo::STARTER_SQL.to_owned());
+                drafts.push(starter_sql().to_owned());
             }
             let welcome = drafts.is_empty() && saved_objects.is_empty();
             if welcome {
@@ -517,9 +525,7 @@ impl Render for Workspace {
             && self
                 .query_tabs
                 .get(self.active_tab_index)
-                .is_some_and(|tab| {
-                    tab.is_sql() && tab.state.read(cx).value() == crate::db::demo::STARTER_SQL
-                })
+                .is_some_and(|tab| tab.is_sql() && is_starter_sql(&tab.state.read(cx).value()))
         {
             if let Some(index) = self
                 .query_tabs
@@ -805,8 +811,7 @@ fn should_start_demo(
         });
     sample_only
         || (objects.is_empty()
-            && ((drafts.is_empty() && !has_layout)
-                || drafts.iter().any(|sql| sql == crate::db::demo::STARTER_SQL)))
+            && ((drafts.is_empty() && !has_layout) || drafts.iter().any(|sql| is_starter_sql(sql))))
 }
 
 // Drafts are saved in creation order. Dock traversal order changes when a
@@ -848,7 +853,9 @@ fn restored_query_numbers(layout: Option<&DockAreaState>, count: usize) -> Vec<u
 
 #[cfg(test)]
 mod tests {
-    use super::{ConnectionConfig, DockAreaState, restored_query_numbers, should_start_demo};
+    use super::{
+        ConnectionConfig, DockAreaState, restored_query_numbers, should_start_demo, starter_sql,
+    };
     #[test]
     fn restore_drafts_in_creation_order_after_a_split_or_close() {
         let state: DockAreaState = serde_json::from_value(serde_json::json!({
@@ -867,7 +874,7 @@ mod tests {
         let mut real = demo.clone();
         real.id = "my-local-db".into();
         real.is_demo = false;
-        let starter = crate::db::demo::STARTER_SQL.to_owned();
+        let starter = starter_sql().to_owned();
         assert!(should_start_demo(
             std::slice::from_ref(&demo),
             &[],

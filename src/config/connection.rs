@@ -341,6 +341,11 @@ impl ConnectionConfig {
         }
     }
 
+    /// Whether this is the sample store in the current language of the interface.
+    pub fn is_current_demo(&self) -> bool {
+        self.is_demo && self.name == Self::demo().name
+    }
+
     /// Whether the connection has a database of its own that ends with it.
     pub fn is_in_memory(&self) -> bool {
         self.kind.info().transport == Transport::File

@@ -21,7 +21,7 @@ To update, install the new version over the old one. Connections, drafts and set
 
 ## First steps
 
-1. The first launch opens a sample store in memory. Nothing in it can break.
+1. The first launch opens a sample store in memory. Nothing in it can break. Its data is in the language of the interface; after you change the sample, open it again to switch its language.
 2. Choose **New connection**, or paste a URI such as `postgres://user@host:5432/shop`. **Test connection** reports problems before you save.
 3. Set the environment of a production server to `Production`. Tabula then marks its window in red. Turn on read-only mode or safe mode for servers where a mistake is expensive.
 4. Open a table from the sidebar, or write SQL in a query tab and press `⌘ Enter` (`Ctrl Enter`).

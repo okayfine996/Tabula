@@ -33,7 +33,7 @@ Download a package for macOS, Windows or Linux from [Releases](https://github.co
 
 ## Quick Start with the Built-in Demo Store
 
-On first launch (with no saved connections, drafts, or workspace), Tabula opens an in-memory SQLite sample store containing 8 tables, 2 views, and 425 orders:
+On first launch (with no saved connections, drafts, or workspace), Tabula opens an in-memory SQLite sample store containing 8 tables, 2 views, and 425 orders. Its names, products, and order statuses follow the interface language:
 
 1. Open `orders` from the sidebar, type `amount >= 300` in the filter bar, and press `Enter`. Click column headers to sort (`Shift` + click for multi-column sort).
 2. Double-click a cell to edit and press `Enter` to stage, or drag / `Shift`-select a rectangular range and paste from a spreadsheet. Edits are staged locally on the current page.

@@ -10,6 +10,7 @@
 use std::{
     fs::{create_dir_all, remove_dir_all, write},
     path::Path,
+    sync::Arc,
     thread::sleep,
     time::Duration,
 };
@@ -28,7 +29,10 @@ use super::{ShowAbout, Workspace, initialize_theme, plugins::PLUGIN_PANEL};
 use crate::{
     bind_workspace_keys,
     config::{connection::load_connections, dirs::project_dirs, settings::AppSettings},
-    db::value::DbValue,
+    db::{
+        demo::{is_starter_sql, starter_sql},
+        value::DbValue,
+    },
     i18n::{Locale, set_current},
     runtime::AppRuntime,
     update::Finding,
@@ -161,6 +165,43 @@ impl App {
         self.wait("the connection", cx, move |_, cx| {
             let active = workspace.read(cx).active.as_ref();
             active.is_some_and(|active| active.config.sqlite_path.as_deref() == Some(&path))
+        })
+    }
+
+    /// Opens the sample store and waits for the rows of the starter query.
+    fn open_demo(&self, cx: &mut TestAppContext) -> anyhow::Result<()> {
+        self.act(cx, |window, cx| {
+            self.workspace
+                .update(cx, |workspace, cx| workspace.open_demo(window, cx));
+        })?;
+        self.wait_for_demo(cx)
+    }
+
+    fn wait_for_demo(&self, cx: &mut TestAppContext) -> anyhow::Result<()> {
+        let workspace = self.workspace.clone();
+        self.wait("the sample store", cx, move |_, cx| {
+            let workspace = workspace.read(cx);
+            let active = workspace.active.as_ref();
+            active.is_some_and(|active| active.config.is_current_demo())
+                && !workspace.is_running
+                && names(workspace).len() == 50
+        })
+    }
+
+    /// Chooses a language the way the settings do.
+    fn speak(&self, locale: Locale, cx: &mut TestAppContext) -> anyhow::Result<()> {
+        self.act(cx, |window, cx| {
+            set_current(locale);
+            self.workspace
+                .update(cx, |workspace, cx| workspace.translate_demo(window, cx));
+        })
+    }
+
+    /// The untouched starter queries in the open tabs.
+    fn starters(&self, cx: &TestAppContext) -> Vec<String> {
+        self.workspace.read_with(cx, |workspace, cx| {
+            let drafts = workspace.sql_drafts(cx).into_iter();
+            drafts.filter(|sql| is_starter_sql(sql)).collect()
         })
     }
 
@@ -662,6 +703,46 @@ async fn test_should_check_for_updates_at_launch_only_when_asked(cx: &mut TestAp
         app.wait("the notice names the version", cx, |window, _| {
             window.try_find("open-release").is_some()
         })
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn test_should_show_the_sample_store_in_the_chosen_language(cx: &mut TestAppContext) {
+    with_cities(cx, |app, cx| {
+        app.open_demo(cx)?;
+        let chinese = starter_sql();
+        assert_eq!(app.starters(cx), [chinese]);
+
+        // An untouched store opens again, and its starter query is translated.
+        app.speak(Locale::EnUs, cx)?;
+        app.wait_for_demo(cx)?;
+        assert_ne!(starter_sql(), chinese);
+        assert_eq!(app.starters(cx), [starter_sql()]);
+
+        // A store with changes stays until the user opens it again.
+        let active = app.workspace.read_with(cx, |workspace, _| {
+            workspace
+                .active
+                .as_ref()
+                .map(|active| active.driver.clone())
+        });
+        let driver = active.context("the sample store is not open")?;
+        AppRuntime::new()?.block_on(driver.execute_sql("DELETE FROM reviews"))?;
+        app.speak(Locale::ZhCn, cx)?;
+        app.wait("the notice about the changes", cx, |_, cx| {
+            app.workspace
+                .read(cx)
+                .notice
+                .lock()
+                .contains("示例商店有修改")
+        })?;
+        let kept = app.workspace.read_with(cx, |workspace, _| {
+            let active = workspace.active.as_ref();
+            active.is_some_and(|active| Arc::ptr_eq(&active.driver, &driver))
+        });
+        assert!(kept);
+        app.open_demo(cx)
     })
     .await;
 }

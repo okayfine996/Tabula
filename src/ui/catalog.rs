@@ -253,12 +253,12 @@ impl Workspace {
                         workspace.load_object_category(ObjectCatalogCategory::Tables, cx);
                         if workspace.active.as_ref().is_some_and(|a| a.config.is_demo)
                             && workspace.input.as_ref().is_some_and(|editor| {
-                                editor.read(cx).value() == crate::db::demo::STARTER_SQL
+                                crate::db::demo::is_starter_sql(&editor.read(cx).value())
                             })
                         {
                             workspace.run_query(
                                 cx,
-                                crate::db::demo::STARTER_SQL.to_owned(),
+                                crate::db::demo::starter_sql().to_owned(),
                                 QueryIntent::Editor,
                                 false,
                             );
