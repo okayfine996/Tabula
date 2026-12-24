@@ -40,6 +40,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let Some((active, model)) = self
+            .session
             .active
             .as_ref()
             .and_then(|a| Template::parse(&sql, &a.config.kind).map(|t| (a.clone(), t)))
@@ -48,9 +49,9 @@ impl Workspace {
             return;
         };
         if self.has_overlay()
-            || self.is_running
+            || self.session.is_running
             || self.is_importing
-            || self.export_cancel.is_some()
+            || self.session.export_cancel.is_some()
         {
             *self.notice.lock() = tr("请先完成当前操作").into();
             cx.notify();
@@ -121,6 +122,7 @@ impl Workspace {
             .as_ref()
             .is_some_and(|e| e.entity_id() == prompt.editor)
             && self
+                .session
                 .active
                 .as_ref()
                 .is_some_and(|active| Arc::ptr_eq(&active.driver, &prompt.active.driver));

@@ -111,7 +111,7 @@ impl Workspace {
             .lock()
             .clone()
             .filter(|s| s.name == table.as_str());
-        let (Some(active), Some(schema)) = (&self.active, schema) else {
+        let (Some(active), Some(schema)) = (&self.session.active, schema) else {
             return;
         };
         let kind = active.config.kind.clone();
@@ -172,7 +172,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(conn) = &self.active else {
+        let Some(conn) = &self.session.active else {
             return;
         };
         let Some(col) = self

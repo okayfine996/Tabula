@@ -161,19 +161,18 @@ impl Studio {
         self.dictionary.report = None;
         self.profile.report = None;
         let _ = self.owner.update(cx, |ws, cx| {
-            if ws
-                .active
-                .as_ref()
-                .is_some_and(|a| Arc::ptr_eq(&a.driver, &self.active.driver))
-            {
+            ws.in_session(&self.active.driver, |ws| {
                 ws.reload_catalog(false, cx);
-                if ws.grid_query && ws.selected_table.lock().as_deref() == Some(name) {
+                if ws.tab_is_on_session()
+                    && ws.grid_query
+                    && ws.selected_table.lock().as_deref() == Some(name)
+                {
                     ws.grid_total_rows = None;
                     ws.reload_page(cx);
                 }
                 *ws.notice.lock() = notice;
                 cx.notify()
-            }
+            });
         });
     }
 

@@ -144,9 +144,9 @@ impl Render for CellInspectorDockPanel {
                     && !s.grid_is_read_only()
                     && !s.staged_row_deletions.contains_key(&cell.row)
                     && !s.is_importing
-                    && !s.is_running
+                    && !s.session.is_running
                     && s.editing_cell.is_none()
-                    && s.active.as_ref().is_some_and(|active| {
+                    && s.session.active.as_ref().is_some_and(|active| {
                         s.schema
                             .lock()
                             .as_ref()
@@ -156,7 +156,7 @@ impl Render for CellInspectorDockPanel {
                             })
                     });
                 let format = if editable {
-                    let kind = &s.active.as_ref()?.config.kind;
+                    let kind = &s.session.active.as_ref()?.config.kind;
                     s.schema
                         .lock()
                         .as_ref()?

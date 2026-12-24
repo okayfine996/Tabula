@@ -222,7 +222,7 @@ impl Workspace {
             cx.notify();
             return;
         }
-        let Some(active) = &mut self.active else {
+        let Some(active) = &mut self.session.active else {
             *self.notice.lock() = tr("请先连接数据库").into();
             return;
         };
@@ -275,12 +275,12 @@ impl Workspace {
     }
 
     pub(super) fn set_active_safe_mode(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        if self.is_running || self.is_importing || self.export_cancel.is_some() {
+        if self.session.is_running || self.is_importing || self.session.export_cancel.is_some() {
             *self.notice.lock() = tr("操作完成后才能切换安全模式").into();
             cx.notify();
             return;
         }
-        let Some(active) = &mut self.active else {
+        let Some(active) = &mut self.session.active else {
             *self.notice.lock() = tr("请先连接数据库").into();
             return;
         };
@@ -345,13 +345,16 @@ impl Workspace {
                             Ok(configs) => {
                                 let _ = this.update(cx, |workspace, cx| {
                                     workspace.configs = include_demo_connection(configs);
-                                    if let Some(active) = &mut workspace.active
-                                        && let Some(saved) = workspace
-                                            .configs
-                                            .iter()
-                                            .find(|config| config.id == active.config.id)
+                                    let saved = workspace.configs.clone();
+                                    for active in workspace
+                                        .open_sessions_mut()
+                                        .filter_map(|session| session.active.as_mut())
                                     {
-                                        active.config = saved.clone();
+                                        if let Some(config) =
+                                            saved.iter().find(|c| c.id == active.config.id)
+                                        {
+                                            active.config = config.clone();
+                                        }
                                     }
                                     cx.notify();
                                 });

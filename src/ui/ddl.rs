@@ -146,15 +146,15 @@ impl Workspace {
         }
         if self.has_grid_drafts()
             || self.editing_cell.is_some()
-            || self.is_running
+            || self.session.is_running
             || self.is_importing
-            || self.export_cancel.is_some()
+            || self.session.export_cancel.is_some()
         {
             *self.notice.lock() = tr("请先完成当前操作，或处理暂存的修改").into();
             cx.notify();
             return;
         }
-        let Some(active) = self.active.as_ref() else {
+        let Some(active) = self.session.active.as_ref() else {
             return;
         };
         if active.config.read_only {
@@ -202,9 +202,13 @@ impl Workspace {
         }
         if self.has_grid_drafts()
             || self.editing_cell.is_some()
-            || self.is_running
+            || self.session.is_running
             || self.is_importing
-            || self.active.as_ref().is_none_or(|a| a.config.read_only)
+            || self
+                .session
+                .active
+                .as_ref()
+                .is_none_or(|a| a.config.read_only)
         {
             *self.notice.lock() = tr("请连接可写数据库并先处理当前修改").into();
             cx.notify();
@@ -219,6 +223,7 @@ impl Workspace {
         self.ddl_form.reset(window, cx);
         self.fields.ddl_type.update(cx, |i, cx| {
             let design = self
+                .session
                 .active
                 .as_ref()
                 .and_then(|a| a.config.kind.engine().design());
@@ -262,7 +267,7 @@ impl Workspace {
     }
 
     pub(super) fn apply_ddl_draft(&mut self, cx: &mut Context<Self>) {
-        if self.is_running || self.is_importing || self.export_cancel.is_some() {
+        if self.session.is_running || self.is_importing || self.session.export_cancel.is_some() {
             *self.notice.lock() = tr("请等待当前操作完成").into();
             cx.notify();
             return;
@@ -310,7 +315,12 @@ impl Workspace {
     }
 
     pub(super) fn ddl_preview(&self, cx: &App) -> anyhow::Result<String> {
-        let conn = &self.active.as_ref().context(tr("请先连接数据库"))?.config;
+        let conn = &self
+            .session
+            .active
+            .as_ref()
+            .context(tr("请先连接数据库"))?
+            .config;
         let table = self.fields.ddl_table.read(cx).value();
         let schema = self.design_schema(cx)?;
         self.ddl_draft.sql(
@@ -328,6 +338,7 @@ impl Workspace {
     pub(super) fn stage_field(&mut self, cx: &App) -> anyhow::Result<String> {
         let schema = self.design_schema(cx)?;
         let kind = &self
+            .session
             .active
             .as_ref()
             .context(tr("请先连接数据库"))?

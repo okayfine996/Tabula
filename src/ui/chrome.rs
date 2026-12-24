@@ -15,7 +15,35 @@ fn brand(size: f32) -> Svg {
 }
 
 impl SqlEditorDockPanel {
-    pub(super) fn tab_caption(&self) -> Div {
+    /// The connection that the tab runs on, and whether it is open.
+    fn connection_label(&self, cx: &App) -> Option<Div> {
+        let workspace = self.workspace.upgrade()?;
+        let workspace = workspace.read(cx);
+        let id = self
+            .grid_context
+            .as_ref()
+            .map(|grid| &grid.source)
+            .or_else(|| self.structure_context.as_ref().map(|tab| &tab.source))
+            .map(|source| &source.connection_id)
+            .or(self.connection.as_ref())?;
+        let config = workspace.configs.iter().find(|config| &config.id == id)?;
+        let color = connection_color(config);
+        Some(
+            row()
+                .gap(px(5.))
+                .flex_shrink_0()
+                .text_size(px(11.))
+                .text_color(muted())
+                .child(dot(if workspace.session_for(id).is_some() {
+                    color
+                } else {
+                    soft_icon()
+                }))
+                .child(div().max_w(px(90.)).truncate().child(config.name.clone())),
+        )
+    }
+
+    pub(super) fn tab_caption(&self, cx: &App) -> Div {
         let (icon, title) = if let Some(grid) = &self.grid_context {
             (I::Table2, grid.source.qualified_title(&grid.table))
         } else if let Some(schema) = &self.structure_context {
@@ -40,7 +68,7 @@ impl SqlEditorDockPanel {
             .gap(px(7.))
             .px(px(3.))
             .h(px(28.))
-            .max_w(px(240.))
+            .max_w(px(300.))
             .text_size(px(13.))
             .font_medium()
             .child(
@@ -51,6 +79,7 @@ impl SqlEditorDockPanel {
                 }),
             )
             .child(div().min_w_0().truncate().child(title))
+            .children(self.connection_label(cx))
             .when(self.title != "Welcome", |tab| {
                 tab.child(
                     row()
@@ -196,13 +225,8 @@ impl Workspace {
     }
 
     pub(super) fn open_demo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_running
-            || self.editing_cell.is_some()
-            || self.has_grid_drafts()
-            || self.is_importing
-            || self.export_cancel.is_some()
-        {
-            *self.notice.lock() = tr("请先完成当前操作，或处理暂存的修改").into();
+        if let Some(reason) = self.switch_blocker() {
+            *self.notice.lock() = reason.into();
             cx.notify();
             return;
         }
@@ -221,8 +245,18 @@ impl Workspace {
                 state.set_value(crate::db::demo::starter_sql(), window, cx)
             });
             self.persist_query_drafts(cx);
+            if let Some(id) = self
+                .configs
+                .iter()
+                .find(|config| config.is_demo)
+                .map(|config| config.id.clone())
+            {
+                self.bind_tab(self.active_tab_index, &id, cx);
+                self.bring_to_front(&id);
+            }
         }
         if self
+            .session
             .active
             .as_ref()
             .is_some_and(|active| active.config.is_current_demo())
@@ -233,8 +267,8 @@ impl Workspace {
                 QueryIntent::Editor,
                 false,
             );
-        } else {
-            self.connect(0, cx);
+        } else if let Some(config) = self.configs.iter().find(|config| config.is_demo) {
+            self.connect_config(config.clone(), cx);
         }
     }
 
@@ -253,9 +287,9 @@ impl Workspace {
         }
         self.persist_query_drafts(cx);
         let Some(driver) = self
-            .active
-            .as_ref()
-            .filter(|active| active.config.is_demo)
+            .open_sessions()
+            .filter_map(|session| session.active.as_ref())
+            .find(|active| active.config.is_demo)
             .map(|active| active.driver.clone())
         else {
             return;
@@ -272,14 +306,22 @@ impl Workspace {
                 .and_then(|result| result)
                 .unwrap_or(false);
             let _ = this.update(cx, |workspace, cx| {
-                let outdated = workspace.active.as_ref().is_some_and(|active| {
-                    active.config.is_demo && !active.config.is_current_demo()
-                });
+                let outdated = workspace
+                    .open_sessions()
+                    .filter_map(|session| session.active.as_ref())
+                    .any(|active| active.config.is_demo && !active.config.is_current_demo());
                 if !outdated {
                     return;
                 }
-                if untouched {
-                    workspace.connect(0, cx);
+                if untouched
+                    && let Some(config) = workspace.configs.iter().find(|config| config.is_demo)
+                {
+                    let config = config.clone();
+                    let shown = workspace.session.id() == Some(config.id.as_str());
+                    workspace.connect_config(config, cx);
+                    if !shown {
+                        workspace.wanted_connection = None;
+                    }
                 } else {
                     *workspace.notice.lock() = tr("示例商店有修改，重新打开后才会切换语言").into();
                     cx.notify();
@@ -293,7 +335,7 @@ impl Workspace {
         let compact = window.viewport_size().width < px(1070.);
         let owner = cx.entity();
         let db_owner = owner.clone();
-        let active = self.active.as_ref().map(|a| &a.config);
+        let active = self.session.active.as_ref().map(|a| &a.config);
         let left = self.is_open(DockPlacement::Left, cx);
         let right = self.is_open(DockPlacement::Right, cx);
         let bottom = self.is_open(DockPlacement::Bottom, cx);
@@ -308,7 +350,7 @@ impl Workspace {
                     .child(dot(active.map(connection_color).unwrap_or_else(soft_icon)))
                     .child(
                         div().truncate().child(
-                            active
+                            self.shown_connection()
                                 .map(|c| c.name.clone())
                                 .unwrap_or_else(|| tr("选择连接").into()),
                         ),
@@ -320,9 +362,9 @@ impl Workspace {
             )
             .when_some(active, |bar, config| {
                 let label = database_name(config).to_owned();
-                let dbs = self.databases.clone();
-                let schemas = self.schemas.clone();
-                let schema = self.active_schema.clone();
+                let dbs = self.session.databases.clone();
+                let schemas = self.session.schemas.clone();
+                let schema = self.session.active_schema.clone();
                 let name = if config.kind.info().model == DataModel::KeyValue {
                     format!("DB {label}")
                 } else if let Some(schema) = &schema
@@ -524,12 +566,13 @@ impl Workspace {
     }
 
     fn status_bar(&self, _window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let config = self.active.as_ref().map(|a| &a.config);
+        let config = self.session.active.as_ref().map(|a| &a.config);
         let status = self.notice.lock().clone();
         let running = self
+            .session
             .query_started_at
             .map(|start| start.elapsed().as_millis());
-        let exporting = self.export_cancel.is_some();
+        let exporting = self.session.export_cancel.is_some();
         let metrics = self.output.lock().clone();
         let caption = match status.as_str() {
             s if s == tr("未连接") || s == tr("查询完成") => String::new(),
@@ -566,6 +609,7 @@ impl Workspace {
                 };
                 let engine = c.kind.info().name;
                 let version = self
+                    .session
                     .connection_server_version
                     .as_deref()
                     .unwrap_or_default();
@@ -592,11 +636,13 @@ impl Workspace {
                         .child(env),
                 )
                 .when(!c.is_demo, |bar| {
-                    bar.child(duration_label(self.connection_latency_ms.unwrap_or(0)))
+                    bar.child(duration_label(
+                        self.session.connection_latency_ms.unwrap_or(0),
+                    ))
                 })
             })
             .when(self.editor_transaction().is_open(), |bar| {
-                bar.child(self.transaction_menu("transaction-status", cx))
+                bar.child(self.transaction_menu("transaction-status", &self.session, cx))
             })
             .when(caption.is_empty(), |bar| bar.child(div().flex_1()))
             .when(!caption.is_empty(), |bar| {
@@ -653,7 +699,7 @@ impl Workspace {
                         .child(tf!(
                             "已处理 {} 行",
                             "{} rows processed",
-                            self.export_progress.load(Ordering::Relaxed)
+                            self.session.export_progress.load(Ordering::Relaxed)
                         )),
                 )
             })
@@ -718,6 +764,7 @@ impl Workspace {
 
     pub(super) fn desktop(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let is_prod = self
+            .session
             .active
             .as_ref()
             .is_some_and(|a| production(&a.config.environment));
@@ -758,11 +805,11 @@ impl Workspace {
     }
 
     pub(super) fn render_welcome(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        if let Some(active) = &self.active {
+        if let Some(active) = &self.session.active {
             let config = &active.config;
             let writable = !config.read_only && active.driver.supports_transactions();
-            let count = self.objects.lock().len();
-            let detail = if self.object_catalog_loading {
+            let count = self.session.objects.lock().len();
+            let detail = if self.session.object_catalog_loading {
                 tr("正在读取对象…").into()
             } else if count == 0 {
                 if writable {
@@ -805,7 +852,7 @@ impl Workspace {
                     div()
                         .text_sm()
                         .text_color(muted())
-                        .when(self.object_catalog_loading, |d| {
+                        .when(self.session.object_catalog_loading, |d| {
                             d.child(
                                 row()
                                     .gap_2()
@@ -813,7 +860,7 @@ impl Workspace {
                                     .child(detail.clone()),
                             )
                         })
-                        .when(!self.object_catalog_loading, |d| d.child(detail)),
+                        .when(!self.session.object_catalog_loading, |d| d.child(detail)),
                 )
                 .child(
                     row()
@@ -845,7 +892,7 @@ impl Workspace {
                 content = content
                     .child(rule().mt_2())
                     .child(div().text_xs().text_color(muted()).child(tr("快速打开")));
-                for (i, name) in self.objects.lock().iter().take(4).enumerate() {
+                for (i, name) in self.session.objects.lock().iter().take(4).enumerate() {
                     let table = name.clone();
                     content = content.child(
                         chip(("quick-object", i))
@@ -987,8 +1034,8 @@ impl Workspace {
     ) -> Div {
         let config = self.configs.iter().find(|c| c.id == source.connection_id);
         let target = config.and_then(|config| source.reconnect_config(config));
-        let status = self.notice.lock().clone();
-        let connecting = status.starts_with(tr("正在连接 "));
+        let failure = self.connection_errors.get(&source.connection_id);
+        let connecting = self.is_opening(&source.connection_id);
         let name = config.map_or(tr("原连接已移除"), |c| c.name.as_str());
         let catalog = source.breadcrumb();
         let label = [name, &catalog, table]
@@ -996,10 +1043,10 @@ impl Workspace {
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>()
             .join("   /   ");
-        let prompt = if status.contains(tr("连接失败")) {
-            status
-        } else if connecting {
+        let prompt = if connecting {
             tr("正在连接数据库…").into()
+        } else if let Some(error) = failure {
+            tf!("连接失败 · {error}", "Connection failed · {error}")
         } else if config.is_none() {
             tr("关闭此标签或选择其他连接").into()
         } else if target.is_none() {
@@ -1026,7 +1073,11 @@ impl Workspace {
                 div()
                     .max_w(px(440.))
                     .text_sm()
-                    .text_color(muted())
+                    .text_color(if failure.is_some() && !connecting {
+                        danger()
+                    } else {
+                        muted()
+                    })
                     .child(prompt),
             )
             .when(target.is_none(), |r| {
@@ -1036,12 +1087,31 @@ impl Workspace {
                 )
             })
             .when_some(target, |r, config| {
-                r.child(
+                let edited = self
+                    .configs
+                    .iter()
+                    .find(|saved| saved.id == config.id && !saved.is_demo)
+                    .filter(|_| failure.is_some())
+                    .cloned();
+                r.when_some(edited, |r, saved| {
+                    r.child(
+                        tool("edit-failed-connection", I::Pencil, tr("编辑连接"))
+                            .disabled(connecting)
+                            .on_click(
+                                cx.listener(move |s, _, w, cx| s.edit_connection(&saved, w, cx)),
+                            ),
+                    )
+                })
+                .child(
                     action_btn("resume-object", I::Plug, tr("重新连接"))
                         .loading(connecting)
                         .disabled(connecting)
                         .on_click(cx.listener(move |s, _, _, cx| {
-                            if s.active.as_ref().is_some_and(|a| a.config.id == config.id) {
+                            if s.session
+                                .active
+                                .as_ref()
+                                .is_some_and(|a| a.config.id == config.id)
+                            {
                                 s.switch_catalog(
                                     config.database.clone(),
                                     config.schema.clone(),

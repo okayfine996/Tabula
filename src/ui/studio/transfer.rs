@@ -129,7 +129,9 @@ async fn open_source(
 
 impl Workspace {
     pub(in crate::ui) fn copy_table(&mut self, table: String, cx: &mut Context<Self>) {
-        let Some(active) = &self.active else { return };
+        let Some(active) = &self.session.active else {
+            return;
+        };
         *self.notice.lock() = tf!(
             "已复制表 {table}，可在任一关系数据库连接中粘贴",
             "Table {table} copied. You can paste it in any relational database connection"
@@ -143,7 +145,7 @@ impl Workspace {
 
     /// The copied table, when the active connection can receive it.
     pub(in crate::ui) fn pasteable_table(&self) -> Option<&CopiedTable> {
-        let active = self.active.as_ref()?;
+        let active = self.session.active.as_ref()?;
         (dbtools::relational(&active.config.kind) && !active.config.read_only)
             .then_some(self.copied_table.as_ref()?)
     }

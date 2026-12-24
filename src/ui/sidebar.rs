@@ -96,26 +96,31 @@ pub(super) struct TreeCache {
 impl TreeCache {
     fn visible(&mut self, workspace: &Workspace, filter: String) -> Rc<Vec<Node>> {
         let key = TreeKey {
-            kind: workspace.active.as_ref().map(|a| a.config.kind.clone()),
-            revision: workspace.catalog_revision,
-            grouped: workspace.collections.filter.is_some(),
-            membership: workspace.collections.revision,
-            loading: workspace.object_catalog_loading,
+            kind: workspace
+                .session
+                .active
+                .as_ref()
+                .map(|a| a.config.kind.clone()),
+            revision: workspace.session.catalog_revision,
+            grouped: workspace.session.collections.filter.is_some(),
+            membership: workspace.session.collections.revision,
+            loading: workspace.session.object_catalog_loading,
             expanded: [
-                workspace.tables_expanded,
-                workspace.views_expanded,
-                workspace.indexes_expanded,
-                workspace.functions_expanded,
+                workspace.session.tables_expanded,
+                workspace.session.views_expanded,
+                workspace.session.indexes_expanded,
+                workspace.session.functions_expanded,
             ],
             filter,
         };
         if self.key.as_ref() != Some(&key) {
-            let objects = workspace.objects.lock();
-            let views = workspace.object_views.lock();
-            let indexes = workspace.object_indexes.lock();
-            let functions = workspace.object_functions.lock();
+            let objects = workspace.session.objects.lock();
+            let views = workspace.session.object_views.lock();
+            let indexes = workspace.session.object_indexes.lock();
+            let functions = workspace.session.object_functions.lock();
             let filtered;
-            let objects: &[String] = if let Some(members) = workspace.collections.included() {
+            let objects: &[String] = if let Some(members) = workspace.session.collections.included()
+            {
                 filtered = objects
                     .iter()
                     .filter(|n| members.contains(n.as_str()))
@@ -128,10 +133,14 @@ impl TreeCache {
             self.nodes = Rc::new(key.project(
                 &views,
                 [
-                    (Group::Table, objects, workspace.tables_loaded),
-                    (Group::View, objects, workspace.tables_loaded),
-                    (Group::Index, &indexes, workspace.indexes_loaded),
-                    (Group::Function, &functions, workspace.functions_loaded),
+                    (Group::Table, objects, workspace.session.tables_loaded),
+                    (Group::View, objects, workspace.session.tables_loaded),
+                    (Group::Index, &indexes, workspace.session.indexes_loaded),
+                    (
+                        Group::Function,
+                        &functions,
+                        workspace.session.functions_loaded,
+                    ),
                 ],
             ));
             self.key = Some(key);
@@ -202,7 +211,7 @@ impl TreeKey {
 
 impl Workspace {
     pub(super) fn search_objects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.active.is_none() {
+        if self.session.active.is_none() {
             self.open_palette(true, window, cx);
             return;
         }
@@ -237,8 +246,8 @@ impl Workspace {
         let history = self.sidebar_history_tab;
         let trailing = if !history {
             icon_btn("refresh-objects", I::RefreshCw, tr("刷新数据库对象"))
-                .loading(self.object_catalog_loading)
-                .disabled(self.active.is_none() || self.object_catalog_loading)
+                .loading(self.session.object_catalog_loading)
+                .disabled(self.session.active.is_none() || self.session.object_catalog_loading)
                 .on_click(cx.listener(|s, _, _, cx| s.refresh_objects(cx)))
         } else {
             icon_btn("only-favorites", I::Star, tr("只看收藏"))
@@ -290,7 +299,7 @@ impl Workspace {
                 .into_any_element();
         }
         let mut sidebar = column().flex_1().min_h_0().overflow_hidden();
-        let active = self.active.as_ref().map(|a| &a.config);
+        let active = self.session.active.as_ref().map(|a| &a.config);
         let mut connections = column().gap_1().py_2().px_2();
         let entries = connection_tree(&self.configs, &self.collapsed_connection_folders);
         for entry in entries {
@@ -339,7 +348,15 @@ impl Workspace {
                     let owner = cx.entity();
                     let menu_owner = owner.clone();
                     let context_owner = owner.clone();
-                    let label = if c.is_demo {
+                    let session = self.session_for(&c.id);
+                    let failure = self.connection_errors.get(&c.id);
+                    let label = if self.is_opening(&c.id) {
+                        tr("正在连接…").to_owned()
+                    } else if let Some(error) = failure {
+                        tf!("连接失败 · {error}", "Connection failed · {error}")
+                    } else if session.is_some_and(|session| session.is_running) {
+                        tr("正在执行查询…").to_owned()
+                    } else if c.is_demo {
                         tr("SQLite · 内存示例").to_owned()
                     } else {
                         format!("{} · {}", c.kind.info().name, c.environment)
@@ -385,14 +402,18 @@ impl Workspace {
                                                     .text_size(px(13.))
                                                     .child(c.name.clone()),
                                             )
-                                            .when(current || c.color.is_some(), |r| {
+                                            .when(session.is_some() || c.color.is_some(), |r| {
                                                 r.child(dot(connection_color(c)))
                                             }),
                                     )
                                     .child(
                                         div()
                                             .text_size(px(11.))
-                                            .text_color(muted())
+                                            .text_color(if failure.is_some() {
+                                                danger()
+                                            } else {
+                                                muted()
+                                            })
                                             .truncate()
                                             .child(label),
                                     ),
@@ -413,7 +434,10 @@ impl Workspace {
                                 if current {
                                     return;
                                 }
-                                if s.configs.get(i).is_some_and(|c| c.is_demo) {
+                                let Some(config) = s.configs.get(i) else {
+                                    return;
+                                };
+                                if config.is_demo && s.session_for(&config.id).is_none() {
                                     s.open_demo(w, cx);
                                 } else {
                                     s.connect(i, cx);
@@ -452,7 +476,7 @@ impl Workspace {
             let title = config
                 .schema
                 .as_deref()
-                .or(self.active_schema.as_deref())
+                .or(self.session.active_schema.as_deref())
                 .unwrap_or_else(|| database_name(config))
                 .to_owned();
             let title = if config.kind.info().model == DataModel::KeyValue {
@@ -466,7 +490,7 @@ impl Workspace {
                 title
             };
             sidebar
-                .when_some(self.collections.filter.as_ref(), |c, g| {
+                .when_some(self.session.collections.filter.as_ref(), |c, g| {
                     c.child(
                         chip("active-group")
                             .h(px(27.))
@@ -581,7 +605,11 @@ impl Workspace {
                             )
                             .disabled(config.read_only)
                             .on_click(cx.listener(|s, _, w, cx| {
-                                let model = s.active.as_ref().map(|a| a.config.kind.info().model);
+                                let model = s
+                                    .session
+                                    .active
+                                    .as_ref()
+                                    .map(|a| a.config.kind.info().model);
                                 if model == Some(DataModel::Document) {
                                     s.show_tool(studio::Page::Documents, None, w, cx);
                                     if let Some(p) = &s.studio {
@@ -655,17 +683,19 @@ impl Workspace {
         let Some(config) = owner.read(cx).configs.get(index).cloned() else {
             return menu;
         };
-        let active = owner
-            .read(cx)
-            .active
-            .as_ref()
-            .is_some_and(|a| a.config.id == config.id);
+        let active = owner.read(cx).session_for(&config.id).is_some();
         let profile = profile_parent(&owner.read(cx).configs, &config).is_some();
         let mut menu = menu.min_w(px(190.)).label(config.name.clone());
         if active {
-            menu = menu.item(item(owner, tr("断开连接"), I::Unplug, |s, _, cx| {
-                s.disconnect(cx);
-            }));
+            let id = config.id.clone();
+            menu = menu.item(item(
+                owner,
+                tr("断开连接"),
+                I::Unplug,
+                move |s, _, cx| {
+                    s.disconnect(&id, cx);
+                },
+            ));
         } else {
             menu = menu.item(item(owner, tr("连接"), I::Plug, move |s, w, cx| {
                 if s.configs.get(index).is_some_and(|c| c.is_demo) {
@@ -743,13 +773,18 @@ impl Workspace {
             .get(self.active_tab_index)
             .and_then(QueryTab::object)
             .filter(|(source, _)| {
-                self.active
+                self.session
+                    .active
                     .as_ref()
                     .is_some_and(|a| source.matches(&a.config))
             })
             .map(|(_, table)| table.to_owned());
         let owner = cx.entity();
-        let model = self.active.as_ref().map(|a| a.config.kind.info().model);
+        let model = self
+            .session
+            .active
+            .as_ref()
+            .map(|a| a.config.kind.info().model);
         let list = uniform_list("object-browser", nodes.len(), move |range, window, app| {
             range
                 .map(|ix| match &nodes[ix] {
@@ -798,8 +833,11 @@ impl Workspace {
                                                 cx,
                                             ),
                                             Group::View => {
-                                                s.views_expanded = !s.views_expanded;
-                                                if s.views_expanded && !s.tables_loaded {
+                                                s.session.views_expanded =
+                                                    !s.session.views_expanded;
+                                                if s.session.views_expanded
+                                                    && !s.session.tables_loaded
+                                                {
                                                     s.load_object_category(
                                                         ObjectCatalogCategory::Tables,
                                                         cx,
@@ -927,7 +965,14 @@ impl Workspace {
                             .child(div().truncate().flex_1().child(name.clone()))
                             .when(
                                 clickable
-                                    && owner.read(app).collections.saved.data.stars.contains(&name),
+                                    && owner
+                                        .read(app)
+                                        .session
+                                        .collections
+                                        .saved
+                                        .data
+                                        .stars
+                                        .contains(&name),
                                 |b| b.child(glyph(I::Star, 13.).text_color(warning())),
                             )
                             .when(pointed, |r| {
@@ -939,9 +984,11 @@ impl Workspace {
                             } else {
                                 crate::studio::object::Kind::Index
                             };
-                            let supported = owner.read(app).active.as_ref().is_some_and(|a| {
-                                crate::studio::object::Kind::available(&a.config.kind).contains(&ty)
-                            });
+                            let supported =
+                                owner.read(app).session.active.as_ref().is_some_and(|a| {
+                                    crate::studio::object::Kind::available(&a.config.kind)
+                                        .contains(&ty)
+                                });
                             if !supported {
                                 return row.into_any_element();
                             }
@@ -1004,6 +1051,7 @@ impl Workspace {
         let filtered =
             !self.visual_conditions.is_empty() || !self.fields.filter.read(cx).value().is_empty();
         let designable = self
+            .session
             .active
             .as_ref()
             .is_some_and(|active| active.config.kind.engine().design().is_some());
@@ -1166,6 +1214,7 @@ impl Workspace {
     ) -> PopupMenu {
         if let Some(kind) = owner
             .read(cx)
+            .session
             .active
             .as_ref()
             .map(|a| a.config.kind.clone())
@@ -1227,7 +1276,7 @@ impl Workspace {
                         tr("生成副本 SQL（仅结构）"),
                         I::Copy,
                         move |s, w, cx| {
-                            if let Some(active) = &s.active {
+                            if let Some(active) = &s.session.active {
                                 let ns = active.config.catalog_namespace().to_owned();
                                 let target = format!("{d1}_copy");
                                 if let Ok(sql) = ddl::duplicate_table_sql(
@@ -1247,7 +1296,7 @@ impl Workspace {
                         tr("生成副本 SQL（结构与数据）"),
                         I::CopyPlus,
                         move |s, w, cx| {
-                            if let Some(active) = &s.active {
+                            if let Some(active) = &s.session.active {
                                 let ns = active.config.catalog_namespace().to_owned();
                                 let target = format!("{d2}_copy");
                                 if let Ok(sql) = ddl::duplicate_table_sql(
@@ -1290,6 +1339,7 @@ impl Workspace {
                         use studio::Page;
                         let Some(db) = owner
                             .read(cx)
+                            .session
                             .active
                             .as_ref()
                             .map(|a| a.config.kind.clone())
@@ -1397,7 +1447,7 @@ impl Workspace {
     }
 
     fn copy_definition(&self, table: String, view: bool, cx: &mut Context<Self>) {
-        let Some(active) = self.active.clone() else {
+        let Some(active) = self.session.active.clone() else {
             return;
         };
         let db = if active.config.kind.info().switches_schema() {
@@ -1501,7 +1551,7 @@ impl Workspace {
             .filter(|entry| !favorites || fuzzy_match(&query, &entry.sql))
             .collect::<Vec<_>>();
         let empty = entries.is_empty();
-        let active_kind = self.active.as_ref().map(|a| &a.config.kind);
+        let active_kind = self.session.active.as_ref().map(|a| &a.config.kind);
         let builtins =
             builtin_snippets(active_kind)
                 .iter()

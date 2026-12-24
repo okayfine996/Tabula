@@ -13,7 +13,7 @@ impl Workspace {
         intent: QueryIntent,
         confirmed: bool,
     ) {
-        if self.is_running || self.is_importing || self.export_cancel.is_some() {
+        if self.session.is_running || self.is_importing || self.session.export_cancel.is_some() {
             *self.notice.lock() = tr("请等待当前操作完成").into();
             cx.notify();
             return;
@@ -23,11 +23,16 @@ impl Workspace {
             cx.notify();
             return;
         }
-        let Some(active) = self.active.clone() else {
+        let Some(active) = self.session.active.clone() else {
             *self.notice.lock() = tr("请先连接数据库").into();
             cx.notify();
             return;
         };
+        if !self.tab_is_on_session() {
+            *self.notice.lock() = tr("此标签属于另一个连接，请先连接它").into();
+            cx.notify();
+            return;
+        }
         let ddl_commit = intent.is_designer_action();
         let started_with_transaction = self.editor_transaction().is_open();
         let transaction = match intent {
@@ -148,6 +153,8 @@ impl Workspace {
         let history_database = history_database_name(&active.config);
         let runtime = self.runtime.clone();
         let driver = active.driver.clone();
+        let target = driver.clone();
+        let watched = driver.clone();
         let query_sql = sql.clone();
         let private_batch = plan_kind.has_credentials(&sql);
         let sql = if private_batch {
@@ -157,10 +164,10 @@ impl Workspace {
         };
         let query_kind = plan_kind.clone();
         let cancel = tokio_util::sync::CancellationToken::new();
-        self.query_cancel = Some(cancel.clone());
-        self.is_running = true;
-        self.running_editor = query_editor_id;
-        self.query_started_at = Some(std::time::Instant::now());
+        self.session.query_cancel = Some(cancel.clone());
+        self.session.is_running = true;
+        self.session.running_editor = query_editor_id;
+        self.session.query_started_at = Some(std::time::Instant::now());
         notice.lock().clear();
         if editor_query {
             self.show_messages = false;
@@ -174,12 +181,13 @@ impl Workspace {
                     .await;
                 let keep_running = this
                     .update(cx, |state, cx| {
-                        if state.is_running {
+                        let running = state
+                            .open_sessions()
+                            .any(|session| session.uses(&watched) && session.is_running);
+                        if running {
                             cx.notify();
-                            true
-                        } else {
-                            false
                         }
+                        running
                     })
                     .unwrap_or(false);
                 if !keep_running {
@@ -275,103 +283,107 @@ impl Workspace {
                 }
             }
             let _ = this.update(cx, |s, cx| {
-                s.is_running = false;
-                s.query_cancel = None;
-                s.running_editor = None;
-                s.query_started_at = None;
-                if let Some(action) = transaction {
-                    *s.notice.lock() = if query_succeeded {
-                        action.completed().to_owned()
-                    } else {
-                        output.lock().clone()
-                    };
-                }
-                if let Some(index) = query_editor_id.and_then(|editor_id| {
-                    s.query_tabs
-                        .iter()
-                        .position(|tab| tab.state.entity_id() == editor_id)
-                }) {
-                    let results = completed_results.take().unwrap_or_default();
-                    let batch = batch::BatchReport::new(&statements, &results).map(Rc::new);
-                    let first = batch.as_ref().and_then(|b| b.first_table());
-                    let selected = first.unwrap_or_default();
-                    let messages = !query_succeeded || (batch.is_some() && first.is_none());
-                    let results = s.query_tabs[index].presentation.with_pins(results);
-                    *s.query_tabs[index].results.lock() = results;
-                    let result_tab_is_active = index == s.active_tab_index;
-                    if result_tab_is_active {
-                        s.clear_grid_inspector_selection();
-                        s.hidden_columns.clear();
-                        s.show_messages = messages;
-                        s.results = s.query_tabs[index].results.clone();
+                // The user may work on another connection by now.
+                s.in_session(&target, |s| {
+                    s.session.is_running = false;
+                    s.session.query_cancel = None;
+                    s.session.running_editor = None;
+                    s.session.query_started_at = None;
+                    if let Some(action) = transaction {
+                        *s.notice.lock() = if query_succeeded {
+                            action.completed().to_owned()
+                        } else {
+                            output.lock().clone()
+                        };
                     }
-                    s.invalidate_plugin_rows();
-                    s.query_tabs[index].selected_result = selected;
-                    let presentation = &mut s.query_tabs[index].presentation;
-                    presentation.messages = messages;
-                    presentation.batch = batch;
-                    presentation.frozen.clear();
-                    presentation.hidden.clear();
-                    presentation.horizontal.set_offset(point(px(0.), px(0.)));
-                    presentation.vertical.scroll_to_item(0, ScrollStrategy::Top);
-                    if result_tab_is_active {
-                        s.selected_result = selected;
-                        s.frozen_columns.clear();
-                        s.grid_query = false;
-                    }
-                    let panel = s.query_tabs[index].panel.clone();
-                    panel.update(cx, |_, cx| cx.notify());
-                }
-                s.requested_history = None;
-                s.history_load_revision.fetch_add(1, Ordering::Relaxed);
-                let ends_transaction = (started_with_transaction
-                    && !s.editor_transaction().is_open())
-                    || matches!(
-                        transaction,
-                        Some(TransactionAction::Commit | TransactionAction::Rollback)
-                    );
-                if (refresh_catalog || has_write || ends_transaction) && explain_mode.is_none() {
-                    // A script can partially succeed. Invalidate even when a
-                    // later statement in the same script reports an error.
-                    s.invalidate_object_cache(refresh_catalog || ends_transaction);
-                    if refresh_catalog || ends_transaction {
-                        s.reload_catalog(false, cx);
-                    }
-                    if ends_transaction && !s.has_grid_drafts() {
-                        if s.is_grid_tab() {
-                            s.apply_filter(cx);
-                        } else if s
-                            .query_tabs
-                            .get(s.active_tab_index)
-                            .is_some_and(|t| t.structure_context.is_some())
-                        {
-                            s.load_structure(cx);
+                    if let Some(index) = query_editor_id.and_then(|editor_id| {
+                        s.query_tabs
+                            .iter()
+                            .position(|tab| tab.state.entity_id() == editor_id)
+                    }) {
+                        let results = completed_results.take().unwrap_or_default();
+                        let batch = batch::BatchReport::new(&statements, &results).map(Rc::new);
+                        let first = batch.as_ref().and_then(|b| b.first_table());
+                        let selected = first.unwrap_or_default();
+                        let messages = !query_succeeded || (batch.is_some() && first.is_none());
+                        let results = s.query_tabs[index].presentation.with_pins(results);
+                        *s.query_tabs[index].results.lock() = results;
+                        let result_tab_is_active = index == s.active_tab_index;
+                        if result_tab_is_active {
+                            s.clear_grid_inspector_selection();
+                            s.hidden_columns.clear();
+                            s.show_messages = messages;
+                            s.results = s.query_tabs[index].results.clone();
                         }
+                        s.invalidate_plugin_rows();
+                        s.query_tabs[index].selected_result = selected;
+                        let presentation = &mut s.query_tabs[index].presentation;
+                        presentation.messages = messages;
+                        presentation.batch = batch;
+                        presentation.frozen.clear();
+                        presentation.hidden.clear();
+                        presentation.horizontal.set_offset(point(px(0.), px(0.)));
+                        presentation.vertical.scroll_to_item(0, ScrollStrategy::Top);
+                        if result_tab_is_active {
+                            s.selected_result = selected;
+                            s.frozen_columns.clear();
+                            s.grid_query = false;
+                        }
+                        let panel = s.query_tabs[index].panel.clone();
+                        panel.update(cx, |_, cx| cx.notify());
                     }
-                }
-                if let QueryIntent::Table { name, change } = intent {
-                    if query_succeeded {
-                        s.completed_table_change = Some((name, change));
-                    } else {
-                        *s.notice.lock() = format!("{} · {}", name, output.lock());
-                        if ddl_commit && s.import_proposal.is_none() {
-                            s.overlay_feedback = Some(output.lock().clone());
-                            if change == TableChange::Alter
-                                && s.selected_table.lock().as_ref() == Some(&name)
+                    s.requested_history = None;
+                    s.history_load_revision.fetch_add(1, Ordering::Relaxed);
+                    let ends_transaction = (started_with_transaction
+                        && !s.editor_transaction().is_open())
+                        || matches!(
+                            transaction,
+                            Some(TransactionAction::Commit | TransactionAction::Rollback)
+                        );
+                    if (refresh_catalog || has_write || ends_transaction) && explain_mode.is_none()
+                    {
+                        // A script can partially succeed. Invalidate even when a
+                        // later statement in the same script reports an error.
+                        s.invalidate_object_cache(refresh_catalog || ends_transaction);
+                        if refresh_catalog || ends_transaction {
+                            s.reload_catalog(false, cx);
+                        }
+                        if ends_transaction && s.tab_is_on_session() && !s.has_grid_drafts() {
+                            if s.is_grid_tab() {
+                                s.apply_filter(cx);
+                            } else if s
+                                .query_tabs
+                                .get(s.active_tab_index)
+                                .is_some_and(|t| t.structure_context.is_some())
                             {
                                 s.load_structure(cx);
                             }
                         }
                     }
-                }
-                if ddl_commit {
-                    if query_succeeded {
-                        s.ddl_draft = TableDraft::default();
-                        s.ddl_draft_open = false;
-                    } else if s.import_proposal.is_none() {
-                        s.ddl_draft_open = true;
+                    if let QueryIntent::Table { name, change } = intent {
+                        if query_succeeded {
+                            s.completed_table_change = Some((name, change));
+                        } else {
+                            *s.notice.lock() = format!("{} · {}", name, output.lock());
+                            if ddl_commit && s.import_proposal.is_none() {
+                                s.overlay_feedback = Some(output.lock().clone());
+                                if change == TableChange::Alter
+                                    && s.selected_table.lock().as_ref() == Some(&name)
+                                {
+                                    s.load_structure(cx);
+                                }
+                            }
+                        }
                     }
-                }
+                    if ddl_commit {
+                        if query_succeeded {
+                            s.ddl_draft = TableDraft::default();
+                            s.ddl_draft_open = false;
+                        } else if s.import_proposal.is_none() {
+                            s.ddl_draft_open = true;
+                        }
+                    }
+                });
                 cx.notify();
             });
         })
@@ -398,11 +410,12 @@ impl Workspace {
         } else if let Some(statement) = crate::db::sql_splitter::statement_at_cursor_with_kind(
             &text,
             cursor,
-            self.active.as_ref().map(|active| active.dialect()),
+            self.session.active.as_ref().map(|active| active.dialect()),
         ) {
             statement
         } else {
             *self.notice.lock() = if self
+                .session
                 .active
                 .as_ref()
                 .is_some_and(|a| a.driver.mongo_database().is_some())
@@ -434,7 +447,7 @@ impl Workspace {
         let sql = input.read(cx).value().to_string();
         if crate::db::sql_splitter::split_sql_with_kind(
             &sql,
-            self.active.as_ref().map(|active| active.dialect()),
+            self.session.active.as_ref().map(|active| active.dialect()),
         )
         .is_empty()
         {
@@ -451,12 +464,12 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.is_running || self.is_importing || self.export_cancel.is_some() {
+        if self.session.is_running || self.is_importing || self.session.export_cancel.is_some() {
             *self.notice.lock() = tr("请等待当前操作完成").into();
             cx.notify();
             return;
         }
-        let Some(active) = self.active.as_ref() else {
+        let Some(active) = self.session.active.as_ref() else {
             *self.notice.lock() = tr("请先连接数据库").into();
             cx.notify();
             return;
@@ -477,7 +490,8 @@ impl Workspace {
     }
 
     pub(super) fn run_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(active), Some(input)) = (self.active.as_ref(), self.input.as_ref()) else {
+        let (Some(active), Some(input)) = (self.session.active.as_ref(), self.input.as_ref())
+        else {
             return;
         };
         let sql = chosen_statement(input, active.dialect(), cx);
@@ -491,10 +505,10 @@ impl Workspace {
     }
 
     pub(super) fn cancel_query(&mut self) {
-        if let Some(token) = &self.query_cancel {
+        if let Some(token) = &self.session.query_cancel {
             token.cancel();
             *self.notice.lock() = tr("正在取消查询…").into();
-        } else if let Some(token) = &self.export_cancel {
+        } else if let Some(token) = &self.session.export_cancel {
             token.cancel();
             *self.notice.lock() = tr("正在取消导出…").into();
         } else if let Some(token) = &self.restore_cancel {

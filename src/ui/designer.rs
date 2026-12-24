@@ -62,7 +62,11 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Option<Div> {
         let preview = self.import_preview.as_ref()?;
-        let kind = self.active.as_ref().map(|a| a.config.kind.clone())?;
+        let kind = self
+            .session
+            .active
+            .as_ref()
+            .map(|a| a.config.kind.clone())?;
         let fields = Rc::new(
             preview
                 .schema
@@ -359,6 +363,7 @@ impl Workspace {
         let new = self.ddl_new_table;
         let editing = self.ddl_field_edit.is_some();
         let design = self
+            .session
             .active
             .as_ref()
             .and_then(|a| a.config.kind.engine().design())
@@ -387,6 +392,7 @@ impl Workspace {
             })
             .on_click(cx.listener(|s, _, w, cx| s.add_design_field(w, cx)));
         let kind = self
+            .session
             .active
             .as_ref()
             .map(|a| a.config.kind.clone())
@@ -758,6 +764,7 @@ impl Workspace {
                     )
             });
         if self
+            .session
             .active
             .as_ref()
             .and_then(|a| a.config.kind.engine().design())
@@ -1174,6 +1181,7 @@ impl Workspace {
         let section = self.ddl_section;
         let creating = self.ddl_new_table;
         let db = self
+            .session
             .active
             .as_ref()
             .map(|a| {
@@ -1212,6 +1220,7 @@ impl Workspace {
                     .child(div().truncate().child(db)),
             );
         let has_keys = self
+            .session
             .active
             .as_ref()
             .and_then(|a| a.config.kind.engine().design())
@@ -1282,6 +1291,7 @@ impl Workspace {
                         .child(glyph(I::Database, 14.).text_color(accent()))
                         .child(
                             if self
+                                .session
                                 .active
                                 .as_ref()
                                 .is_some_and(|a| a.config.kind.info().transactional_ddl)
@@ -1360,7 +1370,7 @@ impl Workspace {
                             tr("应用变更")
                         },
                     )
-                    .disabled(!can_apply || self.is_running)
+                    .disabled(!can_apply || self.session.is_running)
                     .on_click(cx.listener(|s, _, _, cx| s.apply_ddl_draft(cx))),
                 )
             });
@@ -1395,7 +1405,12 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(connection) = self.active.as_ref().map(|a| TabSource::new(&a.config)) else {
+        let Some(connection) = self
+            .session
+            .active
+            .as_ref()
+            .map(|a| TabSource::new(&a.config))
+        else {
             return;
         };
         let target = Some((&connection, name.as_str()));
@@ -1406,7 +1421,7 @@ impl Workspace {
             == target;
         match change {
             TableChange::Create => {
-                self.tables_expanded = true;
+                self.session.tables_expanded = true;
                 self.open_sidebar_table(&name, window, cx);
                 if let Some(proposal) = self.import_proposal.take()
                     && self.selected_table.lock().as_deref() == Some(name.as_str())

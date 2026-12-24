@@ -156,7 +156,7 @@ impl Workspace {
             self.overlay_feedback = None;
             self.ddl_draft_open = false;
             self.ddl_form.suggest = ddl::Suggest::Idle;
-            if !self.is_importing && !self.is_running {
+            if !self.is_importing && !self.session.is_running {
                 self.import_preview = None;
                 self.import_proposal = None;
             }
@@ -194,6 +194,7 @@ impl Workspace {
         let q = self.fields.palette.read(cx).value().trim().to_owned();
         if let Some(link) = crate::studio::collections::ObjectLink::parse(&q) {
             let active = self
+                .session
                 .active
                 .as_ref()
                 .is_some_and(|a| link.matches(&a.config));
@@ -301,7 +302,7 @@ impl Workspace {
                 "save sql file",
             );
         }
-        if let Some(a) = &self.active {
+        if let Some(a) = &self.session.active {
             for &page in studio::Page::ALL {
                 if page.supported(&a.config.kind) {
                     let (title, icon, keywords) = page.info();
@@ -465,10 +466,10 @@ impl Workspace {
                 keywords,
             );
         }
-        let views = self.object_views.lock();
-        for name in self.objects.lock().iter() {
+        let views = self.session.object_views.lock();
+        for name in self.session.objects.lock().iter() {
             add(
-                if self.collections.saved.data.stars.contains(name) {
+                if self.session.collections.saved.data.stars.contains(name) {
                     I::Star
                 } else {
                     I::Table2
@@ -511,7 +512,7 @@ impl Workspace {
                 if self
                     .configs
                     .get(*i)
-                    .is_some_and(|c| self.active.as_ref().is_none_or(|a| c.id != a.config.id))
+                    .is_some_and(|c| self.session.id() != Some(c.id.as_str()))
                 {
                     self.connect(*i, cx)
                 }
@@ -537,11 +538,19 @@ impl Workspace {
             Command::Preferences => self.preferences(0, w, cx),
             Command::Help(action) => w.dispatch_action(action(), cx),
             Command::ReadOnly => self.set_active_read_only(
-                !self.active.as_ref().is_some_and(|a| a.config.read_only),
+                !self
+                    .session
+                    .active
+                    .as_ref()
+                    .is_some_and(|a| a.config.read_only),
                 cx,
             ),
             Command::Safe => self.set_active_safe_mode(
-                !self.active.as_ref().is_some_and(|a| a.config.safe_mode),
+                !self
+                    .session
+                    .active
+                    .as_ref()
+                    .is_some_and(|a| a.config.safe_mode),
                 cx,
             ),
         }
@@ -747,7 +756,8 @@ impl Workspace {
         let target = remove
             .map(|c| c.name.clone())
             .or_else(|| {
-                self.active
+                self.session
+                    .active
                     .as_ref()
                     .map(|a| format!("{} · {}", a.config.name, database_name(&a.config)))
             })
@@ -830,7 +840,7 @@ impl Workspace {
                                 } else if transaction == Some(TransactionAction::Disconnect) {
                                     s.danger_pending = false;
                                     s.pending_sql = None;
-                                    s.close_connection(cx);
+                                    s.abandon_connection(cx);
                                 } else if let Some(path) = s.pending_restore_path.clone() {
                                     s.start_restore_sql_file(path, true, cx);
                                 } else if let Some((sql, intent)) = s.pending_sql.clone() {

@@ -1,6 +1,6 @@
 //! Explicit transactions belong to the connected console, shared by SQL tabs.
 //! Managed grid writes and schema changes run outside that session.
-use super::*;
+use super::{sessions::Session, *};
 use crate::{db::Transaction, i18n::tr};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -44,14 +44,10 @@ impl TransactionAction {
 
 impl Workspace {
     pub(super) fn editor_transaction(&self) -> Transaction {
-        self.active
-            .as_ref()
-            .map_or(Transaction::Idle, |a| a.driver.editor_transaction())
+        self.session.editor_transaction()
     }
     pub(super) fn has_transaction_controls(&self) -> bool {
-        self.active.as_ref().is_some_and(|a| {
-            a.config.kind.info().editor_transactions && a.driver.supports_transactions()
-        })
+        self.session.has_transaction_controls()
     }
     pub(super) fn warn_about_transaction(&self, cx: &mut Context<Self>) {
         *self.notice.lock() = tr("事务尚未结束，请在底栏提交或回滚 SQL 事务").into();
@@ -67,7 +63,7 @@ impl Workspace {
             self.warn_about_transaction(cx);
             return false;
         }
-        if let Some(a) = &self.active
+        if let Some(a) = &self.session.active
             && let Err(error) = a.driver.ensure_can_reopen()
         {
             *self.notice.lock() = error.to_string();
@@ -119,10 +115,11 @@ impl Workspace {
     pub(super) fn transaction_menu(
         &self,
         id: &'static str,
+        session: &Session,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
         let owner = cx.entity();
-        let failed = self.editor_transaction() == Transaction::NeedsRollback;
+        let failed = session.editor_transaction() == Transaction::NeedsRollback;
         Button::new(id)
             .ghost()
             .small()
@@ -137,7 +134,7 @@ impl Workspace {
             })
             .dropdown_caret(true)
             .tooltip(tr("此连接的 SQL 标签页共用一个事务，表格暂时只读"))
-            .disabled(self.is_running || self.is_importing || self.export_cancel.is_some())
+            .disabled(session.is_busy() || self.is_importing)
             .dropdown_menu(move |menu, _, _| {
                 menu.label(tr("所有 SQL 标签页共用"))
                     .item(

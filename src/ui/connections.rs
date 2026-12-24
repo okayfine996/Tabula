@@ -579,7 +579,7 @@ impl Workspace {
             cx.notify();
             return;
         };
-        if self.active.as_ref().is_some_and(|a| a.config.id == id) && !self.disconnect(cx) {
+        if self.session_for(&id).is_some() && !self.disconnect(&id, cx) {
             return;
         }
         let updated = self
@@ -625,6 +625,7 @@ impl Workspace {
                 *s.notice.lock() = match result {
                     Ok(Some(failures)) => {
                         s.configs.retain(|c| c.id != removed_id);
+                        s.forget_connection(&removed_id, cx);
                         for profile in &mut s.configs {
                             *profile = without_parent(profile.clone(), &removed);
                         }

@@ -192,6 +192,7 @@ impl Studio {
         };
         self.handoff(cx, move |ws, w, cx| {
             if !ws
+                .session
                 .active
                 .as_ref()
                 .is_some_and(|a| !a.config.read_only && a.driver.supports_transactions())

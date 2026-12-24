@@ -111,7 +111,7 @@ impl Workspace {
         if self.staged_row_inserts[i].explicit_values[pick.col] {
             return false;
         }
-        let Some(active) = self.active.as_ref() else {
+        let Some(active) = self.session.active.as_ref() else {
             return false;
         };
         self.schema.lock().as_ref().is_some_and(|schema| {
@@ -220,6 +220,7 @@ impl Workspace {
             return;
         };
         let kind = self
+            .session
             .active
             .as_ref()
             .map(|a| a.config.kind.clone())
@@ -251,7 +252,7 @@ impl Workspace {
         if self.grid_is_read_only()
             || !self.grid_query
             || self.is_importing
-            || self.is_running
+            || self.session.is_running
             || self.staged_row_deletions.contains_key(&cell.row)
         {
             *self.notice.lock() = tr("当前单元格不可编辑").into();
@@ -448,7 +449,7 @@ impl Workspace {
     pub(super) fn grid_is_read_only(&self) -> bool {
         self.selected_table_is_view
             || self.editor_transaction().is_open()
-            || self.active.as_ref().is_none_or(|active| {
+            || self.session.active.as_ref().is_none_or(|active| {
                 active.config.read_only || !active.driver.supports_transactions()
             })
     }
@@ -475,7 +476,7 @@ impl Workspace {
         let Some(result) = self.results.lock().get(self.selected_result).cloned() else {
             return;
         };
-        let Some(active) = &self.active else {
+        let Some(active) = &self.session.active else {
             return;
         };
         let kind = &active.config.kind;
@@ -639,7 +640,7 @@ impl Workspace {
 
     pub(super) fn preview_grid_changes(&mut self, cx: &mut Context<Self>) {
         let (Some(active), Some(table), Some(schema)) = (
-            self.active.as_ref(),
+            self.session.active.as_ref(),
             self.selected_table.lock().clone(),
             self.schema.lock().clone(),
         ) else {
@@ -667,7 +668,7 @@ impl Workspace {
 
     pub(super) fn commit_grid_changes(&mut self, cx: &mut Context<Self>) {
         let (Some(active), Some(table), Some(schema)) = (
-            self.active.clone(),
+            self.session.active.clone(),
             self.selected_table.lock().clone(),
             self.schema.lock().clone(),
         ) else {
@@ -697,7 +698,7 @@ impl Workspace {
             cx.notify();
             return;
         }
-        if self.is_running || self.is_importing || self.export_cancel.is_some() {
+        if self.session.is_running || self.is_importing || self.session.export_cancel.is_some() {
             *self.notice.lock() = tr("请等待当前操作完成").into();
             cx.notify();
             return;

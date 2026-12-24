@@ -232,6 +232,7 @@ impl Workspace {
             );
         }
         let db_schema = self
+            .session
             .active
             .as_ref()
             .and_then(|a| a.config.schema.as_deref());
@@ -298,7 +299,7 @@ impl Workspace {
                 tr("当前数据库未返回定义语句。"),
             );
         }
-        let language = self.active.as_ref().map_or("sql", |a| {
+        let language = self.session.active.as_ref().map_or("sql", |a| {
             crate::sql_highlighting::language_for(&a.config.kind)
         });
         let editor = match &self.structure_ddl_editor {
@@ -429,15 +430,16 @@ impl Workspace {
         let schema = self.schema.lock().clone().filter(|s| s.name == table);
         let can_compare = !view
             && self
+                .session
                 .active
                 .as_ref()
                 .is_some_and(|a| match a.config.kind.compares() {
-                    Some(CatalogScope::Schemas) => self.schemas.len() > 1,
-                    Some(CatalogScope::Databases) => self.databases.len() > 1,
+                    Some(CatalogScope::Schemas) => self.session.schemas.len() > 1,
+                    Some(CatalogScope::Databases) => self.session.databases.len() > 1,
                     None => false,
                 });
         let editable = !view
-            && self.active.as_ref().is_some_and(|a| {
+            && self.session.active.as_ref().is_some_and(|a| {
                 !a.config.read_only
                     && a.config
                         .kind
@@ -630,9 +632,9 @@ impl Workspace {
         };
         let grid = tab.grid_context.as_ref();
         let connected = self
-            .active
-            .as_ref()
-            .is_some_and(|a| connection.matches(&a.config));
+            .session_for(&connection.connection_id)
+            .and_then(|session| session.active.as_ref())
+            .is_some_and(|active| connection.matches(&active.config));
         let label = if grid.is_some() {
             table.to_owned()
         } else {

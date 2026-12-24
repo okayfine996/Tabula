@@ -118,8 +118,8 @@ impl Studio {
             move |_| async move { library(&config)?.save(saved) },
             move |s, updated, cx| {
                 s.handoff(cx, move |ws, _, cx| {
-                    let next = if group.is_none() && ws.collections.filter != old {
-                        ws.collections.filter.clone()
+                    let next = if group.is_none() && ws.session.collections.filter != old {
+                        ws.session.collections.filter.clone()
                     } else {
                         group
                     };

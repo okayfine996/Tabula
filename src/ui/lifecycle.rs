@@ -1,8 +1,9 @@
 //! Finalize drafts synchronously on a graceful close. No code in this
 //! path submits SQL, confirms a transaction or stores grid values on disk.
+use tokio_util::sync::CancellationToken;
 use tracing::error;
 
-use super::*;
+use super::{sessions::Session, *};
 use crate::{
     config::settings,
     i18n::{tf, tr},
@@ -114,18 +115,17 @@ impl Workspace {
                  writes are kept."
             ));
         }
-        if self.is_running
-            || self.is_importing
-            || self.export_cancel.is_some()
-            || self.tools_in_use(cx)
+        if self.is_importing
+            || self.open_sessions().any(Session::is_busy)
+            || self.any_tool_in_use(cx)
         {
             messages.push(
                 tr("仍有操作正在执行。退出可能中断文件传输，已提交的数据库更改会保留。").to_owned(),
             );
         } else if self
-            .active
-            .as_ref()
-            .is_some_and(|a| a.driver.ensure_can_reopen().is_err())
+            .open_sessions()
+            .filter_map(|session| session.active.as_ref())
+            .any(|active| active.driver.ensure_can_reopen().is_err())
         {
             messages.push(
                 tr("数据库正在使用或有未结束的事务，退出可能丢失尚未提交的更改。").to_owned(),
@@ -183,15 +183,13 @@ impl Workspace {
                             .danger()
                             .label(tr("仍然退出"))
                             .on_click(cx.listener(|s, _, w, cx| {
-                                if let Some(cancel) = s.export_cancel.as_ref() {
-                                    cancel.cancel();
-                                }
-                                if let Some(cancel) = s.restore_cancel.as_ref() {
-                                    cancel.cancel();
-                                }
-                                if let Some(cancel) = s.query_cancel.as_ref() {
-                                    cancel.cancel();
-                                }
+                                s.open_sessions()
+                                    .flat_map(|session| {
+                                        [&session.export_cancel, &session.query_cancel]
+                                    })
+                                    .chain([&s.restore_cancel])
+                                    .flatten()
+                                    .for_each(CancellationToken::cancel);
                                 s.job_hub.stop_all();
                                 let pending = s.stop_debuggers(cx);
                                 s.close_tool_windows(cx);

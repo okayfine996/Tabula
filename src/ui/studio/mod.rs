@@ -386,7 +386,7 @@ impl Workspace {
         if self.has_overlay() {
             return;
         }
-        let Some(active) = self.active.clone() else {
+        let Some(active) = self.session.active.clone() else {
             self.open_palette(true, w, cx);
             return;
         };
@@ -398,8 +398,8 @@ impl Workspace {
             cx.notify();
             return;
         }
-        let objects = self.objects.lock().clone();
-        let views = self.object_views.lock().clone();
+        let objects = self.session.objects.lock().clone();
+        let views = self.session.object_views.lock().clone();
         let current = self
             .results
             .lock()
@@ -479,7 +479,7 @@ impl Workspace {
                 ),
                 groups: groups::Groups::new(w, cx),
                 assistant: assistant::Assistant::new(
-                    self.assistant.clone(),
+                    self.session.assistant.clone(),
                     self.settings_snapshot.clone(),
                     self.query_tabs
                         .get(self.active_tab_index)
@@ -541,18 +541,17 @@ impl Studio {
         self.dictionary.report = None;
         self.profile.report = None;
         let _ = self.owner.update(cx, |ws, cx| {
-            if ws
-                .active
-                .as_ref()
-                .is_some_and(|a| Arc::ptr_eq(&a.driver, &self.active.driver))
-            {
+            ws.in_session(&self.active.driver, |ws| {
                 ws.reload_catalog(false, cx);
-                if ws.grid_query && ws.selected_table.lock().as_deref() == Some(name) {
+                if ws.tab_is_on_session()
+                    && ws.grid_query
+                    && ws.selected_table.lock().as_deref() == Some(name)
+                {
                     ws.grid_total_rows = None;
                     ws.reload_page(cx);
                 }
                 cx.notify();
-            }
+            });
         });
     }
     fn change_page(&mut self, page: Page, w: &mut Window, cx: &mut Context<Self>) {

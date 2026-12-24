@@ -157,7 +157,7 @@ impl Workspace {
 
     pub(super) fn read_conflict(&mut self, index: usize, cx: &mut Context<Self>) {
         let (Some(active), Some(draft), Some(schema)) = (
-            self.active.clone(),
+            self.session.active.clone(),
             self.conflicting_draft(index),
             self.schema.lock().clone(),
         ) else {
@@ -181,7 +181,8 @@ impl Workspace {
             let _ = this.update(cx, |s, cx| {
                 s.is_importing = false;
                 if s.grid_sql_preview.is_none()
-                    || s.active
+                    || s.session
+                        .active
                         .as_ref()
                         .is_none_or(|a| !Arc::ptr_eq(&a.driver, &driver))
                     || s.query_tabs
@@ -217,7 +218,7 @@ impl Workspace {
     }
 
     fn resolve_grid_conflict(&mut self, keep: bool, cx: &mut Context<Self>) {
-        if self.is_importing || self.is_running || self.grid_is_read_only() {
+        if self.is_importing || self.session.is_running || self.grid_is_read_only() {
             return;
         }
         let Some(conflict) = &self.grid_conflict else {

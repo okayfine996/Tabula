@@ -282,6 +282,7 @@ impl Workspace {
             return;
         };
         let kind = self
+            .session
             .active
             .as_ref()
             .map(|a| a.config.kind.clone())
@@ -301,6 +302,7 @@ impl Workspace {
                 .clone()
                 .unwrap_or_else(|| "exported_data".into());
             let namespace = self
+                .session
                 .active
                 .as_ref()
                 .and_then(|a| a.config.schema.as_deref())
@@ -356,7 +358,7 @@ impl Workspace {
         let copy_owner = owner.clone();
         let focused = self.input.as_ref() == Some(&tab.state);
         let has_selection = focused && self.selected_grid_range.is_some();
-        let busy = self.export_cancel.is_some();
+        let busy = self.session.export_cancel.is_some();
         let selected = tab
             .results
             .lock()
@@ -538,9 +540,9 @@ impl Workspace {
 
     fn sort_grid(&mut self, column: &str, multiple: bool, cx: &mut Context<Self>) {
         if !self.grid_query
-            || self.is_running
+            || self.session.is_running
             || self.is_importing
-            || self.export_cancel.is_some()
+            || self.session.export_cancel.is_some()
             || self.has_grid_drafts()
             || self.editing_cell.is_some()
         {
@@ -720,6 +722,7 @@ impl Workspace {
         let copy = text.clone();
         let failure = (color == danger()
             && self
+                .session
                 .active
                 .as_ref()
                 .is_some_and(|a| studio::Page::Assistant.supported(&a.config.kind)))
@@ -783,7 +786,7 @@ impl Workspace {
     ) -> Div {
         let grid = tab.grid_context.is_some();
         let focused = self.input.as_ref() == Some(&tab.state);
-        let running = self.running_editor == Some(tab.state.entity_id());
+        let running = self.session.running_editor == Some(tab.state.entity_id());
         if !grid && let Some(detail) = self.render_plan(tab, viewport_width, window, cx) {
             return detail;
         }
@@ -944,7 +947,7 @@ impl Workspace {
             let loading = grid || running;
             let (icon, title, description) = if loading {
                 (I::Loader, tr("正在读取数据…"), String::new())
-            } else if self.active.is_none() {
+            } else if self.session.active.is_none() {
                 (
                     I::Unplug,
                     tr("尚未连接数据库"),
@@ -1144,7 +1147,7 @@ impl Workspace {
         };
         let mut hints = HashMap::new();
         if !staged_row_inserts.is_empty()
-            && let Some(active) = &self.active
+            && let Some(active) = &self.session.active
             && let Some(schema) = self.schema.lock().as_ref()
         {
             for (i, name) in result.columns.iter().enumerate() {
@@ -1621,7 +1624,7 @@ impl Workspace {
                     let schema_guard = s.schema.lock();
                     let schema = schema_guard.as_ref()?;
                     let result = s.results.lock().get(s.selected_result)?.clone();
-                    let kind = s.active.as_ref()?.config.kind.clone();
+                    let kind = s.session.active.as_ref()?.config.kind.clone();
                     table_query::foreign_key_jump_target(
                         schema,
                         &result.columns,
@@ -1812,7 +1815,7 @@ impl Workspace {
         if self.hidden_columns.contains(field) {
             return;
         }
-        if self.active.as_ref().is_some_and(|a| {
+        if self.session.active.as_ref().is_some_and(|a| {
             self.schema
                 .lock()
                 .as_ref()
@@ -1887,7 +1890,7 @@ impl Workspace {
             return;
         };
         let mut order = column_order(&result.columns, &self.hidden_columns, &self.frozen_columns);
-        if let Some(active) = self.active.as_ref()
+        if let Some(active) = self.session.active.as_ref()
             && let Some(schema) = self.schema.lock().as_ref()
         {
             order.retain(|&i| {

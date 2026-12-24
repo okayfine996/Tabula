@@ -8,14 +8,16 @@ use crate::{
 impl Workspace {
     pub(super) fn load_structure(&mut self, cx: &mut Context<Self>) {
         *self.notice.lock() = tr("正在读取表结构…").into();
-        let (Some(active), Some(table)) = (self.active.clone(), self.selected_table.lock().clone())
-        else {
+        let (Some(active), Some(table)) = (
+            self.session.active.clone(),
+            self.selected_table.lock().clone(),
+        ) else {
             *self.notice.lock() = tr("请选择要查看结构的表").into();
             return;
         };
         *self.schema_diffs.lock() = None;
         let schema = self.schema.clone();
-        let completion_provider = self.completion_provider.clone();
+        let completion_provider = self.session.completion_provider.clone();
         let notice = self.notice.clone();
         let database = active.config.catalog_namespace().to_owned();
         let driver = active.driver.clone();
@@ -58,8 +60,10 @@ impl Workspace {
     }
 
     pub(super) fn compare_table_across_schemas(&mut self, cx: &mut Context<Self>) {
-        let (Some(active), Some(table)) = (self.active.clone(), self.selected_table.lock().clone())
-        else {
+        let (Some(active), Some(table)) = (
+            self.session.active.clone(),
+            self.selected_table.lock().clone(),
+        ) else {
             *self.notice.lock() = tr("结构对比前请先选择表").into();
             cx.notify();
             return;
@@ -77,8 +81,8 @@ impl Workspace {
         let kind = active.config.kind.clone();
         let source_schema = active.config.catalog_namespace().to_owned();
         let targets = match scope {
-            CatalogScope::Schemas => self.schemas.iter(),
-            CatalogScope::Databases => self.databases.iter(),
+            CatalogScope::Schemas => self.session.schemas.iter(),
+            CatalogScope::Databases => self.session.databases.iter(),
         }
         .filter(|schema| schema.as_str() != source_schema)
         .cloned()
@@ -167,7 +171,7 @@ impl Workspace {
     }
 
     pub(super) fn generate_er_diagram(&mut self, cx: &mut Context<Self>) {
-        let Some(active) = self.active.clone() else {
+        let Some(active) = self.session.active.clone() else {
             *self.notice.lock() = tr("生成关系图前请先连接数据库").into();
             cx.notify();
             return;

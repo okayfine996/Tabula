@@ -25,7 +25,7 @@ impl Workspace {
         else {
             return;
         };
-        if self.running_editor == Some(tab.state.entity_id()) {
+        if self.session.running_editor == Some(tab.state.entity_id()) {
             return;
         }
         let mut results = tab.results.lock();
@@ -97,7 +97,7 @@ impl Workspace {
         cx: &Context<Self>,
     ) -> AnyElement {
         let enabled = self.input.as_ref() == Some(&tab.state)
-            && self.running_editor != Some(tab.state.entity_id());
+            && self.session.running_editor != Some(tab.state.entity_id());
         let pins = &tab.presentation.pins;
         if pins.is_empty() {
             return icon_btn("pin-result", I::Pin, tr("固定当前结果 · 本次会话有效"))

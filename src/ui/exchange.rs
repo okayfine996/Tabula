@@ -360,7 +360,7 @@ impl Workspace {
             .as_ref()
             .context(tr("请重新打开文件选项"))?;
         ensure!(
-            !form.waiting && !self.is_importing && !self.is_running,
+            !form.waiting && !self.is_importing && !self.session.is_running,
             tr("请等待当前操作完成")
         );
         let profile = form.values(&self.fields, cx)?;
@@ -925,7 +925,7 @@ impl Workspace {
                 format.label()
             ),
         };
-        let busy = form.waiting || self.is_importing || self.is_running;
+        let busy = form.waiting || self.is_importing || self.session.is_running;
         let primary = if form.writing() {
             tr("选择保存位置…")
         } else {

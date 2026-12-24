@@ -53,6 +53,7 @@ use crate::{
 
 mod lifecycle;
 mod session;
+mod sessions;
 mod style;
 use session::TabSource;
 mod batch;
@@ -202,6 +203,8 @@ struct QueryTab {
     edit_history: edits::GridHistory,
     title: String,
     is_welcome: bool,
+    /// The connection that an SQL tab runs on. An object tab has it in its context.
+    connection: Option<String>,
     grid_context: Option<GridTabContext>,
     structure_context: Option<ObjectTabContext>,
     state: Entity<EditorState>,
@@ -215,6 +218,12 @@ struct QueryTab {
 impl QueryTab {
     fn is_sql(&self) -> bool {
         !self.is_welcome && self.grid_context.is_none() && self.structure_context.is_none()
+    }
+    /// The connection that the tab belongs to, open or not.
+    fn connection(&self) -> Option<&str> {
+        self.object()
+            .map(|(source, _)| source.connection_id.as_str())
+            .or(self.connection.as_deref())
     }
     fn object(&self) -> Option<(&TabSource, &str)> {
         self.grid_context
@@ -298,6 +307,8 @@ fn invalidate_plugin_rows_cache(
 }
 struct SqlEditorDockPanel {
     script_path: Option<std::path::PathBuf>,
+    /// Saved with the layout, so that a restored query keeps its connection.
+    connection: Option<String>,
     panel_size: Option<Size<Pixels>>,
     title: String,
     grid_context: Option<GridTabContext>,
@@ -458,6 +469,32 @@ fn saved_object_tabs(
     tabs
 }
 
+/// The connections of the saved SQL tabs, by tab title.
+fn saved_tab_connections(state: &DockAreaState) -> HashMap<String, String> {
+    fn collect(state: &PanelState, found: &mut HashMap<String, String>) {
+        if state.panel_name == "sql_editor"
+            && let PanelInfo::Panel(info) = &state.info
+            && let Some(title) = info.get("title").and_then(serde_json::Value::as_str)
+            && let Some(id) = info.get("connection").and_then(serde_json::Value::as_str)
+        {
+            found.insert(title.to_owned(), id.to_owned());
+        }
+        for child in &state.children {
+            collect(child, found);
+        }
+    }
+
+    let mut found = HashMap::new();
+    collect(&state.center, &mut found);
+    for dock in [&state.left_dock, &state.right_dock, &state.bottom_dock]
+        .into_iter()
+        .flatten()
+    {
+        collect(dock.panel(), &mut found);
+    }
+    found
+}
+
 fn panel_tree_contains(state: &PanelState, panel_name: &str) -> bool {
     state.panel_name == panel_name
         || state
@@ -490,6 +527,9 @@ impl DockBasePanel for SqlEditorDockPanel {
     fn dump(&self, _: &App) -> PanelState {
         let mut state = PanelState::new("sql_editor");
         let mut info = serde_json::json!({ "title": self.title });
+        if let Some(connection) = &self.connection {
+            info["connection"] = connection.as_str().into();
+        }
         if let Some(context) = &self.grid_context {
             info["tab_type"] = "data_grid".into();
             info["grid_context"] = serde_json::to_value(context).unwrap_or_default();
@@ -522,8 +562,8 @@ impl DockPanel for SqlEditorDockPanel {
     fn tab_name(&self, _: &App) -> Option<SharedString> {
         None
     }
-    fn title(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        self.tab_caption()
+    fn title(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.tab_caption(cx)
     }
     fn inner_padding(&self, _: &App) -> bool {
         false
@@ -1396,7 +1436,14 @@ pub struct Workspace {
     about: preferences::about::State,
     configs: Vec<ConnectionConfig>,
     collapsed_connection_folders: BTreeSet<String>,
-    active: Option<Active>,
+    /// The connection of the selected tab.
+    session: sessions::Session,
+    /// The other open connections, by connection ID.
+    parked: BTreeMap<String, sessions::Session>,
+    opening: BTreeMap<String, sessions::Opening>,
+    connection_errors: BTreeMap<String, String>,
+    /// The connection to show as soon as it is open.
+    wanted_connection: Option<String>,
     runtime: Arc<AppRuntime>,
     job_hub: crate::studio::jobs::Hub,
     copied_table: Option<studio::CopiedTable>,
@@ -1425,9 +1472,8 @@ pub struct Workspace {
     dock_layout_subscription: Option<Subscription>,
     input: Option<Entity<EditorState>>,
     query_tabs: Vec<QueryTab>,
-    closed_queries: Vec<(String, Option<std::path::PathBuf>)>,
+    closed_queries: Vec<tabs::ClosedQuery>,
     close_warning: Option<lifecycle::CloseWarning>,
-    completion_provider: Rc<SqlCompletionProvider>,
     active_tab_index: usize,
     next_tab_number: usize,
     connection_form_open: bool,
@@ -1445,7 +1491,6 @@ pub struct Workspace {
     editing_connection_id: Option<String>,
     login_request: Option<connections::LoginRequest>,
     prompt_password: bool,
-    session_password: Option<zeroize::Zeroizing<String>>,
     object_cursor: Option<usize>,
     find_replace_open: bool,
     find_regex: bool,
@@ -1482,28 +1527,9 @@ pub struct Workspace {
     snippet_entries: Vec<SqlSnippet>,
     requested_history: Option<(String, u64)>,
     history_load_revision: Arc<AtomicU64>,
-    objects: Arc<Mutex<Vec<String>>>,
-    object_views: Arc<Mutex<std::collections::BTreeSet<String>>>,
-    object_indexes: Arc<Mutex<Vec<String>>>,
-    object_functions: Arc<Mutex<Vec<String>>>,
-    object_catalog_loading: bool,
-    catalog_revision: u64,
-    collections: collections::Collections,
     links: links::Links,
-    tables_loaded: bool,
-    indexes_loaded: bool,
-    functions_loaded: bool,
-    tables_expanded: bool,
-    indexes_expanded: bool,
-    functions_expanded: bool,
-    databases: Vec<String>,
-    schemas: Vec<String>,
-    active_schema: Option<String>,
-    connection_server_version: Option<String>,
-    connection_latency_ms: Option<u64>,
     selected_cell: Option<GridPick>,
     selection_revision: u64,
-    resume_object: bool,
     selected_grid_anchor: Option<(usize, usize)>,
     grid_drag: Option<EntityId>,
     selected_grid_range: Option<results::GridRange>,
@@ -1544,17 +1570,11 @@ pub struct Workspace {
     param_prompt: Option<parameters::Prompt>,
     records: Option<Entity<records::Records>>,
     cell_detail: Option<Entity<inspector::detail::CellDetail>>,
-    query_cancel: Option<tokio_util::sync::CancellationToken>,
-    export_cancel: Option<tokio_util::sync::CancellationToken>,
     last_export: Option<std::path::PathBuf>,
-    export_progress: Arc<AtomicU64>,
-    is_running: bool,
-    query_started_at: Option<std::time::Instant>,
     execution_plan: plan::Shared,
     is_importing: bool,
     restore_cancel: Option<tokio_util::sync::CancellationToken>,
     sidebar_history_tab: bool,
-    views_expanded: bool,
     history_favorites_only: bool,
     connection_page: connections::ConnectionPage,
     ssh_form: connections::SshForm,
@@ -1571,7 +1591,6 @@ pub struct Workspace {
     workspace_focus: Option<FocusHandle>,
     overlay_was_open: bool,
     last_overlay: std::cell::Cell<Option<overlays::ClosingOverlay>>,
-    running_editor: Option<EntityId>,
     result_panel_height: f32,
     light_theme: bool,
     follow_system_theme: bool,
@@ -1584,11 +1603,11 @@ pub struct Workspace {
     draft_revision: Arc<AtomicU64>,
     settings_revision: Arc<AtomicU64>,
     grid_request_revision: Arc<AtomicU64>,
-    connection_revision: Arc<AtomicU64>,
+    connection_revision: u64,
+    catalog_revisions: u64,
     connection_persist_revision: Arc<AtomicU64>,
     sync_monitor_started: bool,
     sync_file_stamp: Arc<Mutex<Option<crate::config::sync::FileStamp>>>,
-    assistant: crate::studio::assistant::Shared,
     draft_subscription: Option<Subscription>,
     filter_subscription: Option<Subscription>,
     restored_drafts: Vec<String>,
@@ -1618,11 +1637,6 @@ impl Workspace {
         } else {
             crate::config::settings::load_drafts()
         };
-        let objects = Arc::new(Mutex::new(Vec::new()));
-        let object_views = Arc::new(Mutex::new(std::collections::BTreeSet::new()));
-        let object_indexes = Arc::new(Mutex::new(Vec::new()));
-        let object_functions = Arc::new(Mutex::new(Vec::new()));
-        let completion_provider = Rc::new(SqlCompletionProvider::new(objects.clone()));
         let editor_font_family = if settings.editor_font_family.trim().is_empty() {
             "monospace".into()
         } else {
@@ -1634,7 +1648,11 @@ impl Workspace {
             about: preferences::about::State::default(),
             configs,
             collapsed_connection_folders: BTreeSet::new(),
-            active: None,
+            session: sessions::Session::default(),
+            parked: BTreeMap::new(),
+            opening: BTreeMap::new(),
+            connection_errors: BTreeMap::new(),
+            wanted_connection: None,
             runtime: Arc::new(runtime),
             job_hub: crate::studio::jobs::Hub::default(),
             copied_table: None,
@@ -1665,7 +1683,6 @@ impl Workspace {
             query_tabs: Vec::new(),
             closed_queries: Vec::new(),
             close_warning: None,
-            completion_provider,
             active_tab_index: 0,
             next_tab_number: 0,
             connection_form_open: false,
@@ -1683,7 +1700,6 @@ impl Workspace {
             editing_connection_id: None,
             login_request: None,
             prompt_password: false,
-            session_password: None,
             object_cursor: None,
             find_replace_open: false,
             find_regex: false,
@@ -1720,28 +1736,9 @@ impl Workspace {
             snippet_entries: Vec::new(),
             requested_history: None,
             history_load_revision: Arc::new(AtomicU64::new(0)),
-            objects,
-            object_views,
-            object_indexes,
-            object_functions,
-            object_catalog_loading: false,
-            catalog_revision: 0,
-            collections: Default::default(),
             links: Default::default(),
-            tables_loaded: false,
-            indexes_loaded: false,
-            functions_loaded: false,
-            tables_expanded: false,
-            indexes_expanded: false,
-            functions_expanded: false,
-            databases: Vec::new(),
-            schemas: Vec::new(),
-            active_schema: None,
-            connection_server_version: None,
-            connection_latency_ms: None,
             selected_cell: None,
             selection_revision: 0,
-            resume_object: false,
             selected_grid_anchor: None,
             grid_drag: None,
             selected_grid_range: None,
@@ -1782,17 +1779,11 @@ impl Workspace {
             param_prompt: None,
             records: None,
             cell_detail: None,
-            query_cancel: None,
-            export_cancel: None,
             last_export: None,
-            export_progress: Arc::new(AtomicU64::new(0)),
-            is_running: false,
-            query_started_at: None,
             execution_plan: Arc::new(Mutex::new(None)),
             is_importing: false,
             restore_cancel: None,
             sidebar_history_tab: false,
-            views_expanded: false,
             history_favorites_only: false,
             connection_page: connections::ConnectionPage::General,
             ssh_form: connections::SshForm::new(None, window, cx),
@@ -1809,7 +1800,6 @@ impl Workspace {
             workspace_focus: None,
             overlay_was_open: false,
             last_overlay: std::cell::Cell::new(None),
-            running_editor: None,
             result_panel_height: settings.result_panel_height.min(800) as f32,
             light_theme: settings.light_theme,
             follow_system_theme: settings.follow_system,
@@ -1825,11 +1815,11 @@ impl Workspace {
             draft_revision: Arc::new(AtomicU64::new(0)),
             settings_revision: Arc::new(AtomicU64::new(0)),
             grid_request_revision: Arc::new(AtomicU64::new(0)),
-            connection_revision: Arc::new(AtomicU64::new(0)),
+            connection_revision: 0,
+            catalog_revisions: 0,
             connection_persist_revision: Arc::new(AtomicU64::new(0)),
             sync_monitor_started: false,
             sync_file_stamp: Arc::new(Mutex::new(None)),
-            assistant: Default::default(),
             draft_subscription: None,
             filter_subscription: None,
             restored_drafts,

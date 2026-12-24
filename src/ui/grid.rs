@@ -117,7 +117,7 @@ impl Workspace {
             self.warn_about_transaction(cx);
             return;
         }
-        let Some(active) = self.active.as_ref() else {
+        let Some(active) = self.session.active.as_ref() else {
             return;
         };
         let config = active.config.clone();
@@ -148,7 +148,7 @@ impl Workspace {
                 let Some(path) = path else {
                     return;
                 };
-                if !s.active.as_ref().is_some_and(|a| {
+                if !s.session.active.as_ref().is_some_and(|a| {
                     a.config.id == config.id
                         && a.config.schema == config.schema
                         && a.config.database == config.database
@@ -171,9 +171,9 @@ impl Workspace {
     }
 
     pub(super) fn grid_locked(&self) -> bool {
-        self.is_running
+        self.session.is_running
             || self.is_importing
-            || self.export_cancel.is_some()
+            || self.session.export_cancel.is_some()
             || self.editing_cell.is_some()
             || self.has_grid_drafts()
     }
@@ -183,9 +183,14 @@ impl Workspace {
         let ready = !self.grid_locked();
         let writable = ready
             && !self.editor_transaction().is_open()
-            && self.active.as_ref().is_some_and(|a| !a.config.read_only);
+            && self
+                .session
+                .active
+                .as_ref()
+                .is_some_and(|a| !a.config.read_only);
         let create = writable
             && self
+                .session
                 .active
                 .as_ref()
                 .is_some_and(|a| a.driver.supports_transactions());
@@ -243,13 +248,22 @@ impl Workspace {
         let owner = cx.entity();
         let ready = !self.grid_locked();
         let writable = ready && !self.grid_is_read_only();
-        let relational = self.active.as_ref().is_some_and(|a| a.config.kind.is_sql());
+        let relational = self
+            .session
+            .active
+            .as_ref()
+            .is_some_and(|a| a.config.kind.is_sql());
         let can_write_db = relational
             && ready
             && !self.editor_transaction().is_open()
-            && self.active.as_ref().is_some_and(|a| !a.config.read_only);
+            && self
+                .session
+                .active
+                .as_ref()
+                .is_some_and(|a| !a.config.read_only);
         let create = can_write_db
             && self
+                .session
                 .active
                 .as_ref()
                 .is_some_and(|a| a.driver.supports_transactions());
@@ -261,6 +275,7 @@ impl Workspace {
                 if !relational
                     && let Some(kind) = owner
                         .read(cx)
+                        .session
                         .active
                         .as_ref()
                         .map(|a| a.config.kind.clone())
@@ -331,7 +346,8 @@ impl Workspace {
 
     fn grid_actions(&self, width: f32, cx: &mut Context<Self>) -> Div {
         let read_only = self.grid_is_read_only();
-        let busy = self.is_running || self.is_importing || self.export_cancel.is_some();
+        let busy =
+            self.session.is_running || self.is_importing || self.session.export_cancel.is_some();
         let locked = self.grid_locked();
         let editing = self.editing_cell.is_some();
         let editable = self.grid_query && !read_only && !busy && !editing;
@@ -359,7 +375,7 @@ impl Workspace {
             .overflow_hidden()
             .child(
                 icon_btn("refresh-table", I::RefreshCw, tr("重新加载当前页"))
-                    .loading(self.is_running)
+                    .loading(self.session.is_running)
                     .disabled(locked)
                     .on_click(cx.listener(|s, _, _, cx| s.apply_filter(cx))),
             )
@@ -416,7 +432,8 @@ impl Workspace {
     }
 
     pub(super) fn grid_kind(&self) -> DatabaseKind {
-        self.active
+        self.session
+            .active
             .as_ref()
             .map(|active| active.config.kind.clone())
             .unwrap_or_default()
@@ -867,7 +884,11 @@ impl Workspace {
         h: f32,
         cx: &mut Context<Self>,
     ) -> Div {
-        let active = self.active.as_ref().map_or("", |a| a.config.name.as_str());
+        let active = self
+            .session
+            .active
+            .as_ref()
+            .map_or("", |a| a.config.name.as_str());
         let table = self.selected_table.lock().clone().unwrap_or_default();
         let summary = tf!(
             "{active}  /  {table}     ·     新增 {}    更新 {}    删除 {}",
@@ -1012,6 +1033,7 @@ impl Workspace {
     fn saved_filter_menu(&self, cx: &mut Context<Self>) -> AnyElement {
         let owner = cx.entity();
         let conn_id = self
+            .session
             .active
             .as_ref()
             .map(|a| a.config.id.clone())
