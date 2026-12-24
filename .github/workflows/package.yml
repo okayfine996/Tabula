@@ -15,7 +15,7 @@ jobs:
     name: Validate source
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Check that the tag and the manifests have the same version
         run: make check-version TAG="${{ github.ref_type == 'tag' && github.ref_name || '' }}"
       - name: Install pinned Rust
@@ -50,7 +50,7 @@ jobs:
             artifact: linux-arm64
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install pinned Rust
         run: rustup show active-toolchain
       - uses: Swatinem/rust-cache@v2
