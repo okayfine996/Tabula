@@ -9,7 +9,7 @@ where
     let date = match rlen {
         0 => ColumnData::DateTime2(None),
         rlen => {
-            let dt = DateTime2::decode(src, len, rlen as usize - 3).await?;
+            let dt = DateTime2::decode(src, len, (rlen as usize).saturating_sub(3)).await?;
             ColumnData::DateTime2(Some(dt))
         }
     };

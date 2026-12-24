@@ -7,57 +7,132 @@ use anyhow::{Result, ensure};
 use crate::{
     config::connection::DatabaseKind,
     db::{sql_splitter::named_parameters, value::DbValue},
+    i18n::tr,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ValueType {
     Text,
     Number,
+    Date,
+    DateTime,
+    List,
     True,
     False,
     Null,
 }
 
 impl ValueType {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 8] = [
         Self::Text,
         Self::Number,
+        Self::Date,
+        Self::DateTime,
+        Self::List,
         Self::True,
         Self::False,
         Self::Null,
     ];
     pub fn label(self) -> &'static str {
         match self {
-            Self::Text => "文本",
-            Self::Number => "数字",
-            Self::True => "真",
-            Self::False => "假",
+            Self::Text => tr("文本"),
+            Self::Number => tr("数字"),
+            Self::Date => tr("日期"),
+            Self::DateTime => tr("日期时间"),
+            Self::List => tr("列表 (IN)"),
+            Self::True => tr("真"),
+            Self::False => tr("假"),
             Self::Null => "NULL",
         }
     }
     pub fn editable(self) -> bool {
-        matches!(self, Self::Text | Self::Number)
+        matches!(
+            self,
+            Self::Text | Self::Number | Self::Date | Self::DateTime | Self::List
+        )
     }
 
     fn literal(self, kind: &DatabaseKind, raw: &str) -> Result<String> {
         Ok(match self {
             Self::Text => {
-                ensure!(!raw.contains('\0'), "文本不能包含零字节");
+                ensure!(!raw.contains('\0'), tr("文本不能包含零字节"));
                 super::text_literal(kind, raw)
             }
             Self::Number => {
                 let raw = raw.trim();
                 ensure!(
                     raw.parse::<f64>().is_ok_and(f64::is_finite),
-                    "请输入有效数字"
+                    tr("请输入有效数字")
                 );
                 raw.to_owned()
+            }
+            Self::Date => {
+                let raw = raw.trim();
+                let ok = raw.len() == 10
+                    && raw.as_bytes().get(4) == Some(&b'-')
+                    && raw.as_bytes().get(7) == Some(&b'-')
+                    && raw[0..4].bytes().all(|b| b.is_ascii_digit())
+                    && raw[5..7].parse::<u8>().is_ok_and(|m| (1..=12).contains(&m))
+                    && raw[8..10]
+                        .parse::<u8>()
+                        .is_ok_and(|d| (1..=31).contains(&d));
+                ensure!(ok, tr("日期格式应为 YYYY-MM-DD"));
+                super::text_literal(kind, raw)
+            }
+            Self::DateTime => {
+                let raw = raw.trim();
+                ensure!(raw.len() >= 16 && raw.len() <= 32, tr("日期时间长度无效"));
+                ensure!(
+                    !raw.chars().any(char::is_control) && raw.as_bytes().get(4) == Some(&b'-'),
+                    tr("日期时间格式应为 YYYY-MM-DD HH:MM[:SS]")
+                );
+                ensure!(
+                    raw.bytes().all(|b| b.is_ascii_digit()
+                        || matches!(b, b'-' | b':' | b' ' | b'T' | b'Z' | b'.' | b'+')),
+                    tr("日期时间包含非法字符")
+                );
+                super::text_literal(kind, raw)
+            }
+            Self::List => {
+                let items: Vec<&str> = raw
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                ensure!(!items.is_empty(), tr("请至少提供一个列表项（逗号分隔）"));
+                ensure!(items.len() <= 1000, tr("列表最多 1000 项"));
+                let quoted = items
+                    .into_iter()
+                    .map(|item| {
+                        ensure!(!item.contains('\0'), tr("列表项不能包含零字节"));
+                        if item.parse::<f64>().is_ok_and(f64::is_finite) {
+                            Ok(item.to_owned())
+                        } else {
+                            Ok(super::text_literal(kind, item))
+                        }
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                quoted.join(", ")
             }
             Self::True | Self::False => {
                 crate::import::sql_literal(&DbValue::Bool(self == Self::True), kind)
             }
             Self::Null => "NULL".into(),
         })
+    }
+}
+
+fn strip_param_sigil(token: &str) -> &str {
+    if let Some(inner) = token.strip_prefix("{{").and_then(|s| s.strip_suffix("}}")) {
+        inner
+    } else if let Some(inner) = token
+        .strip_prefix(':')
+        .or_else(|| token.strip_prefix('@'))
+        .or_else(|| token.strip_prefix('$'))
+    {
+        inner
+    } else {
+        token
     }
 }
 
@@ -79,7 +154,7 @@ impl Template {
         let mut indexes = std::collections::HashMap::new();
         let mut ranges = Vec::with_capacity(locations.len());
         for range in locations {
-            let name = &sql[range.start + 1..range.end];
+            let name = strip_param_sigil(&sql[range.clone()]);
             let index = *indexes.entry(name).or_insert_with(|| {
                 let i = names.len();
                 names.push(name.to_owned());
@@ -94,7 +169,7 @@ impl Template {
         })
     }
     pub fn render(&self, kind: &DatabaseKind, values: &[(ValueType, String)]) -> Result<String> {
-        ensure!(values.len() == self.names.len(), "请填写全部参数");
+        ensure!(values.len() == self.names.len(), tr("请填写全部参数"));
         let literals = values
             .iter()
             .zip(&self.names)
@@ -109,7 +184,7 @@ impl Template {
             let literal = &literals[*index];
             ensure!(
                 text.len().saturating_add(literal.len()) <= 16 * 1024 * 1024,
-                "展开后的语句超过 16 MiB"
+                tr("展开后的语句超过 16 MiB")
             );
             text.push_str(&self.sql[pos..range.start]);
             // Never join a sign to an operator, e.g. 2-:delta with -3.
@@ -151,6 +226,7 @@ mod tests {
             DatabaseKind::Postgres,
             DatabaseKind::Sqlite,
             DatabaseKind::Mysql,
+            DatabaseKind::MariaDb,
             DatabaseKind::SqlServer,
         ] {
             assert!(Template::parse("SELECT 'a'':skip', 2 /* :skip */ -- :skip", &kind).is_none());
@@ -162,6 +238,33 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn test_should_support_multi_syntax_parameters_and_extended_types() -> Result<()> {
+        let pg = DatabaseKind::Postgres;
+        let sql =
+            "SELECT @@VERSION, :a, @b, $c, {{d}}, $1 WHERE id IN ({{ids}}) AND created_at >= :dt";
+        let t = Template::parse(sql, &pg).unwrap();
+        assert_eq!(t.names, ["a", "b", "c", "d", "ids", "dt"]);
+        let rendered = t.render(
+            &pg,
+            &[
+                (ValueType::Number, "7".into()),
+                (ValueType::Text, "ok".into()),
+                (ValueType::Date, "2026-01-15".into()),
+                (ValueType::True, String::new()),
+                (ValueType::List, "1, 2, three".into()),
+                (ValueType::DateTime, "2026-01-15 08:30:00".into()),
+            ],
+        )?;
+        assert!(rendered.contains("@@VERSION"));
+        assert!(rendered.contains("IN (1, 2, 'three')"));
+        assert!(rendered.contains("'2026-01-15'"));
+        assert!(rendered.contains("'2026-01-15 08:30:00'"));
+        assert!(ValueType::Date.literal(&pg, "2026-13-01").is_err());
+        assert!(ValueType::List.literal(&pg, " , ").is_err());
+        Ok(())
     }
     #[tokio::test]
     async fn parameters_preserve_data_and_do_not_introduce_statements() -> Result<()> {

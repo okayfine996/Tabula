@@ -1,5 +1,8 @@
 use super::*;
-use crate::config::redis::{Mode, Options, address};
+use crate::{
+    config::redis::{Mode, Options, address},
+    i18n::tr,
+};
 
 pub(in crate::ui) struct RedisForm {
     pub(super) mode: usize,
@@ -36,7 +39,7 @@ impl RedisForm {
         };
         Self {
             mode,
-            service: input("如 mymaster", name),
+            service: input(tr("如 mymaster"), name),
             seeds: input("db2:6379, db3:6379", nodes),
             auth,
         }
@@ -70,9 +73,9 @@ impl RedisForm {
                 .text_xs()
                 .text_color(subtext())
                 .mr_2()
-                .child("连接模式"),
+                .child(tr("连接模式")),
         );
-        for (index, name) in ["单机", "Cluster", "Sentinel"].into_iter().enumerate() {
+        for (index, name) in [tr("单机"), "Cluster", "Sentinel"].into_iter().enumerate() {
             modes = modes.child(
                 chip(("redis-mode", index))
                     .when(self.mode == index, |b| {
@@ -104,7 +107,7 @@ impl RedisForm {
         }
         modes.when(self.mode == 1, |m| {
             m.child(div().flex_1())
-                .child(div().text_xs().text_color(muted()).child("数据库 0"))
+                .child(div().text_xs().text_color(muted()).child(tr("数据库 0")))
         })
     }
 
@@ -117,7 +120,7 @@ impl RedisForm {
                     row()
                         .items_end()
                         .gap_3()
-                        .child(field("服务名", &self.service))
+                        .child(field(tr("服务名"), &self.service))
                         .child(
                             chip("sentinel-auth")
                                 .h(px(32.))
@@ -126,7 +129,7 @@ impl RedisForm {
                                     15.,
                                 ))
                                 .when(self.auth, |b| b.text_color(accent()))
-                                .child("哨兵使用相同凭据")
+                                .child(tr("哨兵使用相同凭据"))
                                 .on_click(cx.listener(|s, _, _, cx| {
                                     if let Some(form) = &mut s.redis_form {
                                         form.auth = !form.auth;
@@ -141,16 +144,16 @@ impl RedisForm {
             })
             .child(field(
                 if sentinel {
-                    "备用 Sentinel 地址（可选）"
+                    tr("备用 Sentinel 地址（可选）")
                 } else {
-                    "备用节点地址（可选）"
+                    tr("备用节点地址（可选）")
                 },
                 &self.seeds,
             ))
             .child(div().text_xs().text_color(muted()).child(if sentinel {
-                "使用逗号分隔地址。取消勾选时，哨兵无需认证，数据节点仍使用上方凭据。"
+                tr("使用逗号分隔地址。取消勾选时，哨兵无需认证，数据节点仍使用上方凭据。")
             } else {
-                "使用逗号分隔地址。请确认集群公布的各主节点均可直连。"
+                tr("使用逗号分隔地址。请确认集群公布的各主节点均可直连。")
             }))
     }
 }

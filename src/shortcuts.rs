@@ -3,7 +3,10 @@ use std::collections::{BTreeMap, HashSet};
 
 use gpui_kit::{Action, App, KeyBinding, Keystroke, OperatingSystem};
 
-use crate::ui;
+use crate::{
+    i18n::{tf, tr},
+    ui,
+};
 
 pub type Overrides = BTreeMap<String, String>;
 
@@ -154,7 +157,7 @@ impl Shortcut {
         if os == OperatingSystem::Mac {
             label
                 .replace("enter", "↵")
-                .replace("space", "空格")
+                .replace("space", tr("空格"))
                 .replace("backspace", "⌫")
         } else {
             label.replace("enter", "Enter")
@@ -165,7 +168,7 @@ impl Shortcut {
 fn parse(key: &str) -> Result<Keystroke, String> {
     // Settings always spell the platform modifier as 'cmd', even if recorded
     // on Windows or Linux. No multi-stroke or unmodified text bindings.
-    let unsupported = || "请使用组合键或 F1 到 F24 功能键".to_owned();
+    let unsupported = || tr("请使用组合键或 F1 到 F24 功能键").to_owned();
     if key.split_whitespace().count() != 1 || key.trim() != key {
         return Err(unsupported());
     }
@@ -204,7 +207,7 @@ pub fn validate(overrides: &Overrides) -> Result<(), String> {
         .keys()
         .any(|key| !SHORTCUTS.iter().any(|entry| entry.id == key))
     {
-        return Err("快捷键配置包含未知操作".into());
+        return Err(tr("快捷键配置包含未知操作").into());
     }
     let mut used = BTreeMap::new();
     for key in [
@@ -230,7 +233,7 @@ pub fn validate(overrides: &Overrides) -> Result<(), String> {
         "cmd-f",
         "ctrl-f",
     ] {
-        used.insert(key.to_owned(), "系统与编辑器");
+        used.insert(key.to_owned(), tr("系统与编辑器"));
     }
     for entry in SHORTCUTS {
         for key in entry.keys(overrides) {
@@ -238,8 +241,13 @@ pub fn validate(overrides: &Overrides) -> Result<(), String> {
                 continue;
             }
             let normalized = parse(key)?.unparse(OperatingSystem::Mac);
-            if let Some(previous) = used.insert(normalized, entry.label) {
-                return Err(format!("「{}」与「{}」的快捷键冲突", entry.label, previous));
+            if let Some(previous) = used.insert(normalized, tr(entry.label)) {
+                return Err(tf!(
+                    "「{}」与「{}」的快捷键冲突",
+                    "\"{}\" and \"{}\" have the same shortcut",
+                    tr(entry.label),
+                    previous
+                ));
             }
         }
     }

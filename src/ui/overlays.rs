@@ -1,4 +1,7 @@
 use super::*;
+use crate::i18n::{reads_as_failure, tf, tr};
+
+type MakeAction = fn() -> Box<dyn Action>;
 
 #[derive(Clone)]
 enum Command {
@@ -20,6 +23,7 @@ enum Command {
     Theme,
     SystemTheme,
     Preferences,
+    Help(MakeAction),
     Tool(studio::Page),
     ReadOnly,
     Safe,
@@ -47,6 +51,7 @@ impl Workspace {
             || self.danger_pending
             || self.remove_connection_id.is_some()
             || self.ddl_draft_open
+            || self.file_dialog.is_some()
             || self.import_proposal.is_some()
             || self.import_preview.is_some()
             || self.grid_sql_preview.is_some()
@@ -81,6 +86,9 @@ impl Workspace {
             return;
         }
         if let Some(tool) = &self.studio {
+            if tool.update(cx, |s, cx| s.dismiss_detail(window, cx)) {
+                return;
+            }
             if tool.read(cx).may_close() {
                 self.studio = None;
                 cx.notify();
@@ -91,12 +99,20 @@ impl Workspace {
             self.fields
                 .connection_password
                 .update(cx, |input, cx| input.set_value("", window, cx));
-            *self.notice.lock() = "已取消连接".into();
+            *self.notice.lock() = tr("已取消连接").into();
             cx.notify();
             return;
         }
         if self.status_detail.take().is_some() {
             cx.notify();
+            return;
+        }
+        if let Some(form) = &self.file_dialog {
+            if !self.is_importing && !form.busy() {
+                self.file_dialog = None;
+                *self.notice.lock() = tr("已关闭文件选项").into();
+                cx.notify();
+            }
             return;
         }
         if self.grid_sql_preview.is_some() {
@@ -118,7 +134,7 @@ impl Workspace {
             {
                 self.ddl_draft_open = true;
             }
-            *self.notice.lock() = "已取消操作".into();
+            *self.notice.lock() = tr("已取消操作").into();
         } else if self.remove_connection_id.take().is_none() {
             if self.connection_form_open {
                 self.clear_connection_secrets(window, cx);
@@ -132,6 +148,7 @@ impl Workspace {
             self.editing_connection_id = None;
             self.overlay_feedback = None;
             self.ddl_draft_open = false;
+            self.ddl_form.suggest = ddl::Suggest::Idle;
             if !self.is_importing && !self.is_running {
                 self.import_preview = None;
                 self.import_proposal = None;
@@ -176,14 +193,17 @@ impl Workspace {
             let (label, detail) = if let Some(profile) = self.link_profile(&link) {
                 (
                     if active {
-                        "打开对象"
+                        tr("打开对象")
                     } else {
-                        "连接并打开"
+                        tr("连接并打开")
                     },
                     format!("{} · {}", profile.name, database_name(profile)),
                 )
             } else {
-                ("找不到对应的数据库", "请核对已保存的连接及当前架构".into())
+                (
+                    tr("找不到对应的数据库"),
+                    tr("请核对已保存的连接及当前架构").into(),
+                )
             };
             return vec![Choice {
                 icon: I::Link2,
@@ -208,7 +228,7 @@ impl Workspace {
         if !self.palette_connections {
             add(
                 I::SquareTerminal,
-                "新建 SQL 查询".into(),
+                tr("新建 SQL 查询").into(),
                 self.shortcut_hint("new_query", cx),
                 Command::Query,
                 "new query sql",
@@ -216,7 +236,7 @@ impl Workspace {
         }
         add(
             I::DatabasePlus,
-            "新建连接".into(),
+            tr("新建连接").into(),
             self.shortcut_hint("new_connection", cx),
             Command::Connection,
             "new add connection",
@@ -227,9 +247,9 @@ impl Workspace {
                 c.name.clone(),
                 format!(
                     "{} · {}",
-                    engine_name(&c.kind),
+                    c.kind.info().name,
                     if c.is_demo {
-                        "内存示例"
+                        tr("内存示例")
                     } else {
                         &c.environment
                     }
@@ -248,7 +268,7 @@ impl Workspace {
         if !self.closed_queries.is_empty() {
             add(
                 I::FolderClock,
-                "重新打开已关闭的查询".into(),
+                tr("重新打开已关闭的查询").into(),
                 self.shortcut_hint("reopen_query", cx),
                 Command::ReopenQuery,
                 "reopen closed query",
@@ -256,7 +276,7 @@ impl Workspace {
         }
         add(
             I::FolderOpen,
-            "打开 SQL 脚本…".into(),
+            tr("打开 SQL 脚本…").into(),
             self.shortcut_hint("open_script", cx),
             Command::OpenScript,
             "open sql file",
@@ -268,7 +288,7 @@ impl Workspace {
         {
             add(
                 I::Save,
-                "另存 SQL 脚本…".into(),
+                tr("另存 SQL 脚本…").into(),
                 self.shortcut_hint("commit_grid", cx),
                 Command::SaveScript,
                 "save sql file",
@@ -281,7 +301,7 @@ impl Workspace {
                     add(
                         icon,
                         title.into(),
-                        "数据库工具".into(),
+                        tr("数据库工具").into(),
                         Command::Tool(page),
                         keywords,
                     );
@@ -289,21 +309,21 @@ impl Workspace {
             }
             add(
                 I::Search,
-                "搜索数据库对象".into(),
+                tr("搜索数据库对象").into(),
                 self.shortcut_hint("search_objects", cx),
                 Command::SearchObjects,
                 "search tables views",
             );
             add(
                 I::RefreshCw,
-                "刷新数据库对象".into(),
+                tr("刷新数据库对象").into(),
                 self.shortcut_hint("refresh_objects", cx),
                 Command::Refresh,
                 "refresh",
             );
             add(
                 I::Table2,
-                "新建数据表".into(),
+                tr("新建数据表").into(),
                 String::new(),
                 Command::NewTable,
                 "create table",
@@ -316,7 +336,7 @@ impl Workspace {
             {
                 add(
                     I::FileDown,
-                    "导出当前结果为 CSV".into(),
+                    tr("导出当前结果为 CSV").into(),
                     String::new(),
                     Command::Export,
                     "export csv",
@@ -325,9 +345,9 @@ impl Workspace {
             add(
                 I::LockKeyhole,
                 if a.config.read_only {
-                    "允许写入"
+                    tr("允许写入")
                 } else {
-                    "开启只读模式"
+                    tr("开启只读模式")
                 }
                 .into(),
                 String::new(),
@@ -337,9 +357,9 @@ impl Workspace {
             add(
                 I::ShieldCheck,
                 if a.config.safe_mode {
-                    "关闭安全模式"
+                    tr("关闭安全模式")
                 } else {
-                    "开启安全模式"
+                    tr("开启安全模式")
                 }
                 .into(),
                 String::new(),
@@ -350,26 +370,26 @@ impl Workspace {
         add(
             I::Maximize2,
             if self.focus_layout.is_some() {
-                "退出专注模式"
+                tr("退出专注模式")
             } else {
-                "进入专注模式"
+                tr("进入专注模式")
             }
             .into(),
             self.shortcut_hint("focus_mode", cx),
             Command::Focus,
-            "focus mode 专注",
+            tr("focus mode 专注"),
         );
         for (icon, name, key, p) in [
-            (I::PanelLeft, "切换侧栏", "sidebar", DockPlacement::Left),
+            (I::PanelLeft, tr("切换侧栏"), "sidebar", DockPlacement::Left),
             (
                 I::PanelRight,
-                "切换单元格检查器",
+                tr("切换单元格检查器"),
                 "inspector",
                 DockPlacement::Right,
             ),
             (
                 I::PanelBottom,
-                "切换查询日志",
+                tr("切换查询日志"),
                 "query log",
                 DockPlacement::Bottom,
             ),
@@ -378,25 +398,66 @@ impl Workspace {
         }
         add(
             I::SunMoon,
-            "切换深浅主题".into(),
+            tr("切换深浅主题").into(),
             String::new(),
             Command::Theme,
             "change theme dark light",
         );
         add(
             I::Monitor,
-            "外观跟随系统".into(),
+            tr("外观跟随系统").into(),
             String::new(),
             Command::SystemTheme,
             "follow system",
         );
         add(
             I::Settings2,
-            "设置".into(),
+            tr("设置").into(),
             self.shortcut_hint("preferences", cx),
             Command::Preferences,
             "preferences settings",
         );
+        let help: [(I, &str, MakeAction, &str); 5] = [
+            (
+                I::Info,
+                tr("关于 Tabula"),
+                || Box::new(ShowAbout),
+                "about version license",
+            ),
+            (
+                I::RefreshCw,
+                tr("检查更新"),
+                || Box::new(CheckForUpdates),
+                "check update version",
+            ),
+            (
+                I::BookOpen,
+                tr("使用指南"),
+                || Box::new(OpenGuide),
+                "help guide manual documentation",
+            ),
+            (
+                I::MessageCircleWarning,
+                tr("反馈问题"),
+                || Box::new(ReportIssue),
+                "report issue bug feedback",
+            ),
+            (
+                I::FolderOpen,
+                tr("打开日志文件夹"),
+                || Box::new(OpenLogs),
+                "open log folder crash report",
+            ),
+        ];
+        for (icon, name, action, keywords) in help {
+            add(
+                icon,
+                name.into(),
+                tr("帮助").into(),
+                Command::Help(action),
+                keywords,
+            );
+        }
         let views = self.object_views.lock();
         for name in self.objects.lock().iter() {
             add(
@@ -407,9 +468,9 @@ impl Workspace {
                 },
                 name.to_owned(),
                 if views.contains(name) {
-                    "视图"
+                    tr("视图")
                 } else {
-                    "表"
+                    tr("表")
                 }
                 .into(),
                 Command::Table(name.to_owned()),
@@ -420,7 +481,7 @@ impl Workspace {
             add(
                 I::Bookmark,
                 snippet.name.clone(),
-                "SQL 片段".into(),
+                tr("SQL 片段").into(),
                 Command::OpenSql(snippet.sql.clone()),
                 &snippet.sql,
             );
@@ -429,7 +490,7 @@ impl Workspace {
             add(
                 I::Star,
                 entry.sql.split_whitespace().collect::<Vec<_>>().join(" "),
-                "已收藏".into(),
+                tr("已收藏").into(),
                 Command::OpenSql(entry.sql.clone()),
                 "favorite",
             );
@@ -467,6 +528,7 @@ impl Workspace {
             Command::Theme => self.toggle_theme(cx),
             Command::SystemTheme => self.use_system_theme(cx),
             Command::Preferences => self.preferences(0, w, cx),
+            Command::Help(action) => w.dispatch_action(action(), cx),
             Command::ReadOnly => self.set_active_read_only(
                 !self.active.as_ref().is_some_and(|a| a.config.read_only),
                 cx,
@@ -489,7 +551,7 @@ impl Workspace {
             .overflow_y_scroll()
             .track_scroll(&self.palette_scroll)
             .when(count == 0, |list| {
-                list.child(div().p_4().text_color(muted()).child("没有匹配项"))
+                list.child(div().p_4().text_color(muted()).child(tr("没有匹配项")))
             })
             .children(
                 choices
@@ -534,7 +596,7 @@ impl Workspace {
                             Input::new(&self.fields.palette)
                                 .appearance(false)
                                 .bordered(false)
-                                .aria_label("搜索命令"),
+                                .aria_label(tr("搜索命令")),
                         ),
                     )
                     .child(
@@ -555,17 +617,18 @@ impl Workspace {
                     .text_color(muted())
                     .text_size(px(12.))
                     .bg(panel())
+                    .rounded_b(px(FRAME_RADIUS - 1.))
                     .gap_2()
                     .child(if self.palette_connections {
-                        "切换连接"
+                        tr("切换连接")
                     } else {
-                        "命令面板"
+                        tr("命令面板")
                     })
                     .child(div().flex_1())
                     .child(glyph(I::ArrowUpDown, 13.))
-                    .child("选择")
+                    .child(tr("选择"))
                     .child(glyph(I::CornerDownLeft, 13.))
-                    .child("确认"),
+                    .child(tr("确认")),
             )
     }
 
@@ -631,7 +694,7 @@ impl Workspace {
                     .child(title),
             )
             .child(
-                icon_btn("close-dialog", I::X, "关闭  Esc")
+                icon_btn("close-dialog", I::X, tr("关闭  Esc"))
                     .on_click(cx.listener(|s, _, w, cx| s.dismiss_overlay(w, cx))),
             )
     }
@@ -657,11 +720,15 @@ impl Workspace {
             })
             .unwrap_or_default();
         let text = if remove.is_some() {
-            "将移除此连接配置及其本机凭据。数据库文件和远程数据会保留。".to_string()
+            tr("将移除此连接配置及其本机凭据。数据库文件和远程数据会保留。").to_string()
         } else if let Some(action) = transaction {
             action.confirmation().to_string()
         } else if let Some(path) = &self.pending_restore_path {
-            format!("即将执行 SQL 文件，可能覆盖原有数据。\n{}", path.display())
+            tf!(
+                "即将执行 SQL 文件，可能覆盖原有数据。\n{}",
+                "This runs a SQL file and may overwrite existing data.\n{}",
+                path.display()
+            )
         } else {
             self.pending_sql
                 .as_ref()
@@ -674,11 +741,11 @@ impl Workspace {
             .child(self.modal_header(
                 I::TriangleAlert,
                 if is_removing {
-                    "移除连接"
+                    tr("移除连接")
                 } else if let Some(action) = transaction {
                     action.title()
                 } else {
-                    "确认高风险操作"
+                    tr("确认高风险操作")
                 },
                 cx,
             ))
@@ -711,18 +778,18 @@ impl Workspace {
                     .child(
                         Button::new("cancel-risk")
                             .ghost()
-                            .label("取消")
+                            .label(tr("取消"))
                             .on_click(cx.listener(|s, _, w, cx| s.dismiss_overlay(w, cx))),
                     )
                     .child(
                         Button::new("confirm-risk")
                             .danger()
                             .label(if is_removing {
-                                "移除连接"
+                                tr("移除连接")
                             } else if let Some(action) = transaction {
                                 action.title()
                             } else {
-                                "确认执行"
+                                tr("确认执行")
                             })
                             .on_click(cx.listener(move |s, _, _, cx| {
                                 if is_removing {
@@ -759,7 +826,7 @@ impl Workspace {
             } else if let Some(detail) = self.status_detail.clone() {
                 column()
                     .w(px(540.))
-                    .child(self.modal_header(I::Info, "操作详情", cx))
+                    .child(self.modal_header(I::Info, tr("操作详情"), cx))
                     .child(
                         div()
                             .max_h(px(h - 220.))
@@ -772,14 +839,14 @@ impl Workspace {
                             .pb_4()
                             .justify_end()
                             .gap_2()
-                            .child(tool("copy-status", I::Copy, "复制详情").on_click(
+                            .child(tool("copy-status", I::Copy, tr("复制详情")).on_click(
                                 move |_, _, cx| cx.write_to_clipboard(detail.clone().into()),
                             ))
                             .child(
                                 Button::new("dismiss-status")
                                     .primary()
                                     .small()
-                                    .label("关闭")
+                                    .label(tr("关闭"))
                                     .on_click(cx.listener(|s, _, w, cx| s.dismiss_overlay(w, cx))),
                             ),
                     )
@@ -796,49 +863,48 @@ impl Workspace {
             } else if self.workspace_tools_open {
                 self.settings_dialog(h, cx)
             } else {
-                let (title, body) = if let Some(proposal) = &self.import_proposal {
+                let (title, body) = if let Some(form) = &self.file_dialog {
+                    (form.title(), self.file_dialog_body(form, h, cx))
+                } else if let Some(proposal) = &self.import_proposal {
                     (
                         if proposal.file.format == import::Format::Odbc {
-                            "从 ODBC 创建表"
+                            tr("从 ODBC 创建表")
                         } else {
-                            "从文件创建表"
+                            tr("从文件创建表")
                         },
-                        self.proposal_dialog(proposal, cx),
+                        self.proposal_dialog(proposal, h, cx),
                     )
                 } else if self.ddl_draft_open {
                     (
                         if self.ddl_new_table {
-                            "新建表"
+                            tr("新建表")
                         } else {
-                            "修改表结构"
+                            tr("修改表结构")
                         },
                         self.render_ddl_designer_dock(h, cx),
                     )
                 } else {
                     (
-                        "导入预览",
-                        self.render_import_preview_dock(cx).unwrap_or_else(div),
+                        tr("导入预览"),
+                        self.render_import_preview_dock(h, cx).unwrap_or_else(div),
                     )
                 };
                 column()
                     .w(px(730.))
                     .child(self.modal_header(I::TableProperties, title, cx))
-                    .child(if self.ddl_draft_open && self.import_proposal.is_none() {
-                        div().p_4().child(body).into_any_element()
-                    } else {
-                        div()
-                            .max_h(px(h - 190.))
-                            .overflow_y_scrollbar()
-                            .child(div().p_4().child(body))
-                            .into_any_element()
-                    })
+                    .child(div().p_4().child(body))
                     .child(
                         div()
                             .bg(panel())
+                            .rounded_b(px(FRAME_RADIUS - 1.))
                             .py_2()
                             .px_5()
                             .text_xs()
-                            .text_color(muted())
+                            .text_color(if reads_as_failure(&self.notice.lock()) {
+                                danger()
+                            } else {
+                                muted()
+                            })
                             .child(
                                 div()
                                     .max_h(px(40.))
@@ -861,7 +927,7 @@ impl Workspace {
             }))
             .child(
                 div()
-                    .rounded(px(13.))
+                    .rounded(px(FRAME_RADIUS))
                     .max_h(px(h - 42.))
                     .shadow_xl()
                     .overflow_hidden()

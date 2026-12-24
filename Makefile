@@ -1,6 +1,11 @@
 build:
 	@cargo build --workspace
 
+# Optional nightly with rustc-codegen-cranelift-preview and the project's MSRV.
+CRANELIFT_TOOLCHAIN ?= nightly-2026-12-19
+build-cranelift:
+	@cargo +$(CRANELIFT_TOOLCHAIN) --config .cargo/cranelift.toml build --workspace --locked
+
 check:
 	@cargo check --workspace --all-targets --all-features
 
@@ -16,8 +21,15 @@ test:
 	@if [ -f src/lib.rs ]; then cargo test --workspace --all-features --doc; fi
 
 # Separate from 'test' because these suites download and start real servers.
+# Suites that run at the same time. Each one starts its own servers, and several Oracle
+# containers at once can slow the checks down until they time out.
+DOCKER_JOBS ?= 1
+
 test-docker:
-	@python3 scripts/docker-tests.py --pairs --topologies --pg-debugger --secure $(if $(PSQLODBC_DRIVER),--odbc-postgres-driver "$$PSQLODBC_DRIVER")
+	@python3 scripts/docker-tests.py --jobs $(DOCKER_JOBS) --pairs --topologies --pg-debugger --secure --mail --accounts --kerberos $(if $(PSQLODBC_DRIVER),--odbc-postgres-driver "$$PSQLODBC_DRIVER")
+
+test-docker-redis:
+	@python3 scripts/docker-tests.py redis redis-json --topologies
 
 test-docker-secure:
 	@python3 scripts/docker-tests.py --secure
@@ -54,14 +66,44 @@ check-agent-sync:
 		exit 1; \
 	}
 
-release:
+# Lists the licenses of the crates in the program, for the packages.
+licenses:
+	@python3 -I scripts/third-party-licenses.py target/licenses/THIRD-PARTY-LICENSES.txt
+
+# The version must be the same in both manifests and, when TAG is given, in the tag.
+check-version:
+	@cargo_version=$$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1); \
+	package_version=$$(sed -n 's/^version = "\(.*\)"/\1/p' Packager.toml | head -1); \
+	if [ "$$cargo_version" != "$$package_version" ]; then \
+		echo "Cargo.toml has $$cargo_version, Packager.toml has $$package_version" >&2; exit 1; \
+	fi; \
+	if [ -n "$(TAG)" ] && [ "$(TAG)" != "v$$cargo_version" ]; then \
+		echo "The tag $(TAG) does not match version $$cargo_version" >&2; exit 1; \
+	fi; \
+	echo "version $$cargo_version"
+
+# Builds the packages of this platform. FORMATS and OUT_DIR are optional.
+package: check-version
+	@TABULA_COMMIT=$$(git rev-parse HEAD) cargo build --locked --release
+	@$(MAKE) licenses
+	@CI=true cargo packager --release --config Packager.toml \
+		$(if $(FORMATS),--formats $(FORMATS)) $(if $(OUT_DIR),--out-dir $(OUT_DIR))
+
+# Drafts the changelog entry of the version from the commits since the last tag, for editing.
+changelog: check-version
+	@git cliff --unreleased --tag v$$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1) \
+		--prepend CHANGELOG.md
+
+# Serves the website at http://localhost:8017.
+site:
+	@python3 -m http.server 8017 --bind 127.0.0.1 --directory site
+
+# Tags the reviewed commit and pushes the tag, which starts the release workflow.
+release: check-version
 	@cargo release tag --execute
-	@git cliff -o CHANGELOG.md
-	@git commit -a -n -m "Update CHANGELOG.md" || true
-	@git push origin master
 	@cargo release push --execute
 
 update-submodule:
 	@git submodule update --init --recursive --remote
 
-.PHONY: build check fmt lint test test-docker test-docker-secure audit ci doc-backend check-agent-sync release update-submodule
+.PHONY: build build-cranelift check fmt lint test test-docker test-docker-redis test-docker-secure audit ci doc-backend check-agent-sync licenses check-version package changelog site release update-submodule

@@ -6,7 +6,7 @@
 
 | 层级 | Crate / 方案 | 说明 |
 | :--- | :--- | :--- |
-| **GUI 框架** | `gpui-kit = "0.12"` + `gpui-shell = "0.12.0"` | 原生工作台使用 GPUI Kit；受控 JavaScript 扩展使用同版本 GPUI Shell / QuickJS，插件视图通过 Dock 加入主窗口 |
+| **GUI 框架** | `gpui-kit = "1.1"` + `gpui-shell = "1.1.0"` | 原生工作台使用 GPUI Kit；受控 JavaScript 扩展使用同版本 GPUI Shell / QuickJS，插件视图通过 Dock 加入主窗口 |
 | **异步运行时** | `tokio`（后台独立 Runtime） | 独立线程池运行数据库驱动、SSH 隧道与流式 I/O，绝不阻塞 GPUI 渲染线程 |
 | **数据库驱动** | `rusqlite`（bundled）+ `sqlx`（MySQL/PostgreSQL）+ `tiberius`（SQL Server TDS）+ `mongodb` + `redis-rs` + `reqwest`（ClickHouse HTTP） | 统一封装为内部 `DatabaseDriver` Async Trait；SQLite 内嵌零外部依赖，支持开箱即用 |
 | **安全凭证** | `keyring` | 调用 macOS Keychain / Windows Credential Manager / Linux Secret Service |
@@ -24,8 +24,8 @@
 - 恢复的 SQL 草稿先以无语法高亮状态绘制首帧，250 ms 后再安装 SQL 高亮器，避免首帧前同步编译 Tree-sitter 查询；用户新建查询时仍立即按活动连接方言启用高亮。
 - 数据库操作（连接、元数据拉取、SQL 执行、流式导出）通过 `AppRuntime::run()` 提交至 Tokio 执行，并经 oneshot 返回 GPUI；阻塞文件与配置操作通过 `run_blocking()` 转到 Tokio blocking pool。UI 为可取消任务持有 `CancellationToken`，通过 `select!` 响应用户停止操作并调用驱动取消接口。
 - **查询中断机制**：
-  - 查询任务取消后，对数据库发送驱动原生取消指令：SQLite `InterruptHandle::interrupt()`、PostgreSQL 执行 `pg_cancel_backend(pid)`、MySQL 执行 `KILL QUERY connection_id`、ClickHouse 使用 `KILL QUERY query_id`、SQL Server 使用管理连接执行 `KILL <spid>`。
-  - SQL Server 的 KILL 请求最多等待 800 ms；确认或超时后立即丢弃旧主会话与管理会话，再于后台并发重建，并持有会话锁直至重连完成，防止新查询使用已终止的会话。取消未获确认时 UI 会显示错误；重连失败写入 Raw Query Log。
+  - 查询任务取消后，对数据库发送驱动原生取消指令：SQLite `InterruptHandle::interrupt()`、PostgreSQL 执行 `pg_cancel_backend(pid)`、MySQL 执行 `KILL QUERY connection_id`、ClickHouse 使用 `KILL QUERY query_id`、SQL Server 在原会话上发送 TDS attention。
+  - SQL Server 等待取消确认最多 5 秒；未确认时丢弃会话并在下次操作时重新连接。丢失未提交的事务时会提示用户。
   - PostgreSQL / MySQL 取消仅尝试立即取得空闲池连接，并将取消命令限制在 800 ms；没有空闲连接或服务器未及时确认时，明确报告取消失败。ClickHouse 的同步 KILL 请求同样有 800 ms 上限。
   - Redis 无法中断已发送的命令；MongoDB `find` / `aggregate` 取消时释放活动游标并由驱动发送 `killCursors`，`count` 等单次命令无法取消并返回明确错误。
 
@@ -87,11 +87,11 @@
 
 - 使用 `tiberius` + Tokio TCP/compat 接入 SQL Server TDS，URI 支持 `sqlserver://` / `mssql://`，默认端口 1433；SQL Server 登录密码仍只从系统 Keychain 读取。TCP 建连和 TDS 登录分别设置 5 秒超时。TDS 日期、时间、日期时间及带偏移日期时间转换为可读 ISO 值，供数据网格、编辑器和 Cell Inspector 使用。
 - 切换目录数据库时发出的 `USE [database]` 与其他 TDS 查询一样写入 Raw Query Log，包含耗时、成功状态或错误信息。
-- 执行计划在同一 TDS 会话中通过独立批次依次启用 `SHOWPLAN_XML` / `STATISTICS XML`、执行原查询并关闭选项（避免 SQL Server 对 SHOWPLAN 的单语句批次限制）；关闭选项失败时重建主连接和管理连接。渲染器从各结果集中提取 Showplan XML 的 `RelOp` 树，显示物理/逻辑算子、估算行数和成本，并高亮表扫描/索引扫描。
+- 执行计划在编辑器会话中通过独立批次依次启用 `SHOWPLAN_XML` / `STATISTICS XML`、执行原查询并关闭选项；关闭选项失败时断开该会话，避免后续语句只返回计划而不执行。渲染器从各结果集中提取 Showplan XML 的 `RelOp` 树，显示物理/逻辑算子、估算行数和成本，并高亮表扫描/索引扫描。
 - 表格 Drop / Truncate 使用方括号标识符转义，并按 schema-qualified 名称引用；MongoDB / Redis 的集合与键不调用关系型表操作 SQL。
 - 支持列出数据库、Schema、表、视图、索引和函数；表结构查询从 `sys.*` 目录读取列、默认值、Identity 种子/步长、计算列、主键、索引及外键，并从 `MS_Description` 读取列注释。字符/二进制列长度、decimal/numeric 精度与小数位、时间类型小数秒精度均保留在类型名中；DDL 预览保留主键约束名与聚簇属性，并包含普通聚簇/非聚簇索引（含 INCLUDE、筛选条件）、扩展属性列注释和计算列定义，特殊索引类型附人工处理提示。分页使用 `OFFSET/FETCH`，统计使用 `COUNT_BIG`，查询按结果集返回。
 - TLS 使用系统信任根；`sslmode=prefer` 协商可用的加密，`require` / `verify-ca` / `verify-full` 强制 TLS 校验，可配置额外 CA 与客户端 PEM 证书/私钥。显式 `sslmode=disable` 才会关闭加密，`sslmode=no-verify` 可跳过证书校验。SSH 隧道通过 loopback TCP 转发，并保留 TDS 配置中的远端主机名用于服务端证书校验。客户端私钥须为未加密 PKCS#8/RSA/EC PEM；当前不支持 Windows 集成认证和命名实例/SQL Browser。
-- 驱动使用独立管理连接记录查询会话 ID，并通过 `KILL <spid>` 中断活动查询；KILL 请求最多等待 800 ms，主 TDS 会话与管理会话随后在后台并发重建，锁定期间新查询会等待可用会话。当前事务将随会话断开回滚，临时会话状态会丢失。SQL Server 需要 `ALTER ANY CONNECTION` 权限（Azure SQL Database 使用 `KILL DATABASE CONNECTION`）。事务仍在主连接使用 BEGIN/COMMIT/ROLLBACK；Schema Diff 仍限 PostgreSQL/MySQL，SQL Server 暂不生成 Schema Diff。
+- 每个连接使用两个 TDS 会话：SQL 编辑器独占一个，临时表、`SET` 选项与事务跨批次保留；对象浏览、数据网格与导入使用另一个，并以 10 秒 `LOCK_TIMEOUT` 避免被编辑器中未结束的事务长期阻塞。脚本按 `GO` 切分为真正的批次执行，`GO n` 重复执行 n 次。取消查询时发送 TDS attention，服务器在 5 秒内确认则会话与临时对象保留；未确认时丢弃该会话，下次操作重新连接。取消不需要额外权限。
 - SQL Server 单表与数据库 SQL Dump 对含 Identity 列的表，在该表 INSERT 语句前后生成 `SET IDENTITY_INSERT [schema].[table] ON/OFF`，使还原能保留原 Identity 值；每张表完成后关闭该选项，再开始下一张表。
 
 ## 2.8 MongoDB 文档驱动
@@ -106,13 +106,14 @@
 ## 2.9 受控 JavaScript 插件
 
 - 插件位于应用数据目录的 `plugins/<plugin-id>/`，入口清单为 `gpui-shell.json`。启动时只发现并解析清单，不执行脚本；插件管理器展示清单及 capability 请求，用户点击批准并加载后才运行入口脚本。
-- 使用与 `gpui-kit` 同版本的 `gpui-shell 0.12.0` 和 QuickJS JIT，不使用 WebView。脚本可提供 GPUI Dock 工具面板。插件默认为空 capability；网络、文件、进程等系统能力需由清单请求并在加载时获用户批准。
+- 使用与 `gpui-kit` 同版本的 `gpui-shell 1.1.0` 和 QuickJS JIT，不使用 WebView。脚本可提供 GPUI Dock 工具面板。插件默认为空 capability；网络、文件、进程等系统能力需由清单请求并在加载时获用户批准。
 - `tabula` HostModule 提供 `currentRows()`（当前结果最多 1,000 行）、`maskRows()`、`generateMockRows()`、`formatCell()` 与 `registerCellFormatter()`。只有加载插件时才构造 `currentRows()` 快照，并按活动结果集、结果 Tab 和行列存储身份缓存；查询结果或网格页替换时主动失效并清空旧快照，避免相同行列数的新结果复用旧数据，也避免无结果时暴露之前的行。这样网格滚动等普通重绘不会反复复制 JSON。注册格式器仅能使用受限格式选项；总数上限 128，名称全局唯一。格式器应用到结果数据网格，不改写原始值或数据库数据。
 - 用户导出脱敏数据时，插件先调用 `currentRows()` / `maskRows()` 生成副本，再通过用户批准的文件 capability 自行写入目标文件。HostModule 不暴露数据库凭据、连接配置和系统 Keychain。
-- crates.io 的 `quickjs-jit-stdlib 0.14.1` 将 `rsa/sha2` feature 传给 RSA `0.10.0`，该 feature 已被移除且造成 Cargo 无法解析。项目在 `vendor/quickjs-jit-stdlib` 保留上游包，仅移除失效的 feature 引用；RSA 算法实现和 SSH 使用的 `rsa` 依赖均不修改。
-- `vendor/tiberius` 保留 0.12.3 上游 crate，并在 rustls TLS 构建器中增加客户端证书链与 PEM 私钥加载，以满足 SQL Server 双向 TLS；其余 TDS 协议实现未改动。
+- crates.io 的 `quickjs-jit-stdlib 0.15.0` 将 `rsa/sha2` feature 传给 RSA `0.10.0`，该 feature 已被移除且造成 Cargo 无法解析。项目在 `vendor/quickjs-jit-stdlib` 保留上游包，仅移除失效的 feature 引用；RSA 算法实现和 SSH 使用的 `rsa` 依赖均不修改。
+- `vendor/tiberius` 保留 0.12.3 上游 crate，并作以下改动：rustls TLS 增加客户端证书与 PEM 私钥、可用于自签名 v1 证书的校验；新增 `src/batch.rs`，按批次返回结果集、影响行数与消息，支持 attention 取消并跟踪事务状态；支持 `sql_variant`、CLR 类型和 UTF-8 排序规则，修正 `money` 与大精度 `numeric` 的取值；协议异常返回错误而不再 panic。升级 tiberius 时需要重新加入这些改动。
 - `vendor/redis` 与 `vendor/mongodb` 为 loopback SSH 转发增加独立 TLS server name；SSH 转发默认保持证书链与主机名验证。显式选择 `no-verify` 时，Redis/MongoDB 驱动按 TLS insecure 模式关闭证书验证。
-- `vendor/quickjs-jit-sys` 保留 0.14.1 上游 crate，并补充 `aarch64-pc-windows-gnullvm` 绑定文件；该目标缺少上游预生成绑定，绑定按现有 AArch64 Windows ABI 生成配置供 LLVM-MinGW 编译。
+- `vendor/sqlx-postgres` 保留 0.9.1 上游 crate，并在 `src/connection/gss.rs` 增加 GSSAPI 登录（认证消息 7 和 8），用系统的 Kerberos 票据登录并校验服务器身份；其余协议实现未改动。升级 sqlx 时需要重新加入此改动。
+- `vendor/quickjs-jit-sys` 保留 0.15.0 上游 crate，并补充 `aarch64-pc-windows-gnullvm` 绑定文件；该目标缺少上游预生成绑定，绑定按现有 AArch64 Windows ABI 生成配置供 LLVM-MinGW 编译。
 
 ## 2.10 快捷键自定义
 
@@ -281,7 +282,7 @@ Tabula/
     │   ├── network.rs         # PostgreSQL / MySQL 驱动
     │   ├── clickhouse.rs      # ClickHouse HTTP 驱动
     │   ├── redis.rs           # Redis 命令与键浏览驱动
-    │   ├── sqlserver.rs       # SQL Server TDS 驱动
+    │   ├── sqlserver/         # SQL Server TDS 驱动：会话、取值与系统目录
     │   ├── mongodb.rs         # MongoDB 文档驱动
     │   ├── ssh_tunnel.rs      # SSH 本地端口转发
     │   ├── schema.rs          # 结构元数据与 DDL 生成
@@ -327,18 +328,8 @@ pub enum DbValue {
 - PostgreSQL 结构查询读取 `is_identity` / `identity_generation` 与 `is_generated` / `generation_expression`，在 Extra 和重建 DDL 中保留 Identity 与 stored generated 列定义。
 
 ### 4.4 统一驱动抽象 (`DatabaseDriver`)
-```rust
-#[async_trait::async_trait]
-pub trait DatabaseDriver: Send + Sync {
-    async fn ping(&self) -> anyhow::Result<ServerInfo>;
-    async fn list_databases(&self) -> anyhow::Result<Vec<String>>;
-    async fn list_tables(&self, database: &str) -> anyhow::Result<Vec<TableSummary>>;
-    async fn describe_table(&self, database: &str, table: &str) -> anyhow::Result<TableSchema>;
-    async fn query_page(&self, req: PageQueryRequest) -> anyhow::Result<QueryResultSet>;
-    async fn execute_sql(&self, sql: &str) -> anyhow::Result<Vec<QueryResultSet>>;
-    async fn cancel_running_query(&self) -> anyhow::Result<()>;
-}
-```
+
+接口以 `src/db/mod.rs` 中的定义为准。新增或修改数据库支持时，遵循[数据库引擎架构](../specs/database-engine-design.md)。
 
 ## 5. Phase 1 (MVP v0.1) 实施顺序
 1. **骨架与基础设施**：`Cargo.toml` 依赖配置、`runtime.rs`、`config/`（含 URI 解析与 Keychain）、`db/value.rs`、`db/sql_splitter.rs`。
@@ -352,10 +343,12 @@ pub trait DatabaseDriver: Send + Sync {
 - `Packager.toml` 使用固定版本 `cargo-packager 0.11.8` 将 release 可执行文件打为原生格式：macOS `.app`/`.dmg`、Windows x64 `.msi`/NSIS `.exe`、Windows ARM64 NSIS `.exe`、Linux `.deb`/`.AppImage`（以及工具支持的 Pacman 包）。Windows ARM64 跳过 WiX MSI：首轮原生 runner 能构建 ARM64 release binary，但 cargo-packager 0.11.8 自带的 WiX 3.11 `candle.exe` 无法在 Windows 11 ARM runner 启动。包标识 `dev.Tabula.Tabula` 与 `ProjectDirs::from("dev", "Tabula", "Tabula")` 一致。
 - `icons/tabula.svg` 为统一应用图标源，打包使用 512×512 8-bit PNG 与多尺寸 ICO；PNG 用于 Linux AppImage/Debian 和 macOS ICNS，ICO 用于 Windows 安装器。当前 macOS `.app` 临时目录打包已验证会生成 `Tabula.icns`；GitHub 首轮 Ubuntu x64/ARM64 jobs 都曾因缺少方形 PNG 图标在 AppImage 步骤失败，图标配置现已补齐，需由后续 CI 重验 Linux 安装包。
 - macOS ARM64 本地已用 `cargo packager --release --config Packager.toml` 成功生成 `.app` 与 `.dmg`；最新一份于 2026-12-13 11:14 生成，DMG 大小 35,764,264 bytes，`hdiutil verify` 校验通过，SHA-256 为 `6ab7d89e08411b9f7366fdfb6722f2cae54f723ee1e9068af00e349b99163b31`。包内可执行文件与 `target/release/tabula` 均为 115,471,456 bytes，SHA-256 均为 `64b0b4d4a16784090adf0beff8ded0f665a5d214fbb701ddb52ba6d8ff05b143`。该本地结果验证了 macOS 配置，不代表其余平台 CI 已经运行。
-- `.github/workflows/package.yml` 在 macOS Intel/Apple Silicon、Windows x64/ARM64、Ubuntu x64/ARM64 原生 runner 上分别构建并把安装包作为 workflow artifact 上传，覆盖 PRD 的六个 OS/架构目标；推送 `v*` 标签时将 `.dmg`、`.msi`、NSIS `*-setup.exe`、`.AppImage`、`.deb` 与 Pacman `.tar.gz` 产物附加到自动生成说明的 GitHub Release，手动触发只生成 workflow artifacts。Windows ARM64 runner 只创建 NSIS `.exe`，x64 runner 负责 `.msi` 和 NSIS `.exe`。截至 2026-12-13，GitHub-hosted runner 文档列出 Ubuntu 22.04 ARM64 与 Windows 11 ARM64 的对应标签；Windows 11 ARM64 已 GA。runner 标签和支持状态可能变化，CI 的实际运行结果仍是最终依据。CI 暂不签名/公证安装包。
+- `.github/workflows/package.yml` 在 macOS Intel/Apple Silicon、Windows x64/ARM64、Ubuntu x64/ARM64 原生 runner 上分别构建并把安装包作为 workflow artifact 上传，覆盖 PRD 的六个 OS/架构目标；推送 `v*` 标签时将 `.dmg`、`.msi`、NSIS `*-setup.exe`、`.AppImage`、`.deb` 与 Pacman `.tar.gz` 产物附加到自动生成说明的 GitHub Release，手动触发只生成 workflow artifacts。Windows ARM64 runner 只创建 NSIS `.exe`，x64 runner 负责 `.msi` 和 NSIS `.exe`。截至 2026-12-13，GitHub-hosted runner 文档列出 Ubuntu 22.04 ARM64 与 Windows 11 ARM64 的对应标签；Windows 11 ARM64 已 GA。runner 标签和支持状态可能变化，CI 的实际运行结果仍是最终依据。签名、公证、校验和与草稿发布见[发布流程](releasing.md)。
 - 发布工作流的 `validate` job 在 macOS ARM64 先运行 `cargo fmt --all -- --check` 和 `cargo test --locked --all-targets`；PR 触发只执行验证，手动触发和 tag 发布时六平台打包 job 通过 `needs: validate` 等待验收通过。`actionlint .github/workflows/package.yml` 在本地通过。该工作流仍需由 GitHub Actions 实际运行，才能确认托管 runner 和原生打包依赖均可用。
 - 更新：macOS ARM64 当前源码于 2026-12-13 本地通过 `cargo build --locked --release`，并用 `cargo-packager 0.11.8` 与 `cargo packager --release --config Packager.toml` 重新生成 `.app` 与 `.dmg`。包内 `tabula` 与 `target/release/tabula` 大小均为 115,498,352 bytes，SHA-256 均为 `bf921f7e7343a925cc71119b3b7497807e4515099ad926a25dcb58ac28879c28`；DMG 大小 35,768,504 bytes，SHA-256 为 `a67af53fd8c1c0947c9ea49674d617faeb9ca5c609455dbd545cc82191602173`，`hdiutil verify` 校验通过。该本地结果验证了当前 macOS 配置，不代表其余平台 CI 已经运行。
 - 更新：当前 worktree 于 2026-12-13 再次通过 Intel macOS (`x86_64-apple-darwin`)、Windows x64 GNU 与 Windows ARM64 GNU-LLVM 的 `cargo check --locked --all-targets`。Windows ARM64 使用 LLVM-MinGW 23.1.7 及其 AArch64 sysroot。以上为交叉编译检查，不代表 Windows 可执行文件、密钥链集成或原生 GUI 已运行验收。
 - 发布资产检查发现原 Release 文件列表遗漏 Windows NSIS `.exe` 与 Pacman `.tar.gz`。工作流已加入 `*-setup.exe` 和 `*.tar.gz` 匹配；`cargo-packager 0.11.8` 源码确认 NSIS 安装器使用 `-setup.exe` 后缀，Pacman 包使用含架构名的 `.tar.gz`。本地 `actionlint` 校验结果记录在本次实现验证中；GitHub Release 尚未实际运行。
 - 更新：GitHub Actions run `49071082908` 的源码验收通过；macOS x64/ARM64、Windows x64/ARM64 与 Linux ARM64 均完成打包并上传 artifacts。Linux x64 的 AppImage 生成失败，根因是 cargo-packager 下载的 `AppRun-x86_64` 只有 `0744` 权限，而 AppImage 要求 `0755`。工作流已在 commit `4b6112c` 中改为预下载对应架构的 AppRun 并设置 `0755`。随后 run `49074750968` 未能启动验收 job，GitHub 检查注释显示账号付款失败或 spending limit 需要调整，因此该权限修复尚待重跑验证；处理账号计费设置后需重新运行 `package.yml`。上一轮成功产物仍可从 run `49071082908` 下载。CI 不会在此状态下创建正式 Release。
-- Homebrew Cask 与 Winget 清单需基于正式 GitHub 仓库地址、发布者身份及安装包 SHA-256 生成；这些项目元数据未配置前，不提交含占位下载链接的清单。公开分发前仍需补齐仓库/许可证资料、代码签名与 macOS 公证。
+- Homebrew Cask 与 Winget 清单需要正式安装包的地址和 SHA-256，首个正式版本发布后再提交。
+- `packaging/macos-entitlements.plist` 放行两项强化运行时限制：插件引擎的 JIT，以及加载其他厂商签名的 ODBC 驱动。
+- 日志和崩溃报告由 `src/diagnostics.rs` 写入应用数据目录的 `logs`，不含格式化的 panic 信息。更新检查由 `src/update.rs` 查询 GitHub 最新发布，不下载或安装。

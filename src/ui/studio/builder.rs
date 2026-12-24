@@ -1,5 +1,8 @@
 use super::*;
-use crate::studio::builder::{Aggregate, Comparison, Condition, Field, Query};
+use crate::{
+    i18n::{tf, tr},
+    studio::builder::{Aggregate, Comparison, Condition, Field, JoinKind, Query},
+};
 
 pub(super) struct Builder {
     pub query: Option<Query>,
@@ -15,7 +18,7 @@ impl Builder {
             query: None,
             filters: Vec::new(),
             as_view: false,
-            name: text_input("视图名称", "", w, cx),
+            name: text_input(tr("视图名称"), "", w, cx),
             showing_sql: false,
         }
     }
@@ -23,7 +26,7 @@ impl Builder {
         let mut model = self
             .query
             .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("请选择数据表"))?
+            .ok_or_else(|| anyhow::anyhow!(tr("请选择数据表")))?
             .clone();
         for (condition, input) in model.conditions.iter_mut().zip(&self.filters) {
             condition.value = input.read(cx).value().to_string();
@@ -49,11 +52,11 @@ impl Studio {
         let driver = self.active.driver.clone();
         let ns = self.ns().to_string();
         self.run(
-            "正在读取字段",
+            tr("正在读取字段"),
             move |_| async move { driver.describe_table(&ns, &table).await },
             move |s, schema, cx| {
                 if schema.columns.is_empty() {
-                    s.error = Some("没有可用的字段".into());
+                    s.error = Some(tr("没有可用的字段").into());
                     return;
                 }
                 if join && let Some(q) = &mut s.builder.query {
@@ -93,9 +96,9 @@ impl Studio {
                 .child(
                     chip(("field-all", source))
                         .child(if selected_count == cols {
-                            "清空"
+                            tr("清空")
                         } else {
-                            "全选"
+                            tr("全选")
                         })
                         .on_click(cx.listener(move |s, _, _, cx| {
                             s.change_builder(
@@ -131,7 +134,7 @@ impl Studio {
                 actions = actions.child(choice(
                     "join",
                     137.,
-                    "＋ 关联表",
+                    tr("＋ 关联表"),
                     tables.clone(),
                     cx,
                     move |s, i, _, cx| {
@@ -152,19 +155,19 @@ impl Studio {
                 let labels = left.iter().map(|f| q.label(*f)).collect();
                 let right = table.columns.iter().map(|c| c.name.clone()).collect();
                 let width = if compact { 119. } else { 141. };
-                part = part.child(
-                    row()
-                        .gap_1()
-                        .child(choice(
-                            ("kind", source),
-                            88.,
-                            if join.outer { "左连接" } else { "内连接" },
-                            vec!["左连接".into(), "内连接".into()],
-                            cx,
-                            move |s, i, _, cx| {
-                                s.change_builder(|q| q.joins[index].outer = i == 0, cx)
-                            },
-                        ))
+                let join_kind = join.kind;
+                let mut join_row = row().gap_1().child(choice(
+                    ("kind", source),
+                    96.,
+                    join_kind.label(),
+                    JoinKind::ALL.iter().map(|k| k.label().into()).collect(),
+                    cx,
+                    move |s, i, _, cx| {
+                        s.change_builder(|q| q.joins[index].kind = JoinKind::ALL[i], cx)
+                    },
+                ));
+                if join_kind != JoinKind::Cross {
+                    join_row = join_row
                         .child(choice(
                             ("join-left", source),
                             width,
@@ -183,12 +186,13 @@ impl Studio {
                             right,
                             cx,
                             move |s, i, _, cx| s.change_builder(|q| q.joins[index].right = i, cx),
-                        )),
-                );
+                        ));
+                }
+                part = part.child(join_row);
                 if source == q.joins.len() {
                     head = head.child(
-                        icon_btn(("remove-join", source), I::X, "移除关联").on_click(cx.listener(
-                            |s, _, _, cx| {
+                        icon_btn(("remove-join", source), I::X, tr("移除关联")).on_click(
+                            cx.listener(|s, _, _, cx| {
                                 let Some(q) = &mut s.builder.query else {
                                     return;
                                 };
@@ -203,8 +207,8 @@ impl Studio {
                                 s.builder.filters = retained;
                                 q.remove_last_join();
                                 cx.notify();
-                            },
-                        )),
+                            }),
+                        ),
                     );
                 }
             }
@@ -231,15 +235,15 @@ impl Studio {
         let mut body = section().child(
             row()
                 .gap_2()
-                .child(heading(I::ListFilter, "筛选条件"))
+                .child(heading(I::ListFilter, tr("筛选条件")))
                 .child(div().flex_1())
                 .when(q.conditions.len() > 1, |r| {
                     r.child(
                         chip("and-or")
                             .child(if q.any {
-                                "满足任一项"
+                                tr("满足任一项")
                             } else {
-                                "满足所有项"
+                                tr("满足所有项")
                             })
                             .on_click(
                                 cx.listener(|s, _, _, cx| s.change_builder(|q| q.any = !q.any, cx)),
@@ -247,21 +251,23 @@ impl Studio {
                     )
                 })
                 .child(
-                    tool("add-filter", I::Plus, "添加条件").on_click(cx.listener(|s, _, w, cx| {
-                        if let Some(q) = &mut s.builder.query {
-                            q.conditions.push(Condition {
-                                field: Field {
-                                    source: 0,
-                                    column: 0,
-                                },
-                                op: Comparison::Eq,
-                                value: String::new(),
-                                numeric: false,
-                            });
-                            s.builder.filters.push(text_input("条件值", "", w, cx));
-                            cx.notify();
-                        }
-                    })),
+                    tool("add-filter", I::Plus, tr("添加条件")).on_click(cx.listener(
+                        |s, _, w, cx| {
+                            if let Some(q) = &mut s.builder.query {
+                                q.conditions.push(Condition {
+                                    field: Field {
+                                        source: 0,
+                                        column: 0,
+                                    },
+                                    op: Comparison::Eq,
+                                    value: String::new(),
+                                    numeric: false,
+                                });
+                                s.builder.filters.push(text_input(tr("条件值"), "", w, cx));
+                                cx.notify();
+                            }
+                        },
+                    )),
                 ),
         );
         for (index, cond) in q.conditions.iter().enumerate() {
@@ -296,7 +302,7 @@ impl Studio {
                         },
                     ))
                     .child(div().flex_1().min_w_0().when(cond.op.needs_value(), |r| {
-                        r.child(Input::new(input).small().aria_label("筛选条件值"))
+                        r.child(Input::new(input).small().aria_label(tr("筛选条件值")))
                     }))
                     .when(
                         cond.op.needs_value()
@@ -306,7 +312,7 @@ impl Studio {
                                 icon_btn(
                                     ("value-type", index),
                                     if cond.numeric { I::Hash } else { I::Type },
-                                    "切换数字或文本",
+                                    tr("切换数字或文本"),
                                 )
                                 .when(cond.numeric, |b| b.bg(selected()).text_color(accent()))
                                 .on_click(cx.listener(
@@ -324,7 +330,7 @@ impl Studio {
                         },
                     )
                     .child(
-                        icon_btn(("rm-filter", index), I::X, "移除条件").on_click(cx.listener(
+                        icon_btn(("rm-filter", index), I::X, tr("移除条件")).on_click(cx.listener(
                             move |s, _, _, cx| {
                                 s.change_builder(
                                     |q| {
@@ -344,64 +350,66 @@ impl Studio {
         let mut body = section().child(
             row()
                 .gap_2()
-                .child(heading(I::Sigma, "分组汇总"))
+                .child(heading(I::Sigma, tr("分组汇总")))
                 .child(div().flex_1())
                 .child(
-                    tool("add-metric", I::Plus, "添加汇总").on_click(cx.listener(|s, _, _, cx| {
-                        s.change_builder(
-                            |q| {
-                                q.metrics.push((
-                                    Aggregate::Count,
-                                    Field {
-                                        source: 0,
-                                        column: 0,
-                                    },
-                                ));
-                                q.order.clear();
-                            },
-                            cx,
-                        )
-                    })),
+                    tool("add-metric", I::Plus, tr("添加汇总")).on_click(cx.listener(
+                        |s, _, _, cx| {
+                            s.change_builder(
+                                |q| {
+                                    q.metrics.push((
+                                        Aggregate::Count,
+                                        Field {
+                                            source: 0,
+                                            column: 0,
+                                        },
+                                    ));
+                                    q.order.clear();
+                                },
+                                cx,
+                            )
+                        },
+                    )),
                 ),
         );
         if !q.metrics.is_empty() {
-            body = body.child(caption("按上方勾选的字段分组。清空勾选可统计整表。"));
+            body = body.child(caption(tr("按上方勾选的字段分组。清空勾选可统计整表。")));
         }
         for (index, &(op, f)) in q.metrics.iter().enumerate() {
             let fields = q.available();
             let names = fields.iter().map(|f| q.label(*f)).collect();
-            body =
-                body.child(
-                    row()
-                        .gap_2()
-                        .child(choice(
-                            ("aggregate", index),
-                            120.,
-                            op.label(),
-                            Aggregate::ALL
-                                .iter()
-                                .map(|a| a.label().to_owned())
-                                .collect(),
+            body = body.child(
+                row()
+                    .gap_2()
+                    .child(choice(
+                        ("aggregate", index),
+                        120.,
+                        op.label(),
+                        Aggregate::ALL
+                            .iter()
+                            .map(|a| a.label().to_owned())
+                            .collect(),
+                        cx,
+                        move |s, i, _, cx| {
+                            s.change_builder(|q| q.metrics[index].0 = Aggregate::ALL[i], cx)
+                        },
+                    ))
+                    .when(op != Aggregate::Count, |r| {
+                        r.child(choice(
+                            ("metric-col", index),
+                            165.,
+                            q.label(f),
+                            names,
                             cx,
                             move |s, i, _, cx| {
-                                s.change_builder(|q| q.metrics[index].0 = Aggregate::ALL[i], cx)
+                                s.change_builder(|q| q.metrics[index].1 = fields[i], cx)
                             },
                         ))
-                        .when(op != Aggregate::Count, |r| {
-                            r.child(choice(
-                                ("metric-col", index),
-                                165.,
-                                q.label(f),
-                                names,
-                                cx,
-                                move |s, i, _, cx| {
-                                    s.change_builder(|q| q.metrics[index].1 = fields[i], cx)
-                                },
-                            ))
-                        })
-                        .child(div().flex_1())
-                        .child(icon_btn(("rm-metric", index), I::X, "删除汇总").on_click(
-                            cx.listener(move |s, _, _, cx| {
+                    })
+                    .child(div().flex_1())
+                    .child(
+                        icon_btn(("rm-metric", index), I::X, tr("删除汇总")).on_click(cx.listener(
+                            move |s, _, _, cx| {
                                 s.change_builder(
                                     |q| {
                                         q.metrics.remove(index);
@@ -409,9 +417,10 @@ impl Studio {
                                     },
                                     cx,
                                 )
-                            }),
+                            },
                         )),
-                );
+                    ),
+            );
         }
         body
     }
@@ -420,13 +429,13 @@ impl Studio {
         let mut body = section().child(
             row()
                 .gap_2()
-                .child(heading(I::ArrowUpDown, "排序与限制"))
+                .child(heading(I::ArrowUpDown, tr("排序与限制")))
                 .child(div().flex_1())
-                .child(switch("distinct", "去重", q.distinct).on_click(
+                .child(switch("distinct", tr("去重"), q.distinct).on_click(
                     cx.listener(|s, _, _, cx| s.change_builder(|q| q.distinct = !q.distinct, cx)),
                 ))
                 .child(
-                    tool("add-order", I::Plus, "排序")
+                    tool("add-order", I::Plus, tr("排序"))
                         .disabled(q.order.len() >= names.len())
                         .on_click(cx.listener(|s, _, _, cx| {
                             s.change_builder(
@@ -443,51 +452,52 @@ impl Studio {
                 ),
         );
         for (index, &(i, desc)) in q.order.iter().enumerate() {
-            body =
-                body.child(
-                    row()
-                        .gap_2()
-                        .child(choice(
-                            ("order-field", index),
-                            161.,
-                            names[i].clone(),
-                            names.clone(),
-                            cx,
-                            move |s, i, _, cx| {
-                                s.change_builder(
-                                    |q| {
-                                        if let Some(position) =
-                                            q.order.iter().position(|(j, _)| *j == i)
-                                        {
-                                            q.order.swap(position, index);
-                                        } else {
-                                            q.order[index].0 = i;
-                                        }
-                                    },
-                                    cx,
-                                )
-                            },
-                        ))
-                        .child(
-                            chip(("direction", index))
-                                .child(glyph(if desc { I::ArrowDown } else { I::ArrowUp }, 14.))
-                                .child(if desc { "降序" } else { "升序" })
-                                .on_click(cx.listener(move |s, _, _, cx| {
-                                    s.change_builder(|q| q.order[index].1 = !desc, cx)
-                                })),
-                        )
-                        .child(div().flex_1())
-                        .child(icon_btn(("rm-order", index), I::X, "移除排序").on_click(
-                            cx.listener(move |s, _, _, cx| {
+            body = body.child(
+                row()
+                    .gap_2()
+                    .child(choice(
+                        ("order-field", index),
+                        161.,
+                        names[i].clone(),
+                        names.clone(),
+                        cx,
+                        move |s, i, _, cx| {
+                            s.change_builder(
+                                |q| {
+                                    if let Some(position) =
+                                        q.order.iter().position(|(j, _)| *j == i)
+                                    {
+                                        q.order.swap(position, index);
+                                    } else {
+                                        q.order[index].0 = i;
+                                    }
+                                },
+                                cx,
+                            )
+                        },
+                    ))
+                    .child(
+                        chip(("direction", index))
+                            .child(glyph(if desc { I::ArrowDown } else { I::ArrowUp }, 14.))
+                            .child(if desc { tr("降序") } else { tr("升序") })
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                s.change_builder(|q| q.order[index].1 = !desc, cx)
+                            })),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        icon_btn(("rm-order", index), I::X, tr("移除排序")).on_click(cx.listener(
+                            move |s, _, _, cx| {
                                 s.change_builder(
                                     |q| {
                                         q.order.remove(index);
                                     },
                                     cx,
                                 )
-                            }),
+                            },
                         )),
-                );
+                    ),
+            );
         }
         let limits = [
             Some(10),
@@ -498,34 +508,114 @@ impl Studio {
             Some(10000),
             None,
         ];
-        let label =
-            |limit: Option<u32>| limit.map_or_else(|| "不限制".into(), |n| format!("{n} 行"));
-        body.child(row().gap_3().child(caption("返回行数")).child(choice(
-            "limit",
-            130.,
-            label(q.limit),
-            limits.into_iter().map(label).collect(),
+        let offsets = [None, Some(10), Some(50), Some(100), Some(500), Some(1000)];
+        let label = |limit: Option<u32>| {
+            limit.map_or_else(|| tr("不限制").into(), |n| tf!("{n} 行", "{n} rows"))
+        };
+        let off_label = |offset: Option<u32>| {
+            offset.map_or_else(
+                || tr("0（无偏移）").into(),
+                |n| tf!("跳过 {n} 行", "Skip {n} rows"),
+            )
+        };
+        body.child(
+            row()
+                .gap_3()
+                .child(caption(tr("返回行数")))
+                .child(choice(
+                    "limit",
+                    130.,
+                    label(q.limit),
+                    limits.into_iter().map(label).collect(),
+                    cx,
+                    move |s, i, _, cx| s.change_builder(|q| q.limit = limits[i], cx),
+                ))
+                .child(caption(tr("偏移量")))
+                .child(choice(
+                    "offset",
+                    120.,
+                    off_label(q.offset),
+                    offsets.into_iter().map(off_label).collect(),
+                    cx,
+                    move |s, i, _, cx| s.change_builder(|q| q.offset = offsets[i], cx),
+                )),
+        )
+    }
+
+    fn import_from_editor(&mut self, cx: &mut Context<Self>) {
+        let sql = self
+            .owner
+            .update(cx, |ws, cx| {
+                ws.input
+                    .as_ref()
+                    .map(|input| input.read(cx).value().to_string())
+            })
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        if sql.trim().is_empty() {
+            self.error = Some(tr("当前编辑器为空，无法导入 SQL").into());
+            cx.notify();
+            return;
+        }
+        let driver = self.active.driver.clone();
+        let ns = self.ns().to_string();
+        let kind = self.kind().clone();
+        let tables = self.objects.clone();
+        self.run(
+            tr("正在从 SQL 导入查询"),
+            move |cancel| async move {
+                let mut schemas = Vec::new();
+                for name in tables.into_iter().take(64) {
+                    dbtools::check_cancel(&cancel)?;
+                    if sql
+                        .to_ascii_lowercase()
+                        .contains(&name.to_ascii_lowercase())
+                        && let Ok(schema) = driver.describe_table(&ns, &name).await
+                    {
+                        schemas.push(schema);
+                    }
+                }
+                Query::from_sql(&sql, &kind, &schemas)
+            },
+            |s, query, cx| {
+                s.table = query.tables[0].name.clone();
+                s.builder.filters.clear();
+                s.builder.query = Some(query);
+                s.builder.showing_sql = false;
+                cx.notify();
+            },
             cx,
-            move |s, i, _, cx| s.change_builder(|q| q.limit = limits[i], cx),
-        )))
+        );
     }
 
     pub(super) fn builder_body(&self, compact: bool, cx: &Context<Self>) -> Div {
         let builder = &self.builder;
         let Some(q) = &builder.query else {
             if self.busy.is_some() {
-                return blank(I::Loader, "正在读取字段", "");
+                return blank(I::Loader, tr("正在读取字段"), "");
             }
             let tables = self.objects.clone();
-            return blank(I::Table2, "选择数据表", "关联字段、设置筛选条件并生成 SQL").child(
-                choice(
-                    "base",
-                    213.,
-                    "选择表或视图",
-                    tables.clone(),
-                    cx,
-                    move |s, i, _, cx| s.load_builder(tables[i].clone(), false, cx),
-                ),
+            return blank(
+                I::Table2,
+                tr("选择数据表"),
+                tr("关联字段、设置筛选条件并生成 SQL"),
+            )
+            .child(
+                row()
+                    .gap_2()
+                    .child(choice(
+                        "base",
+                        213.,
+                        tr("选择表或视图"),
+                        tables.clone(),
+                        cx,
+                        move |s, i, _, cx| s.load_builder(tables[i].clone(), false, cx),
+                    ))
+                    .child(
+                        tool("import-builder-sql", I::FileCode, tr("从当前 SQL 导入"))
+                            .on_click(cx.listener(|s, _, _, cx| s.import_from_editor(cx))),
+                    ),
             );
         };
         let sql = builder.sql(self.kind(), self.ns(), cx);
@@ -552,10 +642,10 @@ impl Studio {
                     .h(px(44.))
                     .px_4()
                     .gap_2()
-                    .child(heading(I::SquareTerminal, "SQL 预览"))
+                    .child(heading(I::SquareTerminal, tr("SQL 预览")))
                     .child(div().flex_1())
                     .child(
-                        icon_btn("copy-built", I::Copy, "复制 SQL")
+                        icon_btn("copy-built", I::Copy, tr("复制 SQL"))
                             .disabled(disabled)
                             .on_click(cx.listener(move |_, _, _, cx| {
                                 cx.write_to_clipboard(statement.clone().into())
@@ -584,27 +674,30 @@ impl Studio {
                     .border_b_1()
                     .border_color(line())
                     .flex_shrink_0()
-                    .child(switch("make-view", "创建视图", view).on_click(cx.listener(
-                        |s, _, _, cx| {
-                            s.builder.as_view = !s.builder.as_view;
-                            if s.builder.as_view
-                                && let Some(q) = &mut s.builder.query
-                            {
-                                q.limit = None;
-                            }
-                            cx.notify();
-                        },
-                    )))
+                    .child(
+                        switch("make-view", tr("创建视图"), view).on_click(cx.listener(
+                            |s, _, _, cx| {
+                                s.builder.as_view = !s.builder.as_view;
+                                if s.builder.as_view
+                                    && let Some(q) = &mut s.builder.query
+                                {
+                                    q.limit = None;
+                                }
+                                cx.notify();
+                            },
+                        )),
+                    )
                     .when(view, |r| {
                         r.child(
-                            div()
-                                .w(px(194.))
-                                .child(Input::new(&builder.name).small().aria_label("视图名称")),
+                            div().w(px(194.)).child(
+                                Input::new(&builder.name).small().aria_label(tr("视图名称")),
+                            ),
                         )
                     })
                     .child(div().flex_1())
-                    .child(caption(format!(
+                    .child(caption(tf!(
                         "{} 张表 · {} 个输出字段",
+                        "{} tables · {} output columns",
                         q.tables.len(),
                         q.fields.len() + q.metrics.len()
                     )))
@@ -612,7 +705,7 @@ impl Studio {
                         icon_btn(
                             "expand-sql",
                             if full { I::Minimize2 } else { I::Maximize2 },
-                            "切换完整预览",
+                            tr("切换完整预览"),
                         )
                         .on_click(cx.listener(|s, _, _, cx| {
                             s.builder.showing_sql = !s.builder.showing_sql;
@@ -639,13 +732,13 @@ impl Studio {
             .child(
                 footer()
                     .child(caption(if view {
-                        "先在编辑器核对视图定义，再执行。"
+                        tr("先在编辑器核对视图定义，再执行。")
                     } else {
-                        "执行后保留生成的 SQL。"
+                        tr("执行后保留生成的 SQL。")
                     }))
                     .child(div().flex_1())
                     .child(
-                        tool("send-sql", I::SquareTerminal, "打开到编辑器")
+                        tool("send-sql", I::SquareTerminal, tr("打开到编辑器"))
                             .disabled(disabled)
                             .on_click(cx.listener(move |s, _, w, cx| {
                                 s.to_editor(send.clone(), false, w, cx)
@@ -653,7 +746,7 @@ impl Studio {
                     )
                     .when(!view, |r| {
                         r.child(
-                            action_btn("run-built", I::Play, "运行查询")
+                            action_btn("run-built", I::Play, tr("运行查询"))
                                 .disabled(disabled)
                                 .on_click(cx.listener(move |s, _, w, cx| {
                                     s.to_editor(run.clone(), true, w, cx)

@@ -1,4 +1,14 @@
 [default.extend-words]
+# SQL and MongoDB keywords, Oracle date formats, and prefixes that error messages are matched by.
+ba = "ba"
+brin = "brin"
+CHEC = "CHEC"
+dows = "dows"
+flate = "flate"
+IIF = "IIF"
+iy = "iy"
+nin = "nin"
+SELEC = "SELEC"
 
 [files]
-extend-exclude = ["CHANGELOG.md", "vendor/", "vendors/"]
+extend-exclude = ["CHANGELOG.md", "vendor/", "vendors/", "site/assets/archivo-OFL.txt"]

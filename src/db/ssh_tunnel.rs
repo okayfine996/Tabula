@@ -20,6 +20,7 @@ use tracing::warn;
 
 use crate::{
     config::ssh::{SshAuth, SshTunnelConfig},
+    i18n::{tf, tr},
     local_file::read_pem,
 };
 
@@ -43,7 +44,11 @@ impl client::Handler for KnownHost {
         if let Some(expected) = &self.fingerprint {
             ensure!(
                 expected == &actual,
-                "SSH 主机指纹不匹配，拒绝连接。对端指纹为 {actual}"
+                tf!(
+                    "SSH 主机指纹不匹配，拒绝连接。对端指纹为 {actual}",
+                    "The SSH host fingerprint does not match, so the connection was refused. The \
+                     host has {actual}"
+                )
             );
         } else {
             let host = self.host.clone();
@@ -53,11 +58,15 @@ impl client::Handler for KnownHost {
                 spawn_blocking(move || known_hosts::check_known_hosts(&host, port, &public)),
             )
             .await
-            .context("读取 SSH known_hosts 超时")??
-            .context("无法通过 known_hosts 验证 SSH 主机密钥")?;
+            .context(tr("读取 SSH known_hosts 超时"))??
+            .context(tr("无法通过 known_hosts 验证 SSH 主机密钥"))?;
             ensure!(
                 verified,
-                "known_hosts 中没有匹配的 SSH 主机密钥，请独立核实对端指纹 {actual}"
+                tf!(
+                    "known_hosts 中没有匹配的 SSH 主机密钥，请独立核实对端指纹 {actual}",
+                    "known_hosts has no matching SSH host key. Verify the host fingerprint \
+                     {actual} independently"
+                )
             );
         }
         Ok(true)
@@ -91,7 +100,7 @@ impl SshTunnel {
             db_port != 0
                 && (1..=1024).contains(&db_host.len())
                 && !db_host.chars().any(char::is_control),
-            "无效的 SSH 转发目标"
+            tr("无效的 SSH 转发目标")
         );
         let mut session = timeout(
             IO_TIMEOUT,
@@ -106,15 +115,15 @@ impl SshTunnel {
             ),
         )
         .await
-        .context("连接 SSH 服务器超时")?
-        .context("SSH 握手失败，请核对地址、主机指纹或 ~/.ssh/known_hosts")?;
+        .context(tr("连接 SSH 服务器超时"))?
+        .context(tr("SSH 握手失败，请核对地址、主机指纹或 ~/.ssh/known_hosts"))?;
         let result = timeout(IO_TIMEOUT, authenticate(&mut session, config, secret))
             .await
-            .context("SSH 身份认证超时")??;
-        ensure!(result.success(), "SSH 身份认证被拒绝，请检查账号和凭据");
+            .context(tr("SSH 身份认证超时"))??;
+        ensure!(result.success(), tr("SSH 身份认证被拒绝，请检查账号和凭据"));
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
-            .context("无法创建本地 SSH 隧道")?;
+            .context(tr("无法创建本地 SSH 隧道"))?;
         let local_addr = listener.local_addr()?;
         let cancel = CancellationToken::new();
         let guard = cancel.clone().drop_guard();
@@ -159,21 +168,24 @@ async fn authenticate(
     let user = config.username.as_str();
     match config.auth {
         SshAuth::Password => {
-            let password = secret.context("请填写 SSH 密码")?;
+            let password = secret.context(tr("请填写 SSH 密码"))?;
             Ok(session
                 .authenticate_password(user, password.expose_secret())
                 .await?)
         }
         SshAuth::Key => {
-            let path = config.private_key.as_deref().context("请选择 SSH 私钥")?;
-            let data = read_pem(path).await.context("无法读取 SSH 私钥")?;
+            let path = config
+                .private_key
+                .as_deref()
+                .context(tr("请选择 SSH 私钥"))?;
+            let data = read_pem(path).await.context(tr("无法读取 SSH 私钥"))?;
             let secret = secret.cloned();
             let permit = KEY_DECODERS.acquire().await?;
             let key = spawn_blocking(move || {
                 let _permit = permit;
-                let text = str::from_utf8(&data).context("SSH 私钥编码无效")?;
+                let text = str::from_utf8(&data).context(tr("SSH 私钥编码无效"))?;
                 keys::decode_secret_key(text, secret.as_ref().map(ExposeSecret::expose_secret))
-                    .context("无法解密 SSH 私钥，请核对私钥和口令")
+                    .context(tr("无法解密 SSH 私钥，请核对私钥和口令"))
             })
             .await??;
             let hash = if key.algorithm().is_rsa() {
@@ -241,7 +253,7 @@ async fn forward_channel(
         ),
     )
     .await
-    .context("建立 SSH 转发通道超时")??;
+    .context(tr("建立 SSH 转发通道超时"))??;
     let mut remote = channel.into_stream();
     copy_bidirectional(&mut local, &mut remote).await?;
     Ok(())

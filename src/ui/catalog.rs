@@ -1,8 +1,13 @@
 //! Connect, disconnect and load database objects.
 use super::*;
+use crate::{
+    engine,
+    i18n::{tf, tr},
+};
 
 impl Workspace {
     fn reset_session(&mut self, cx: &mut Context<Self>) {
+        self.release_tools(cx);
         self.structure_request_revision
             .fetch_add(1, Ordering::Relaxed);
         self.er_diagram_revision.fetch_add(1, Ordering::Relaxed);
@@ -12,6 +17,7 @@ impl Workspace {
         self.views_expanded = false;
         self.show_messages = false;
         self.ddl_draft_open = false;
+        self.file_dialog = None;
         self.import_preview = None;
         self.import_proposal = None;
         self.selected_result = 0;
@@ -101,25 +107,26 @@ impl Workspace {
 
     pub(super) fn close_connection(&mut self, cx: &mut Context<Self>) -> bool {
         if self.has_grid_drafts()
+            || self.tools_in_use(cx)
             || self.editing_cell.is_some()
             || self.is_running
             || self.is_importing
             || self.export_cancel.is_some()
         {
-            *self.notice.lock() = "请先完成当前操作，或处理暂存的修改".into();
+            *self.notice.lock() = tr("请先完成当前操作，或处理暂存的修改").into();
             cx.notify();
             return false;
         }
         self.connection_revision.fetch_add(1, Ordering::Relaxed);
         self.reset_session(cx);
-        *self.notice.lock() = "未连接".into();
+        *self.notice.lock() = tr("未连接").into();
         cx.notify();
         true
     }
 
     pub(super) fn connect(&mut self, index: usize, cx: &mut Context<Self>) {
         let Some(config) = self.configs.get(index).cloned() else {
-            *self.notice.lock() = "该连接已被移除".into();
+            *self.notice.lock() = tr("该连接已被移除").into();
             cx.notify();
             return;
         };
@@ -137,19 +144,19 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if self.is_running || self.is_importing || self.export_cancel.is_some() {
-            *self.notice.lock() = "请等待当前操作完成".into();
+            *self.notice.lock() = tr("请等待当前操作完成").into();
             cx.notify();
             return;
         }
         if self.has_grid_drafts() || self.editing_cell.is_some() {
-            *self.notice.lock() = "请先提交或放弃表格修改".into();
+            *self.notice.lock() = tr("请先提交或放弃表格修改").into();
             cx.notify();
             return;
         }
         if !self.permit_session_change(cx) {
             return;
         }
-        if config.kind != DatabaseKind::Sqlite && config.prompt_password && password.is_none() {
+        if config.kind.info().has_login() && config.prompt_password && password.is_none() {
             self.prompt_login(config, false, false, cx);
             return;
         }
@@ -159,7 +166,7 @@ impl Workspace {
         self.completion_provider.set_kind(config.kind.clone());
         let latest_revision = self.connection_revision.clone();
         self.reset_session(cx);
-        *self.notice.lock() = format!("正在连接 {}…", config.name);
+        *self.notice.lock() = tf!("正在连接 {}…", "Connecting to {}…", config.name);
         cx.notify();
         let notice = self.notice.clone();
         let runtime = self.runtime.clone();
@@ -169,20 +176,23 @@ impl Workspace {
                 .run(async move {
                     crate::sql_highlighting::register_dialect_languages();
                     let driver =
-                        connections::open_driver(&config, password.clone(), true, query_logger)
-                            .await?;
+                        engine::open(&config, password.clone(), true, query_logger).await?;
                     let ping_started = std::time::Instant::now();
                     let server = driver.ping().await?;
                     let ping_latency_ms = ping_started.elapsed().as_millis() as u64;
                     let databases = driver.list_databases().await?;
                     let schemas = driver.list_schemas().await?;
                     let current_schema = driver.current_schema().await?;
-                    if matches!(config.kind, DatabaseKind::Postgres | DatabaseKind::Odbc)
+                    if config.kind.info().switches_schema()
                         && let Some(expected) = &config.schema
                     {
                         anyhow::ensure!(
                             current_schema.as_ref() == Some(expected),
-                            "无法切换到 Schema {expected}，请检查名称和权限"
+                            tf!(
+                                "无法切换到 Schema {expected}，请检查名称和权限",
+                                "Cannot switch to schema {expected}. Check the name and \
+                                 permissions"
+                            )
                         );
                     }
                     anyhow::Ok((
@@ -210,7 +220,7 @@ impl Workspace {
                     server_version,
                     latency_ms,
                 )) => {
-                    *notice.lock() = format!("已连接 · {}", active.config.name);
+                    *notice.lock() = tf!("已连接 · {}", "Connected · {}", active.config.name);
                     let _ = this.update(cx, |workspace, cx| {
                         let language = crate::sql_highlighting::language_for(&active.config.kind);
                         for tab in &workspace.query_tabs {
@@ -220,10 +230,8 @@ impl Workspace {
                             });
                         }
                         let mut active = active;
-                        if matches!(
-                            active.config.kind,
-                            DatabaseKind::Postgres | DatabaseKind::Odbc
-                        ) && active.config.schema.is_none()
+                        if active.config.kind.info().switches_schema()
+                            && active.config.schema.is_none()
                         {
                             workspace.resolve_default_schema(
                                 &active.config,
@@ -259,7 +267,11 @@ impl Workspace {
                     });
                 }
                 Err(error) => {
-                    *notice.lock() = format!("连接失败 · {error:#}");
+                    *notice.lock() = tf!(
+                        "连接失败 · {error}",
+                        "Connection failed · {error}",
+                        error = error_text(&error)
+                    );
                     let _ = this.update(cx, |s, cx| {
                         if !temporary && error.is::<::keyring::Error>() && !s.has_overlay() {
                             s.prompt_login(retry, true, false, cx);
@@ -300,7 +312,7 @@ impl Workspace {
 
     pub(super) fn reload_catalog(&mut self, manual: bool, cx: &mut Context<Self>) {
         let Some(active) = self.active.clone() else {
-            *self.notice.lock() = "请先连接数据库".into();
+            *self.notice.lock() = tr("请先连接数据库").into();
             return;
         };
         if self.object_catalog_loading && manual {
@@ -314,7 +326,7 @@ impl Workspace {
         self.object_catalog_loading = true;
         if manual {
             self.load_groups(cx);
-            *self.notice.lock() = "正在加载数据库对象…".into();
+            *self.notice.lock() = tr("正在加载数据库对象…").into();
         }
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -326,7 +338,7 @@ impl Workspace {
                     return;
                 }
                 workspace.object_catalog_loading = false;
-                if workspace.notice.lock().as_str() == "正在加载数据库对象…" {
+                if workspace.notice.lock().as_str() == tr("正在加载数据库对象…") {
                     *workspace.notice.lock() = String::new();
                 }
                 match result {
@@ -349,7 +361,8 @@ impl Workspace {
                         workspace.functions_loaded = true;
                     }
                     Ok(Err(error)) | Err(error) => {
-                        *workspace.notice.lock() = format!("加载对象失败 · {error}");
+                        *workspace.notice.lock() =
+                            tf!("加载对象失败 · {error}", "Could not load objects · {error}");
                     }
                 }
                 cx.notify();
@@ -364,7 +377,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if self.object_catalog_loading {
-            *self.notice.lock() = "请等待对象加载完成".into();
+            *self.notice.lock() = tr("请等待对象加载完成").into();
             cx.notify();
             return;
         }
@@ -390,7 +403,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let Some(active) = self.active.clone() else {
-            *self.notice.lock() = "请先连接数据库".into();
+            *self.notice.lock() = tr("请先连接数据库").into();
             cx.notify();
             return;
         };
@@ -403,7 +416,7 @@ impl Workspace {
         let driver = active.driver;
         let runtime = self.runtime.clone();
         self.object_catalog_loading = true;
-        *self.notice.lock() = "正在加载数据库对象…".into();
+        *self.notice.lock() = tr("正在加载数据库对象…").into();
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = runtime
@@ -432,7 +445,7 @@ impl Workspace {
                     return;
                 }
                 workspace.object_catalog_loading = false;
-                if workspace.notice.lock().as_str() == "正在加载数据库对象…" {
+                if workspace.notice.lock().as_str() == tr("正在加载数据库对象…") {
                     *workspace.notice.lock() = String::new();
                 }
                 match result {
@@ -450,7 +463,8 @@ impl Workspace {
                         workspace.functions_loaded = true;
                     }
                     Ok(Err(error)) | Err(error) => {
-                        *workspace.notice.lock() = format!("加载对象失败 · {error}");
+                        *workspace.notice.lock() =
+                            tf!("加载对象失败 · {error}", "Could not load objects · {error}");
                     }
                 }
                 cx.notify();
@@ -467,7 +481,7 @@ impl Workspace {
             return;
         }
         if !self.databases.iter().any(|candidate| candidate == database) {
-            *self.notice.lock() = "该连接中找不到所选数据库".into();
+            *self.notice.lock() = tr("该连接中找不到所选数据库").into();
             cx.notify();
             return;
         }
@@ -478,15 +492,13 @@ impl Workspace {
         let Some(active) = &self.active else {
             return;
         };
-        if !matches!(
-            active.config.kind,
-            DatabaseKind::Postgres | DatabaseKind::Odbc
-        ) || self.active_schema.as_deref() == Some(schema)
+        if !active.config.kind.info().switches_schema()
+            || self.active_schema.as_deref() == Some(schema)
         {
             return;
         }
         if !self.schemas.iter().any(|candidate| candidate == schema) {
-            *self.notice.lock() = "当前数据库中找不到所选 Schema".into();
+            *self.notice.lock() = tr("当前数据库中找不到所选 Schema").into();
             cx.notify();
             return;
         }
@@ -500,7 +512,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if self.grid_locked() {
-            *self.notice.lock() = "切换前请完成当前操作并处理表格修改".into();
+            *self.notice.lock() = tr("切换前请完成当前操作并处理表格修改").into();
             cx.notify();
             return;
         }
@@ -514,7 +526,7 @@ impl Workspace {
             return;
         };
         let Some(next) = session::catalog_config(&active.config, config, database, schema) else {
-            *self.notice.lock() = "连接配置已更改，请先重新连接".into();
+            *self.notice.lock() = tr("连接配置已更改，请先重新连接").into();
             cx.notify();
             return;
         };
@@ -525,7 +537,12 @@ impl Workspace {
             .filter(|c| !c.is_demo)
             .cloned()
             .collect();
-        self.persist_connection_configs(saved, "数据库选择未能保存", "已保存数据库选择", cx);
+        self.persist_connection_configs(
+            saved,
+            tr("数据库选择未能保存"),
+            tr("已保存数据库选择"),
+            cx,
+        );
         let password = self.session_password.take();
         self.connect_using(next, password, cx);
     }

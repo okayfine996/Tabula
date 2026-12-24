@@ -4,7 +4,10 @@ use anyhow::{Result, ensure};
 use regex::{Regex, RegexBuilder};
 
 use super::*;
-use crate::db::schema::{ForeignKeySchema, TableColumn};
+use crate::{
+    db::schema::{ForeignKeySchema, TableColumn},
+    i18n::{tf, tr},
+};
 
 pub(super) type Changes = BTreeMap<(usize, usize), String>;
 
@@ -20,6 +23,18 @@ pub(super) struct Page {
 }
 
 impl Page {
+    pub fn clone_meta(&self, drafts: GridDraftSnapshot) -> Self {
+        Self {
+            set: self.set.clone(),
+            schema: self.schema.clone(),
+            names: self.names.clone(),
+            order: self.order.clone(),
+            offset: self.offset,
+            drafts,
+            writable: self.writable,
+            kind: self.kind.clone(),
+        }
+    }
     pub fn len(&self) -> usize {
         self.set.rows.len() + self.drafts.inserts.len()
     }
@@ -78,24 +93,30 @@ impl Page {
         let mut staged = self.drafts.clone();
         let mut changes = changes.iter().peekable();
         while let Some(&(&(row, _), _)) = changes.peek() {
-            ensure!(row < self.len(), "记录不在当前页");
+            ensure!(row < self.len(), tr("记录不在当前页"));
             let mut values = self.values(row).to_vec();
             let insert = row.checked_sub(self.set.rows.len());
             let global = self.offset + row;
             while let Some((&(_, col), text)) = changes.next_if(|item| item.0.0 == row) {
                 ensure!(
                     col < values.len() && self.writable(row, col),
-                    "第 {} 行包含不可编辑的字段",
-                    global + 1
+                    tf!(
+                        "第 {} 行包含不可编辑的字段",
+                        "Row {} has a column that cannot be edited",
+                        global + 1
+                    )
                 );
-                let field = self.field(col).context("字段不存在")?;
+                let field = self.field(col).context(tr("字段不存在"))?;
                 let value = parse_grid_input(text, &values[col], &self.kind, Some(field))
-                    .with_context(|| format!("第 {} 行 · {}", global + 1, field.name))?;
+                    .with_context(|| tf!("第 {} 行 · {}", "Row {} · {}", global + 1, field.name))?;
                 ensure!(
                     field.nullable || !matches!(value, DbValue::Null),
-                    "第 {} 行 · {} 不能为空",
-                    global + 1,
-                    field.name
+                    tf!(
+                        "第 {} 行 · {} 不能为空",
+                        "Row {} · {} cannot be null",
+                        global + 1,
+                        field.name
+                    )
                 );
                 values[col] = value;
                 if let Some(index) = insert {
@@ -113,7 +134,7 @@ impl Page {
                 if updated.as_ref() == original.values() {
                     staged.edits.remove(&global);
                 } else {
-                    let schema = self.schema.as_ref().context("没有可用的表结构")?;
+                    let schema = self.schema.as_ref().context(tr("没有可用的表结构"))?;
                     import::build_update_row_statement(
                         &self.kind,
                         &schema.name,
@@ -156,6 +177,7 @@ fn searchable(value: &DbValue) -> Option<Cow<'_, str>> {
     }
 }
 impl Matches {
+    #[cfg(test)]
     pub fn find(
         page: &Page,
         changes: &Changes,
@@ -164,14 +186,38 @@ impl Matches {
         exact: bool,
         case: bool,
     ) -> Result<Self> {
-        ensure!(!needle.is_empty(), "请填写查找内容");
-        let mut pattern = regex::escape(needle);
+        Self::find_with_mode(page, changes, needle, column, exact, case, false)
+    }
+
+    pub fn find_with_mode(
+        page: &Page,
+        changes: &Changes,
+        needle: &str,
+        column: Option<usize>,
+        exact: bool,
+        case: bool,
+        use_regex: bool,
+    ) -> Result<Self> {
+        ensure!(!needle.is_empty(), tr("请填写查找内容"));
+        let mut pattern = if use_regex {
+            needle.to_owned()
+        } else {
+            regex::escape(needle)
+        };
         if exact {
-            pattern = format!(r"\A{pattern}\z");
+            pattern = format!(r"\A(?:{pattern})\z");
         }
         let regex = RegexBuilder::new(&pattern)
             .case_insensitive(!case)
-            .build()?;
+            .size_limit(1 << 20)
+            .dfa_size_limit(1 << 20)
+            .build()
+            .map_err(|err| {
+                anyhow::anyhow!(tf!(
+                    "正则表达式无效 · {err}",
+                    "Invalid regular expression · {err}"
+                ))
+            })?;
         let mut hits = vec![];
         for row in 0..page.len() {
             let values = page.values(row);
@@ -205,11 +251,19 @@ impl Matches {
                             regex,
                         });
                     }
+                    let scalar_replaceable = matches!(
+                        v,
+                        DbValue::Text(_)
+                            | DbValue::Int(_)
+                            | DbValue::Float(_)
+                            | DbValue::Json(_)
+                            | DbValue::DateTime(_)
+                    );
                     hits.push(Match {
                         row,
                         col,
                         label: text.chars().take(180).collect(),
-                        replaceable: matches!(v, DbValue::Text(_))
+                        replaceable: scalar_replaceable
                             && page.writable(row, col)
                             && pending.is_none(),
                     });
@@ -229,25 +283,47 @@ impl Matches {
         with: &str,
         one: Option<usize>,
     ) -> Result<usize> {
-        ensure!(!self.truncated || one.is_some(), "匹配数量较多，请缩小范围");
+        ensure!(
+            !self.truncated || one.is_some(),
+            tr("匹配数量较多，请缩小范围")
+        );
         let mut patch = Changes::new();
         let mut total = 0usize;
         for (i, hit) in self.hits.iter().enumerate() {
             if one.is_some_and(|j| i != j) || !hit.replaceable {
                 continue;
             }
-            let DbValue::Text(text) = &page.values(hit.row)[hit.col] else {
+            let raw_val = &page.values(hit.row)[hit.col];
+            let Some(text_cow) = searchable(raw_val) else {
                 continue;
             };
+            let text = text_cow.as_ref();
             for _ in self.regex.find_iter(text) {
                 total = total.saturating_add(with.len());
-                ensure!(total <= 16 * 1024 * 1024, "新增文本超过 16 MiB，请缩小范围");
+                ensure!(
+                    total <= 16 * 1024 * 1024,
+                    tr("新增文本超过 16 MiB，请缩小范围")
+                );
             }
             let new = self.regex.replace_all(text, regex::NoExpand(with));
             if &*new != text {
                 let key = (hit.row, hit.col);
-                ensure!(!changes.contains_key(&key), "字段已修改，请重新查找");
-                patch.insert(key, grid_edit_text(&DbValue::Text(new.into_owned())));
+                ensure!(!changes.contains_key(&key), tr("字段已修改，请重新查找"));
+                let replacement = if matches!(raw_val, DbValue::Text(_)) {
+                    grid_edit_text(&DbValue::Text(new.into_owned()))
+                } else {
+                    let field = page.field(hit.col);
+                    let _ =
+                        parse_grid_input(&new, raw_val, &page.kind, field).with_context(|| {
+                            tf!(
+                                "第 {} 行替换值无效",
+                                "The replacement for row {} is not valid",
+                                page.offset + hit.row + 1
+                            )
+                        })?;
+                    new.into_owned()
+                };
+                patch.insert(key, replacement);
             }
         }
         let count = patch.len();
@@ -307,6 +383,28 @@ mod tests {
         let staged = page.stage(&edits)?;
         assert_eq!(staged.edits.len(), 4);
         assert_eq!(staged.edits[&11].updated[1], DbValue::Text("NULL".into()));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn regex_find_and_numeric_replace_validate_inputs() -> Result<()> {
+        let mut page = page().await?;
+        let rows = Arc::make_mut(&mut page.set.rows);
+        rows[0][0] = DbValue::Int(100);
+        rows[1][0] = DbValue::Int(200);
+        rows[2][0] = DbValue::Int(305);
+
+        let mut edits = Changes::new();
+        assert!(
+            Matches::find_with_mode(&page, &edits, "[unclosed", Some(0), false, false, true)
+                .is_err()
+        );
+
+        let hits = Matches::find_with_mode(&page, &edits, r"^\d+0$", Some(0), false, false, true)?;
+        assert_eq!(hits.hits.len(), 2);
+        assert_eq!(hits.replace(&page, &mut edits, "999", None)?, 2);
+        assert_eq!(edits[&(0, 0)], "999");
+        assert_eq!(edits[&(1, 0)], "999");
         Ok(())
     }
 }

@@ -1,6 +1,9 @@
 //! Execute, cancel, explain and record SQL queries.
 use super::*;
-use crate::state::QueryOutcome;
+use crate::{
+    i18n::{tf, tr},
+    state::QueryOutcome,
+};
 
 impl Workspace {
     pub(super) fn run_query(
@@ -11,17 +14,17 @@ impl Workspace {
         confirmed: bool,
     ) {
         if self.is_running || self.is_importing || self.export_cancel.is_some() {
-            *self.notice.lock() = "请等待当前操作完成".into();
+            *self.notice.lock() = tr("请等待当前操作完成").into();
             cx.notify();
             return;
         }
         if confirmed && !self.danger_pending {
-            *self.notice.lock() = "没有待确认的操作".into();
+            *self.notice.lock() = tr("没有待确认的操作").into();
             cx.notify();
             return;
         }
         let Some(active) = self.active.clone() else {
-            *self.notice.lock() = "请先连接数据库".into();
+            *self.notice.lock() = tr("请先连接数据库").into();
             cx.notify();
             return;
         };
@@ -53,54 +56,41 @@ impl Workspace {
         } else {
             None
         };
-        let redis_commands = if active.config.kind == DatabaseKind::Redis {
-            match crate::db::redis::parse_commands(&sql) {
-                Ok(commands) => Some(commands),
-                Err(error) => {
-                    *self.notice.lock() = format!("无效的 Redis 命令 · {error}");
+        let sql = if editor_query {
+            let ns = active.config.catalog_namespace();
+            match crate::db::console::translate_console_command(&sql, &active.config.kind, ns) {
+                Some(Ok(translated)) => translated,
+                Some(Err(err)) => {
+                    *self.notice.lock() =
+                        tf!("控制台命令无效 · {err}", "Invalid console command · {err}");
                     cx.notify();
                     return;
                 }
+                None => sql,
             }
         } else {
-            None
+            sql
         };
-        let mongo_commands = if active.config.kind == DatabaseKind::MongoDb {
-            match crate::db::mongodb::parse_commands(&sql) {
-                Ok(commands) => Some(commands),
-                Err(error) => {
-                    *self.notice.lock() = format!("无效的 MongoDB 命令 · {error}");
-                    cx.notify();
-                    return;
-                }
+        let script = match active.dialect().parse_script(&sql) {
+            Ok(script) => script,
+            Err(error) => {
+                let name = active.config.kind.info().name;
+                *self.notice.lock() = tf!(
+                    "无效的 {name} 命令 · {error}",
+                    "Invalid {name} command · {error}",
+                    error = error_text(&error)
+                );
+                cx.notify();
+                return;
             }
-        } else {
-            None
         };
-        let statements = if let Some(commands) = &redis_commands {
-            commands.iter().map(|parts| parts.join(" ")).collect()
-        } else if let Some(commands) = &mongo_commands {
-            commands
-                .iter()
-                .map(|command| serde_json::to_string(command).unwrap_or_default())
-                .collect()
-        } else {
-            crate::db::sql_splitter::split_sql_with_kind(&sql, Some(active.dialect()))
-        };
-        let has_write = if let Some(commands) = &redis_commands {
-            commands
-                .iter()
-                .any(|parts| crate::db::redis::is_write_command(parts))
-        } else if let Some(commands) = &mongo_commands {
-            commands.iter().any(crate::db::mongodb::is_write_command)
-        } else {
-            statements.iter().any(|statement| {
-                crate::db::sql_splitter::is_write_statement_with_kind(
-                    statement,
-                    Some(active.dialect()),
-                )
-            })
-        };
+        let has_write = script.iter().any(|statement| statement.writes);
+        let refresh_catalog = script.iter().any(|statement| statement.changes_catalog);
+        let is_unsafe = script.iter().any(|statement| statement.needs_confirmation);
+        let statements = script
+            .into_iter()
+            .map(|statement| statement.text)
+            .collect::<Vec<_>>();
         let staged = self.has_grid_drafts() || self.editing_cell.is_some();
         let begins_transaction = staged
             && statements.iter().any(|statement| {
@@ -112,7 +102,7 @@ impl Workspace {
                 )
             });
         if staged && (has_write || begins_transaction) {
-            *self.notice.lock() = "请先提交或放弃表格修改".into();
+            *self.notice.lock() = tr("请先提交或放弃表格修改").into();
             cx.notify();
             return;
         }
@@ -120,28 +110,14 @@ impl Workspace {
             if ddl_commit {
                 self.ddl_draft_open = true;
             }
-            *self.notice.lock() = "当前连接为只读，无法写入".into();
+            *self.notice.lock() = tr("当前连接为只读，无法写入").into();
             cx.notify();
             return;
         }
-        let is_unsafe = if let Some(commands) = &redis_commands {
-            commands
-                .iter()
-                .any(|parts| crate::db::redis::is_unsafe_command(parts))
-        } else if let Some(commands) = &mongo_commands {
-            commands.iter().any(crate::db::mongodb::is_unsafe_command)
-        } else {
-            statements.iter().any(|statement| {
-                crate::db::sql_splitter::is_unsafe_statement_with_kind(
-                    statement,
-                    Some(active.dialect()),
-                )
-            })
-        };
         if active.config.safe_mode && !confirmed && is_unsafe {
             self.danger_pending = true;
             self.pending_sql = Some((sql, intent));
-            *self.notice.lock() = "请核对操作内容及目标数据库".into();
+            *self.notice.lock() = tr("请核对操作内容及目标数据库").into();
             cx.notify();
             return;
         }
@@ -172,27 +148,10 @@ impl Workspace {
         let history_database = history_database_name(&active.config);
         let runtime = self.runtime.clone();
         let driver = active.driver.clone();
-        let refresh_catalog = if let Some(commands) = &redis_commands {
-            commands
-                .iter()
-                .any(|parts| crate::db::redis::is_write_command(parts))
-        } else if let Some(commands) = &mongo_commands {
-            commands.iter().any(crate::db::mongodb::is_write_command)
-        } else {
-            statements.iter().any(|statement| {
-                matches!(
-                    crate::db::sql_splitter::words(statement)
-                        .first()
-                        .map(String::as_str),
-                    Some("CREATE" | "ALTER" | "DROP" | "RENAME")
-                )
-            })
-        };
         let query_sql = sql.clone();
-        let private_batch =
-            plan_kind == DatabaseKind::Redis && crate::db::redis::contains_credentials(&sql);
+        let private_batch = plan_kind.has_credentials(&sql);
         let sql = if private_batch {
-            "# 包含认证或配置命令，未保留命令内容".to_string()
+            tr("# 包含认证或配置命令，未保留命令内容").to_string()
         } else {
             sql
         };
@@ -202,6 +161,7 @@ impl Workspace {
         self.is_running = true;
         self.running_editor = query_editor_id;
         self.query_started_at = Some(std::time::Instant::now());
+        notice.lock().clear();
         if editor_query {
             self.show_messages = false;
             self.grid_query = false;
@@ -249,7 +209,7 @@ impl Workspace {
                         _ = cancel.cancelled() => {
                             match driver.cancel_running_query().await {
                                 Ok(()) => None,
-                                Err(error) => Some(Err(error.context("无法中断数据库查询"))),
+                                Err(error) => Some(Err(error.context(tr("无法中断数据库查询")))),
                             }
                         }
                     }
@@ -270,14 +230,8 @@ impl Workspace {
                             QueryOutcome::Cancelled,
                         )
                         .await;
-                    if plan_kind == DatabaseKind::SqlServer {
-                        *output.lock() = "已取消查询，正在重新连接 SQL Server".into();
-                        *notice.lock() =
-                            "已取消查询，当前事务已回滚。正在重新连接 SQL Server".into();
-                    } else {
-                        *output.lock() = "已取消查询".into();
-                        *notice.lock() = "已取消查询".into();
-                    }
+                    *output.lock() = tr("已取消查询").into();
+                    *notice.lock() = tr("已取消查询").into();
                 }
                 Some(Ok(r)) => {
                     if explain_mode.is_some() {
@@ -297,8 +251,12 @@ impl Workspace {
                         )
                         .await;
                     completed_results = Some(r);
-                    *output.lock() = format!("{count} 行 · {}", duration_label(elapsed));
-                    *notice.lock() = "查询完成".into();
+                    *output.lock() = tf!(
+                        "{count} 行 · {}",
+                        "{count} rows · {}",
+                        duration_label(elapsed)
+                    );
+                    *notice.lock() = tr("查询完成").into();
                 }
                 Some(Err(e)) => {
                     *execution_plan.lock() = None;
@@ -312,8 +270,8 @@ impl Workspace {
                             QueryOutcome::Failed,
                         )
                         .await;
-                    *output.lock() = format!("{e:#}");
-                    *notice.lock() = "查询失败".into();
+                    *output.lock() = error_text(&e);
+                    *notice.lock() = tr("查询失败").into();
                 }
             }
             let _ = this.update(cx, |s, cx| {
@@ -364,7 +322,7 @@ impl Workspace {
                     let panel = s.query_tabs[index].panel.clone();
                     panel.update(cx, |_, cx| cx.notify());
                 }
-                s.requested_history_filter = None;
+                s.requested_history = None;
                 s.history_load_revision.fetch_add(1, Ordering::Relaxed);
                 let ends_transaction = (started_with_transaction
                     && !s.editor_transaction().is_open())
@@ -444,7 +402,18 @@ impl Workspace {
         ) {
             statement
         } else {
-            *self.notice.lock() = "光标处没有 SQL 语句".into();
+            *self.notice.lock() = if self
+                .active
+                .as_ref()
+                .is_some_and(|a| a.driver.mongo_database().is_some())
+            {
+                crate::engine::mongodb::driver::syntax_warning(&text).map_or_else(
+                    || tr("请将光标放在 MongoDB 命令中").to_owned(),
+                    |(_, message)| message,
+                )
+            } else {
+                tr("光标处没有 SQL 语句").to_owned()
+            };
             cx.notify();
             return;
         };
@@ -469,7 +438,7 @@ impl Workspace {
         )
         .is_empty()
         {
-            *self.notice.lock() = "请先输入 SQL".into();
+            *self.notice.lock() = tr("请先输入 SQL").into();
             cx.notify();
             return;
         }
@@ -483,49 +452,69 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if self.is_running || self.is_importing || self.export_cancel.is_some() {
-            *self.notice.lock() = "请等待当前操作完成".into();
+            *self.notice.lock() = tr("请等待当前操作完成").into();
             cx.notify();
             return;
         }
         let Some(active) = self.active.as_ref() else {
-            *self.notice.lock() = "请先连接数据库".into();
+            *self.notice.lock() = tr("请先连接数据库").into();
             cx.notify();
             return;
         };
         let Some(input) = self.input.as_ref() else {
             return;
         };
-        let editor = input.read(cx);
-        let selection = editor.selected_text().to_string();
-        let sql = if !selection.trim().is_empty() {
-            selection
-        } else {
-            let text = editor.value().to_string();
-            crate::db::sql_splitter::statement_at_cursor_with_kind(
-                &text,
-                editor.cursor(),
-                Some(active.dialect()),
-            )
-            .unwrap_or_default()
-        };
+        let sql = chosen_statement(input, active.dialect(), cx);
         if let Err(error) = crate::db::explain::explain_sql(active.dialect(), &sql, analyze) {
-            *self.notice.lock() = format!("无法生成执行计划 · {error}");
+            *self.notice.lock() = tf!(
+                "无法生成执行计划 · {error}",
+                "Cannot create the explain plan · {error}"
+            );
             cx.notify();
             return;
         }
         self.run_editor(sql, QueryIntent::Explain(analyze), window, cx);
     }
 
+    pub(super) fn run_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(active), Some(input)) = (self.active.as_ref(), self.input.as_ref()) else {
+            return;
+        };
+        let sql = chosen_statement(input, active.dialect(), cx);
+        match crate::db::explain::profile_sql(active.dialect(), &sql) {
+            Ok(sql) => self.run_editor(sql, QueryIntent::Editor, window, cx),
+            Err(error) => {
+                *self.notice.lock() = tf!("无法剖析 · {error}", "Cannot profile · {error}");
+                cx.notify();
+            }
+        }
+    }
+
     pub(super) fn cancel_query(&mut self) {
         if let Some(token) = &self.query_cancel {
             token.cancel();
-            *self.notice.lock() = "正在取消查询…".into();
+            *self.notice.lock() = tr("正在取消查询…").into();
         } else if let Some(token) = &self.export_cancel {
             token.cancel();
-            *self.notice.lock() = "正在取消导出…".into();
+            *self.notice.lock() = tr("正在取消导出…").into();
         } else if let Some(token) = &self.restore_cancel {
             token.cancel();
-            *self.notice.lock() = "正在停止执行 SQL 文件…".into();
+            *self.notice.lock() = tr("正在停止执行 SQL 文件…").into();
         }
     }
+}
+
+/// The selected text, or the statement at the cursor.
+fn chosen_statement(input: &Entity<EditorState>, kind: &DatabaseKind, cx: &App) -> String {
+    let editor = input.read(cx);
+    let selection = editor.selected_text().to_string();
+    if !selection.trim().is_empty() {
+        return selection;
+    }
+    crate::db::sql_splitter::statement_at_cursor_with_kind(
+        editor.value().as_ref(),
+        editor.cursor(),
+        Some(kind),
+    )
+    .unwrap_or_default()
 }

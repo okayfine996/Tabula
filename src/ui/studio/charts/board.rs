@@ -1,6 +1,12 @@
-use super::*;
+use dbtools::charts::{
+    filter::{Filter, MAX_FILTERS},
+    scene::Hit,
+};
 
-fn library(config: &ConnectionConfig) -> anyhow::Result<Library> {
+use super::*;
+use crate::i18n::{tf, tr};
+
+pub(super) fn library(config: &ConnectionConfig) -> anyhow::Result<Library> {
     Library::scoped("dashboards.json", config)
 }
 
@@ -40,7 +46,7 @@ impl Studio {
         let config = self.active.config.clone();
         self.charts.leave_dashboard();
         self.run(
-            "读取本地看板",
+            tr("读取本地看板"),
             move |_| async move {
                 let b = library(&config)?.load::<Board>()?;
                 b.data.validate()?;
@@ -53,7 +59,12 @@ impl Studio {
             cx,
         )
     }
-    pub(super) fn save_board(&mut self, mut board: Snapshot<Board>, page: usize, cx: &mut Context<Self>) {
+    pub(super) fn save_board(
+        &mut self,
+        mut board: Snapshot<Board>,
+        page: usize,
+        cx: &mut Context<Self>,
+    ) {
         if self.busy.is_some() {
             return;
         }
@@ -62,9 +73,14 @@ impl Studio {
         board.data.pages.retain(|p| !p.charts.is_empty());
         let db = self.source();
         let objects = self.objects.clone();
-        let filter_new_chart = self.page == Page::Charts && board.data.pages.get(page).is_some_and(|p| !p.filters.is_empty());
+        let filter_new_chart = self.page == Page::Charts
+            && board
+                .data
+                .pages
+                .get(page)
+                .is_some_and(|p| !p.filters.is_empty() || !p.slicers.is_empty());
         self.run(
-            "保存本地看板",
+            tr("保存本地看板"),
             move |cancel| async move {
                 board.data.validate()?;
                 if filter_new_chart {
@@ -89,7 +105,7 @@ impl Studio {
             return;
         };
         if c.edited {
-            self.error = Some("请先更新图表".into());
+            self.error = Some(tr("请先更新图表").into());
             cx.notify();
             return;
         }
@@ -99,7 +115,7 @@ impl Studio {
                 .data
                 .pages
                 .get(c.page)
-                .map_or("概览", |p| p.name.as_str())
+                .map_or(tr("概览"), |p| p.name.as_str())
         } else {
             input.trim()
         }
@@ -126,10 +142,13 @@ impl Studio {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
-        let selected = pages.get(c.page).cloned().unwrap_or_else(|| "概览".into());
+        let selected = pages
+            .get(c.page)
+            .cloned()
+            .unwrap_or_else(|| tr("概览").into());
         footer()
             .child(
-                icon_btn("pin-cancel", I::ArrowLeft, "返回图表")
+                icon_btn("pin-cancel", I::ArrowLeft, tr("返回图表"))
                     .disabled(busy)
                     .on_click(cx.listener(|s, _, _, cx| {
                         s.charts.adding = false;
@@ -154,16 +173,16 @@ impl Studio {
                     Input::new(&c.page_name)
                         .small()
                         .disabled(busy)
-                        .aria_label("输入新页面名，留空加入左侧看板"),
+                        .aria_label(tr("输入新页面名，留空加入左侧看板")),
                 ),
             )
             .child(caption(if compact {
-                "本地保存分组与指标"
+                tr("本地保存分组与指标")
             } else {
-                "填写名称新建页面，分组与指标将保存在本机"
+                tr("填写名称新建页面，分组与指标将保存在本机")
             }))
             .child(
-                action_btn("pin-commit", I::Save, "保存")
+                action_btn("pin-commit", I::Save, tr("保存"))
                     .disabled(busy || c.board.is_none() || c.edited)
                     .on_click(cx.listener(|s, _, w, cx| {
                         s.pin_chart(cx);
@@ -192,6 +211,11 @@ impl Studio {
                 p.charts.remove(i);
                 let remaining = p.fields();
                 p.filters.retain(|filter| remaining.contains(&filter.field));
+                p.slicers.retain(|slicer| remaining.contains(&slicer.field));
+                for control in &mut p.slicers {
+                    control.choices = None;
+                    control.truncated = false;
+                }
             }
             Edit::Remove => {
                 self.charts.deleting = Some(i);
@@ -202,7 +226,7 @@ impl Studio {
         }
         self.save_board(board, page, cx);
     }
-    fn refresh_board(&mut self, automatically: bool, cx: &mut Context<Self>) {
+    pub(super) fn refresh_board(&mut self, automatically: bool, cx: &mut Context<Self>) {
         if self.busy.is_some() || self.page != Page::Dashboard {
             return;
         }
@@ -218,7 +242,7 @@ impl Studio {
         let db = self.source();
         let objects = self.objects.clone();
         self.run(
-            "刷新看板",
+            tr("刷新看板"),
             move |cancel| async move {
                 let n = board.data.refresh(page, &db, &objects, &cancel).await?;
                 let board = if n > 0 && !automatically {
@@ -231,7 +255,10 @@ impl Studio {
             move |s, (n, b), _| {
                 s.charts.board = Some(b);
                 if !automatically {
-                    s.message = Some(format!("已刷新 {n} 幅表图，查询快照保持原样"));
+                    s.message = Some(tf!(
+                        "已刷新 {n} 幅图表，快照保持原样",
+                        "{n} charts refreshed. Snapshots stay the same"
+                    ));
                 }
             },
             cx,
@@ -259,7 +286,7 @@ impl Studio {
                             cx.notify();
                             return true;
                         }
-                        if s.charts.deleting.is_none() && !s.charts.editing_filters() {
+                        if s.charts.deleting.is_none() && !s.charts.editing_controls() {
                             s.refresh_board(true, cx);
                         }
                         false
@@ -271,18 +298,114 @@ impl Studio {
             }
         }));
     }
+    fn pick_chart_group(&mut self, identity: usize, hit: Hit, cx: &mut Context<Self>) {
+        if self.busy.is_some() || self.charts.editing_controls() || self.charts.deleting.is_some() {
+            return;
+        }
+        let Some(page) = self.charts.current_page() else {
+            return;
+        };
+        let Some(graph) = page.charts.iter().find(|g| g.identity == identity) else {
+            return;
+        };
+        let rules = match Filter::for_hit(graph, hit) {
+            Ok(filter) => filter,
+            Err(e) => {
+                self.error = Some(tf!(
+                    "无法按分组筛选 · {e}",
+                    "Cannot filter by group · {e}",
+                    e = error_text(&e)
+                ));
+                cx.notify();
+                return;
+            }
+        };
+        let mut next = page.filters.clone();
+        if rules.iter().all(|f| next.contains(f)) {
+            next.retain(|f| !rules.contains(f));
+        } else {
+            for filter in rules {
+                if !next.contains(&filter) {
+                    next.push(filter);
+                }
+            }
+            if next.len() > MAX_FILTERS {
+                self.error = Some(tr("当前页筛选条件已达上限，请先移除部分条件。").into());
+                cx.notify();
+                return;
+            }
+        }
+        self.preview_filters(next, cx);
+    }
+
+    fn pick_group_menu(&self, graph: &Graph, cx: &Context<Self>) -> AnyElement {
+        let key = graph.identity;
+        let labels = graph
+            .points
+            .iter()
+            .map(|p| {
+                let values = p
+                    .cells
+                    .iter()
+                    .zip(&graph.series)
+                    .enumerate()
+                    .filter(|(_, (v, _))| v.is_some())
+                    .map(|(col, (_, name))| (col, name.clone()))
+                    .collect::<Vec<_>>();
+                (p.label.clone(), values)
+            })
+            .collect::<Vec<_>>();
+        let owner = cx.weak_entity();
+        icon_btn(("pick-group", key), I::ListFilter, tr("按图中分组筛选"))
+            .dropdown_menu(move |menu, window, cx| {
+                let rem = window.rem_size();
+                let mut menu = menu.min_w(rem * 9.).max_h(rem * 17.).scrollable(true);
+                for (rank, (label, values)) in labels.iter().enumerate() {
+                    let target = owner.clone();
+                    let item = move |text: String, series: Option<usize>| {
+                        let weak = target.clone();
+                        PopupMenuItem::new(text).on_click(move |_, _, app| {
+                            let _ = weak.update(app, |s, cx| {
+                                s.pick_chart_group(key, Hit { rank, series }, cx)
+                            });
+                        })
+                    };
+                    if values.is_empty() {
+                        menu = menu.item(item(label.clone(), None));
+                    } else {
+                        let values = values.clone();
+                        menu = menu.submenu(label.clone(), window, cx, move |sub, _, _| {
+                            let mut sub = sub
+                                .min_w(rem * 9.)
+                                .max_h(rem * 17.)
+                                .scrollable(true)
+                                .item(item(tr("全部系列").into(), None));
+                            for (index, name) in &values {
+                                sub = sub.item(item(name.clone(), Some(*index)));
+                            }
+                            sub
+                        });
+                    }
+                }
+                menu
+            })
+            .into_any_element()
+    }
+
     fn board_card(
         &self,
         i: usize,
         g: &Graph,
         total: usize,
-        max_plot_width: f32,
+        plot_height: Option<f32>,
         cx: &Context<Self>,
     ) -> Div {
         let c = &self.charts;
         let zoom = c.zoom == Some(i);
         let busy = self.busy.is_some();
         let selected = c.deleting == Some(i);
+        let key = g.identity;
+        let picking = g.live() && !busy && !c.editing_controls() && c.deleting.is_none();
         let top = row()
             .gap_1()
             .w_full()
@@ -295,28 +418,39 @@ impl Studio {
                     .truncate()
                     .child(g.title.clone()),
             )
-            .when(!c.presenting && !zoom && !selected && c.controls.preview.is_none() && !c.editing_filters(), |r| {
-                r.child(
-                    icon_btn(("chart-prev", i), I::ArrowLeft, "前移")
-                        .disabled(busy || i == 0)
-                        .on_click(
-                            cx.listener(move |s, _, _, cx| s.edit_card(i, Edit::Earlier, cx)),
-                        ),
-                )
-                .child(
-                    icon_btn(("chart-next", i), I::ArrowRight, "后移")
-                        .disabled(busy || i + 1 == total)
-                        .on_click(cx.listener(move |s, _, _, cx| s.edit_card(i, Edit::Later, cx))),
-                )
-                .child(
-                    icon_btn(("chart-remove", i), I::Trash, "从看板移除")
-                        .disabled(busy)
-                        .on_click(cx.listener(move |s, _, _, cx| s.edit_card(i, Edit::Remove, cx))),
-                )
-            })
+            .when(
+                !c.presenting
+                    && !zoom
+                    && !selected
+                    && c.controls.preview.is_none()
+                    && !c.editing_controls(),
+                |r| {
+                    r.child(
+                        icon_btn(("chart-prev", key), I::ArrowLeft, tr("前移"))
+                            .disabled(busy || i == 0)
+                            .on_click(
+                                cx.listener(move |s, _, _, cx| s.edit_card(i, Edit::Earlier, cx)),
+                            ),
+                    )
+                    .child(
+                        icon_btn(("chart-next", key), I::ArrowRight, tr("后移"))
+                            .disabled(busy || i + 1 == total)
+                            .on_click(
+                                cx.listener(move |s, _, _, cx| s.edit_card(i, Edit::Later, cx)),
+                            ),
+                    )
+                    .child(
+                        icon_btn(("chart-remove", key), I::Trash, tr("从看板移除"))
+                            .disabled(busy)
+                            .on_click(
+                                cx.listener(move |s, _, _, cx| s.edit_card(i, Edit::Remove, cx)),
+                            ),
+                    )
+                },
+            )
             .when(selected, |r| {
                 r.child(
-                    tool(("cancel-remove", i), I::X, "取消")
+                    tool(("cancel-remove", key), I::X, tr("取消"))
                         .disabled(busy)
                         .on_click(cx.listener(|s, _, _, cx| {
                             s.charts.deleting = None;
@@ -324,18 +458,25 @@ impl Studio {
                         })),
                 )
                 .child(
-                    tool(("remove-now", i), I::Trash, "确认移除")
+                    tool(("remove-now", key), I::Trash, tr("确认移除"))
                         .text_color(danger())
                         .disabled(busy)
                         .on_click(cx.listener(move |s, _, _, cx| s.edit_card(i, Edit::Remove, cx))),
                 )
             })
+            .when(picking && !g.points.is_empty(), |r| {
+                r.child(self.pick_group_menu(g, cx))
+            })
             .when(!selected, |r| {
                 r.child(
                     icon_btn(
-                        ("chart-zoom", i),
+                        ("chart-zoom", key),
                         if zoom { I::Minimize } else { I::Maximize },
-                        if zoom { "收起" } else { "图表详情" },
+                        if zoom {
+                            tr("收起")
+                        } else {
+                            tr("图表详情")
+                        },
                     )
                     .on_click(cx.listener(move |s, _, _, cx| {
                         s.charts.deleting = None;
@@ -345,8 +486,28 @@ impl Studio {
                 )
             });
         let linked = c.current_page().map_or(0, |page| page.linked(g));
-        let desc = format!("{} · {} · {} 行{} · {}", g.spec.kind.label(), g.table.as_deref().unwrap_or("查询快照"), g.used,
-            if linked > 0 { format!(" · 已筛选 {linked} 项") } else { String::new() }, g.updated);
+        let desc = tf!(
+            "{} · {} · {} 行{} · {}",
+            "{} · {} · {} rows{} · {}",
+            g.spec.kind.label(),
+            g.origin()
+                .map_or_else(|| tr("查询快照").to_owned(), |o| o.label().to_owned()),
+            g.used,
+            if linked > 0 {
+                tf!(" · 已筛选 {linked} 项", " · {linked} filters applied")
+            } else {
+                String::new()
+            },
+            g.updated
+        );
+        let chart_el = if picking {
+            let weak = cx.weak_entity();
+            plot::plot_clickable(g, plot_height, move |rank, _, app| {
+                let _ = weak.update(app, |s, cx| s.pick_chart_group(key, rank, cx));
+            })
+        } else {
+            plot::plot(g, plot_height)
+        };
         let body = column()
             .flex_1()
             .min_w_0()
@@ -359,12 +520,11 @@ impl Studio {
             .child(top)
             .child(caption(desc).truncate())
             .child(
-                row().justify_center().w_full().flex_shrink_0().child(
-                    div()
-                        .w_full()
-                        .max_w(px(max_plot_width))
-                        .child(plot::plot(g)),
-                ),
+                row()
+                    .justify_center()
+                    .w_full()
+                    .flex_shrink_0()
+                    .child(chart_el),
             );
         if !zoom {
             return body;
@@ -375,33 +535,16 @@ impl Studio {
                 .py_1()
                 .child(caption(g.annotation()).truncate())
                 .child(div().flex_1())
-                .when(g.table.is_some(), |row| {
+                .when(g.live(), |row| {
                     row.child(
-                        tool("chart-use", I::ChartColumn, "用作模板")
+                        tool("chart-use", I::ChartColumn, tr("用作模板"))
                             .disabled(busy)
                             .on_click(
                                 cx.listener(move |s, _, w, cx| s.edit_chart_template(i, w, cx)),
                             ),
                     )
                 })
-                .child(
-                    tool("zoom-svg", I::Download, "SVG")
-                        .disabled(busy)
-                        .on_click(cx.listener(move |s, _, _, cx| {
-                            if let Some(g) = s.saved_graph(i) {
-                                s.save_text("chart.svg", g.svg(), cx)
-                            }
-                        })),
-                )
-                .child(
-                    tool("zoom-csv", I::FileSpreadsheet, "CSV")
-                        .disabled(busy)
-                        .on_click(cx.listener(move |s, _, _, cx| {
-                            if let Some(g) = s.saved_graph(i) {
-                                s.chart_csv(g.csv(), cx)
-                            }
-                        })),
-                ),
+                .child(Output::Card(key).menu(self, cx)),
         )
         .child(plot::data_table(g))
     }
@@ -413,16 +556,23 @@ impl Studio {
         let Some(g) = self.saved_graph(i).cloned() else {
             return;
         };
-        let Some(table) = g.table else { return };
-        if !self.objects.contains(&table) {
-            self.error = Some("数据表或视图已不存在".into());
-            cx.notify();
-            return;
-        }
+        let picker = match g.origin() {
+            None => return,
+            Some(Origin::Query(sql)) => Picker::query(sql, g.limit),
+            Some(Origin::Table(table)) if self.objects.contains(&table) => {
+                Picker::specific(table, g.limit)
+            }
+            Some(Origin::Table(_)) => {
+                self.error = Some(tr("数据表或视图已不存在").into());
+                cx.notify();
+                return;
+            }
+        };
         self.charts.leave_dashboard();
         self.page = Page::Charts;
         let c = &mut self.charts;
-        c.picker = Picker::specific(table, g.limit);
+        c.picker = picker;
+        c.query = None;
         c.title.update(cx, |t, cx| t.set_value(g.title, w, cx));
         c.filter
             .update(cx, |t, cx| t.set_value(g.spec.filter.clone(), w, cx));
@@ -433,12 +583,12 @@ impl Studio {
         c.sample = None;
         let request = self.charts.picker.request(self);
         self.run(
-            "读取图表数据",
+            tr("读取图表数据"),
             move |_| async move {
                 let sample = request.load().await?;
                 anyhow::ensure!(
                     sample.set.columns.iter().map(|c| &c.name).eq(&g.fields),
-                    "数据源字段已变化，请重新选择字段"
+                    tr("数据源字段已变化，请重新选择字段")
                 );
                 Ok(sample)
             },
@@ -459,10 +609,10 @@ impl Studio {
     ) -> Div {
         let c = &self.charts;
         let busy = self.busy.is_some();
-        let add = tool("new-chart", I::Plus, "添加图表")
+        let add = tool("new-chart", I::Plus, tr("添加图表"))
             .disabled(busy)
             .on_click(cx.listener(|s, _, w, cx| s.change_page(Page::Charts, w, cx)));
-        let reload = icon_btn("reload-board", I::FolderOpen, "重新载入本地看板")
+        let reload = icon_btn("reload-board", I::FolderOpen, tr("重新载入本地看板"))
             .disabled(busy)
             .on_click(cx.listener(|s, _, _, cx| s.load_dashboard(cx)));
         let root = column().flex_1().overflow_hidden();
@@ -476,17 +626,22 @@ impl Studio {
                 .child(toolbar().child(add).child(div().flex_1()).child(reload))
                 .child(blank(
                     I::LayoutGrid,
-                    "将常用图表放在一起",
-                    "在图表分析中选择数据源，点击「加入看板」保存到本机。",
+                    tr("将常用图表放在一起"),
+                    tr("在图表分析中选择数据源，点击「加入看板」保存到本机。"),
                 ));
         };
-        let Some(page) = c.current_page() else { return root.child(reload) };
-        let live = page.charts.iter().filter(|g| g.table.is_some()).count();
+        let Some(page) = c.current_page() else {
+            return root.child(reload);
+        };
+        if let Some(draft) = &c.controls.note {
+            return root.child(self.board_note_editor(draft, cx));
+        }
+        let live = page.charts.iter().filter(|g| g.live()).count();
         let timer = |seconds: u64| {
             if seconds == 0 {
-                "手动刷新".to_string()
+                tr("手动刷新").to_string()
             } else {
-                format!("{seconds} 秒")
+                tf!("{seconds} 秒", "{seconds} seconds")
             }
         };
         let intervals = [0, 15, 30, 60, 120, 300];
@@ -503,13 +658,33 @@ impl Studio {
                     s.charts.presenting = presenting;
                 },
             ))
-            .when(!c.presenting, |r| r.child(add))
-            .when(live > 0, |r| r.child(
-                tool("board-filter", I::ListFilter, "筛选")
-                    .disabled(busy)
-                    .when(c.editing_filters(), |b| b.text_color(accent()))
-                    .on_click(cx.listener(|s, _, w, cx| s.edit_filter(None, w, cx)))
-            ))
+            .when(!c.presenting, |r| {
+                r.child(if compact {
+                    icon_btn("new-chart", I::Plus, tr("添加图表"))
+                        .disabled(busy)
+                        .on_click(cx.listener(|s, _, w, cx| s.change_page(Page::Charts, w, cx)))
+                } else {
+                    add
+                })
+            })
+            .when(live > 0, |r| {
+                r.child(
+                    tool("board-filter", I::ListFilter, tr("筛选"))
+                        .disabled(busy)
+                        .when(c.editing_controls(), |b| b.text_color(accent()))
+                        .on_click(cx.listener(|s, _, w, cx| s.edit_filter(None, w, cx))),
+                )
+                .when(!c.presenting, |r| {
+                    r.child(self.slicer_menu(page, compact, cx))
+                })
+            })
+            .when(!c.presenting, |r| {
+                r.child(
+                    icon_btn("board-note", I::FileText, tr("编辑看板说明…"))
+                        .disabled(busy || c.editing_controls() || c.deleting.is_some())
+                        .on_click(cx.listener(|s, _, w, cx| s.edit_board_note(w, cx))),
+                )
+            })
             .child(div().flex_1())
             .when(live > 0, |r| {
                 r.child(choice(
@@ -518,32 +693,36 @@ impl Studio {
                     timer(c.interval),
                     intervals.into_iter().map(timer).collect(),
                     cx,
-                    move |s, i, _, cx| { if let Some(&value) = intervals.get(i) { s.set_board_interval(value, cx); } },
+                    move |s, i, _, cx| {
+                        if let Some(&value) = intervals.get(i) {
+                            s.set_board_interval(value, cx);
+                        }
+                    },
                 ))
                 .child(
-                    icon_btn("board-refresh", I::RefreshCw, if c.controls.preview.is_some() { "刷新本次筛选结果" } else { "刷新并保存本页表图" })
-                        .disabled(busy)
-                        .on_click(cx.listener(|s, _, _, cx| s.refresh_board(false, cx))),
+                    icon_btn(
+                        "board-refresh",
+                        I::RefreshCw,
+                        if c.controls.preview.is_some() {
+                            tr("刷新本次预览")
+                        } else {
+                            tr("刷新并保存本页图表")
+                        },
+                    )
+                    .disabled(busy)
+                    .on_click(cx.listener(|s, _, _, cx| s.refresh_board(false, cx))),
                 )
             })
             .when(!c.presenting, |r| {
-                r.child(reload).child(
-                    tool("board-html", I::Download, "HTML")
-                        .disabled(busy)
-                        .on_click(cx.listener(|s, _, _, cx| {
-                            if let Some(p) = s.charts.current_page() {
-                                s.save_text("dashboard.html", p.html(), cx)
-                            }
-                        })),
-                )
+                r.child(reload).child(Output::Dashboard.menu(self, cx))
             })
             .child(
                 switch(
                     "board-present",
                     if c.presenting {
-                        "退出演示"
+                        tr("退出演示")
                     } else {
-                        "演示"
+                        tr("演示")
                     },
                     c.presenting,
                 )
@@ -554,16 +733,39 @@ impl Studio {
                 })),
             );
         let cards = page.charts.len();
-        let max_plot_width =
-            ((height - 260. - if self.message.is_some() { 32. } else { 0. }) * 640. / 300.)
-                .clamp(390., 800.);
+        // Fit a single chart in the visible page. A dense grid uses the
+        // chart aspect ratio so both cells in each row stay aligned.
+        let mut space = height - 212.;
+        if !c.presenting {
+            space -= 38.;
+        }
+        if self.message.is_some() || self.error.is_some() {
+            space -= 34.;
+        }
+        if !page.filters.is_empty() || c.controls.preview.is_some() {
+            space -= 42.;
+        }
+        if !page.slicers.is_empty() {
+            space -= 14. + page.slicers.len() as f32 * 37.;
+        }
+        if !page.note.is_empty() && c.zoom.is_none() {
+            space -= 30. + 23. * page.note.blocks.len() as f32;
+        }
+        let plot_height =
+            (c.zoom.is_some() || compact || cards == 1).then_some(space.clamp(160., 382.));
         let mut content = column().p_3().gap_3().bg(panel());
-        if let Some(i) = c.zoom.filter(|i| *i < cards) {
+        if !page.note.is_empty() && c.zoom.is_none() {
+            content = content.child(note::render(&page.note));
+        }
+        if !page.slicers.is_empty() {
+            content = content.child(self.slicers(page, compact, cx));
+        }
+        if let Some((i, graph)) = c.zoom.and_then(|i| page.charts.get(i).map(|g| (i, g))) {
             content = content.child(row().flex_shrink_0().child(self.board_card(
                 i,
-                &page.charts[i],
+                graph,
                 cards,
-                max_plot_width,
+                plot_height,
                 cx,
             )));
         } else {
@@ -571,7 +773,7 @@ impl Studio {
             for (n, group) in page.charts.chunks(cols).enumerate() {
                 let mut row = row().flex_shrink_0().w_full().gap_3();
                 for (j, g) in group.iter().enumerate() {
-                    row = row.child(self.board_card(n * cols + j, g, cards, max_plot_width, cx));
+                    row = row.child(self.board_card(n * cols + j, g, cards, plot_height, cx));
                 }
                 if group.len() < cols {
                     row = row.child(div().flex_1());
@@ -586,18 +788,19 @@ impl Studio {
                 r.child(
                     footer()
                         .h(px(38.))
-                        .child(caption(format!(
-                            "{} 页 · 本页 {live} 幅表图 · {} 幅查询快照",
+                        .child(caption(tf!(
+                            "{} 页 · 本页 {live} 幅实时图表 · {} 幅快照",
+                            "{} pages · {live} live charts on this page · {} snapshots",
                             pages.len(),
                             cards - live
                         )))
                         .child(div().flex_1())
                         .child(caption(if c.controls.preview.is_some() {
-                            "本次筛选未保存"
+                            tr("预览尚未保存")
                         } else if c.interval > 0 {
-                            "自动刷新仅在本页生效"
+                            tr("自动刷新仅在本页生效")
                         } else {
-                            "快照保留保存时的数据"
+                            tr("快照保留保存时的数据")
                         })),
                 )
             })

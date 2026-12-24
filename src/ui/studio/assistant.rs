@@ -5,7 +5,10 @@ use dbtools::{
 };
 
 use super::*;
-use crate::config::settings::AppSettings;
+use crate::{
+    config::settings::AppSettings,
+    i18n::{tf, tr},
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum View {
@@ -15,7 +18,17 @@ enum View {
     ConfirmDelete,
 }
 
+/// What to fill in when the assistant opens for an object or a failed query. Nothing is sent
+/// until the user has reviewed it.
+pub(in crate::ui) struct Preset {
+    pub action: &'static str,
+    pub tables: Vec<String>,
+    pub question: String,
+    pub with_sql: bool,
+}
+
 pub(super) struct Assistant {
+    preset: Option<Preset>,
     book: Shared,
     settings: AppSettings,
     editor: Option<Entity<EditorState>>,
@@ -47,20 +60,22 @@ impl Assistant {
         w: &mut Window,
         cx: &mut Context<Studio>,
     ) -> Self {
-        let model = text_input("模型名称", &settings.ai_model, w, cx);
-        let question = cx.new(|cx| TextareaState::new(w, cx).placeholder("输入问题或补充要求…"));
+        let model = text_input(tr("模型名称"), &settings.ai_model, w, cx);
+        let question =
+            cx.new(|cx| TextareaState::new(w, cx).placeholder(tr("输入问题或补充要求…")));
         let instruction = cx.new(|cx| {
-            TextareaState::new(w, cx).placeholder("写下每次使用这个操作时需要发送的指令…")
+            TextareaState::new(w, cx).placeholder(tr("写下每次使用这个操作时需要发送的指令…"))
         });
         Self {
+            preset: None,
             book,
             settings,
             editor,
             model,
             question,
             instruction,
-            other: text_input("第二个模型", "", w, cx),
-            action_name: text_input("操作名称", "", w, cx),
+            other: text_input(tr("第二个模型"), "", w, cx),
+            action_name: text_input(tr("操作名称"), "", w, cx),
             compare: false,
             history: true,
             with_sql: false,
@@ -87,7 +102,7 @@ impl Assistant {
         let instruction = self
             .actions
             .as_ref()
-            .context("请先读取本地操作")?
+            .context(tr("请先读取本地操作"))?
             .data
             .instruction(&self.action)?
             .to_string();
@@ -99,7 +114,7 @@ impl Assistant {
             let editor = self
                 .editor
                 .as_ref()
-                .context("请打开一个查询标签页")?
+                .context(tr("请打开一个查询标签页"))?
                 .read(cx);
             let input = editor.value();
             let range = editor.selected_range();
@@ -109,9 +124,9 @@ impl Assistant {
                     editor.cursor(),
                     Some(kind),
                 )
-                .context("请将光标放在查询中")?
+                .context(tr("请将光标放在查询中"))?
             } else {
-                input.get(range).context("请重新选择 SQL")?.to_owned()
+                input.get(range).context(tr("请重新选择 SQL"))?.to_owned()
             })
         } else {
             None
@@ -146,7 +161,7 @@ impl Assistant {
             ));
         }
         let Some((_, reader)) = &self.reading else {
-            return div().child("无法打开对话内容");
+            return div().child(tr("无法打开对话内容"));
         };
         div().flex_1().min_h_0().px_3().py_1().child(
             Editor::new(reader)
@@ -154,22 +169,59 @@ impl Assistant {
                 .bordered(false)
                 .appearance(false)
                 .h(relative(1.))
-                .aria_label("对话内容")
+                .aria_label(tr("对话内容"))
                 .text_size(px(13.))
                 .line_height(relative(1.6)),
         )
     }
 }
 
+impl Workspace {
+    pub(in crate::ui) fn ask_assistant(
+        &mut self,
+        preset: Preset,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_tool(Page::Assistant, None, w, cx);
+        if let Some(studio) = self.studio.clone() {
+            studio.update(cx, |s, cx| {
+                if s.page != Page::Assistant {
+                    return;
+                }
+                let question = preset.question.clone();
+                s.assistant
+                    .question
+                    .update(cx, |input, cx| input.set_value(question, w, cx));
+                s.assistant.preset = Some(preset);
+                if s.busy.is_none() {
+                    s.apply_preset(cx);
+                }
+            });
+        }
+    }
+}
+
 impl Studio {
+    fn apply_preset(&mut self, cx: &mut Context<Self>) {
+        let Some(preset) = self.assistant.preset.take() else {
+            return;
+        };
+        self.assistant.action = preset.action.into();
+        self.assistant.with_sql = preset.with_sql && self.assistant.editor.is_some();
+        self.picker.set(self.objects.clone(), preset.tables, 20);
+        cx.notify();
+    }
+
     pub(super) fn init_assistant(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.assistant.reset_dialog();
         self.picker.clear_filter(w, cx);
         self.picker.set(self.objects.clone(), vec![], 20);
         self.run(
-            "正在读取本地操作",
+            tr("正在读取本地操作"),
             move |_| async move { Library::local("ai-actions.json")?.load::<Actions>() },
-            |s, actions, _| {
+            |s, actions, cx| {
+                s.apply_preset(cx);
                 if actions.data.instruction(&s.assistant.action).is_err() {
                     s.assistant.action = "自由提问".into();
                 }
@@ -196,7 +248,7 @@ impl Studio {
         let db = self.source();
         let settings = self.assistant.settings.clone();
         self.run(
-            "正在整理发送内容",
+            tr("正在整理发送内容"),
             move |cancel| async move { draft.prepare(&db, settings, &cancel).await },
             |s, request, _| {
                 s.assistant.request = Some(Arc::new(request));
@@ -209,7 +261,7 @@ impl Studio {
             return;
         };
         self.run(
-            "正在等待模型回复",
+            tr("正在等待模型回复"),
             move |cancel| async move { request.send(&cancel).await },
             |s, turn, _| {
                 let success = turn.answers.iter().any(|a| !a.failed);
@@ -271,13 +323,13 @@ impl Studio {
     ) {
         self.writing = true;
         self.run(
-            "正在保存本地操作",
+            tr("正在保存本地操作"),
             move |_| async move { Library::local("ai-actions.json")?.save(updated) },
             move |s, actions, _| {
                 s.assistant.actions = Some(actions);
                 s.assistant.action = name;
                 s.assistant.view = View::Chat;
-                s.message = Some("已保存本地操作".into());
+                s.message = Some(tr("已保存本地操作").into());
             },
             cx,
         );
@@ -302,7 +354,7 @@ impl Studio {
         };
         if !remove {
             if snapshot.data.custom.contains_key(&name) && a.editing.as_ref() != Some(&name) {
-                self.error = Some("同名操作已经存在，请选择其他名称".into());
+                self.error = Some(tr("同名操作已经存在，请选择其他名称").into());
                 cx.notify();
                 return;
             }
@@ -384,7 +436,7 @@ impl Studio {
                 },
             ))
             .child(
-                icon_btn("assistant-new", I::Plus, "新建对话")
+                icon_btn("assistant-new", I::Plus, tr("新建对话"))
                     .disabled(busy || book.room().turns.is_empty())
                     .on_click(cx.listener(|s, _, w, cx| {
                         s.assistant.book.lock().new_room(None);
@@ -392,7 +444,7 @@ impl Studio {
                     })),
             )
             .child(
-                icon_btn("assistant-remove", I::Trash, "删除此对话")
+                icon_btn("assistant-remove", I::Trash, tr("删除此对话"))
                     .disabled(busy || empty)
                     .on_click(
                         cx.listener(|s, _, _, cx| s.show_assistant_view(View::ConfirmDelete, cx)),
@@ -402,17 +454,17 @@ impl Studio {
             .child(
                 caption(
                     crate::ai::host_label(&self.assistant.settings.ai_endpoint)
-                        .unwrap_or_else(|_| "请设置服务地址".into()),
+                        .unwrap_or_else(|_| tr("请设置服务地址").into()),
                 )
                 .truncate(),
             )
             .child(
-                tool("assistant-server", I::Settings2, "AI 设置")
+                tool("assistant-server", I::Settings2, tr("AI 设置"))
                     .disabled(busy)
-                    .on_click(cx.listener(|s, _, w, cx| {
-                        let _ = s.owner.update(cx, |ws, cx| {
-                            ws.studio = None;
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        s.handoff(cx, |ws, w, cx| {
                             ws.preferences(3, w, cx);
+                            Ok(())
                         });
                     })),
             )
@@ -428,15 +480,15 @@ impl Studio {
                     .child(heading(
                         I::Wand,
                         if editing {
-                            "编辑操作"
+                            tr("编辑操作")
                         } else {
-                            "自定义操作"
+                            tr("自定义操作")
                         },
                     ))
                     .child(div().flex_1())
                     .when(editing, |r| {
                         r.child(
-                            tool("assistant-action-new", I::Plus, "新建")
+                            tool("assistant-action-new", I::Plus, tr("新建"))
                                 .disabled(busy)
                                 .on_click(cx.listener(|s, _, w, cx| s.edit_ai_action(true, w, cx))),
                         )
@@ -446,18 +498,22 @@ impl Studio {
                 column()
                     .p_4()
                     .gap_2()
-                    .child(caption("名称"))
-                    .child(Input::new(&a.action_name).small().aria_label("操作名称"))
-                    .child(caption("指令"))
+                    .child(caption(tr("名称")))
+                    .child(
+                        Input::new(&a.action_name)
+                            .small()
+                            .aria_label(tr("操作名称")),
+                    )
+                    .child(caption(tr("指令")))
                     .child(
                         Textarea::new(&a.instruction)
                             .small()
                             .h(px(148.))
-                            .aria_label("指令"),
+                            .aria_label(tr("指令")),
                     )
-                    .child(caption(
+                    .child(caption(tr(
                         "指令保存在本机，每次会和你填写的问题一起发送。请勿保存密钥或密码。",
-                    )),
+                    ))),
             ))
             .child(
                 footer()
@@ -467,9 +523,9 @@ impl Studio {
                                 "assistant-action-delete",
                                 I::Trash,
                                 if a.confirm_remove {
-                                    "确认删除"
+                                    tr("确认删除")
                                 } else {
-                                    "删除"
+                                    tr("删除")
                                 },
                             )
                             .disabled(busy)
@@ -478,14 +534,14 @@ impl Studio {
                     })
                     .child(div().flex_1())
                     .child(
-                        tool("assistant-action-back", I::ArrowLeft, "返回")
+                        tool("assistant-action-back", I::ArrowLeft, tr("返回"))
                             .disabled(busy)
                             .on_click(
                                 cx.listener(|s, _, _, cx| s.show_assistant_view(View::Chat, cx)),
                             ),
                     )
                     .child(
-                        action_btn("assistant-action-save", I::Save, "保存操作")
+                        action_btn("assistant-action-save", I::Save, tr("保存操作"))
                             .disabled(busy)
                             .on_click(cx.listener(|s, _, _, cx| s.change_ai_action(false, cx))),
                     ),
@@ -509,7 +565,7 @@ impl Studio {
             {
                 quick = quick.child(
                     Button::new(("ai-question", i))
-                        .label(label)
+                        .label(tr(label))
                         .small()
                         .disabled(busy)
                         .on_click(cx.listener(move |s, _, _, cx| {
@@ -530,10 +586,12 @@ impl Studio {
                     div()
                         .font_semibold()
                         .text_size(px(16.))
-                        .child("想了解这个数据库的什么内容？"),
+                        .child(tr("想了解这个数据库的什么内容？")),
                 )
                 .child(quick)
-                .child(caption("每次发送前都可核对内容。对话只保留到断开连接。"));
+                .child(caption(
+                    tr("每次发送前都可核对内容。对话只保留到断开连接。"),
+                ));
         }
         let i = self.assistant.turn.min(room.turns.len() - 1);
         let entry = &room.turns[i];
@@ -558,7 +616,7 @@ impl Studio {
             .flex_shrink_0()
             .gap_1()
             .child(
-                icon_btn("ai-turn-prev", I::ChevronLeft, "上一问")
+                icon_btn("ai-turn-prev", I::ChevronLeft, tr("上一问"))
                     .disabled(i == 0 || busy)
                     .on_click(cx.listener(move |s, _, _, cx| {
                         s.assistant.turn = i.saturating_sub(1);
@@ -568,7 +626,7 @@ impl Studio {
             )
             .child(caption(format!("{} / {}", i + 1, turns)))
             .child(
-                icon_btn("ai-turn-next", I::ChevronRight, "下一问")
+                icon_btn("ai-turn-next", I::ChevronRight, tr("下一问"))
                     .disabled(i + 1 >= turns || busy)
                     .on_click(cx.listener(move |s, _, _, cx| {
                         s.assistant.turn = i + 1;
@@ -581,7 +639,11 @@ impl Studio {
                 tool(
                     "ai-turn-prompt",
                     I::FileText,
-                    if sent { "查看回复" } else { "提问内容" },
+                    if sent {
+                        tr("查看回复")
+                    } else {
+                        tr("提问内容")
+                    },
                 )
                 .disabled(busy)
                 .on_click(cx.listener(|s, _, _, cx| {
@@ -590,7 +652,7 @@ impl Studio {
                 })),
             )
             .child(
-                icon_btn("ai-turn-fork", I::GitFork, "从这一问创建对话分支")
+                icon_btn("ai-turn-fork", I::GitFork, tr("从这一问创建对话分支"))
                     .disabled(busy)
                     .on_click(cx.listener(move |s, _, w, cx| {
                         s.assistant.book.lock().new_room(Some(i));
@@ -598,7 +660,7 @@ impl Studio {
                     })),
             );
         if answer.failed {
-            select = select.child(caption("请求失败").text_color(danger()));
+            select = select.child(caption(tr("请求失败")).text_color(danger()));
         }
         let mut models = row().px_4().gap_2().h(px(38.)).flex_shrink_0();
         for (index, reply) in entry.turn.answers.iter().enumerate() {
@@ -632,7 +694,7 @@ impl Studio {
             );
         }
         models = models.child(div().flex_1()).child(
-            icon_btn("ai-copy", I::Copy, "复制当前内容").on_click(
+            icon_btn("ai-copy", I::Copy, tr("复制当前内容")).on_click(
                 cx.listener(move |_, _, _, cx| cx.write_to_clipboard(copy.clone().into())),
             ),
         );
@@ -656,14 +718,14 @@ impl Studio {
             models = models.child(choice(
                 "ai-open-sql",
                 143.,
-                "打开 SQL 片段",
+                tr("打开 SQL 片段"),
                 labels,
                 cx,
                 move |s, n, w, cx| s.to_editor(snippets[n].clone(), false, w, cx),
             ));
         } else if let Some(sql) = snippets.pop() {
             models = models.child(
-                tool("ai-editor", I::SquareTerminal, "在查询中打开")
+                tool("ai-editor", I::SquareTerminal, tr("在查询中打开"))
                     .disabled(busy)
                     .on_click(
                         cx.listener(move |s, _, w, cx| s.to_editor(sql.clone(), false, w, cx)),
@@ -695,8 +757,11 @@ impl Studio {
             .child(choice(
                 "ai-options",
                 if compact { 128. } else { 170. },
-                a.action.clone(),
-                options.clone(),
+                Actions::title(&a.action),
+                options
+                    .iter()
+                    .map(|n| Actions::title(n).to_owned())
+                    .collect(),
                 cx,
                 move |s, i, _, _| {
                     s.assistant.action = options[i].clone();
@@ -707,9 +772,9 @@ impl Studio {
                     "ai-pin",
                     if pinned { I::PinOff } else { I::Pin },
                     if pinned {
-                        "取消置顶操作"
+                        tr("取消置顶操作")
                     } else {
-                        "置顶当前操作"
+                        tr("置顶当前操作")
                     },
                 )
                 .disabled(busy)
@@ -720,9 +785,9 @@ impl Studio {
                     "ai-actions",
                     I::Pencil,
                     if actions.custom.contains_key(&a.action) {
-                        "编辑操作"
+                        tr("编辑操作")
                     } else {
-                        "基于此操作自定义指令"
+                        tr("基于此操作自定义指令")
                     },
                 )
                 .disabled(busy)
@@ -731,7 +796,7 @@ impl Studio {
             .child(div().flex_1())
             .when(!empty, |r| {
                 r.child(
-                    switch("ai-history", "携带历史", a.history).on_click(cx.listener(
+                    switch("ai-history", tr("携带历史"), a.history).on_click(cx.listener(
                         |s, _, _, cx| {
                             s.assistant.history = !s.assistant.history;
                             cx.notify()
@@ -741,7 +806,7 @@ impl Studio {
             })
             .when(a.editor.is_some(), |r| {
                 r.child(
-                    switch("ai-sql", "附加 SQL", a.with_sql).on_click(cx.listener(
+                    switch("ai-sql", tr("附加 SQL"), a.with_sql).on_click(cx.listener(
                         |s, _, _, cx| {
                             s.assistant.with_sql = !s.assistant.with_sql;
                             cx.notify()
@@ -754,9 +819,9 @@ impl Studio {
                     "ai-tables",
                     I::Table2,
                     if n == 0 {
-                        "选表结构".to_owned()
+                        tr("选表结构").to_owned()
                     } else {
-                        format!("已选 {n} 张表")
+                        tf!("已选 {n} 张表", "{n} tables selected")
                     },
                 )
                 .disabled(busy || self.objects.is_empty())
@@ -774,7 +839,7 @@ impl Studio {
                 Textarea::new(&a.question)
                     .small()
                     .h(px(if compact { 56. } else { 74. }))
-                    .aria_label("助手问题"),
+                    .aria_label(tr("助手问题")),
             )
             .child(
                 row()
@@ -784,18 +849,18 @@ impl Studio {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .child(Input::new(&a.model).small().aria_label("模型名称")),
+                            .child(Input::new(&a.model).small().aria_label(tr("模型名称"))),
                     )
                     .when(a.compare, |r| {
                         r.child(
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .child(Input::new(&a.other).small().aria_label("第二个模型")),
+                                .child(Input::new(&a.other).small().aria_label(tr("第二个模型"))),
                         )
                     })
                     .child(
-                        switch("ai-compare", "双模型", a.compare).on_click(cx.listener(
+                        switch("ai-compare", tr("双模型"), a.compare).on_click(cx.listener(
                             |s, _, _, cx| {
                                 s.assistant.compare = !s.assistant.compare;
                                 cx.notify()
@@ -803,7 +868,7 @@ impl Studio {
                         )),
                     )
                     .child(
-                        action_btn("ai-review", I::Eye, "预览发送内容")
+                        action_btn("ai-review", I::Eye, tr("预览发送内容"))
                             .disabled(busy || a.actions.is_none())
                             .on_click(cx.listener(|s, _, _, cx| s.review_assistant(cx))),
                     ),
@@ -830,25 +895,28 @@ impl Studio {
                 .min_h_0()
                 .child(
                     section()
-                        .child(heading(I::ShieldCheck, "核对发送内容"))
+                        .child(heading(I::ShieldCheck, tr("核对发送内容")))
                         .child(caption(format!(
                             "{}  ·  {}",
                             request.service,
                             request.models.join("  /  ")
                         )))
-                        .child(caption("请检查 SQL 字面值、表名和历史中是否包含敏感信息。")),
+                        .child(caption(tr(
+                            "请检查 SQL 字面值、表名和历史中是否包含敏感信息。"
+                        ))),
                 )
                 .child(self.assistant.reader(&preview, w, cx))
                 .child(
                     footer()
-                        .child(caption(format!(
+                        .child(caption(tf!(
                             "{} 条消息 · {} 个模型",
+                            "{} messages · {} models",
                             request.messages.len() + 1,
                             request.models.len()
                         )))
                         .child(div().flex_1())
                         .child(
-                            tool("ai-back", I::ArrowLeft, "修改")
+                            tool("ai-back", I::ArrowLeft, tr("修改"))
                                 .disabled(busy)
                                 .on_click(
                                     cx.listener(|s, _, _, cx| {
@@ -857,7 +925,7 @@ impl Studio {
                                 ),
                         )
                         .child(
-                            action_btn("ai-send", I::ArrowUpRight, "确认发送")
+                            action_btn("ai-send", I::ArrowUpRight, tr("确认发送"))
                                 .disabled(busy)
                                 .on_click(cx.listener(|s, _, _, cx| s.send_assistant(cx))),
                         ),
@@ -870,12 +938,12 @@ impl Studio {
                     .min_h_0()
                     .child(
                         toolbar()
-                            .child(heading(I::Table2, "附加表结构"))
-                            .child(caption("仅包含表名、字段、类型与键，最多 20 张表。")),
+                            .child(heading(I::Table2, tr("附加表结构")))
+                            .child(caption(tr("仅包含表名、字段、类型与键，最多 20 张表。"))),
                     )
                     .child(self.table_picker(cx))
                     .child(footer().child(div().flex_1()).child(
-                        action_btn("ai-tables-ok", I::Check, "完成").on_click(
+                        action_btn("ai-tables-ok", I::Check, tr("完成")).on_click(
                             cx.listener(|s, _, _, cx| s.show_assistant_view(View::Chat, cx)),
                         ),
                     ))
@@ -885,21 +953,23 @@ impl Studio {
                 .flex_1()
                 .child(blank(
                     I::Trash,
-                    "删除此对话？",
-                    "当前对话中的所有问答都会被移除，其他对话和分支会保留。",
+                    tr("删除此对话？"),
+                    tr("当前对话中的所有问答都会被移除，其他对话和分支会保留。"),
                 ))
                 .child(
                     footer()
                         .child(div().flex_1())
-                        .child(tool("ai-delete-back", I::ArrowLeft, "取消").on_click(
+                        .child(tool("ai-delete-back", I::ArrowLeft, tr("取消")).on_click(
                             cx.listener(|s, _, _, cx| s.show_assistant_view(View::Chat, cx)),
                         ))
-                        .child(action_btn("ai-delete-ok", I::Trash, "删除此对话").on_click(
-                            cx.listener(|s, _, w, cx| {
-                                s.assistant.book.lock().remove();
-                                s.change_dialog(w, cx);
-                            }),
-                        )),
+                        .child(
+                            action_btn("ai-delete-ok", I::Trash, tr("删除此对话")).on_click(
+                                cx.listener(|s, _, w, cx| {
+                                    s.assistant.book.lock().remove();
+                                    s.change_dialog(w, cx);
+                                }),
+                            ),
+                        ),
                 ),
             View::Chat => {
                 let room = self.assistant.book.lock().room().clone();

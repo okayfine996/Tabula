@@ -1,7 +1,13 @@
 //! Keep SQL feedback local. Schema reads are limited to tables in the
 //! connected catalog. Parsing a draft never sends its SQL to a database.
+use lsp_types::{Diagnostic, DiagnosticSeverity};
+
 use super::*;
-use crate::db::sql_tools::insight;
+use crate::{
+    db::sql_tools::insight,
+    engine::mongodb::driver::syntax_warning,
+    i18n::{tf, tr},
+};
 
 impl Workspace {
     pub(super) fn analyze_editor(&self, cx: &mut Context<Self>) {
@@ -9,8 +15,9 @@ impl Workspace {
             return;
         };
         let kind = active.config.kind.clone();
+        let documents = active.driver.mongo_database().is_some();
         if self.perf_scroll_config.is_some()
-            || !crate::studio::relational(&kind)
+            || (!documents && !crate::studio::relational(&kind))
             || !self
                 .query_tabs
                 .get(self.active_tab_index)
@@ -23,11 +30,21 @@ impl Workspace {
         };
         let state = input.read(cx);
         let value = state.value();
-        if value.len() > 64 * 1024 || value.is_empty() {
+        if value.len() > 64 * 1024 || (!documents && value.is_empty()) {
             return;
         }
         let sql = value.to_string();
-        let tables = if active.driver.ensure_can_reopen().is_ok() {
+        if documents {
+            let language = if sql.lines().any(|l| l.trim_start().starts_with("db.")) {
+                "javascript"
+            } else {
+                "json"
+            };
+            if state.language_name().as_str() != language {
+                input.update(cx, |e, cx| e.set_highlighter(language, cx));
+            }
+        }
+        let tables = if !documents && active.driver.ensure_can_reopen().is_ok() {
             self.completion_provider.uncached(&sql)
         } else {
             vec![]
@@ -38,7 +55,17 @@ impl Workspace {
         cx.spawn(async move |this, cx| {
             let result = runtime
                 .run_blocking(move || {
-                    let diagnostic = insight::warning(&sql, &kind);
+                    let diagnostic = if documents {
+                        syntax_warning(&sql).map(|(bytes, message)| Diagnostic {
+                            range: insight::lsp_range(&sql, bytes),
+                            severity: Some(DiagnosticSeverity::WARNING),
+                            source: Some("Tabula MongoDB".into()),
+                            message,
+                            ..Default::default()
+                        })
+                    } else {
+                        insight::warning(&sql, &kind)
+                    };
                     Ok((sql, diagnostic))
                 })
                 .await;
@@ -112,7 +139,7 @@ impl Workspace {
         let state = editor.read(cx);
         let Some(info) = insight::symbol(&state.value(), state.cursor(), &active.config.kind)
         else {
-            *self.notice.lock() = "请将光标放在 SELECT 的表别名或限定字段上".into();
+            *self.notice.lock() = tr("请将光标放在 SELECT 的表别名或限定字段上").into();
             cx.notify();
             return;
         };
@@ -132,9 +159,17 @@ impl Workspace {
             w.focus(&input.presentation().focus_handle().clone(), cx);
         });
         *self.notice.lock() = if definition {
-            format!("已定位 {} 的声明", info.table)
+            tf!(
+                "已定位 {} 的声明",
+                "Moved to the declaration of {}",
+                info.table
+            )
         } else {
-            format!("当前语句中共 {} 处，可同时编辑", ranges.len())
+            tf!(
+                "当前语句中共 {} 处，可同时编辑",
+                "{} occurrences in this statement. You can edit them together",
+                ranges.len()
+            )
         };
         cx.notify();
     }

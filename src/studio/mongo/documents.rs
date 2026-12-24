@@ -1,9 +1,24 @@
 use super::*;
+use crate::i18n::{tf, tr};
 
 pub const PAGE: usize = 25;
 pub struct Batch {
     pub docs: Vec<Document>,
     pub more: bool,
+}
+
+/// Start a read query at the active collection without treating its name as code.
+pub fn shell_query(name: &str, filter: &str) -> Result<String> {
+    collection(name)?;
+    let quoted = serde_json::to_string(name)?;
+    let filter = if filter.trim().is_empty() {
+        "{}".to_owned()
+    } else {
+        editor_json(&parse_document(filter).context(tr("请输入 JSON 筛选条件"))?)?
+    };
+    Ok(format!(
+        "db.getCollection({quoted}).find({filter})\n  .sort({{ _id: 1 }})\n  .limit(50);"
+    ))
 }
 
 pub async fn browse(
@@ -17,7 +32,7 @@ pub async fn browse(
     let filter = if filter.trim().is_empty() {
         doc! {}
     } else {
-        parse_document(filter).context("请输入 JSON 筛选条件")?
+        parse_document(filter).context(tr("请输入 JSON 筛选条件"))?
     };
     let mut cursor = database(db)?
         .collection::<Document>(name)
@@ -43,7 +58,7 @@ pub async fn browse(
 /// The filter also compares the complete original document. Comparing just
 /// the id or original scalar fields would silently lose concurrent additions.
 fn guard(old: &Document) -> Result<Document> {
-    let id = old.get("_id").context("文档缺少 _id")?;
+    let id = old.get("_id").context(tr("文档缺少 _id"))?;
     Ok(doc! {"_id":{"$eq":id},"$expr":{"$eq":["$$ROOT",{"$literal":old}]}})
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,9 +70,9 @@ pub enum Write {
 impl Write {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Insert => "插入文档",
-            Self::Replace => "替换文档",
-            Self::Delete => "删除文档",
+            Self::Insert => tr("插入文档"),
+            Self::Replace => tr("替换文档"),
+            Self::Delete => tr("删除文档"),
         }
     }
 }
@@ -71,30 +86,42 @@ pub struct Mutation {
 
 impl Mutation {
     pub fn new(name: &str, action: Write, original: Option<&Document>, text: &str) -> Result<Self> {
-        collection(name)?;
-        let mut document = if action == Write::Delete {
+        let document = if action == Write::Delete {
             doc! {}
         } else {
-            parse_document(text).context("扩展 JSON 文档无效")?
+            parse_document(text).context(tr("扩展 JSON 文档无效"))?
         };
+        Self::from_bson(name, action, original, document)
+    }
+
+    pub(super) fn from_bson(
+        name: &str,
+        action: Write,
+        original: Option<&Document>,
+        mut document: Document,
+    ) -> Result<Self> {
+        collection(name)?;
         if action != Write::Insert {
-            let old = original.context("请选择文档")?;
-            let id = old.get("_id").context("文档没有 _id")?;
+            let old = original.context(tr("请选择文档"))?;
+            let id = old.get("_id").context(tr("文档没有 _id"))?;
             if action == Write::Replace {
                 if let Some(new) = document.get("_id") {
-                    ensure!(new == id, "不允许修改 _id，可复制为新文档")
+                    ensure!(
+                        bson::to_vec(&doc! {"_id":new})? == bson::to_vec(&doc! {"_id":id})?,
+                        tr("不允许修改 _id，可复制为新文档")
+                    )
                 } else {
                     document.insert("_id", id.clone());
                 }
                 ensure!(
                     bson::to_vec(old)? != bson::to_vec(&document)?,
-                    "文档没有变化"
+                    tr("文档没有变化")
                 );
             }
         }
         ensure!(
             bson::to_vec(&document)?.len() <= 16 * 1024 * 1024,
-            "单个文档超过 16 MiB"
+            tr("单个文档超过 16 MiB")
         );
         Ok(Self {
             name: name.into(),
@@ -104,18 +131,37 @@ impl Mutation {
         })
     }
     pub async fn apply(&self, db: &Source, readonly: bool) -> Result<String> {
-        ensure!(!readonly, "当前连接为只读");
+        ensure!(!readonly, tr("当前连接为只读"));
         let coll = database(db)?.collection::<Document>(&self.name);
         match self.action {
             Write::Insert => {
                 let result = coll.insert_one(self.document.clone()).await?;
-                Ok(format!("已插入 · {}", short(&result.inserted_id, 80)))
+                Ok(tf!(
+                    "已插入 · {}",
+                    "Inserted · {}",
+                    short(&result.inserted_id, 80)
+                ))
             }
             action => {
-                let filter = guard(self.original.as_ref().context("缺少原始版本")?)?;
+                let original = self.original.as_ref().context(tr("缺少原始版本"))?;
+                let filter = guard(original)?;
                 let collation = mongodb::options::Collation::builder()
                     .locale("simple".to_owned())
                     .build();
+                // MongoDB compares numeric BSON subtypes by value. Reject
+                // already-committed changes of type or precision as well as
+                // guarding the actual write against concurrent modifications.
+                let current = coll
+                    .find_one(filter.clone())
+                    .collation(collation.clone())
+                    .await?
+                    .context(tr(
+                        "原文档已被修改或删除，本次操作未生效。请重新加载后核对。"
+                    ))?;
+                ensure!(
+                    bson::to_vec(original)? == bson::to_vec(&current)?,
+                    tr("原文档的 BSON 类型或值已变化，请重新加载后核对。")
+                );
                 let success = if action == Write::Replace {
                     coll.replace_one(filter, self.document.clone())
                         .collation(collation)
@@ -129,14 +175,14 @@ impl Mutation {
                 };
                 ensure!(
                     success == 1,
-                    "原文档已被修改或删除，本次操作未生效。请重新加载后核对。"
+                    tr("原文档已被修改或删除，本次操作未生效。请重新加载后核对。")
                 );
-                Ok(format!("已{}", self.action.label()))
+                Ok(tf!("已{}", "Done: {}", self.action.label()))
             }
         }
     }
 }
-fn type_label(v: &Bson) -> String {
+pub fn type_label(v: &Bson) -> String {
     if v.as_document().is_some() {
         "Object".into()
     } else {
@@ -146,13 +192,13 @@ fn type_label(v: &Bson) -> String {
 pub fn short(value: &Bson, cap: usize) -> String {
     let s = match value {
         Bson::Array(a) => format!("[{}]", a.len()),
-        Bson::Document(d) => format!("{{{} 个字段}}", d.len()),
+        Bson::Document(d) => tf!("{{{} 个字段}}", "{{{} fields}}", d.len()),
         Bson::String(text) => text
             .chars()
             .take(cap + 1)
             .collect::<String>()
             .replace(['\r', '\n', '\t'], " "),
-        Bson::Binary(b) => format!("{} 字节", b.bytes.len()),
+        Bson::Binary(b) => tf!("{} 字节", "{} bytes", b.bytes.len()),
         Bson::ObjectId(id) => id.to_hex(),
         _ => value.to_string(),
     };
@@ -190,7 +236,7 @@ impl Profile {
         }
         ensure!(
             self.fields.len() <= 10_000,
-            "样本包含超过 10,000 个不同路径，请缩小范围"
+            tr("样本包含超过 10,000 个不同路径，请缩小范围")
         );
         Ok(())
     }
@@ -251,7 +297,7 @@ pub async fn analyze(
     cancel: &CancellationToken,
 ) -> Result<Profile> {
     collection(name)?;
-    ensure!((1..=5000).contains(&limit), "最多分析 5,000 个文档");
+    ensure!((1..=5000).contains(&limit), tr("最多分析 5,000 个文档"));
     let predicate = if filter.trim().is_empty() {
         doc! {}
     } else {
@@ -271,70 +317,13 @@ pub async fn analyze(
     Ok(profile)
 }
 
-#[derive(Debug)]
-pub struct Node {
-    pub name: String,
-    pub path: String,
-    pub depth: usize,
-    pub kind: String,
-    pub value: String,
-    pub container: bool,
-}
-pub fn tree(doc: &Document, closed: &BTreeSet<String>) -> Vec<Node> {
-    fn walk(
-        name: String,
-        path: String,
-        v: &Bson,
-        depth: usize,
-        out: &mut Vec<Node>,
-        closed: &BTreeSet<String>,
-    ) {
-        out.push(Node {
-            name,
-            path: path.clone(),
-            depth,
-            kind: type_label(v),
-            value: short(v, 240),
-            container: matches!(v, Bson::Array(_) | Bson::Document(_)),
-        });
-        if depth >= 32 || closed.contains(&path) {
-            return;
-        }
-        match v {
-            Bson::Array(arr) => {
-                for (i, v) in arr.iter().enumerate() {
-                    if out.len() >= 1000 {
-                        return;
-                    }
-                    walk(
-                        format!("[{i}]"),
-                        format!("{path}.{i}"),
-                        v,
-                        depth + 1,
-                        out,
-                        closed,
-                    )
-                }
-            }
-            Bson::Document(d) => {
-                for (k, v) in d {
-                    if out.len() >= 1000 {
-                        return;
-                    }
-                    walk(k.clone(), format!("{path}.{k}"), v, depth + 1, out, closed)
-                }
-            }
-            _ => (),
-        }
-    }
-    let mut out = vec![];
-    for (name, v) in doc {
-        if out.len() >= 1000 {
-            break;
-        }
-        walk(name.clone(), name.clone(), v, 0, &mut out, closed)
-    }
-    out
+pub(super) fn ttl_seconds(text: &str) -> Result<i32> {
+    let seconds = text
+        .trim()
+        .parse::<i32>()
+        .context(tr("过期秒数应为 0 至 2147483647 的整数"))?;
+    ensure!(seconds >= 0, tr("过期秒数应为非负整数"));
+    Ok(seconds)
 }
 
 pub fn index_command(
@@ -346,14 +335,18 @@ pub fn index_command(
     ttl: &str,
 ) -> Result<String> {
     collection(name)?;
+    ensure!(key.len() <= 64 * 1024, tr("索引键超过 64 KiB"));
     let keys = parse_document(key)?;
     ensure!(
         !keys.is_empty() && keys.len() <= 32,
-        "请填写 1 至 32 个索引列"
+        tr("请填写 1 至 32 个索引列")
     );
     ensure!(
-        !label.trim().is_empty() && !label.contains('\0') && label != "_id_",
-        "请输入索引名"
+        !label.trim().is_empty()
+            && label.len() <= 255
+            && label.chars().all(|c| !c.is_control())
+            && !matches!(label, "_id_" | "*"),
+        tr("请输入索引名")
     );
     let mut spec = doc! {"key":&keys,"name":label};
     if unique {
@@ -363,9 +356,8 @@ pub fn index_command(
         spec.insert("sparse", true);
     }
     if !ttl.trim().is_empty() {
-        ensure!(keys.len() == 1, "TTL 索引只支持一个字段");
-        let seconds = ttl.trim().parse::<i32>().context("过期秒数应为非负整数")?;
-        ensure!(seconds >= 0, "过期秒数应为非负整数");
+        ensure!(keys.len() == 1, tr("TTL 索引只支持一个字段"));
+        let seconds = ttl_seconds(ttl)?;
         spec.insert("expireAfterSeconds", seconds);
     }
     editor_json(&doc! {"createIndexes":name,"indexes":[spec]})
