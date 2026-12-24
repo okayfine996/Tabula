@@ -1,5 +1,5 @@
 use super::*;
-use crate::i18n::{reads_as_failure, tf, tr};
+use crate::i18n::{reads_as_failure, tr};
 
 type MakeAction = fn() -> Box<dyn Action>;
 
@@ -41,6 +41,68 @@ struct Choice {
     name: String,
     detail: String,
     command: Command,
+}
+
+/// The height of the command palette with a full list.
+const PALETTE_HEIGHT: f32 = 406.;
+
+/// How well a command answers what was typed, from the best to the weakest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Relevance {
+    Exact,
+    WordStart,
+    InName,
+    /// The words are in the name, the keywords or the detail.
+    Words,
+    /// The letters are in the name in this order, and the first one starts a word.
+    Letters,
+}
+
+impl Relevance {
+    fn of(query: &str, name: &str, others: &[&str]) -> Option<Self> {
+        let query = query.to_lowercase();
+        let name = name.to_lowercase();
+        if name == query {
+            return Some(Self::Exact);
+        }
+        if query.is_empty() || word_starts(&name).any(|word| word.starts_with(&query)) {
+            return Some(Self::WordStart);
+        }
+        if name.contains(&query) {
+            return Some(Self::InName);
+        }
+        let others = others
+            .iter()
+            .map(|text| text.to_lowercase())
+            .collect::<Vec<_>>();
+        if query
+            .split_whitespace()
+            .all(|word| name.contains(word) || others.iter().any(|text| text.contains(word)))
+        {
+            return Some(Self::Words);
+        }
+        let first = query.chars().next()?;
+        word_starts(&name)
+            .any(|word| word.starts_with(first) && fuzzy_match(&query, word))
+            .then_some(Self::Letters)
+    }
+}
+
+/// The rest of the text from the start of each word. Chinese has no spaces, so there every
+/// character starts a word.
+fn word_starts(text: &str) -> impl Iterator<Item = &str> {
+    let mut after_letter = false;
+    text.char_indices().filter_map(move |(index, character)| {
+        let starts = character.is_alphanumeric() && (!after_letter || !character.is_ascii());
+        after_letter = character.is_ascii_alphanumeric();
+        starts.then(|| &text[index..])
+    })
+}
+
+/// Puts the best answers first. Equal ones keep their order.
+fn best_first(mut choices: Vec<(Relevance, Choice)>) -> Vec<Choice> {
+    choices.sort_by_key(|(relevance, _)| *relevance);
+    choices.into_iter().map(|(_, choice)| choice).collect()
 }
 
 impl Workspace {
@@ -222,15 +284,14 @@ impl Workspace {
         }
         let mut choices = Vec::new();
         let mut add = |icon: I, name: String, detail: String, command: Command, keywords: &str| {
-            if fuzzy_match(&q, &name)
-                || (!q.is_empty() && (fuzzy_match(&q, keywords) || fuzzy_match(&q, &detail)))
-            {
-                choices.push(Choice {
+            if let Some(relevance) = Relevance::of(&q, &name, &[keywords, &detail]) {
+                let choice = Choice {
                     icon,
                     name,
                     detail,
                     command,
-                });
+                };
+                choices.push((relevance, choice));
             }
         };
         if !self.palette_connections {
@@ -257,9 +318,9 @@ impl Workspace {
                     "{} · {}",
                     c.kind.info().name,
                     if c.is_demo {
-                        tr("内存示例")
+                        tr("内存示例").into()
                     } else {
-                        &c.environment
+                        environment_label(&c.environment)
                     }
                 ),
                 if c.is_demo {
@@ -271,7 +332,7 @@ impl Workspace {
             );
         }
         if self.palette_connections {
-            return choices;
+            return best_first(choices);
         }
         if !self.closed_queries.is_empty() {
             add(
@@ -472,7 +533,7 @@ impl Workspace {
                 if self.session.collections.saved.data.stars.contains(name) {
                     I::Star
                 } else {
-                    I::Table2
+                    table_icon(views.contains(name))
                 },
                 name.to_owned(),
                 if views.contains(name) {
@@ -503,7 +564,7 @@ impl Workspace {
                 "favorite",
             );
         }
-        choices
+        best_first(choices)
     }
     fn execute_command(&mut self, command: &Command, w: &mut Window, cx: &mut Context<Self>) {
         self.dismiss_overlay(w, cx);
@@ -720,6 +781,16 @@ impl Workspace {
     }
 
     pub(super) fn modal_header(&self, icon: I, title: &'static str, cx: &mut Context<Self>) -> Div {
+        self.titled_header(icon, accent(), title.into(), cx)
+    }
+
+    pub(super) fn titled_header(
+        &self,
+        icon: I,
+        tone: Rgba,
+        title: SharedString,
+        cx: &mut Context<Self>,
+    ) -> Div {
         row()
             .px_5()
             .h(px(55.))
@@ -727,10 +798,12 @@ impl Workspace {
             .border_b_1()
             .border_color(line())
             .flex_shrink_0()
-            .child(glyph(icon, 18.).text_color(accent()))
+            .child(glyph(icon, 18.).text_color(tone))
             .child(
                 div()
+                    .min_w_0()
                     .flex_1()
+                    .truncate()
                     .text_size(px(16.))
                     .font_semibold()
                     .child(title),
@@ -738,116 +811,6 @@ impl Workspace {
             .child(
                 icon_btn("close-dialog", I::X, tr("关闭  Esc"))
                     .on_click(cx.listener(|s, _, w, cx| s.dismiss_overlay(w, cx))),
-            )
-    }
-
-    fn confirm_dialog(&self, cx: &mut Context<Self>) -> Div {
-        let transaction = self
-            .pending_sql
-            .as_ref()
-            .and_then(|(_, intent)| match intent {
-                QueryIntent::Transaction(action) => Some(*action),
-                _ => None,
-            });
-        let remove = self
-            .remove_connection_id
-            .as_ref()
-            .and_then(|id| self.configs.iter().find(|c| &c.id == id));
-        let target = remove
-            .map(|c| c.name.clone())
-            .or_else(|| {
-                self.session
-                    .active
-                    .as_ref()
-                    .map(|a| format!("{} · {}", a.config.name, database_name(&a.config)))
-            })
-            .unwrap_or_default();
-        let text = if remove.is_some() {
-            tr("将移除此连接配置及其本机凭据。数据库文件和远程数据会保留。").to_string()
-        } else if let Some(action) = transaction {
-            action.confirmation().to_string()
-        } else if let Some(path) = &self.pending_restore_path {
-            tf!(
-                "即将执行 SQL 文件，可能覆盖原有数据。\n{}",
-                "This runs a SQL file and may overwrite existing data.\n{}",
-                path.display()
-            )
-        } else {
-            self.pending_sql
-                .as_ref()
-                .map(|(sql, _)| sql.clone())
-                .unwrap_or_default()
-        };
-        let is_removing = remove.is_some();
-        column()
-            .w(px(510.))
-            .child(self.modal_header(
-                I::TriangleAlert,
-                if is_removing {
-                    tr("移除连接")
-                } else if let Some(action) = transaction {
-                    action.title()
-                } else {
-                    tr("确认高风险操作")
-                },
-                cx,
-            ))
-            .child(
-                column()
-                    .p_5()
-                    .gap_3()
-                    .child(
-                        row()
-                            .gap_2()
-                            .child(glyph(I::Database, 16.))
-                            .child(div().font_semibold().child(target)),
-                    )
-                    .child(
-                        div().max_h(px(230.)).overflow_y_scrollbar().child(
-                            div()
-                                .p_3()
-                                .bg(faint_danger())
-                                .text_color(danger())
-                                .child(text),
-                        ),
-                    ),
-            )
-            .child(
-                row()
-                    .px_5()
-                    .pb_4()
-                    .justify_end()
-                    .gap_2()
-                    .child(
-                        Button::new("cancel-risk")
-                            .ghost()
-                            .label(tr("取消"))
-                            .on_click(cx.listener(|s, _, w, cx| s.dismiss_overlay(w, cx))),
-                    )
-                    .child(
-                        Button::new("confirm-risk")
-                            .danger()
-                            .label(if is_removing {
-                                tr("移除连接")
-                            } else if let Some(action) = transaction {
-                                action.title()
-                            } else {
-                                tr("确认执行")
-                            })
-                            .on_click(cx.listener(move |s, _, _, cx| {
-                                if is_removing {
-                                    s.remove_connection(cx);
-                                } else if transaction == Some(TransactionAction::Disconnect) {
-                                    s.danger_pending = false;
-                                    s.pending_sql = None;
-                                    s.abandon_connection(cx);
-                                } else if let Some(path) = s.pending_restore_path.clone() {
-                                    s.start_restore_sql_file(path, true, cx);
-                                } else if let Some((sql, intent)) = s.pending_sql.clone() {
-                                    s.run_query(cx, sql, intent, true);
-                                }
-                            })),
-                    ),
             )
     }
 
@@ -891,7 +854,11 @@ impl Workspace {
         }
     }
 
-    pub(super) fn overlay(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<Div> {
+    pub(super) fn overlay(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let active_key = self.overlay_kind();
         let has_overlay = active_key.is_some();
         let backdrop = motion::presence("workspace-overlay-backdrop", has_overlay, window, cx);
@@ -923,6 +890,7 @@ impl Workspace {
             .bg(backdrop_color);
         // Never occlude while exiting so clicks, focus, and tests reach the workspace immediately.
         let Some(key) = active_key else {
+            self.focused_overlay.set(None);
             if let Some(closing) = self.last_overlay.get() {
                 let travel = if closing.is_palette { -10. } else { 14. };
                 let shell = div()
@@ -934,16 +902,21 @@ impl Workspace {
                     .border_color(line())
                     .bg(paper())
                     .opacity(backdrop.progress);
-                return Some(layer.child(motion::slide_offset(
-                    point(px(0.), px(travel * (1.0 - backdrop.progress))),
-                    shell.into_any_element(),
-                )));
+                return Some(
+                    layer
+                        .child(motion::slide_offset(
+                            point(px(0.), px(travel * (1.0 - backdrop.progress))),
+                            shell.into_any_element(),
+                        ))
+                        .into_any_element(),
+                );
             }
-            return Some(layer);
+            return Some(layer.into_any_element());
         };
+        self.focus_overlay(key, window);
         let h = f32::from(window.viewport_size().height);
         let (est_w, est_h) = match key {
-            "palette" => (540., 380.),
+            "palette" => (540., PALETTE_HEIGHT),
             "settings" => (686., (h - 90.).clamp(395., 510.)),
             "confirm" => (510., 260.),
             "status-detail" => (540., 260.),
@@ -1073,7 +1046,13 @@ impl Workspace {
             .border_color(line())
             .bg(paper())
             .child(dialog);
-        Some(layer.occlude().child(motion::enter_fade_slide(
+        // The search box stays in place while the list below it grows and shrinks.
+        let layer = layer.when(key == "palette", |layer| {
+            layer
+                .items_start()
+                .pt(px(((h - PALETTE_HEIGHT) / 2.).max(21.)))
+        });
+        let layer = layer.occlude().child(motion::enter_fade_slide(
             SharedString::from(format!("overlay-card-{key}")),
             card,
             px(0.),
@@ -1081,6 +1060,62 @@ impl Workspace {
             0.0,
             duration,
             cx,
-        )))
+        ));
+        Some(
+            layer
+                .focus_trap("workspace-overlay", &self.overlay_focus)
+                .into_any_element(),
+        )
+    }
+
+    /// Moves the focus into an overlay that just opened, unless it focused a field of its own.
+    fn focus_overlay(&self, key: &'static str, window: &Window) {
+        if self.focused_overlay.replace(Some(key)) == Some(key) {
+            return;
+        }
+        let overlay = self.overlay_focus.clone();
+        // Only a drawn frame can tell whether the focused field belongs to the overlay.
+        window.on_next_frame(move |window, cx| {
+            if !overlay.contains_focused(window, cx) {
+                window.focus(&overlay, cx);
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Relevance;
+
+    #[test]
+    fn test_should_rank_commands_by_how_well_they_match() {
+        for (query, name, others, expected) in [
+            ("", "Settings", "", Some(Relevance::WordStart)),
+            ("warehouse", "Warehouse", "", Some(Relevance::Exact)),
+            ("ware", "Warehouse", "", Some(Relevance::WordStart)),
+            ("query", "New SQL query", "", Some(Relevance::WordStart)),
+            ("items", "order_items", "", Some(Relevance::WordStart)),
+            ("主题", "切换深浅主题", "", Some(Relevance::WordStart)),
+            ("house", "Warehouse", "", Some(Relevance::InName)),
+            (
+                "dark",
+                "切换深浅主题",
+                "change theme dark light",
+                Some(Relevance::Words),
+            ),
+            ("new sql", "SQL 查询", "new query", Some(Relevance::Words)),
+            ("nq", "New SQL query", "", Some(Relevance::Letters)),
+            ("oi", "order_items", "", Some(Relevance::Letters)),
+            ("ware", "Follow system appearance", "follow system", None),
+            ("ware", "SQL refactoring", "rewrite rename alias", None),
+        ] {
+            assert_eq!(
+                Relevance::of(query, name, &[others]),
+                expected,
+                "{query} in {name}"
+            );
+        }
+        assert!(Relevance::Exact < Relevance::WordStart);
+        assert!(Relevance::Words < Relevance::Letters);
     }
 }

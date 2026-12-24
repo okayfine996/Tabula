@@ -157,7 +157,12 @@ impl Workspace {
     pub(super) fn close_dialog(&self, warning: &CloseWarning, cx: &mut Context<Self>) -> Div {
         column()
             .w(px(470.))
-            .child(self.modal_header(I::TriangleAlert, tr("退出 Tabula？"), cx))
+            .child(self.titled_header(
+                I::TriangleAlert,
+                style::warning(),
+                tr("退出 Tabula？").into(),
+                cx,
+            ))
             .child(
                 div()
                     .p_5()

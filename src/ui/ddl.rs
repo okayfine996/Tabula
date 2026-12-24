@@ -53,18 +53,18 @@ impl DdlDesignerForm {
         Self {
             auto_increment: false,
             col_comment: mk(tr("字段注释（可选）"), w, cx),
-            fk_name: mk(tr("外键名称（如 fk_orders_user）"), w, cx),
-            fk_col: mk(tr("当前表字段（逗号分隔）"), w, cx),
-            fk_ref_table: mk(tr("引用目标表"), w, cx),
-            fk_ref_col: mk(tr("目标表字段（逗号分隔）"), w, cx),
+            fk_name: mk("fk_orders_customer", w, cx),
+            fk_col: mk("customer_id", w, cx),
+            fk_ref_table: mk("customers", w, cx),
+            fk_ref_col: mk("id", w, cx),
             fk_on_update: 0,
             fk_on_delete: 0,
-            check_name: mk(tr("约束名（如 chk_amount）"), w, cx),
-            check_expr: mk(tr("表达式（如 amount >= 0）"), w, cx),
+            check_name: mk("chk_amount", w, cx),
+            check_expr: mk("amount >= 0", w, cx),
             table_comment: mk(tr("表注释（可选）"), w, cx),
-            table_engine: mk(tr("引擎（如 InnoDB / MergeTree）"), w, cx),
-            table_charset: mk(tr("字符集（如 utf8mb4）"), w, cx),
-            table_collation: mk(tr("排序规则（如 utf8mb4_unicode_ci）"), w, cx),
+            table_engine: mk("InnoDB / MergeTree", w, cx),
+            table_charset: mk("utf8mb4", w, cx),
+            table_collation: mk("utf8mb4_unicode_ci", w, cx),
             suggest: Suggest::Idle,
         }
     }
@@ -121,6 +121,11 @@ pub(super) fn duplicate_table_sql(
     let dst = crate::studio::object_name(kind, namespace, target);
     let sql = kind.design()?.duplicate(&src, &dst, with_data);
     Ok(sql)
+}
+
+/// What the footer of the table designer says while there is nothing else to report.
+pub(super) fn draft_hint() -> &'static str {
+    tr("修改仅保存在草稿中，预览 SQL 后可执行。")
 }
 
 impl Workspace {
@@ -233,7 +238,7 @@ impl Workspace {
         self.fields
             .ddl_default
             .update(cx, |i, cx| i.set_value("", window, cx));
-        *self.notice.lock() = tr("修改仅保存在草稿中，预览 SQL 后可执行。").into();
+        *self.notice.lock() = draft_hint().into();
         self.ddl_new_table = new_table;
         self.ddl_draft_open = true;
         self.ddl_draft = TableDraft::default();

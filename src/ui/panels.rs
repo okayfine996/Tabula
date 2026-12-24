@@ -1,5 +1,5 @@
 use super::*;
-use crate::i18n::{tf, tr};
+use crate::i18n::tr;
 
 impl DockBasePanel for RawLogDockPanel {
     fn panel_name(&self) -> &'static str {
@@ -41,13 +41,7 @@ impl DockPanel for RawLogDockPanel {
         Some(tr("查询日志").into())
     }
     fn title(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        row()
-            .gap_2()
-            .px_1()
-            .font_medium()
-            .text_size(px(13.))
-            .child(glyph(I::SquareTerminal, 15.).text_color(accent()))
-            .child(tr("查询日志"))
+        dock_title(I::SquareTerminal, tr("查询日志"))
     }
     fn title_bar(&self, _: &App) -> bool {
         true
@@ -72,7 +66,8 @@ impl Render for RawLogDockPanel {
             .into_iter()
             .enumerate()
             .map(|(i, entry)| {
-                let success = entry.status == "success";
+                let failed = !matches!(entry.status.as_str(), "success" | "cancelled");
+                let (outcome_color, outcome) = outcome_label(&entry.status, entry.rows);
                 let key = (entry.connection.clone(), entry.sql.clone());
                 let expanded = self.expanded.as_ref() == Some(&key);
                 let query = entry.sql;
@@ -93,6 +88,7 @@ impl Render for RawLogDockPanel {
                     .child(
                         row()
                             .id(("log-row", i))
+                            .map(pressable)
                             .gap_2()
                             .pl_3()
                             .pr_2()
@@ -101,7 +97,7 @@ impl Render for RawLogDockPanel {
                             .cursor_pointer()
                             .hover(|s| s.bg(hover()))
                             .child(chevron)
-                            .child(dot(if success { good() } else { danger() }))
+                            .child(dot(outcome_color))
                             .child(
                                 div()
                                     .w(px(105.))
@@ -116,7 +112,7 @@ impl Render for RawLogDockPanel {
                                     .font_family(mono_font())
                                     .when(!expanded, |c| c.truncate())
                                     .when(expanded, |c| c.py_2())
-                                    .text_color(if success { ink() } else { danger() })
+                                    .text_color(if failed { danger() } else { ink() })
                                     .child(caption),
                             )
                             .child(
@@ -124,7 +120,7 @@ impl Render for RawLogDockPanel {
                                     .text_right()
                                     .w(px(65.))
                                     .text_color(muted())
-                                    .child(tf!("{} 行", "{} rows", entry.rows)),
+                                    .child(outcome),
                             )
                             .child(
                                 div()
@@ -163,6 +159,7 @@ impl Render for RawLogDockPanel {
             .size_full()
             .bg(paper())
             .text_color(subtext())
+            .child(dock_title_end())
             .when(is_empty, |p| {
                 p.child(
                     div()

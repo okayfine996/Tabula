@@ -137,8 +137,7 @@ impl View {
             .child(glyph(I::ArrowRight, 16.))
             .child(
                 div().flex_1().min_w_0().child(
-                    Input::new(&self.name)
-                        .small()
+                    text_field(&self.name)
                         .aria_label(tr("视图名称"))
                         .disabled(c.view),
                 ),
@@ -165,7 +164,7 @@ impl Studio {
         cx: &Context<Self>,
     ) -> Div {
         footer()
-            .child(caption(caption_text).truncate().min_w_0().flex_1())
+            .child(footer_note(caption_text))
             .child(
                 tool(
                     "design-sample",

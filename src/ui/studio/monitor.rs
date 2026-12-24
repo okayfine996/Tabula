@@ -308,7 +308,7 @@ impl Studio {
             .child(
                 div()
                     .flex_1()
-                    .child(Input::new(&m.filter).small().aria_label(tr("筛选监控结果"))),
+                    .child(text_field(&m.filter).aria_label(tr("筛选监控结果"))),
             )
             .child(choice(
                 "monitor-rate",
@@ -376,6 +376,7 @@ impl Studio {
             head = head.child(
                 row()
                     .id(("monitor-column", j))
+                    .map(pressable)
                     .flex_1()
                     .min_w_0()
                     .cursor_pointer()
@@ -401,6 +402,7 @@ impl Studio {
         for &i in hits.iter().skip(offset).take(LIMIT) {
             let mut line = table_row()
                 .id(("monitor-line", i))
+                .map(pressable)
                 .cursor_pointer()
                 .hover(|r| r.bg(hover()))
                 .on_click(cx.listener(move |s, _, _, cx| {
@@ -429,17 +431,13 @@ impl Studio {
         };
         let footer = footer()
             .h(px(44.))
-            .child(
-                caption(tf!(
-                    "{} · {} ms · {count} / {} 行{status}",
-                    "{} · {} ms · {count} / {} rows{status}",
-                    r.when,
-                    r.elapsed,
-                    r.rows.len()
-                ))
-                .truncate(),
-            )
-            .child(div().flex_1())
+            .child(footer_note(tf!(
+                "{} · {} · {count} / {} 行{status}",
+                "{} · {} · {count} / {} rows{status}",
+                r.when,
+                duration_label(r.elapsed),
+                r.rows.len()
+            )))
             .when(count > LIMIT, |r| {
                 r.child(
                     icon_btn("monitor-prev", I::ChevronLeft, tr("上页"))

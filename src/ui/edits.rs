@@ -656,8 +656,8 @@ impl Workspace {
                 self.grid_sql_preview = Some(sql);
                 *self.notice.lock() = tf!(
                     "提交前核对 {} 条 SQL。若记录已变化，本批修改将回滚。",
-                    "Check {} SQL statements before you commit. If a record has changed, the \
-                     whole batch is rolled back.",
+                    "Check the SQL before you commit (statements: {}). If a record has changed, \
+                     the whole batch is rolled back.",
                     count
                 );
             }
@@ -722,7 +722,7 @@ impl Workspace {
         let started = std::time::Instant::now();
         let count = statements.len();
         self.is_importing = true;
-        *notice.lock() = tf!("正在提交 {count} 条修改…", "Committing {count} changes…");
+        *notice.lock() = tf!("正在提交 {count} 条修改…", "Committing changes ({count})…");
         cx.spawn(async move |this, cx| {
             let result = runtime
                 .run(async move {
@@ -745,7 +745,7 @@ impl Workspace {
                         .await;
                     *notice.lock() = tf!(
                         "已提交修改，影响 {affected} 行",
-                        "Changes committed, {affected} rows affected"
+                        "Changes committed · rows affected: {affected}"
                     );
                     let _ = this.update(cx, |state, cx| {
                         state.is_importing = false;

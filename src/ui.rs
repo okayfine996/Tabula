@@ -13,7 +13,7 @@ use gpui_kit::{
     assets::IconName as I,
     base::StyledExt,
     component::{
-        Disableable as _, Sizable as _,
+        Disableable as _, FocusTrapElement as _, Sizable as _,
         button::{Button, ButtonVariants as _},
         dock::{
             BasePanel as DockBasePanel, DockArea, DockAreaState, DockEvent, DockLayout,
@@ -60,6 +60,7 @@ mod batch;
 mod catalog;
 mod chrome;
 mod collections;
+mod confirm;
 mod connection_sync;
 pub(crate) mod connections;
 mod ddl;
@@ -95,6 +96,7 @@ mod results;
 mod scripts;
 mod sidebar;
 mod sql_insight;
+mod sql_text;
 mod structure;
 mod studio;
 mod table_query;
@@ -104,6 +106,7 @@ mod tests;
 mod transactions;
 mod transfer;
 mod workspace;
+use sql_text::SqlText;
 use style::*;
 use transactions::TransactionAction;
 
@@ -310,6 +313,9 @@ struct SqlEditorDockPanel {
     /// Saved with the layout, so that a restored query keeps its connection.
     connection: Option<String>,
     panel_size: Option<Size<Pixels>>,
+    /// Whether the dock shows a title row for this document instead of a tab strip.
+    alone_in_group: bool,
+    _group_changes: Option<Subscription>,
     title: String,
     grid_context: Option<GridTabContext>,
     structure_context: Option<ObjectTabContext>,
@@ -541,6 +547,23 @@ impl DockBasePanel for SqlEditorDockPanel {
         state.info = PanelInfo::panel(info);
         state
     }
+    fn on_added_to(
+        &mut self,
+        group: WeakEntity<TabGroup>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // The group cannot be read yet: it is still taking the panel in.
+        cx.defer_in(window, move |panel, _, cx| {
+            let Some(group) = group.upgrade() else {
+                return;
+            };
+            panel.note_group_size(&group, cx);
+            panel._group_changes = Some(cx.observe(&group, |panel, group, cx| {
+                panel.note_group_size(&group, cx);
+            }));
+        });
+    }
     fn set_active(&mut self, active: bool, window: &mut Window, cx: &mut Context<Self>) {
         if !active {
             return;
@@ -628,8 +651,9 @@ impl Render for SqlEditorDockPanel {
             std::time::Duration::from_millis(180),
             cx,
         );
-        div()
-            .size_full()
+        let document = div()
+            .flex_1()
+            .min_h_0()
             .overflow_hidden()
             .bg(paper())
             .child(content)
@@ -673,7 +697,12 @@ impl Render for SqlEditorDockPanel {
                         });
                     });
                 }
-            })
+            });
+        column()
+            .size_full()
+            .bg(paper())
+            .when(self.alone_in_group, |c| c.child(dock_title_end()))
+            .child(document)
     }
 }
 struct RawLogDockPanel {
@@ -1590,6 +1619,10 @@ pub struct Workspace {
     show_messages: bool,
     workspace_focus: Option<FocusHandle>,
     overlay_was_open: bool,
+    /// Keeps the Tab key inside the open overlay.
+    overlay_focus: FocusHandle,
+    /// The overlay that took the focus last.
+    focused_overlay: std::cell::Cell<Option<&'static str>>,
     last_overlay: std::cell::Cell<Option<overlays::ClosingOverlay>>,
     result_panel_height: f32,
     light_theme: bool,
@@ -1799,6 +1832,8 @@ impl Workspace {
             show_messages: false,
             workspace_focus: None,
             overlay_was_open: false,
+            overlay_focus: cx.focus_handle(),
+            focused_overlay: Default::default(),
             last_overlay: std::cell::Cell::new(None),
             result_panel_height: settings.result_panel_height.min(800) as f32,
             light_theme: settings.light_theme,

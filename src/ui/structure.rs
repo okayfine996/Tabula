@@ -1,30 +1,35 @@
 use super::*;
 use crate::{
     engine::CatalogScope,
-    i18n::{reads_as_failure, tf, tr},
+    i18n::{by_locale, reads_as_failure, tf, tr},
 };
 
+/// The icon for a declared column type. A column of a view may have none.
 pub(super) fn field_icon(ty: &str) -> I {
+    const KINDS: [(I, &[&str]); 6] = [
+        (I::CalendarDays, &["date", "time", "interval", "year"]),
+        (I::Braces, &["json"]),
+        (I::SquareCheck, &["bool"]),
+        (I::Binary, &["blob", "binary", "bytea"]),
+        // The name of this type has "int" in it.
+        (I::Type, &["point"]),
+        (
+            I::Hash,
+            &[
+                "int", "float", "double", "decimal", "numeric", "number", "real", "serial", "money",
+            ],
+        ),
+    ];
     let ty = ty.to_ascii_lowercase();
-    if ty.contains("date") || ty.contains("time") {
-        I::CalendarDays
-    } else if ty.contains("int")
-        || ty.contains("float")
-        || ty.contains("double")
-        || ty.contains("decimal")
-        || ty.contains("numeric")
-        || ty.contains("real")
-    {
-        I::Hash
-    } else if ty.contains("json") {
-        I::Braces
-    } else if ty.contains("bool") {
-        I::SquareCheck
-    } else if ty.contains("blob") || ty.contains("binary") {
-        I::Binary
-    } else {
-        I::Type
+    // The values of an enum say nothing about its type.
+    let ty = ty.split('\'').next().unwrap_or_default();
+    if ty.trim().is_empty() {
+        return I::Columns2;
     }
+    KINDS
+        .into_iter()
+        .find(|(_, names)| names.iter().any(|name| ty.contains(name)))
+        .map_or(I::Type, |(icon, _)| icon)
 }
 
 fn cell(width: f32) -> Div {
@@ -41,13 +46,13 @@ fn cell(width: f32) -> Div {
 }
 fn label(width: f32, value: &str) -> Div {
     let empty = value.is_empty();
-    cell(width)
-        .when(empty, |r| r.text_color(soft_icon()))
-        .child(
-            div()
-                .truncate()
-                .child(if empty { "—" } else { value }.to_owned()),
-        )
+    cell(width).child(
+        div()
+            .truncate()
+            // On the dash itself, so that the color of the column does not reach it.
+            .when(empty, |r| r.text_color(soft_icon()))
+            .child(if empty { "—" } else { value }.to_owned()),
+    )
 }
 fn record(index: usize) -> Div {
     row()
@@ -80,6 +85,24 @@ fn fields(columns: &[(&str, f32)]) -> Div {
                 .iter()
                 .map(|(text, width)| label(*width, text).border_color(line())),
         )
+}
+
+/// The comment of a column, or its extra attributes. Some databases report no comment as "".
+fn remark<'a>(comment: Option<&'a str>, extra: &'a str) -> &'a str {
+    comment
+        .filter(|comment| !comment.is_empty())
+        .unwrap_or(extra)
+}
+
+/// The narrowest foreign key grid. Below it, the grid scrolls.
+const FOREIGN_KEYS_MIN: f32 = 796.;
+
+/// The widths of the column, the referenced table, the referenced column and the two rules. The
+/// name of the key takes the rest. It is often the longest text, so it gets half of the space
+/// beyond the minimum. The rules never need more than their own width.
+fn foreign_key_widths(total: f32) -> [f32; 5] {
+    let spare = (total - FOREIGN_KEYS_MIN).max(0.) / 6.;
+    [144. + spare, 132. + spare, 140. + spare, 108., 108.]
 }
 
 fn blank(icon: I, title: &str, detail: &str) -> Div {
@@ -173,8 +196,7 @@ impl Workspace {
                             .font_family(mono_font()),
                     )
                     .child(
-                        label(0., col.comment.as_deref().unwrap_or(&col.extra))
-                            .text_color(subtext()),
+                        label(0., remark(col.comment.as_deref(), &col.extra)).text_color(subtext()),
                     )
                     .context_menu(move |m, _, _| {
                         let name = name.clone();
@@ -236,15 +258,17 @@ impl Workspace {
             .active
             .as_ref()
             .and_then(|a| a.config.schema.as_deref());
+        let total = width.max(FOREIGN_KEYS_MIN);
+        let [field, table_width, target, on_update, on_delete] = foreign_key_widths(total);
         column()
-            .w(px(width.max(870.)))
+            .w(px(total))
             .flex_shrink_0()
             .child(fields(&[
-                (tr("字段"), 170.),
-                (tr("引用表"), 200.),
-                (tr("引用字段"), 155.),
-                (tr("更新规则"), 132.),
-                (tr("删除规则"), 132.),
+                (tr("字段"), field),
+                (tr("引用表"), table_width),
+                (tr("引用字段"), target),
+                (tr("更新规则"), on_update),
+                (tr("删除规则"), on_delete),
                 (tr("外键名称"), 0.),
             ]))
             .children(schema.foreign_keys.iter().enumerate().map(|(i, fk)| {
@@ -259,17 +283,17 @@ impl Workspace {
                     .map_or_else(|| table.clone(), |ns| format!("{ns}.{table}"));
                 record(i)
                     .child(
-                        cell(170.)
+                        cell(field)
                             .child(glyph(I::Link2, 14.).text_color(info()))
                             .child(div().truncate().font_medium().child(fk.column.clone())),
                     )
                     .child(
-                        cell(200.)
+                        cell(table_width)
                             .when(same_schema, |c| {
                                 c.child(
                                     chip(("open-fk", i))
                                         .px_0()
-                                        .max_w(px(170.))
+                                        .max_w_full()
                                         .text_color(accent())
                                         .child(div().truncate().child(display.clone()))
                                         .child(glyph(I::ArrowUpRight, 14.))
@@ -280,9 +304,9 @@ impl Workspace {
                             })
                             .when(!same_schema, |c| c.child(div().truncate().child(display))),
                     )
-                    .child(label(155., &fk.referenced_column))
-                    .child(label(132., &fk.on_update).text_color(subtext()))
-                    .child(label(132., &fk.on_delete).text_color(subtext()))
+                    .child(label(target, &fk.referenced_column))
+                    .child(label(on_update, &fk.on_update).text_color(subtext()))
+                    .child(label(on_delete, &fk.on_delete).text_color(subtext()))
                     .child(label(0., &fk.name))
             }))
     }
@@ -456,7 +480,7 @@ impl Workspace {
             .px_3()
             .gap_1()
             .overflow_hidden()
-            .child(glyph(if view { I::Eye } else { I::Table2 }, 17.).text_color(accent()))
+            .child(glyph(table_icon(view), 17.).text_color(accent()))
             .child(
                 div()
                     .ml_1()
@@ -503,20 +527,17 @@ impl Workspace {
                 )
             });
         let mut tabs = vec![
-            (I::Columns3, tr("字段")),
-            (I::ListOrdered, tr("索引")),
-            (I::Link2, tr("外键")),
+            (I::Columns3, by_locale(tr("字段"), "Columns")),
+            (I::ListOrdered, by_locale(tr("索引"), "Indexes")),
+            (I::Link2, by_locale(tr("外键"), "Foreign keys")),
             (I::FileCode, "DDL"),
             (I::Network, tr("关系图")),
         ];
         if can_compare {
             tabs.push((I::GitCompare, tr("结构对比")));
         }
-        let strip = TabBar::new("structure-tabs")
-            .underline()
-            .small()
-            .h(px(38.))
-            .px_2()
+        let strip = tab_strip("structure-tabs")
+            .px_3()
             .bg(paper())
             .selected_index(ix)
             .on_click(cx.listener(|s, next: &usize, _, cx| {
@@ -558,12 +579,7 @@ impl Workspace {
             .overflow_hidden()
             .bg(paper())
             .child(bar)
-            .child(
-                div()
-                    .h(px(38.))
-                    .flex_shrink_0()
-                    .child(strip.w_full().menu(true)),
-            );
+            .child(strip.w_full().menu(true));
         let content = if ix == 4 {
             self.relationships(width, cx)
         } else if ix == 5 {
@@ -650,11 +666,8 @@ impl Workspace {
                 .border_color(line())
                 .child(
                     glyph(
-                        if grid.is_some() {
-                            I::Table2
-                        } else {
-                            I::Columns3
-                        },
+                        grid.as_ref()
+                            .map_or(I::Columns3, |grid| table_icon(grid.is_view)),
                         16.,
                     )
                     .text_color(accent()),
@@ -757,5 +770,48 @@ impl Workspace {
             page = page.child(blank(I::TableProperties, tr("点击读取表结构"), ""));
         }
         page
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FOREIGN_KEYS_MIN, I, field_icon, foreign_key_widths, remark};
+
+    #[test]
+    fn test_should_leave_room_for_the_name_of_a_foreign_key() {
+        for total in [FOREIGN_KEYS_MIN, 1000., 1600.] {
+            let widths = foreign_key_widths(total);
+            let name = total - widths.iter().sum::<f32>();
+            assert!(name >= 160., "{name} of {total}");
+            assert!(widths.iter().all(|width| *width <= name), "{total}");
+        }
+    }
+
+    #[test]
+    fn test_should_show_the_extra_attributes_when_the_comment_is_empty() {
+        assert_eq!(remark(None, "auto_increment"), "auto_increment");
+        assert_eq!(remark(Some(""), "auto_increment"), "auto_increment");
+        assert_eq!(remark(Some("编号"), "auto_increment"), "编号");
+    }
+
+    #[test]
+    fn test_should_choose_the_icon_from_the_declared_type() {
+        for (ty, expected) in [
+            ("BIGINT", I::Hash),
+            ("bigserial", I::Hash),
+            ("NUMBER(10,2)", I::Hash),
+            ("money", I::Hash),
+            ("interval", I::CalendarDays),
+            ("timestamp with time zone", I::CalendarDays),
+            ("point", I::Type),
+            ("enum('int','date')", I::Type),
+            ("varchar(20)", I::Type),
+            ("bytea", I::Binary),
+            ("jsonb", I::Braces),
+            ("tinyint(1)", I::Hash),
+            ("", I::Columns2),
+        ] {
+            assert!(field_icon(ty) == expected, "{ty}");
+        }
     }
 }

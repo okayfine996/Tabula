@@ -34,18 +34,32 @@ impl SqlEditorDockPanel {
                 .flex_shrink_0()
                 .text_size(px(11.))
                 .text_color(muted())
-                .child(dot(if workspace.session_for(id).is_some() {
-                    color
+                .child(if workspace.session_for(id).is_some() {
+                    dot(color)
                 } else {
-                    soft_icon()
-                }))
+                    // Hollow as well as gray, so the state does not depend on telling colors apart.
+                    dot(transparent_black())
+                        .border_1()
+                        .border_color(soft_icon())
+                })
                 .child(div().max_w(px(90.)).truncate().child(config.name.clone())),
         )
     }
 
+    pub(super) fn note_group_size(&mut self, group: &Entity<TabGroup>, cx: &mut Context<Self>) {
+        let alone = group.read(cx).panels().len() == 1;
+        if self.alone_in_group != alone {
+            self.alone_in_group = alone;
+            cx.notify();
+        }
+    }
+
     pub(super) fn tab_caption(&self, cx: &App) -> Div {
         let (icon, title) = if let Some(grid) = &self.grid_context {
-            (I::Table2, grid.source.qualified_title(&grid.table))
+            (
+                table_icon(grid.is_view),
+                grid.source.qualified_title(&grid.table),
+            )
         } else if let Some(schema) = &self.structure_context {
             (
                 I::Columns3,
@@ -65,8 +79,16 @@ impl SqlEditorDockPanel {
         let owner = self.workspace.clone();
         let id = self.editor.entity_id();
         row()
+            // Opening a second document must not move the first one.
+            .map(|tab| {
+                if self.alone_in_group {
+                    in_dock_title(tab)
+                } else {
+                    tab.pl_3()
+                }
+            })
             .gap(px(7.))
-            .px(px(3.))
+            .pr_1()
             .h(px(28.))
             .max_w(px(300.))
             .text_size(px(13.))
@@ -78,12 +100,22 @@ impl SqlEditorDockPanel {
                     accent()
                 }),
             )
-            .child(div().min_w_0().truncate().child(title))
+            .child(
+                div()
+                    .id(("tab-title", id))
+                    .role(Role::Label)
+                    .aria_label(title.clone())
+                    .min_w_0()
+                    .truncate()
+                    .child(title),
+            )
             .children(self.connection_label(cx))
             .when(self.title != "Welcome", |tab| {
                 tab.child(
                     row()
                         .id(("close-editor", id))
+                        .role(Role::Button)
+                        .aria_label(tr("关闭标签"))
                         .ml_1()
                         .size(px(18.))
                         .flex_shrink_0()
@@ -394,12 +426,9 @@ impl Workspace {
                                 for db in &dbs {
                                     let target = db.clone();
                                     menu = menu.item(
-                                        item(
-                                            &db_owner,
-                                            db.clone(),
-                                            I::Database,
-                                            move |this, _, cx| this.select_database(&target, cx),
-                                        )
+                                        option_item(&db_owner, db.clone(), move |this, _, cx| {
+                                            this.select_database(&target, cx)
+                                        })
                                         .checked(db == &label),
                                     );
                                 }
@@ -408,10 +437,9 @@ impl Workspace {
                                     for sch in &schemas {
                                         let target = sch.clone();
                                         menu = menu.item(
-                                            item(
+                                            option_item(
                                                 &db_owner,
                                                 sch.clone(),
-                                                I::Layers,
                                                 move |this, _, cx| this.select_schema(&target, cx),
                                             )
                                             .checked(schema.as_ref() == Some(sch)),
@@ -603,9 +631,9 @@ impl Workspace {
             .when_some(config, |bar, c| {
                 let is_prod = production(&c.environment);
                 let env = if c.is_demo {
-                    tr("内存示例").to_owned()
+                    tr("内存示例").into()
                 } else {
-                    c.environment.clone()
+                    environment_label(&c.environment)
                 };
                 let engine = c.kind.info().name;
                 let version = self
@@ -649,6 +677,7 @@ impl Workspace {
                 bar.child(separator()).child(
                     row()
                         .id("status-detail")
+                        .map(pressable)
                         .min_w_0()
                         .flex_1()
                         .h(px(22.))
@@ -688,7 +717,7 @@ impl Workspace {
                     row()
                         .gap_1()
                         .child(motion::spinner(13., accent()))
-                        .child(tf!("正在执行  {ms} ms", "Running  {ms} ms")),
+                        .child(tf!("正在执行  {}", "Running  {}", duration_label(ms))),
                 )
             })
             .when(exporting, |bar| {
@@ -698,7 +727,7 @@ impl Workspace {
                         .child(motion::spinner(13., accent()))
                         .child(tf!(
                             "已处理 {} 行",
-                            "{} rows processed",
+                            "Rows processed: {}",
                             self.session.export_progress.load(Ordering::Relaxed)
                         )),
                 )
@@ -820,7 +849,7 @@ impl Workspace {
             } else {
                 tf!(
                     "共 {count} 个数据对象，在侧栏选择对象即可浏览数据。",
-                    "{count} data objects. Select one in the sidebar to browse its data."
+                    "Data objects: {count}. Select one in the sidebar to browse its data."
                 )
             };
             let mut content = column()

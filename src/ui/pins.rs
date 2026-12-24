@@ -111,7 +111,7 @@ impl Workspace {
             .map(|(i, p)| {
                 tf!(
                     "固定 {} · {} 行 · {}",
-                    "Pinned {} · {} rows · {}",
+                    "Pinned {} · Rows: {} · {}",
                     i + 1,
                     p.set.rows.len(),
                     p.stamp
@@ -156,7 +156,7 @@ impl Workspace {
             }
             for (i, label) in labels.iter().enumerate() {
                 menu = menu.item(
-                    item(&owner, label.clone(), I::Table2, move |s, _, cx| {
+                    option_item(&owner, label.clone(), move |s, _, cx| {
                         s.select_result(live + i, cx)
                     })
                     .checked(selected == Some(i)),
