@@ -94,6 +94,10 @@ changelog: check-version
 	@git cliff --unreleased --tag v$$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1) \
 		--prepend CHANGELOG.md
 
+# Serves the website at http://localhost:8017.
+site:
+	@python3 -m http.server 8017 --bind 127.0.0.1 --directory site
+
 # Tags the reviewed commit and pushes the tag, which starts the release workflow.
 release: check-version
 	@cargo release tag --execute
@@ -102,4 +106,4 @@ release: check-version
 update-submodule:
 	@git submodule update --init --recursive --remote
 
-.PHONY: build build-cranelift check fmt lint test test-docker test-docker-redis test-docker-secure audit ci doc-backend check-agent-sync licenses check-version package changelog release update-submodule
+.PHONY: build build-cranelift check fmt lint test test-docker test-docker-redis test-docker-secure audit ci doc-backend check-agent-sync licenses check-version package changelog site release update-submodule
