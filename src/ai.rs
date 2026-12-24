@@ -3,7 +3,10 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
-use crate::i18n::{tf, tr};
+use crate::{
+    db::value::hex_bytes,
+    i18n::{tf, tr},
+};
 
 const MAX_SQL_CHARS: usize = 64_000;
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
@@ -39,8 +42,8 @@ pub fn account_for(endpoint: &str) -> Result<String> {
     use sha2::{Digest, Sha256};
     let (_, url) = endpoint_for(endpoint)?;
     Ok(format!(
-        "api-key-{:x}",
-        Sha256::digest(url.as_str().as_bytes())
+        "api-key-{}",
+        hex_bytes(&Sha256::digest(url.as_str().as_bytes()))
     ))
 }
 
@@ -351,6 +354,11 @@ mod tests {
     #[test]
     fn endpoint_scope_is_stable_and_separate_by_address() -> Result<()> {
         let scope = account_for("https://example.org/api/")?;
+        // Saved keys are found under this name, so it has to stay the same.
+        assert_eq!(
+            scope,
+            "api-key-cd9b6d42a300453185c7b8d392c12d57c5cfd90c753251cc40a56ce52fbeb34e"
+        );
         assert_eq!(
             scope,
             account_for("https://EXAMPLE.ORG/api/chat/completions")?

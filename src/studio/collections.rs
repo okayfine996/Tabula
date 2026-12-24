@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use url::{Url, form_urlencoded::Serializer};
 
 use super::library::{Library, Snapshot};
-use crate::{config::connection::ConnectionConfig, i18n::tr};
+use crate::{config::connection::ConnectionConfig, db::value::hex_bytes, i18n::tr};
 
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]
 pub struct Book {
@@ -128,7 +128,7 @@ fn scope(config: &ConnectionConfig) -> Result<String> {
         config.is_demo,
     );
     let bytes = serde_json::to_vec(&identity).context(tr("无法识别链接所属的数据库"))?;
-    Ok(format!("{:x}", Sha256::digest(&bytes)))
+    Ok(hex_bytes(&Sha256::digest(&bytes)))
 }
 
 impl ObjectLink {

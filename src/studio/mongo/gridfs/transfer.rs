@@ -16,6 +16,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{Bucket, MAX_BYTES, TIMEOUT, Version, remote_name, timed};
 use crate::{
+    db::value::hex_bytes,
     i18n::{tf, tr},
     studio::{Source, check_cancel, mongo::database},
 };
@@ -71,7 +72,7 @@ async fn send(
         }
     }
     check_cancel(cancel)?;
-    Ok((total, format!("{:x}", digest.finalize())))
+    Ok((total, hex_bytes(&digest.finalize())))
 }
 
 impl Upload {
@@ -247,6 +248,6 @@ impl Version {
             total == self.size() && index == self.chunks(),
             tr("GridFS 分块不完整，未替换目标文件")
         );
-        Ok(format!("{:x}", digest.finalize()))
+        Ok(hex_bytes(&digest.finalize()))
     }
 }
