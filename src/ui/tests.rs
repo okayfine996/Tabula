@@ -521,6 +521,28 @@ async fn test_should_run_a_plugin_again_when_the_rows_change(cx: &mut TestAppCon
 }
 
 #[gpui_kit::test]
+async fn test_should_refresh_again_while_the_objects_load(cx: &mut TestAppContext) {
+    with_cities(cx, |app, cx| {
+        let database = Connection::open(app.folder.path().join("shop.db"))?;
+        app.act(cx, |_, cx| {
+            app.workspace.update(cx, |workspace, cx| {
+                workspace.refresh_objects(cx);
+                let first = workspace.catalog_revision;
+                assert!(workspace.object_catalog_loading);
+                database.execute_batch("CREATE TABLE street (id INTEGER PRIMARY KEY)")?;
+                workspace.refresh_objects(cx);
+                assert_ne!(workspace.catalog_revision, first);
+                anyhow::Ok(())
+            })
+        })??;
+        app.wait("the new table", cx, |window, _| {
+            window.try_find_by_label("street").is_some()
+        })
+    })
+    .await;
+}
+
+#[gpui_kit::test]
 async fn test_should_scroll_a_wide_table_in_one_direction(cx: &mut TestAppContext) {
     with_cities(cx, |app, cx| {
         let columns = (0..40).map(|n| format!("c{n} TEXT DEFAULT 'value'"));

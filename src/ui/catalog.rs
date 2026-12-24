@@ -310,14 +310,12 @@ impl Workspace {
         self.reload_catalog(true, cx);
     }
 
+    /// A reload replaces one that is still running, whose result may already be out of date.
     pub(super) fn reload_catalog(&mut self, manual: bool, cx: &mut Context<Self>) {
         let Some(active) = self.active.clone() else {
             *self.notice.lock() = tr("请先连接数据库").into();
             return;
         };
-        if self.object_catalog_loading && manual {
-            return;
-        }
         let database = active.config.catalog_namespace().to_owned();
         self.catalog_revision += 1;
         let revision = self.catalog_revision;
