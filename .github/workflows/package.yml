@@ -140,7 +140,7 @@ jobs:
       - name: List third-party licenses
         run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} -I scripts/third-party-licenses.py target/licenses/THIRD-PARTY-LICENSES.txt
       - name: Cache cargo-packager
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: ~/.cargo/bin/cargo-packager*
           key: cargo-packager-0.11.8-${{ matrix.os }}-${{ runner.arch }}
