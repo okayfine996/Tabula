@@ -14,7 +14,7 @@ categories = ["database", "gui", "development-tools"]
 anyhow = "1"
 aes-gcm = "0.11"
 argon2 = "0.6"
-base64 = "0.22"
+base64 = "0.23"
 async-trait = "0.1"
 async-channel = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "net", "fs", "io-util"] }
