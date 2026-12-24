@@ -12,13 +12,14 @@ use anyhow::{Result, ensure};
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    Source, check_cancel,
+    Source, carried_name, check_cancel,
     dictionary::Dictionary,
-    transfer::{portable_table, type_name},
+    transfer::{column_type, portable_table},
 };
 use crate::{
     config::connection::DatabaseKind,
     db::{quote_identifier, schema::TableSchema},
+    i18n::{tf, tr},
     local_file::{MIB, read_limited},
 };
 
@@ -46,8 +47,9 @@ impl Report {
         out
     }
     pub fn text(&self) -> String {
-        let mut out = format!(
+        let mut out = tf!(
             "{}\n{} 项差异 · {} 个对象相同\n\n",
+            "{}\n{} differences · {} matching objects\n\n",
             self.label,
             self.deltas.len(),
             self.equal
@@ -67,7 +69,7 @@ impl Report {
 pub fn read(path: &Path) -> Result<Dictionary> {
     ensure!(
         path.metadata()?.len() <= 32 * 1024 * 1024,
-        "结构快照不能超过 32 MiB"
+        tr("结构快照不能超过 32 MiB")
     );
     let dict: Dictionary = serde_json::from_slice(&read_limited(path, 32 * MIB)?)?;
     let mut seen = BTreeSet::new();
@@ -76,7 +78,7 @@ pub fn read(path: &Path) -> Result<Dictionary> {
             seen.insert(&obj.name)
                 && !obj.name.is_empty()
                 && !obj.name.chars().any(char::is_control),
-            "快照对象名重复或无效"
+            tr("快照对象名重复或无效")
         );
         let mut names = BTreeSet::new();
         for col in &obj.columns {
@@ -84,7 +86,7 @@ pub fn read(path: &Path) -> Result<Dictionary> {
                 names.insert(&col.name)
                     && !col.name.is_empty()
                     && !col.name.chars().any(char::is_control),
-                "快照字段名重复或无效"
+                tr("快照字段名重复或无效")
             );
         }
     }
@@ -113,10 +115,11 @@ fn table_delta(
     same_name: bool,
 ) -> Result<Delta> {
     let kind = &db.kind;
+    let rules = kind.design()?.rules();
     let name = target.map_or_else(|| source.name.clone(), |t| t.name.clone());
     if live_same_kind
         && same_name
-        && matches!(kind, DatabaseKind::Postgres | DatabaseKind::Mysql)
+        && !rules.index_methods.is_empty()
         && !schema.is_empty()
         && !db.namespace.is_empty()
     {
@@ -139,9 +142,9 @@ fn table_delta(
         sql: String::new(),
     };
     let Some(target) = target else {
-        delta.notes.push("目标缺少表".into());
+        delta.notes.push(tr("目标缺少表").into());
         if live_same_kind
-            && *kind == DatabaseKind::Sqlite
+            && rules.reuses_ddl
             && same_name
             && source
                 .ddl
@@ -151,19 +154,22 @@ fn table_delta(
         {
             delta.sql = source.ddl.clone();
         } else {
-            delta.sql = portable_table(db, &name, source)?.1;
+            delta.sql = portable_table(db, &name, source, live_same_kind)?.1;
             delta
                 .notes
-                .push("生成可移植建表语句，仅包含字段、主键和非空约束".into());
+                .push(tr("生成可移植建表语句，仅包含字段、主键和非空约束").into());
         }
         return Ok(delta);
     };
     for c in &source.columns {
         if let Some(t) = target.columns.iter().find(|t| t.name == c.name) {
             if !t.data_type.eq_ignore_ascii_case(&c.data_type) {
-                delta.notes.push(format!(
+                delta.notes.push(tf!(
                     "字段 {} 类型不同 · 源 {} / 目标 {}",
-                    c.name, c.data_type, t.data_type
+                    "Column {} has a different type · source {} / target {}",
+                    c.name,
+                    c.data_type,
+                    t.data_type
                 ));
             }
             if c.primary_key != t.primary_key
@@ -171,32 +177,26 @@ fn table_delta(
                 || c.default_value != t.default_value
                 || c.extra != t.extra
             {
-                delta.notes.push(format!(
+                delta.notes.push(tf!(
                     "字段 {} 的主键、空值规则、默认值或附加属性不同",
+                    "Column {} differs in primary key, null rule, default or extra attributes",
                     c.name
                 ));
             }
             if c.comment != t.comment {
-                delta.notes.push(format!("字段 {} 的注释不同", c.name));
+                delta.notes.push(tf!(
+                    "字段 {} 的注释不同",
+                    "Column {} has a different comment",
+                    c.name
+                ));
             }
         } else {
-            delta.notes.push(format!("目标缺少字段 {}", c.name));
+            delta
+                .notes
+                .push(tf!("目标缺少字段 {}", "The target lacks column {}", c.name));
             if c.nullable && !c.primary_key && c.extra.is_empty() && c.default_value.is_none() {
-                let alter = if *kind == DatabaseKind::SqlServer {
-                    "ADD"
-                } else {
-                    "ADD COLUMN"
-                };
-                let ty = if *kind == DatabaseKind::Sqlite
-                    && live_same_kind
-                    && matches!(
-                        c.data_type.to_ascii_uppercase().as_str(),
-                        "TEXT" | "INTEGER" | "REAL" | "NUMERIC" | "BLOB"
-                    ) {
-                    c.data_type.clone()
-                } else {
-                    type_name(c, kind)
-                };
+                let alter = rules.add_column;
+                let ty = column_type(c, kind, live_same_kind);
                 let _ = writeln!(
                     delta.sql,
                     "ALTER TABLE {} {alter} {} {ty};",
@@ -208,18 +208,30 @@ fn table_delta(
     }
     for c in &target.columns {
         if !source.columns.iter().any(|s| s.name == c.name) {
-            delta.notes.push(format!("保留目标独有字段 {}", c.name));
+            delta.notes.push(tf!(
+                "保留目标独有字段 {}",
+                "Column {}, which exists only in the target, is kept",
+                c.name
+            ));
         }
     }
     for idx in &source.indexes {
         if let Some(t) = target.indexes.iter().find(|t| t.name == idx.name) {
             if t.columns != idx.columns || t.unique != idx.unique || t.index_type != idx.index_type
             {
-                delta.notes.push(format!("索引 {} 定义不同", idx.name));
+                delta.notes.push(tf!(
+                    "索引 {} 定义不同",
+                    "Index {} is defined differently",
+                    idx.name
+                ));
             }
         } else {
-            delta.notes.push(format!("目标缺少索引 {}", idx.name));
-            if *kind == DatabaseKind::Sqlite
+            delta.notes.push(tf!(
+                "目标缺少索引 {}",
+                "The target lacks index {}",
+                idx.name
+            ));
+            if rules.reuses_ddl
                 && same_name
                 && live_same_kind
                 && !idx.name.starts_with("sqlite_")
@@ -251,7 +263,11 @@ fn table_delta(
     }
     for index in &target.indexes {
         if !source.indexes.iter().any(|i| i.name == index.name) {
-            delta.notes.push(format!("保留目标独有索引 {}", index.name));
+            delta.notes.push(tf!(
+                "保留目标独有索引 {}",
+                "Index {}, which exists only in the target, is kept",
+                index.name
+            ));
         }
     }
     let foreign_keys = |s: &TableSchema| {
@@ -270,9 +286,19 @@ fn table_delta(
             .collect::<BTreeSet<_>>()
     };
     if foreign_keys(source) != foreign_keys(target) {
-        delta.notes.push("外键关系或级联规则不同".into());
+        delta.notes.push(tr("外键关系或级联规则不同").into());
     }
     Ok(delta)
+}
+
+/// `table` with its name and the names in its foreign keys as `to` would list them.
+fn carried_table(from: &DatabaseKind, to: &DatabaseKind, table: &TableSchema) -> TableSchema {
+    let mut table = table.clone();
+    table.name = carried_name(from, to, &table.name);
+    for key in &mut table.foreign_keys {
+        key.referenced_table = carried_name(from, to, &key.referenced_table);
+    }
+    table
 }
 
 pub fn compare(
@@ -287,11 +313,12 @@ pub fn compare(
         label: format!("{}  →  {}", source.label, target.label),
         ..Report::default()
     };
-    for (which, dict) in [("来源", source), ("目标", target)] {
+    for (which, dict) in [(tr("来源"), source), (tr("目标"), target)] {
         for name in &dict.missing {
-            report
-                .warnings
-                .push(format!("{which}无法读取 {name}，跳过比较"));
+            report.warnings.push(tf!(
+                "{which}无法读取 {name}，跳过比较",
+                "{which}{name} could not be read and was skipped"
+            ));
         }
     }
     let native = !external && source.engine.as_ref() == Some(&db.kind);
@@ -300,29 +327,51 @@ pub fn compare(
         .iter()
         .map(|o| (o.name.as_str(), o))
         .collect::<BTreeMap<_, _>>();
-    let sources = source
-        .objects
+    let engine = source.engine.as_ref().unwrap_or(&db.kind);
+    let mut sources = BTreeSet::new();
+    for object in &source.objects {
+        let name = carried_name(engine, &db.kind, &object.name);
+        if sources.contains(&name) && pair.is_none() {
+            report.warnings.push(tf!(
+                "{} 与另一张源表对应同一个目标名称 {name}，请单独比较",
+                "{} and another source table have the same target name {name}. Compare them \
+                 separately",
+                object.name
+            ));
+        }
+        sources.insert(name);
+    }
+    let missing = source
+        .missing
         .iter()
-        .map(|o| o.name.as_str())
+        .map(|name| carried_name(engine, &db.kind, name))
         .collect::<BTreeSet<_>>();
     for object in &source.objects {
         check_cancel(cancel)?;
         if pair.is_some_and(|(name, _)| name != object.name) {
             continue;
         }
+        // Names and references are compared as this target would list them.
+        let own;
+        let (origin, object) = if *engine == db.kind {
+            (&object.name, object)
+        } else {
+            own = carried_table(engine, &db.kind, object);
+            (&object.name, &own)
+        };
         let target_name = pair.map(|(_, t)| t).unwrap_or(&object.name);
         if target.missing.iter().any(|o| o == target_name) {
             continue;
         }
         let other = targets.get(target_name).copied();
-        let source_view = source.views.contains(&object.name);
+        let source_view = source.views.contains(origin);
         let target_view = target.views.contains(target_name);
-        let same_name = target_name == object.name;
+        let same_name = target_name == origin;
         let mut delta = if source_view || target_view {
             let diff = match other {
-                None => Some("目标缺少视图"),
-                Some(_) if source_view != target_view => Some("源和目标的对象类型不同"),
-                Some(view) if object.ddl.trim() != view.ddl.trim() => Some("视图 SQL 定义不同"),
+                None => Some(tr("目标缺少视图")),
+                Some(_) if source_view != target_view => Some(tr("源和目标的对象类型不同")),
+                Some(view) if object.ddl.trim() != view.ddl.trim() => Some(tr("视图 SQL 定义不同")),
                 _ => None,
             };
             Delta {
@@ -334,7 +383,7 @@ pub fn compare(
             table_delta(db, object, other, &source.namespace, native, same_name)?
         };
         if !same_name {
-            delta.name = format!("{} → {}", object.name, target_name);
+            delta.name = format!("{origin} → {target_name}");
         }
         if delta.notes.is_empty() {
             report.equal += 1;
@@ -344,10 +393,10 @@ pub fn compare(
     }
     if pair.is_none() {
         for t in &target.objects {
-            if !sources.contains(t.name.as_str()) && !source.missing.contains(&t.name) {
+            if !sources.contains(&t.name) && !missing.contains(&t.name) {
                 report.deltas.push(Delta {
                     name: t.name.clone(),
-                    notes: vec!["目标独有，保留此对象".into()],
+                    notes: vec![tr("目标独有，保留此对象").into()],
                     sql: String::new(),
                 });
             }

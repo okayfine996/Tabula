@@ -1,11 +1,15 @@
 //! Inspect one cell at a time. A page of binary or long UTF-8 text is rendered
 //! on demand. Copy and Save always read the original value, never the preview.
 use super::*;
-use crate::local_file::write_atomic;
+use crate::{
+    i18n::{tf, tr},
+    local_file::write_atomic,
+};
 mod content;
 pub(super) mod detail;
 mod files;
 pub(super) mod picture;
+mod structured;
 use std::{borrow::Cow, path::Path};
 
 const BYTES_PER_PAGE: usize = 1024;
@@ -78,9 +82,9 @@ impl Workspace {
             .await;
             let _ = this.update(cx, |s, cx| {
                 *s.notice.lock() = match result {
-                    Ok(Some(path)) => format!("已保存单元格 · {}", path.display()),
+                    Ok(Some(path)) => tf!("已保存单元格 · {}", "Cell saved · {}", path.display()),
                     Ok(None) => return,
-                    Err(e) => format!("保存失败 · {e:#}"),
+                    Err(e) => tf!("保存失败 · {e}", "Could not save · {e}", e = error_text(&e)),
                 };
                 cx.notify();
             });
@@ -102,7 +106,7 @@ impl DockBasePanel for CellInspectorDockPanel {
 }
 impl DockPanel for CellInspectorDockPanel {
     fn tab_name(&self, _: &App) -> Option<SharedString> {
-        Some("检查器".into())
+        Some(tr("检查器").into())
     }
     fn title(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         row()
@@ -111,7 +115,7 @@ impl DockPanel for CellInspectorDockPanel {
             .font_medium()
             .text_size(px(13.))
             .child(glyph(I::PanelRight, 14.).text_color(accent()))
-            .child("单元格检查器")
+            .child(tr("单元格检查器"))
     }
     fn title_bar(&self, _: &App) -> bool {
         true
@@ -187,8 +191,8 @@ impl Render for CellInspectorDockPanel {
                 .gap_2()
                 .text_color(muted())
                 .child(glyph(I::PanelRight, 24.).text_color(soft_icon()))
-                .child(div().text_sm().child("选择一个单元格"))
-                .child(div().text_xs().child("在这里查看完整内容"));
+                .child(div().text_sm().child(tr("选择一个单元格")))
+                .child(div().text_xs().child(tr("在这里查看完整内容")));
         };
         let name = cell.columns[cell.col].clone();
         let value = &cell.values.values()[cell.col];
@@ -212,7 +216,9 @@ impl Render for CellInspectorDockPanel {
         let raw = part.display();
         let weak = cx.weak_entity();
         let display = if implicit {
-            div().text_color(muted()).child("写入时使用数据库默认值")
+            div()
+                .text_color(muted())
+                .child(tr("写入时使用数据库默认值"))
         } else if self.show_raw {
             div().child(raw)
         } else if pages == 1
@@ -268,7 +274,7 @@ impl Render for CellInspectorDockPanel {
                             ),
                         |bar| {
                             bar.child(
-                                icon_btn("inspector-expand", I::Maximize2, "展开查看与编辑")
+                                icon_btn("inspector-expand", I::Maximize2, tr("展开查看与编辑"))
                                     .on_click(move |_, w, app| {
                                         let _ = enlarge.update(app, |s, cx| {
                                             s.show_cell_detail(page_index, w, cx)
@@ -282,9 +288,9 @@ impl Render for CellInspectorDockPanel {
                             "inspector-hidden",
                             if hidden { I::Eye } else { I::EyeOff },
                             if hidden {
-                                "显示此列"
+                                tr("显示此列")
                             } else {
-                                "隐藏此列"
+                                tr("隐藏此列")
                             },
                         )
                         .on_click(move |_, _, app| {
@@ -292,14 +298,14 @@ impl Render for CellInspectorDockPanel {
                         }),
                     )
                     .child(
-                        icon_btn("inspector-save", I::Download, "另存完整原值…")
+                        icon_btn("inspector-save", I::Download, tr("另存完整原值…"))
                             .disabled(implicit)
                             .on_click(move |_, _, app| {
                                 let _ = save.update(app, |s, cx| s.save_selected_cell(cx));
                             }),
                     )
                     .child(
-                        icon_btn("inspector-copy", I::Copy, "复制完整原值")
+                        icon_btn("inspector-copy", I::Copy, tr("复制完整原值"))
                             .disabled(implicit)
                             .on_click(move |_, _, app| {
                                 let _ = copy.update(app, |s, cx| {
@@ -307,7 +313,7 @@ impl Render for CellInspectorDockPanel {
                                         cx.write_to_clipboard(
                                             pick.values.values()[pick.col].display().into(),
                                         );
-                                        *s.notice.lock() = "已复制完整原值".into();
+                                        *s.notice.lock() = tr("已复制完整原值").into();
                                         cx.notify();
                                     }
                                 });
@@ -337,9 +343,9 @@ impl Render for CellInspectorDockPanel {
                                 .text_color(accent())
                                 .h(px(23.))
                                 .child(if self.show_raw {
-                                    "格式化"
+                                    tr("格式化")
                                 } else {
-                                    "查看原值"
+                                    tr("查看原值")
                                 })
                                 .on_click(cx.listener(|p, _, _, cx| {
                                     p.show_raw = !p.show_raw;
@@ -364,21 +370,47 @@ impl Render for CellInspectorDockPanel {
                                 .filter(|_| self.page == 0 && !self.show_raw),
                             |r, image| r.child(img(image).max_w(px(245.)).max_h(px(200.))),
                         )
-                        .child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .whitespace_normal()
-                                .flex_shrink_0()
-                                .font_family(mono_font())
-                                .text_size(px(if matches!(value, DbValue::Bytes(_)) {
-                                    10.8
-                                } else {
-                                    13.
-                                }))
-                                .line_height(relative(1.6))
-                                .child(display),
-                        ),
+                        .child({
+                            let structured_view = if !self.show_raw && self.page == 0 {
+                                match value {
+                                    DbValue::Text(raw) | DbValue::Json(raw) => {
+                                        if let Some(scene) = structured::parse_geometry(raw) {
+                                            Some(structured::render_geometry_preview(scene))
+                                        } else if structured::looks_like_html(raw) {
+                                            Some(structured::render_html_preview(
+                                                &structured::extract_html_preview(raw),
+                                            ))
+                                        } else if structured::looks_like_xml(raw) {
+                                            structured::parse_xml_tree(raw).map(|(nodes, trunc)| {
+                                                structured::render_xml_tree(&nodes, trunc)
+                                            })
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                    _ => None,
+                                }
+                            } else {
+                                None
+                            };
+                            if let Some(rich) = structured_view {
+                                rich
+                            } else {
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .whitespace_normal()
+                                    .flex_shrink_0()
+                                    .font_family(mono_font())
+                                    .text_size(px(if matches!(value, DbValue::Bytes(_)) {
+                                        10.8
+                                    } else {
+                                        13.
+                                    }))
+                                    .line_height(relative(1.6))
+                                    .child(display)
+                            }
+                        }),
                 ),
             )
             .when(pages > 1, |panel| {
@@ -390,7 +422,7 @@ impl Render for CellInspectorDockPanel {
                         .text_xs()
                         .text_color(muted())
                         .child(
-                            icon_btn("inspector-first", I::ChevronsLeft, "第一页")
+                            icon_btn("inspector-first", I::ChevronsLeft, tr("第一页"))
                                 .disabled(self.page == 0)
                                 .on_click(cx.listener(|s, _, _, cx| {
                                     s.page = 0;
@@ -398,16 +430,20 @@ impl Render for CellInspectorDockPanel {
                                 })),
                         )
                         .child(
-                            icon_btn("inspector-back", I::ChevronLeft, "上一页")
+                            icon_btn("inspector-back", I::ChevronLeft, tr("上一页"))
                                 .disabled(self.page == 0)
                                 .on_click(cx.listener(|s, _, _, cx| {
                                     s.page = s.page.saturating_sub(1);
                                     cx.notify();
                                 })),
                         )
-                        .child(format!("第 {} / {pages} 页", self.page + 1))
+                        .child(tf!(
+                            "第 {} / {pages} 页",
+                            "Page {} / {pages}",
+                            self.page + 1
+                        ))
                         .child(
-                            icon_btn("inspector-next", I::ChevronRight, "下一页")
+                            icon_btn("inspector-next", I::ChevronRight, tr("下一页"))
                                 .disabled(self.page + 1 >= pages)
                                 .on_click(cx.listener(move |s, _, _, cx| {
                                     s.page = (s.page + 1).min(pages - 1);
@@ -415,7 +451,7 @@ impl Render for CellInspectorDockPanel {
                                 })),
                         )
                         .child(
-                            icon_btn("inspector-last", I::ChevronsRight, "最后一页")
+                            icon_btn("inspector-last", I::ChevronsRight, tr("最后一页"))
                                 .disabled(self.page + 1 >= pages)
                                 .on_click(cx.listener(move |s, _, _, cx| {
                                     s.page = pages - 1;
@@ -449,11 +485,11 @@ impl Render for CellInspectorDockPanel {
                         .p_3()
                         .gap_2()
                         .flex_shrink_0()
-                        .child(div().font_medium().text_size(px(13.)).child("编辑值"))
+                        .child(div().font_medium().text_size(px(13.)).child(tr("编辑值")))
                         .child(
                             Textarea::new(&self.edit_input)
                                 .h(px(94.))
-                                .aria_label("编辑原始值")
+                                .aria_label(tr("编辑原始值"))
                                 .small(),
                         )
                         .child(
@@ -466,12 +502,12 @@ impl Render for CellInspectorDockPanel {
                                         .text_xs()
                                         .text_color(muted())
                                         .child(if matches!(value, DbValue::Bytes(_)) {
-                                            "十六进制字节"
+                                            tr("十六进制字节")
                                         } else {
-                                            "NULL 表示空值"
+                                            tr("NULL 表示空值")
                                         }),
                                 )
-                                .child(action_btn("stage-value", I::Check, "暂存").on_click(
+                                .child(action_btn("stage-value", I::Check, tr("暂存")).on_click(
                                     move |_, _, app| {
                                         let value = input.read(app).value().to_string();
                                         let _ = owner.update(app, |s, cx| {
@@ -503,7 +539,13 @@ fn format_inspector_datetime(raw: &str) -> Option<String> {
     ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%dT%H:%M:%S%.f"]
         .into_iter()
         .find_map(|format| chrono::NaiveDateTime::parse_from_str(raw, format).ok())
-        .map(|value| format!("{}（未指定时区）", value.format("%Y-%m-%d %H:%M:%S%.3f")))
+        .map(|value| {
+            tf!(
+                "{}（未指定时区）",
+                "{} (no time zone)",
+                value.format("%Y-%m-%d %H:%M:%S%.3f")
+            )
+        })
 }
 
 pub(super) fn inspector_value(value: &DbValue, offset: usize) -> String {
@@ -588,9 +630,17 @@ fn render_json_inspector(
         I::ChevronDown
     };
     let summary = if is_object {
-        format!("{{ … }}  {} 个键", value.as_object().map_or(0, |v| v.len()))
+        tf!(
+            "{{ … }}  {} 个键",
+            "{{ … }}  {} keys",
+            value.as_object().map_or(0, |v| v.len())
+        )
     } else {
-        format!("[ … ]  {} 项", value.as_array().map_or(0, |v| v.len()))
+        tf!(
+            "[ … ]  {} 项",
+            "[ … ]  {} items",
+            value.as_array().map_or(0, |v| v.len())
+        )
     };
     let toggle_panel = panel.clone();
     let toggle_path = path.clone();

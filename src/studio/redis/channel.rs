@@ -4,6 +4,7 @@ use async_channel::Sender;
 use futures_util::StreamExt;
 
 use super::*;
+use crate::i18n::tr;
 
 #[derive(Debug, Clone)]
 pub struct Message {
@@ -26,14 +27,14 @@ pub async fn subscribe(
     token: CancellationToken,
     tx: Sender<Event>,
 ) -> Result<()> {
-    ensure!(!pattern.is_empty(), "请输入频道名或模式");
+    ensure!(!pattern.is_empty(), tr("请输入频道名或模式"));
     let mut subscription = tokio::select! {
         _=token.cancelled()=>return Ok(()),
         conn=tokio::time::timeout(Duration::from_secs(8),async{
             let mut connection=driver(&db)?.primaries().await?.primary().client.get_async_pubsub().await?;
             if glob{connection.psubscribe(pattern).await?}else{connection.subscribe(pattern).await?}
             Ok::<_,anyhow::Error>(connection)
-        })=>conn.context("连接订阅超时")??
+        })=>conn.context(tr("连接订阅超时"))??
     };
     let mut stream = subscription.on_message();
     if tx.send(Event::Ready).await.is_err() {
@@ -46,7 +47,7 @@ pub async fn subscribe(
             _=token.cancelled()=>return Ok(()),
             _=tx.closed()=>return Ok(()),
             msg=stream.next()=>{
-                let msg=msg.context("订阅连接断开，请重新订阅")?;
+                let msg=msg.context(tr("订阅连接断开，请重新订阅"))?;
                 let bytes=msg.get_payload_bytes();
                 let data=std::sync::Arc::from(&bytes[..bytes.len().min(64*1024)]);
                 let item=Message{at:chrono::Local::now().format("%H:%M:%S%.3f").to_string(),
@@ -66,8 +67,8 @@ pub async fn publish(
     hex: bool,
     readonly: bool,
 ) -> Result<u64> {
-    ensure!(!readonly, "当前连接为只读");
-    ensure!(!channel.is_empty(), "请输入发布频道");
+    ensure!(!readonly, tr("当前连接为只读"));
+    ensure!(!channel.is_empty(), tr("请输入发布频道"));
     let bytes = decode(payload, hex)?;
     Ok(cmd("PUBLISH")
         .arg(channel)

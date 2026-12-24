@@ -289,6 +289,19 @@ impl TypeInfo {
                     size: 0xfffffffffffffffe_usize,
                 })
             }
+            Ok(VarLenType::Udt) => {
+                let _max_byte_size = src.read_u16_le().await?;
+                let _db_name = src.read_b_varchar().await?;
+                let _schema = src.read_b_varchar().await?;
+                let _type_name = src.read_b_varchar().await?;
+                let _assembly_name = src.read_us_varchar().await?;
+
+                Ok(TypeInfo::VarLenSized(VarLenContext::new(
+                    VarLenType::Udt,
+                    0xffff,
+                    None,
+                )))
+            }
             Ok(ty) => {
                 let len = match ty {
                     #[cfg(feature = "tds73")]
@@ -311,10 +324,15 @@ impl TypeInfo {
                     | VarLenType::BigVarChar
                     | VarLenType::BigBinary
                     | VarLenType::BigVarBin => src.read_u16_le().await? as usize,
-                    VarLenType::Image | VarLenType::Text | VarLenType::NText => {
-                        src.read_u32_le().await? as usize
+                    VarLenType::Image
+                    | VarLenType::Text
+                    | VarLenType::NText
+                    | VarLenType::SSVariant => src.read_u32_le().await? as usize,
+                    _ => {
+                        return Err(Error::Protocol(
+                            format!("column type {:?} is not supported", ty).into(),
+                        ))
                     }
-                    _ => todo!("not yet implemented for {:?}", ty),
                 };
 
                 let collation = match ty {

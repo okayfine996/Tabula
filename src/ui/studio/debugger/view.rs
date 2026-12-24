@@ -1,6 +1,150 @@
 use super::*;
+use crate::i18n::{tf, tr};
 
 impl Studio {
+    /// The expression field with its apply and cancel buttons.
+    fn debug_editor(&self, label: &'static str, cx: &Context<Self>) -> Option<Div> {
+        let input = self.debugger.expression.as_ref()?;
+        Some(
+            row()
+                .gap_1()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(Input::new(input).small().aria_label(label)),
+                )
+                .child(
+                    icon_btn("dbg-edit-apply", I::Check, tr("应用"))
+                        .on_click(cx.listener(|s, _, _, cx| s.debug_apply(cx))),
+                )
+                .child(
+                    icon_btn("dbg-edit-cancel", I::X, tr("取消")).on_click(cx.listener(
+                        |s, _, _, cx| {
+                            s.debugger.edit = None;
+                            cx.notify()
+                        },
+                    )),
+                ),
+        )
+    }
+
+    fn debug_watches(&self, cx: &Context<Self>) -> Div {
+        let d = &self.debugger;
+        let locked = d.live() && !d.ready();
+        let mut list = column().gap_1().child(
+            row()
+                .child(heading(I::Eye, tr("监视")))
+                .child(div().flex_1())
+                .child(
+                    icon_btn("dbg-add-watch", I::Plus, tr("添加监视表达式"))
+                        .disabled(locked)
+                        .on_click(cx.listener(|s, _, w, cx| s.debug_edit(Edit::Watch, w, cx))),
+                ),
+        );
+        for (index, text) in d.watches.iter().enumerate() {
+            let shown = d.stop.as_ref().and_then(|s| s.watches.get(index));
+            let (value, color) = match shown.map(|w| &w.value) {
+                None => (String::new(), muted()),
+                Some(Ok(Some(value))) if value.is_empty() => ("''".to_owned(), accent()),
+                Some(Ok(Some(value))) => (value.clone(), accent()),
+                Some(Ok(None)) => ("NULL".to_owned(), muted()),
+                Some(Err(error)) => (error.clone(), warning()),
+            };
+            let expression = text.clone();
+            list = list.child(
+                column()
+                    .child(
+                        row()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(mono_font())
+                                    .child(text.clone()),
+                            )
+                            .child(
+                                icon_btn(
+                                    SharedString::from(format!("dbg-unwatch-{text}")),
+                                    I::X,
+                                    tr("移除监视"),
+                                )
+                                .disabled(locked)
+                                .on_click(cx.listener(
+                                    move |s, _, _, cx| {
+                                        s.debug_command(Command::Watch(expression.clone()), cx)
+                                    },
+                                )),
+                            ),
+                    )
+                    .when(!value.is_empty(), |r| {
+                        r.child(
+                            div()
+                                .font_family(mono_font())
+                                .text_color(color)
+                                .child(value),
+                        )
+                    }),
+            );
+        }
+        list.when(d.edit == Some(Edit::Watch), |r| {
+            r.children(self.debug_editor(tr("监视表达式"), cx))
+        })
+    }
+
+    fn debug_conditions(&self, cx: &Context<Self>) -> Option<Div> {
+        let d = &self.debugger;
+        let (breaks, conditions) = match &d.stop {
+            Some(stop) => (stop.breakpoints.iter().copied().collect(), &stop.conditions),
+            None => (d.breaks.clone(), &d.conditions),
+        };
+        if breaks.is_empty() {
+            return None;
+        }
+        let mut list = column()
+            .gap_1()
+            .child(heading(I::CircleDot, tr("断点条件")));
+        for line in breaks {
+            let editing = d.edit == Some(Edit::Condition(line));
+            let condition = conditions.get(&line).cloned();
+            list = list.child(
+                row()
+                    .child(
+                        caption(tf!("第 {line} 行", "Line {line}"))
+                            .w(px(62.))
+                            .flex_shrink_0(),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .when(condition.is_some(), |r| r.font_family(mono_font()))
+                            .when(condition.is_none(), |r| r.text_color(muted()))
+                            .child(condition.unwrap_or_else(|| tr("总是暂停").into())),
+                    )
+                    .child(
+                        icon_btn(
+                            ("dbg-condition", line as usize),
+                            I::Pencil,
+                            tr("修改断点条件"),
+                        )
+                        .disabled(editing || d.live() && !d.ready())
+                        .on_click(cx.listener(move |s, _, w, cx| {
+                            s.debug_edit(Edit::Condition(line), w, cx)
+                        })),
+                    ),
+            );
+            if editing {
+                list = list
+                    .children(self.debug_editor(tr("断点条件"), cx))
+                    .child(caption(tr("结果为 true 时暂停。留空则总是暂停。")));
+            }
+        }
+        Some(list)
+    }
+
     fn debug_toolbar(&self, compact: bool, cx: &Context<Self>) -> Div {
         let d = &self.debugger;
         let busy = self.busy.is_some();
@@ -8,33 +152,42 @@ impl Studio {
         let bar = toolbar();
         if d.live() {
             let status = if d.stopping {
-                "正在中止".to_string()
+                tr("正在中止").to_string()
             } else if d.waiting {
-                "正在执行…".into()
+                tr("正在执行…").into()
             } else {
-                format!("暂停 · 第 {} 行", d.stop.as_ref().map_or(0, |p| p.line))
+                tf!(
+                    "暂停 · 第 {} 行",
+                    "Paused · line {}",
+                    d.stop.as_ref().map_or(0, |p| p.line)
+                )
             };
             return bar
                 .child(dot(if disabled { muted() } else { warning() }))
                 .child(div().flex_1().truncate().font_medium().child(status))
                 .child(
-                    tool("dbg-over", I::StepForward, "单步跳过")
+                    tool("dbg-over", I::StepForward, tr("单步跳过"))
                         .disabled(disabled)
                         .on_click(cx.listener(|s, _, _, cx| s.debug_send(Command::StepOver, cx))),
                 )
                 .child(
-                    tool("dbg-into", I::CornerRightDown, "单步进入")
+                    tool("dbg-into", I::CornerRightDown, tr("单步进入"))
                         .disabled(disabled)
                         .on_click(cx.listener(|s, _, _, cx| s.debug_send(Command::StepInto, cx))),
                 )
+                .child(
+                    tool("dbg-out", I::ArrowUp, tr("跳出"))
+                        .disabled(disabled)
+                        .on_click(cx.listener(|s, _, _, cx| s.debug_send(Command::StepOut, cx))),
+                )
                 .child(separator())
                 .child(
-                    action_btn("dbg-continue", I::Play, "继续")
+                    action_btn("dbg-continue", I::Play, tr("继续"))
                         .disabled(disabled)
                         .on_click(cx.listener(|s, _, _, cx| s.debug_send(Command::Continue, cx))),
                 )
                 .child(
-                    tool("dbg-stop", I::Square, "停止")
+                    tool("dbg-stop", I::Square, tr("停止"))
                         .disabled(d.stopping)
                         .on_click(cx.listener(|s, _, _, cx| {
                             s.debugger.stopping = true;
@@ -47,7 +200,7 @@ impl Studio {
             .plan
             .as_ref()
             .map(|p| p.routine.signature.clone())
-            .unwrap_or_else(|| "选择函数或过程".into());
+            .unwrap_or_else(|| tr("选择函数或过程").into());
         let options = d
             .catalog
             .as_ref()
@@ -62,7 +215,7 @@ impl Studio {
             |s, i, _, cx| s.debug_pick(i, cx),
         ))
         .child(
-            icon_btn("dbg-reload", I::RefreshCw, "刷新函数列表和源码")
+            icon_btn("dbg-reload", I::RefreshCw, tr("刷新函数列表和源码"))
                 .disabled(busy)
                 .on_click(cx.listener(|s, _, _, cx| s.init_debugger(cx))),
         )
@@ -71,7 +224,7 @@ impl Studio {
             r.child(caption(c.status.clone()).truncate())
         })
         .child(
-            action_btn("dbg-start", I::Bug, "开始调试")
+            action_btn("dbg-start", I::Bug, tr("开始调试"))
                 .disabled(busy || d.plan.is_none() || d.reason(&self.active.config).is_some())
                 .on_click(cx.listener(|s, _, _, cx| s.debug_review(cx))),
         )
@@ -88,28 +241,29 @@ impl Studio {
                         .gap_2()
                         .child(
                             row()
-                                .child(heading(I::CircleCheck, "返回结果"))
+                                .child(heading(I::CircleCheck, tr("返回结果")))
                                 .child(div().flex_1())
                                 .child(
-                                    icon_btn("dbg-copy-result", I::Copy, "复制返回结果").on_click(
-                                        move |_, _, cx| cx.write_to_clipboard(text.clone().into()),
-                                    ),
+                                    icon_btn("dbg-copy-result", I::Copy, tr("复制返回结果"))
+                                        .on_click(move |_, _, cx| {
+                                            cx.write_to_clipboard(text.clone().into())
+                                        }),
                                 ),
                         )
                         .child(div().text_size(px(13.)).font_family(mono_font()).child(
                             if result.is_empty() {
-                                "（空）".to_owned()
+                                tr("（空）").to_owned()
                             } else {
                                 result.clone()
                             },
                         ))
-                        .child(caption("执行完成 · 事务已回滚").text_color(accent())),
+                        .child(caption(tr("执行完成 · 事务已回滚")).text_color(accent())),
                 )
                 .child(rule());
         }
-        args = args.child(heading(I::Braces, "调用参数"));
+        args = args.child(heading(I::Braces, tr("调用参数")));
         if d.args.is_empty() {
-            args = args.child(caption("此对象没有输入参数"));
+            args = args.child(caption(tr("此对象没有输入参数")));
         }
         for (index, arg) in d.args.iter().enumerate() {
             args = args.child(
@@ -133,7 +287,7 @@ impl Studio {
                         Input::new(&arg.value)
                             .small()
                             .disabled(arg.null)
-                            .aria_label(format!("参数 {}", arg.name)),
+                            .aria_label(tf!("参数 {}", "Parameter {}", arg.name)),
                     ),
             );
         }
@@ -141,12 +295,13 @@ impl Studio {
         if let Some(reason) = reason {
             args = args
                 .child(rule())
-                .child(caption(reason).text_color(warning()));
+                .child(caption(reason).text_color(warning()))
+                .children(self.debug_compile(cx));
         } else {
             args = args
                 .child(rule())
                 .child(
-                    switch("dbg-rw", "允许事务内写入", d.allow_changes).on_click(cx.listener(
+                    switch("dbg-rw", tr("允许事务内写入"), d.allow_changes).on_click(cx.listener(
                         |s, _, _, cx| {
                             s.debugger.allow_changes = !s.debugger.allow_changes;
                             cx.notify()
@@ -155,21 +310,54 @@ impl Studio {
                 )
                 .child(
                     caption(if d.allow_changes {
-                        "结束后回滚。序列取号、外部调用等可能无法撤销。"
+                        tr("结束后回滚。序列取号、外部调用等可能无法撤销。")
                     } else {
-                        "默认使用只读事务，首次暂停在函数入口。"
+                        tr("默认使用只读事务，首次暂停在函数入口。")
                     })
                     .when(d.allow_changes, |x| x.text_color(warning())),
                 );
         }
+        args = args.child(rule()).child(self.debug_watches(cx)).children(
+            self.debug_conditions(cx)
+                .map(|list| column().gap_3().child(rule()).child(list)),
+        );
         scroll_body(args)
+    }
+
+    /// The statement that adds debug information, to review and run in the query editor.
+    fn debug_compile(&self, cx: &Context<Self>) -> Option<Div> {
+        if self.active.config.read_only {
+            return None;
+        }
+        let sql = self.debugger.plan.as_ref()?.compile.clone()?;
+        Some(
+            column()
+                .gap_2()
+                .child(
+                    div()
+                        .rounded_md()
+                        .bg(panel())
+                        .p_2()
+                        .font_family(mono_font())
+                        .text_size(px(12.))
+                        .child(sql.clone()),
+                )
+                .child(caption(tr("在查询编辑器中执行后，回到此页刷新。")))
+                .child(
+                    tool("dbg-compile", I::SquareTerminal, tr("在查询中打开"))
+                        .disabled(self.busy.is_some())
+                        .on_click(
+                            cx.listener(move |s, _, w, cx| s.to_editor(sql.clone(), false, w, cx)),
+                        ),
+                ),
+        )
     }
 
     fn debug_state(&self, p: &debug::Stop, cx: &Context<Self>) -> Div {
         let mut stack = column()
             .py_2()
             .gap_1()
-            .child(heading(I::Layers, "调用栈").px_3().py_1());
+            .child(heading(I::Layers, tr("调用栈")).px_3().py_1());
         for frame in &p.stack {
             let level = frame.depth;
             let current = level == p.selected;
@@ -197,19 +385,33 @@ impl Studio {
                     }),
             );
         }
+        stack = stack
+            .child(rule().mt_2())
+            .child(self.debug_watches(cx).px_3().py_1());
+        if let Some(list) = self.debug_conditions(cx) {
+            stack = stack.child(rule().mt_2()).child(list.px_3().py_1());
+        }
         stack = stack.child(rule().mt_2()).child(
-            heading(I::Braces, format!("变量 · {}", p.variables.len()))
-                .px_3()
-                .py_2(),
+            heading(
+                I::Braces,
+                tf!("变量 · {}", "Variables · {}", p.variables.len()),
+            )
+            .px_3()
+            .py_2(),
         );
         for (index, v) in p.variables.iter().enumerate() {
             let open = self.debugger.expanded == Some(index);
             let value = v.value.clone().unwrap_or_else(|| "NULL".into());
             let null = v.value.is_none() || value == "NULL";
+            let target = Edit::Assign {
+                name: v.name.clone(),
+                line: v.line,
+            };
+            let editing = self.debugger.edit.as_ref() == Some(&target);
             let meta = if v.line > 0 {
-                format!("声明于第 {} 行", v.line)
+                tf!("声明于第 {} 行", "Declared at line {}", v.line)
             } else {
-                "输入参数".to_owned()
+                tr("输入参数").to_owned()
             };
             stack = stack.child(
                 column()
@@ -265,17 +467,38 @@ impl Studio {
                             row()
                                 .pl_4()
                                 .child(caption(if v.constant {
-                                    format!("{meta} · 常量")
+                                    tf!("{meta} · 常量", "{meta} · constant")
                                 } else {
                                     meta
                                 }))
                                 .child(div().flex_1())
+                                .when(!v.constant, |r| {
+                                    let edit = target.clone();
+                                    r.child(
+                                        icon_btn(
+                                            ("dbg-assign", index),
+                                            I::Pencil,
+                                            tr("修改变量值"),
+                                        )
+                                        .disabled(!self.debugger.ready())
+                                        .on_click(
+                                            cx.listener(move |s, _, w, cx| {
+                                                s.debug_edit(edit.clone(), w, cx)
+                                            }),
+                                        ),
+                                    )
+                                })
                                 .child(
-                                    icon_btn(("dbg-copy", index), I::Copy, "复制变量值").on_click(
-                                        move |_, _, cx| cx.write_to_clipboard(value.clone().into()),
-                                    ),
+                                    icon_btn(("dbg-copy", index), I::Copy, tr("复制变量值"))
+                                        .on_click(move |_, _, cx| {
+                                            cx.write_to_clipboard(value.clone().into())
+                                        }),
                                 ),
                         )
+                        .when(editing, |r| {
+                            r.children(self.debug_editor(tr("新的变量值"), cx))
+                                .child(caption(tr("可输入 SQL 表达式，文本用单引号。")))
+                        })
                     }),
             );
         }
@@ -284,16 +507,16 @@ impl Studio {
 
     fn debug_confirm(&self, call: &debug::Invocation, cx: &Context<Self>) -> Div {
         let title = if call.allow_changes {
-            "读写事务 · 结束后回滚"
+            tr("读写事务 · 结束后回滚")
         } else {
-            "只读事务 · 结束后回滚"
+            tr("只读事务 · 结束后回滚")
         };
         let mut summary = column()
             .gap_3()
             .p_4()
-            .child(heading(I::Bug, "确认调用"))
+            .child(heading(I::Bug, tr("确认调用")))
             .child(
-                row().gap_2().child(caption("对象")).child(
+                row().gap_2().child(caption(tr("对象"))).child(
                     cell(
                         0.,
                         format!(
@@ -336,17 +559,27 @@ impl Studio {
                     .child(title),
             )
             .child(
-                caption(
-                    "此操作会实际执行函数或过程。外部请求等副作用可能无法撤销，\
-                     请仅在可信开发库中调试。",
-                )
+                caption(tr("此操作会实际执行函数或过程。\
+                            外部请求等副作用可能无法撤销，请仅在可信开发库中调试。"))
                 .text_color(warning()),
             )
+            .when(call.plan.language == debug::Language::PlSql, |r| {
+                r.child(
+                    caption(tr(
+                        "过程中的 COMMIT、DDL 和自治事务会真正提交，只读事务也拦不住。"
+                    ))
+                    .text_color(danger()),
+                )
+            })
             .when(call.allow_changes, |r| {
-                r.child(caption("已开启写入，事务回滚不会复原序列值。").text_color(danger()))
+                r.child(caption(tr("已开启写入，事务回滚不会复原序列值。")).text_color(danger()))
             })
             .when(production(&self.active.config.environment), |r| {
-                r.child(div().text_color(danger()).child("当前连接标记为生产环境。"))
+                r.child(
+                    div()
+                        .text_color(danger())
+                        .child(tr("当前连接标记为生产环境。")),
+                )
             });
         column()
             .flex_1()
@@ -355,7 +588,7 @@ impl Studio {
             .child(
                 footer()
                     .child(
-                        tool("dbg-edit", I::ArrowLeft, "返回设置").on_click(cx.listener(
+                        tool("dbg-edit", I::ArrowLeft, tr("返回设置")).on_click(cx.listener(
                             |s, _, _, cx| {
                                 s.debugger.confirmation = None;
                                 cx.notify()
@@ -364,7 +597,7 @@ impl Studio {
                     )
                     .child(div().flex_1())
                     .child(
-                        action_btn("dbg-execute", I::Play, "确认调试")
+                        action_btn("dbg-execute", I::Play, tr("确认调试"))
                             .on_click(cx.listener(|s, _, _, cx| s.debug_run(cx))),
                     ),
             )
@@ -392,13 +625,13 @@ impl Studio {
                 .as_ref()
                 .filter(|c| !c.available)
                 .map(|c| c.status.as_str())
-                .unwrap_or("可在对象设计器中创建 PL/pgSQL 函数或存储过程。");
+                .unwrap_or(tr("可在对象设计器中创建函数或存储过程。"));
             return body.child(blank(
                 I::Bug,
                 if self.busy.is_some() {
-                    "正在读取对象"
+                    tr("正在读取对象")
                 } else {
-                    "当前 Schema 没有可调试的对象"
+                    tr("当前 Schema 没有可调试的对象")
                 },
                 status,
             ));
@@ -437,7 +670,7 @@ impl Studio {
                         r.child(caption(plan.returns.clone()).max_w(px(115.)).truncate())
                     })
                     .child(
-                        icon_btn("dbg-copy-source", I::Copy, "复制当前源码")
+                        icon_btn("dbg-copy-source", I::Copy, tr("复制当前源码"))
                             .on_click(move |_, _, cx| cx.write_to_clipboard(source.clone().into())),
                     ),
             )
@@ -452,7 +685,7 @@ impl Studio {
             .child(if let Some(p) = &d.stop {
                 self.debug_state(p, cx)
             } else if d.live() {
-                blank(I::Loader, "正在启动", "等待函数入口断点")
+                blank(I::Loader, tr("正在启动"), tr("等待函数入口断点"))
             } else {
                 self.debug_inputs(cx)
             });
@@ -468,11 +701,12 @@ impl Studio {
             footer()
                 .h(px(40.))
                 .child(dot(danger()).size(px(8.)))
-                .child(caption(format!("{count} 个断点")))
+                .child(caption(tf!("{count} 个断点", "{count} breakpoints")))
                 .when(!d.live() && count > 0, |r| {
-                    r.child(tool("clear-breaks", I::X, "清空").on_click(cx.listener(
+                    r.child(tool("clear-breaks", I::X, tr("清空")).on_click(cx.listener(
                         |s, _, _, cx| {
                             s.debugger.breaks.clear();
+                            s.debugger.conditions.clear();
                             cx.notify()
                         },
                     )))
@@ -480,9 +714,9 @@ impl Studio {
                 .child(div().flex_1())
                 .child(
                     caption(if d.live() {
-                        "点击行号设置断点 · 停止后回滚"
+                        tr("点击行号设置断点 · 停止后回滚")
                     } else {
-                        "点击可执行语句所在行，设置或取消断点"
+                        tr("点击可执行语句所在行，设置或取消断点")
                     })
                     .truncate(),
                 ),

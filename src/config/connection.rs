@@ -1,5 +1,5 @@
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, OnceLock,
         atomic::{AtomicU64, Ordering},
@@ -7,13 +7,23 @@ use std::{
 };
 
 use anyhow::{Context, Result};
+use chrono::Utc;
 use parking_lot::Mutex;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
-use super::ssh::{SshTunnelConfig, is_ssh_option};
-use crate::local_file::{MIB, read_text, write_limited};
+use super::{
+    dirs::project_dirs,
+    http_tunnel::HttpTunnelConfig,
+    proxy::ProxyConfig,
+    ssh::{SshTunnelConfig, is_ssh_option},
+};
+use crate::{
+    engine::{DataModel, Namespace, Transport},
+    i18n::tr,
+    local_file::{MIB, read_text, write_limited},
+};
 
 const MAX_PROFILE_FILE: u64 = 16 * MIB;
 const MAX_CONNECTIONS: usize = 4096;
@@ -21,16 +31,34 @@ const MAX_CONNECTIONS: usize = 4096;
 static CONNECTION_WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static CONNECTION_SYNC_WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+/// The default is only used where nothing is connected yet.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub enum DatabaseKind {
+    #[default]
     Sqlite,
     Postgres,
     Mysql,
+    MariaDb,
     Clickhouse,
     Redis,
     SqlServer,
+    Oracle,
+    Snowflake,
     MongoDb,
     Odbc,
+}
+
+impl DatabaseKind {
+    /// Return whether this engine speaks the MySQL wire protocol.
+    #[cfg(test)]
+    pub fn is_mysql_family(&self) -> bool {
+        matches!(self, Self::Mysql | Self::MariaDb)
+    }
+
+    /// Return whether this engine supports standard relational table workflows.
+    pub fn is_relational(&self) -> bool {
+        self.info().model == DataModel::Relational
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ConnectionConfig {
@@ -54,6 +82,10 @@ pub struct ConnectionConfig {
     #[serde(default)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub folder: Option<String>,
+    /// The connection that this one is another profile of. A profile is a complete connection
+    /// with its own credentials, listed below the connection it belongs to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_of: Option<String>,
     pub read_only: bool,
     /// Ask at connection time instead of reading or saving a database password.
     #[serde(default)]
@@ -80,6 +112,30 @@ pub struct ConnectionConfig {
     pub uri_scheme: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uri_options: Option<String>,
+    /// Optional custom display color in `#RRGGBB` format.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    /// Optional TCP/driver connection timeout in seconds (`1..=300`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connect_timeout_secs: Option<u16>,
+    /// Optional query execution timeout in seconds (`1..=3600`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query_timeout_secs: Option<u16>,
+    /// Optional keepalive interval in seconds (`0..=600`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keepalive_secs: Option<u16>,
+    /// Optional client charset override (`^[a-zA-Z0-9_-]{1,64}$`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub charset: Option<String>,
+    /// Optional SQL statement(s) executed after connecting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub init_sql: Option<String>,
+    /// Optional HTTP/HTTPS CONNECT tunnel configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_tunnel: Option<HttpTunnelConfig>,
+    /// Optional outbound HTTP/SOCKS5 proxy configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<ProxyConfig>,
 }
 /// Short-lived credentials are kept outside the serializable settings.
 #[derive(Debug)]
@@ -107,7 +163,7 @@ pub fn validate_dsn(name: &str) -> Result<()> {
             && !name
                 .chars()
                 .any(|ch| ch.is_control() || "[]{}(),;?*=!@\\/".contains(ch)),
-        "请输入已注册的数据源名称（DSN），不支持连接字符串或文件路径"
+        tr("请输入已注册的数据源名称（DSN），不支持连接字符串或文件路径")
     );
     Ok(())
 }
@@ -121,25 +177,31 @@ impl ConnectionConfig {
             && self.port == other.port
             && self.username == other.username
             && self.ssh_tunnel == other.ssh_tunnel
+            && self.http_tunnel == other.http_tunnel
+            && self.proxy == other.proxy
             && self.uri_scheme == other.uri_scheme
-            && self.uri_options == other.uri_options
-            && (self.kind != DatabaseKind::Odbc || self.database == other.database)
+            && self.login_options() == other.login_options()
+            && (self.kind.info().transport != Transport::Dsn || self.database == other.database)
+    }
+
+    /// URI options in a fixed order, without the default schema.
+    fn login_options(&self) -> Vec<(String, String)> {
+        let query = self.uri_options.as_deref().unwrap_or_default();
+        let mut options = url::form_urlencoded::parse(query.as_bytes())
+            .filter(|(key, _)| !key.eq_ignore_ascii_case("schema"))
+            .map(|(key, value)| (key.into_owned(), value.into_owned()))
+            .collect::<Vec<_>>();
+        options.sort();
+        options
     }
 
     /// Namespace used by metadata and paging APIs. PostgreSQL resolves an
     /// unspecified schema through the driver's search path.
     pub fn catalog_namespace(&self) -> &str {
-        let database = self.database.as_deref();
-        match self.kind {
-            DatabaseKind::Sqlite => "main",
-            DatabaseKind::Postgres | DatabaseKind::Odbc => {
-                self.schema.as_deref().unwrap_or_default()
-            }
-            DatabaseKind::Mysql => database.unwrap_or_default(),
-            DatabaseKind::Clickhouse => database.unwrap_or("default"),
-            DatabaseKind::Redis => database.unwrap_or("0"),
-            DatabaseKind::SqlServer => database.unwrap_or("master"),
-            DatabaseKind::MongoDb => database.unwrap_or("test"),
+        match self.kind.info().namespace {
+            Namespace::Fixed(name) => name,
+            Namespace::Schema { .. } => self.schema.as_deref().unwrap_or_default(),
+            Namespace::Database(fallback) => self.database.as_deref().unwrap_or(fallback),
         }
     }
 
@@ -150,125 +212,56 @@ impl ConnectionConfig {
     pub(crate) fn parse_input(name: String, uri: &str) -> Result<ConnectionInput> {
         anyhow::ensure!(
             uri.len() <= 64 * 1024 && name.len() <= 1024,
-            "连接名或地址过长"
+            tr("连接名或地址过长")
         );
         anyhow::ensure!(
             !uri.chars().any(char::is_control),
-            "连接地址不能包含控制字符"
+            tr("连接地址不能包含控制字符")
         );
-        if uri == ":memory:" || uri.starts_with("sqlite:") {
-            let raw_path = uri
-                .strip_prefix("sqlite://")
-                .or_else(|| uri.strip_prefix("sqlite:"))
-                .unwrap_or(uri);
-            let path = percent_encoding::percent_decode_str(raw_path)
-                .decode_utf8_lossy()
-                .into_owned();
-            let path = if path == "/:memory:" {
-                ":memory:".to_string()
-            } else {
-                path
-            };
+        if let Some(path) = file_path(uri) {
             return Ok(ConnectionInput {
                 password: None,
                 ssh_secret: None,
                 config: Self {
-                    id: name.clone(),
-                    name,
-                    kind: DatabaseKind::Sqlite,
-                    host: None,
-                    port: None,
-                    username: None,
-                    database: None,
-                    schema: None,
-                    sqlite_path: Some(if path.is_empty() {
-                        ":memory:".into()
-                    } else {
-                        path
-                    }),
+                    sqlite_path: Some(path),
                     environment: "Local".into(),
-                    folder: None,
-                    read_only: false,
-                    prompt_password: false,
-                    safe_mode: true,
-                    is_demo: false,
-                    ssl_mode: default_ssl_mode(),
-                    ssl_ca: None,
-                    ssl_cert: None,
-                    ssl_key: None,
-                    ssh_tunnel: None,
-                    uri_scheme: None,
-                    uri_options: None,
+                    ..Self::new(name, DatabaseKind::Sqlite)
                 },
             });
         }
         let u = url::Url::parse(uri).context("invalid database URI")?;
         anyhow::ensure!(
             u.query_pairs().take(129).count() <= 128 && u.port() != Some(0),
-            "连接选项过多或端口无效"
+            tr("连接选项过多或端口无效")
         );
         let password = u
             .password()
             .map(|encoded| -> Result<SecretString> {
                 let value = percent_encoding::percent_decode_str(encoded)
                     .decode_utf8()
-                    .context("数据库密码编码无效")?;
+                    .context(tr("数据库密码编码无效"))?;
                 anyhow::ensure!(
                     value.len() <= 4096 && !value.contains(char::from(0)),
-                    "数据库密码过长或包含空字符"
+                    tr("数据库密码过长或包含空字符")
                 );
                 Ok(SecretString::from(value.into_owned()))
             })
             .transpose()?;
-        let kind = match u.scheme() {
-            "postgres" | "postgresql" => DatabaseKind::Postgres,
-            "mysql" | "mariadb" => DatabaseKind::Mysql,
-            "clickhouse" | "clickhouses" => DatabaseKind::Clickhouse,
-            "redis" | "rediss" => DatabaseKind::Redis,
-            "sqlserver" | "mssql" => DatabaseKind::SqlServer,
-            "mongodb" | "mongodb+srv" => DatabaseKind::MongoDb,
-            "odbc" => DatabaseKind::Odbc,
-            _ => anyhow::bail!("unsupported database URI scheme"),
-        };
-        let database = percent_encoding::percent_decode_str(u.path().trim_start_matches('/'))
-            .decode_utf8_lossy()
-            .into_owned();
-        if kind == DatabaseKind::Odbc {
-            anyhow::ensure!(
-                matches!(u.host_str(), None | Some("localhost"))
-                    && u.port().is_none()
-                    && u.fragment().is_none()
-                    && u.query_pairs().all(|(key, _)| key == "schema"),
-                "ODBC 请使用 odbc://用户名@localhost/数据源名?schema=模式，主机和 TLS 在系统 DSN \
-                 中配置"
-            );
-            validate_dsn(&database)?;
-        }
+        let (kind, scheme) =
+            DatabaseKind::from_scheme(u.scheme()).context("unsupported database URI scheme")?;
+        let engine = kind.engine();
+        let (database, path_schema) = engine.split_path(
+            percent_encoding::percent_decode_str(u.path().trim_start_matches('/'))
+                .decode_utf8_lossy()
+                .into_owned(),
+        );
         let ssl_mode = u
             .query_pairs()
             .find(|(key, _)| matches!(key.as_ref(), "sslmode" | "ssl-mode"))
-            .map(|(_, value)| value.into_owned())
-            .unwrap_or_else(|| {
-                if u.scheme() == "rediss" && u.fragment() == Some("insecure")
-                    || matches!(u.scheme(), "mongodb" | "mongodb+srv")
-                        && u.query_pairs().any(|(key, value)| {
-                            key.eq_ignore_ascii_case("tlsInsecure")
-                                && value.eq_ignore_ascii_case("true")
-                        })
-                {
-                    "no-verify".into()
-                } else if matches!(u.scheme(), "clickhouses" | "rediss" | "mongodb+srv")
-                    || (matches!(u.scheme(), "mongodb")
-                        && u.query_pairs().any(|(key, value)| {
-                            matches!(key.as_ref(), "tls" | "tlsInsecure" | "tlsCAFile")
-                                && (value == "true" || key == "tlsCAFile")
-                        }))
-                {
-                    "require".into()
-                } else {
-                    default_ssl_mode()
-                }
-            });
+            .map_or_else(
+                || engine.implied_ssl_mode(&u, scheme).to_owned(),
+                |(_, value)| value.into_owned(),
+            );
         let ssl_ca = u
             .query_pairs()
             .find(|(key, _)| {
@@ -291,9 +284,9 @@ impl ConnectionConfig {
                 .find(|(key, _)| keys.contains(&key.as_ref()))
                 .map(|(_, value)| value.into_owned())
         };
-        let schema = query_value(&["schema", "search_path", "currentSchema"]);
+        let schema = query_value(&["schema", "search_path", "currentSchema"]).or(path_schema);
         let (ssh_tunnel, ssh_secret) = SshTunnelConfig::parse(&u)?;
-        let clickhouse_secure = matches!(
+        let secure = matches!(
             ssl_mode.to_ascii_lowercase().as_str(),
             "require"
                 | "required"
@@ -304,78 +297,24 @@ impl ConnectionConfig {
                 | "no-verify"
                 | "insecure"
         );
-        let redis = if kind == DatabaseKind::Redis {
-            let opts = super::redis::Options::parse(u.query())?;
-            opts.validate(&database, ssh_tunnel.is_some())?;
-            Some(opts)
-        } else {
-            None
-        };
-        let port = u.port().or(match &kind {
-            DatabaseKind::Clickhouse if clickhouse_secure => Some(8443),
-            DatabaseKind::Clickhouse => Some(8123),
-            DatabaseKind::Redis
-                if matches!(
-                    redis.as_ref().map(|o| &o.mode),
-                    Some(super::redis::Mode::Sentinel { .. })
-                ) =>
-            {
-                Some(26379)
-            }
-            DatabaseKind::Redis => Some(6379),
-            DatabaseKind::SqlServer => Some(1433),
-            DatabaseKind::MongoDb => Some(27017),
-            _ => None,
-        });
-        let (uri_scheme, uri_options) = if kind == DatabaseKind::MongoDb {
-            let options = u
-                .query_pairs()
-                .filter(|(key, _)| !is_ssh_option(key))
-                .collect::<Vec<_>>();
-            if options.iter().any(|(key, _)| is_sensitive_uri_option(key)) {
-                anyhow::bail!(
-                    "Sensitive MongoDB URI query options cannot be stored in the connection file; \
-                     use Keychain credentials instead"
-                );
-            }
-            let mut serializer = url::form_urlencoded::Serializer::new(String::new());
-            serializer.extend_pairs(
-                options
-                    .iter()
-                    .map(|(key, value)| (key.as_ref(), value.as_ref())),
-            );
-            let query = serializer.finish();
-            (
-                Some(u.scheme().to_owned()),
-                (!query.is_empty()).then_some(query),
-            )
-        } else {
-            (None, redis.and_then(|opts| opts.query()))
-        };
+        let uri_options = engine.uri_options(&u, &database, ssh_tunnel.is_some())?;
+        let port = u
+            .port()
+            .or_else(|| engine.stored_port(scheme, secure, uri_options.as_deref()));
+        let uri_scheme = engine
+            .info()
+            .keeps_uri_options
+            .then(|| u.scheme().to_owned());
         let config = Self {
-            id: name.clone(),
-            name,
-            kind,
             host: u.host_str().map(str::to_owned),
             port,
-            username: if u.username().is_empty() {
-                None
-            } else {
-                Some(
-                    percent_encoding::percent_decode_str(u.username())
-                        .decode_utf8_lossy()
-                        .into_owned(),
-                )
-            },
+            username: (!u.username().is_empty()).then(|| {
+                percent_encoding::percent_decode_str(u.username())
+                    .decode_utf8_lossy()
+                    .into_owned()
+            }),
             database: (!database.is_empty()).then_some(database),
             schema,
-            sqlite_path: None,
-            environment: "Development".into(),
-            folder: None,
-            read_only: false,
-            prompt_password: false,
-            safe_mode: true,
-            is_demo: false,
             ssl_mode,
             ssl_ca,
             ssl_cert,
@@ -383,6 +322,7 @@ impl ConnectionConfig {
             ssh_tunnel,
             uri_scheme,
             uri_options,
+            ..Self::new(name, kind)
         };
         validate_persistable_connection(&config)?;
         Ok(ConnectionInput {
@@ -394,20 +334,47 @@ impl ConnectionConfig {
     pub fn demo() -> Self {
         Self {
             id: "demo-sqlite".into(),
-            name: "示例商店".into(),
-            kind: DatabaseKind::Sqlite,
+            sqlite_path: Some(":memory:".into()),
+            environment: "Local".into(),
+            is_demo: true,
+            ..Self::new(tr("示例商店").into(), DatabaseKind::Sqlite)
+        }
+    }
+
+    /// Whether the connection has a database of its own that ends with it.
+    pub fn is_in_memory(&self) -> bool {
+        self.kind.info().transport == Transport::File
+            && self.sqlite_path.as_deref() == Some(":memory:")
+    }
+
+    /// Whether the connection needs a file that is not there. A database in memory has none.
+    pub fn lacks_file(&self) -> bool {
+        self.kind.info().transport == Transport::File
+            && !self
+                .sqlite_path
+                .as_ref()
+                .is_some_and(|path| Path::new(path).is_file())
+    }
+
+    /// A connection with default settings and no address.
+    fn new(name: String, kind: DatabaseKind) -> Self {
+        Self {
+            id: name.clone(),
+            name,
+            kind,
             host: None,
             port: None,
             username: None,
             database: None,
             schema: None,
-            sqlite_path: Some(":memory:".into()),
-            environment: "Local".into(),
+            sqlite_path: None,
+            environment: "Development".into(),
             folder: None,
+            profile_of: None,
             read_only: false,
             prompt_password: false,
             safe_mode: true,
-            is_demo: true,
+            is_demo: false,
             ssl_mode: default_ssl_mode(),
             ssl_ca: None,
             ssl_cert: None,
@@ -415,11 +382,56 @@ impl ConnectionConfig {
             ssh_tunnel: None,
             uri_scheme: None,
             uri_options: None,
+            color: None,
+            connect_timeout_secs: None,
+            query_timeout_secs: None,
+            keepalive_secs: None,
+            charset: None,
+            init_sql: None,
+            http_tunnel: None,
+            proxy: None,
         }
     }
 }
+
+/// The path in `:memory:` or `sqlite:path`.
+fn file_path(uri: &str) -> Option<String> {
+    let raw = if uri == ":memory:" {
+        uri
+    } else {
+        let rest = uri.strip_prefix("sqlite:")?;
+        rest.strip_prefix("//").unwrap_or(rest)
+    };
+    let path = percent_encoding::percent_decode_str(raw)
+        .decode_utf8_lossy()
+        .into_owned();
+    Some(if path.is_empty() || path == "/:memory:" {
+        ":memory:".into()
+    } else {
+        path
+    })
+}
+
+/// The options of an address that go to the driver. Secrets are refused, because the options are
+/// stored in the connection file.
+pub(crate) fn driver_options(url: &url::Url) -> Result<Option<String>> {
+    let options = url
+        .query_pairs()
+        .filter(|(key, _)| !is_ssh_option(key))
+        .collect::<Vec<_>>();
+    anyhow::ensure!(
+        !options.iter().any(|(key, _)| is_sensitive_uri_option(key)),
+        "Sensitive URI query options cannot be stored in the connection file; use Keychain \
+         credentials instead"
+    );
+    let query = url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(options)
+        .finish();
+    Ok((!query.is_empty()).then_some(query))
+}
+
 pub fn config_path() -> Result<PathBuf> {
-    Ok(directories::ProjectDirs::from("dev", "Tabula", "Tabula")
+    Ok(project_dirs()
         .context("no config directory")?
         .config_dir()
         .join("connections.toml"))
@@ -454,7 +466,7 @@ pub(crate) fn merge_synced_connections(
         }
         changed = updated != existing;
         if changed {
-            save_connections_to(&config_path()?, &updated)?;
+            replace_connections(&config_path()?, &updated)?;
         }
         merged = updated;
     }
@@ -484,16 +496,31 @@ pub(crate) fn save_connections_if_current_locked(
         if latest_revision.load(Ordering::Relaxed) != revision {
             return Ok(false);
         }
-        save_connections_to(&config_path()?, items)?;
+        replace_connections(&config_path()?, items)?;
     }
     publish_connections(items);
     Ok(true)
+}
+/// Saves the connections of the app. A file that this version cannot read, such as one from a
+/// newer version, is copied first, because the app started without its connections.
+fn replace_connections(path: &Path, items: &[ConnectionConfig]) -> Result<()> {
+    if load_connections_from(path).is_err() {
+        let copy = path.with_file_name(format!(
+            "connections.unreadable-{}.toml",
+            Utc::now().format("%Y%m%d-%H%M%S%3f")
+        ));
+        let contents = read_text(path, MAX_PROFILE_FILE)
+            .context(tr("无法备份原来的连接文件，因此没有保存"))?;
+        write_limited(&copy, contents.as_bytes(), MAX_PROFILE_FILE)
+            .context(tr("无法备份原来的连接文件，因此没有保存"))?;
+    }
+    save_connections_to(path, items)
 }
 pub fn save_connections_to(path: &std::path::Path, items: &[ConnectionConfig]) -> Result<()> {
     for item in items {
         validate_persistable_connection(item)?;
     }
-    anyhow::ensure!(items.len() <= MAX_CONNECTIONS, "连接配置过多");
+    anyhow::ensure!(items.len() <= MAX_CONNECTIONS, tr("连接配置过多"));
     let document = ConnectionFile {
         connections: items.to_vec(),
     };
@@ -505,28 +532,73 @@ pub fn save_connections_to(path: &std::path::Path, items: &[ConnectionConfig]) -
 }
 
 pub(super) fn validate_persistable_connection(config: &ConnectionConfig) -> Result<()> {
-    if let Some(ssh) = &config.ssh_tunnel {
-        ssh.check()?;
+    if let Some(color) = &config.color {
         anyhow::ensure!(
-            !matches!(config.kind, DatabaseKind::Odbc | DatabaseKind::Sqlite),
-            "该连接不支持 SSH 隧道"
-        );
-        anyhow::ensure!(
-            config.uri_scheme.as_deref() != Some("mongodb+srv"),
-            "MongoDB SRV 发现无法通过单个 SSH 隧道连接"
+            color.len() == 7
+                && color.starts_with('#')
+                && color.bytes().skip(1).all(|b| b.is_ascii_hexdigit()),
+            tr("连接颜色须为 #RRGGBB 十六进制格式")
         );
     }
-    if config.kind == DatabaseKind::Odbc {
+    if let Some(timeout) = config.connect_timeout_secs {
+        anyhow::ensure!(
+            (1..=300).contains(&timeout),
+            tr("连接超时须在 1 到 300 秒之间")
+        );
+    }
+    if let Some(timeout) = config.query_timeout_secs {
+        anyhow::ensure!(
+            (1..=3600).contains(&timeout),
+            tr("查询超时须在 1 到 3600 秒之间")
+        );
+    }
+    if let Some(keepalive) = config.keepalive_secs {
+        anyhow::ensure!(keepalive <= 600, tr("保活间隔须在 0 到 600 秒之间"));
+    }
+    if let Some(charset) = &config.charset {
+        anyhow::ensure!(
+            !charset.is_empty()
+                && charset.len() <= 64
+                && charset
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')),
+            tr("字符集名称格式无效")
+        );
+    }
+    if let Some(init_sql) = &config.init_sql {
+        anyhow::ensure!(
+            init_sql.len() <= 8192 && !init_sql.contains('\0'),
+            tr("初始化 SQL 不能超过 8192 字节或包含空字符")
+        );
+    }
+    let info = config.kind.info();
+    if let Some(tunnel) = &config.http_tunnel {
+        tunnel.check()?;
+        anyhow::ensure!(info.is_networked(), tr("该连接不支持 HTTP 隧道"));
+    }
+    if let Some(proxy) = &config.proxy {
+        proxy.check()?;
+        anyhow::ensure!(info.is_networked(), tr("该连接不支持代理"));
+    }
+    if let Some(ssh) = &config.ssh_tunnel {
+        ssh.check()?;
+        anyhow::ensure!(info.is_networked(), tr("该连接不支持 SSH 隧道"));
+        anyhow::ensure!(
+            config.uri_scheme.as_deref() != Some("mongodb+srv"),
+            tr("MongoDB SRV 发现无法通过单个 SSH 隧道连接")
+        );
+    }
+    if info.transport == Transport::Dsn {
         validate_dsn(config.database.as_deref().unwrap_or(""))?;
         anyhow::ensure!(
             config.uri_options.is_none()
                 && config.ssh_tunnel.is_none()
                 && config.port.is_none()
                 && matches!(config.host.as_deref(), None | Some("localhost")),
-            "ODBC 数据源的网络和认证选项请在系统 DSN 中配置"
+            tr("ODBC 数据源的网络和认证选项请在系统 DSN 中配置")
         );
     }
-    if config.kind != DatabaseKind::MongoDb {
+    if !info.keeps_uri_options {
         return Ok(());
     }
     for (key, _) in
@@ -534,7 +606,7 @@ pub(super) fn validate_persistable_connection(config: &ConnectionConfig) -> Resu
     {
         if is_sensitive_uri_option(&key) || is_ssh_option(&key) {
             anyhow::bail!(
-                "Sensitive MongoDB URI query options cannot be stored in the connection file; use \
+                "Sensitive URI query options cannot be stored in the connection file; use \
                  Keychain credentials instead"
             );
         }
@@ -564,10 +636,10 @@ pub fn load_connections_from(path: &std::path::Path) -> Result<Vec<ConnectionCon
         return Ok(vec![]);
     }
     let document: ConnectionFile = toml::from_str(&read_text(path, MAX_PROFILE_FILE)?)
-        .map_err(|_| anyhow::anyhow!("连接文件格式无效"))?;
+        .map_err(|_| anyhow::anyhow!(tr("连接文件格式无效")))?;
     anyhow::ensure!(
         document.connections.len() <= MAX_CONNECTIONS,
-        "连接配置过多"
+        tr("连接配置过多")
     );
     for item in &document.connections {
         validate_persistable_connection(item)?;
@@ -578,6 +650,41 @@ pub fn load_connections_from(path: &std::path::Path) -> Result<Vec<ConnectionCon
 #[cfg(test)]
 mod tests {
     use super::{ConnectionConfig, DatabaseKind};
+
+    #[test]
+    fn test_should_keep_a_connections_file_that_it_cannot_read() -> anyhow::Result<()> {
+        let folder = tempfile::tempdir()?;
+        let path = folder.path().join("connections.toml");
+        let copies = || -> anyhow::Result<Vec<std::path::PathBuf>> {
+            let mut copies = Vec::new();
+            for entry in folder.path().read_dir()? {
+                let file = entry?.path();
+                if file != path {
+                    copies.push(file);
+                }
+            }
+            Ok(copies)
+        };
+        let config = ConnectionConfig::from_uri("local", "postgres://user@localhost/shop")?;
+        super::replace_connections(&path, std::slice::from_ref(&config))?;
+        super::replace_connections(&path, std::slice::from_ref(&config))?;
+        assert!(copies()?.is_empty());
+
+        // A newer version may know a database that this one does not.
+        let newer = crate::local_file::read_text(&path, super::MAX_PROFILE_FILE)?
+            .replace("Postgres", "FutureDb");
+        crate::local_file::write_atomic(&path, newer.as_bytes())?;
+        assert!(super::load_connections_from(&path).is_err());
+        super::replace_connections(&path, &[config])?;
+        assert_eq!(super::load_connections_from(&path)?.len(), 1);
+        let copies = copies()?;
+        assert_eq!(copies.len(), 1);
+        assert_eq!(
+            crate::local_file::read_text(&copies[0], super::MAX_PROFILE_FILE)?,
+            newer
+        );
+        Ok(())
+    }
 
     #[test]
     fn metadata_uses_the_engine_namespace() {
@@ -636,17 +743,75 @@ mod tests {
     }
 
     #[test]
-    fn mariadb_uri_selects_the_mysql_driver() {
+    fn mariadb_uri_selects_the_mariadb_kind() {
         let config = ConnectionConfig::from_uri(
             "maria",
             "mariadb://app:secret@maria.example:3308/warehouse",
         )
         .expect("valid MariaDB URI");
 
-        assert_eq!(config.kind, DatabaseKind::Mysql);
+        assert_eq!(config.kind, DatabaseKind::MariaDb);
+        assert!(config.kind.is_mysql_family());
+        assert!(config.kind.is_relational());
         assert_eq!(config.host.as_deref(), Some("maria.example"));
         assert_eq!(config.port, Some(3308));
         assert_eq!(config.database.as_deref(), Some("warehouse"));
+    }
+
+    #[test]
+    fn oracle_and_snowflake_uris_parse_defaults_and_options() {
+        let ora = ConnectionConfig::from_uri(
+            "ora",
+            "oracles://scott:tiger@db.oracle.example/FREEPDB1?mode=ords&schema=APP",
+        )
+        .expect("valid Oracle ORDS URI");
+        assert_eq!(ora.kind, DatabaseKind::Oracle);
+        assert_eq!(ora.port, Some(443));
+        assert_eq!(ora.ssl_mode, "require");
+        assert_eq!(ora.schema.as_deref(), Some("APP"));
+        assert_eq!(ora.uri_options.as_deref(), Some("mode=ords&schema=APP"));
+
+        let sf = ConnectionConfig::from_uri(
+            "sf",
+            "snowflake://analyst:pat-secret@acct.snowflakecomputing.com/ANALYTICS/PUBLIC?\
+             warehouse=COMPUTE_WH&role=ANALYST",
+        )
+        .expect("valid Snowflake URI");
+        assert_eq!(sf.kind, DatabaseKind::Snowflake);
+        assert_eq!(sf.port, Some(443));
+        assert_eq!(sf.ssl_mode, "require");
+        assert_eq!(sf.database.as_deref(), Some("ANALYTICS"));
+        assert_eq!(sf.schema.as_deref(), Some("PUBLIC"));
+        assert!(
+            sf.uri_options
+                .as_deref()
+                .is_some_and(|q| q.contains("warehouse=COMPUTE_WH"))
+        );
+        assert!(
+            ConnectionConfig::from_uri(
+                "bad",
+                "snowflake://acct.snowflakecomputing.com/DB?token=leak"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn connection_tuning_and_color_validation_enforces_bounds() {
+        let mut config = ConnectionConfig::from_uri("c", ":memory:").expect("sqlite");
+        config.color = Some("#00AAFF".into());
+        config.connect_timeout_secs = Some(15);
+        config.query_timeout_secs = Some(120);
+        config.keepalive_secs = Some(30);
+        config.charset = Some("utf8mb4".into());
+        config.init_sql = Some("PRAGMA foreign_keys = ON;".into());
+        assert!(super::validate_persistable_connection(&config).is_ok());
+
+        config.color = Some("red".into());
+        assert!(super::validate_persistable_connection(&config).is_err());
+        config.color = Some("#00AAFF".into());
+        config.connect_timeout_secs = Some(0);
+        assert!(super::validate_persistable_connection(&config).is_err());
     }
 
     #[test]

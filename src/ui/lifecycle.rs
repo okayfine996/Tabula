@@ -3,7 +3,10 @@
 use tracing::error;
 
 use super::*;
-use crate::config::settings;
+use crate::{
+    config::settings,
+    i18n::{tf, tr},
+};
 
 pub(super) struct CloseWarning {
     pub(super) detail: String,
@@ -24,10 +27,10 @@ impl Workspace {
             if s.flush_session(cx).is_err() {
                 error!("保存退出前的工作区失败");
             }
-            let pending = s.studio.as_ref().and_then(|t| t.read(cx).stop_debugger());
+            let pending = s.stop_debuggers(cx);
             let runtime = s.runtime.clone();
             async move {
-                if let Some(finished) = pending {
+                for finished in pending {
                     finished.cancelled().await;
                 }
                 drop(runtime);
@@ -42,7 +45,7 @@ impl Workspace {
             .filter(|tab| tab.is_sql())
             .map(|tab| {
                 let text = tab.state.read(cx).value().to_string();
-                if crate::db::redis::draft_has_credentials(&text) {
+                if crate::engine::redis::driver::draft_has_credentials(&text) {
                     String::new()
                 } else {
                     text
@@ -78,7 +81,7 @@ impl Workspace {
                 .as_ref()
                 .is_some_and(|d| d.read(cx).dirty(cx))
         {
-            messages.push("当前表格还有未提交的修改，退出会丢失这些修改。".to_owned());
+            messages.push(tr("当前表格还有未提交的修改，退出会丢失这些修改。").to_owned());
         }
         if (self.ddl_draft_open
             || self
@@ -87,40 +90,57 @@ impl Workspace {
                 .is_some_and(|(_, intent)| intent.is_designer_action()))
             && !self.ddl_draft.is_empty()
         {
-            messages.push("尚未执行的表结构设计会丢失。".to_owned());
+            messages.push(tr("尚未执行的表结构设计会丢失。").to_owned());
+        }
+        let drafts = self.model_drafts.parked()
+            + self
+                .studio
+                .iter()
+                .chain(self.tools.values().map(|entry| &entry.tool))
+                .filter(|s| s.read(cx).dirty_model())
+                .count();
+        if drafts > 0 {
+            messages.push(tf!(
+                "有 {drafts} 个模型草稿仅保存在本次会话中，退出会丢失这些草稿。",
+                "{drafts} model drafts exist only in this session. They are lost if you quit."
+            ));
         }
         let active_jobs = self.job_hub.active();
         if active_jobs > 0 {
-            messages.push(format!(
+            messages.push(tf!(
                 "有 {active_jobs} \
-                 个本地任务正在运行或等待执行。退出会停止任务，已提交的写入会保留。"
+                 个本地任务正在运行或等待执行。退出会停止任务，已提交的写入会保留。",
+                "{active_jobs} local jobs are running or waiting. Quitting stops them. Committed \
+                 writes are kept."
             ));
         }
         if self.is_running
             || self.is_importing
             || self.export_cancel.is_some()
-            || self
-                .studio
-                .as_ref()
-                .is_some_and(|t| !t.read(cx).may_close())
+            || self.tools_in_use(cx)
         {
             messages.push(
-                "仍有操作正在执行。退出可能中断文件传输，已提交的数据库更改会保留。".to_owned(),
+                tr("仍有操作正在执行。退出可能中断文件传输，已提交的数据库更改会保留。").to_owned(),
             );
         } else if self
             .active
             .as_ref()
             .is_some_and(|a| a.driver.ensure_can_reopen().is_err())
         {
-            messages
-                .push("数据库正在使用或有未结束的事务，退出可能丢失尚未提交的更改。".to_owned());
+            messages.push(
+                tr("数据库正在使用或有未结束的事务，退出可能丢失尚未提交的更改。").to_owned(),
+            );
         }
         if let Err(error) = self.flush_session(cx) {
-            messages.push(format!(
-                "写入本地工作区失败，最近的草稿或布局可能丢失。\n{error:#}"
+            messages.push(tf!(
+                "写入本地工作区失败，最近的草稿或布局可能丢失。\n{error}",
+                "Could not write the local workspace. Recent drafts or the layout may be \
+                 lost.\n{error}",
+                error = error_text(&error)
             ));
         }
         if messages.is_empty() {
+            self.close_tool_windows(cx);
             return true;
         }
         self.close_warning = Some(CloseWarning {
@@ -137,7 +157,7 @@ impl Workspace {
     pub(super) fn close_dialog(&self, warning: &CloseWarning, cx: &mut Context<Self>) -> Div {
         column()
             .w(px(470.))
-            .child(self.modal_header(I::TriangleAlert, "退出 Tabula？", cx))
+            .child(self.modal_header(I::TriangleAlert, tr("退出 Tabula？"), cx))
             .child(
                 div()
                     .p_5()
@@ -155,13 +175,13 @@ impl Workspace {
                     .child(
                         Button::new("keep-working")
                             .ghost()
-                            .label("返回工作区")
+                            .label(tr("返回工作区"))
                             .on_click(cx.listener(|s, _, w, cx| s.dismiss_overlay(w, cx))),
                     )
                     .child(
                         Button::new("discard-and-quit")
                             .danger()
-                            .label("仍然退出")
+                            .label(tr("仍然退出"))
                             .on_click(cx.listener(|s, _, w, cx| {
                                 if let Some(cancel) = s.export_cancel.as_ref() {
                                     cancel.cancel();
@@ -173,13 +193,15 @@ impl Workspace {
                                     cancel.cancel();
                                 }
                                 s.job_hub.stop_all();
-                                if let Some(pending) =
-                                    s.studio.as_ref().and_then(|t| t.read(cx).stop_debugger())
-                                {
+                                let pending = s.stop_debuggers(cx);
+                                s.close_tool_windows(cx);
+                                if !pending.is_empty() {
                                     s.close_warning = None;
                                     let handle = w.window_handle();
                                     cx.spawn(async move |_, cx| {
-                                        pending.cancelled().await;
+                                        for finished in pending {
+                                            finished.cancelled().await;
+                                        }
                                         let _ = handle.update(cx, |_, w, _| w.remove_window());
                                     })
                                     .detach();

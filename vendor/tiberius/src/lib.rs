@@ -256,6 +256,7 @@ pub(crate) extern crate bigdecimal_ as bigdecimal;
 #[macro_use]
 mod macros;
 
+mod batch;
 mod client;
 mod from_sql;
 mod query;
@@ -269,6 +270,7 @@ mod tds;
 
 mod sql_browser;
 
+pub use batch::{BatchItem, BatchStream};
 pub use client::{AuthMethod, Client, Config};
 pub(crate) use error::Error;
 pub use from_sql::{FromSql, FromSqlOwned};

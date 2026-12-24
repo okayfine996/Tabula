@@ -1,5 +1,6 @@
 //! Paged selection shared by tools that can operate on a subset of a large catalog.
 use super::*;
+use crate::i18n::{tf, tr};
 const PAGE: usize = 60;
 
 pub(super) struct TablePicker {
@@ -14,7 +15,7 @@ pub(super) struct TablePicker {
 
 impl TablePicker {
     pub(super) fn new(w: &mut Window, cx: &mut Context<Studio>) -> Self {
-        let filter = text_input("按名称筛选", "", w, cx);
+        let filter = text_input(tr("按名称筛选"), "", w, cx);
         cx.subscribe(&filter, |s, _, e: &InputEvent, cx| {
             if matches!(e, InputEvent::Change) {
                 s.picker.reset_page();
@@ -124,10 +125,10 @@ impl Studio {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .child(Input::new(&p.filter).small().aria_label("按名称筛选")),
+                    .child(Input::new(&p.filter).small().aria_label(tr("按名称筛选"))),
             )
             .child(
-                switch("pick-only", "只看已选", p.only_selected).on_click(cx.listener(
+                switch("pick-only", tr("只看已选"), p.only_selected).on_click(cx.listener(
                     |s, _, _, cx| {
                         s.picker.only_selected = !s.picker.only_selected;
                         s.picker.reset_page();
@@ -136,7 +137,7 @@ impl Studio {
                 )),
             )
             .child(
-                tool("pick-clear", I::X, "清空选择")
+                tool("pick-clear", I::X, tr("清空选择"))
                     .disabled(p.empty())
                     .on_click(cx.listener(|s, _, _, cx| {
                         s.picker.selected.clear();
@@ -146,22 +147,23 @@ impl Studio {
                     })),
             );
         let head = table_header()
-            .child(
-                switch("pick-all", "本页", full).on_click(cx.listener(move |s, _, _, cx| {
+            .child(switch("pick-all", tr("本页"), full).on_click(cx.listener(
+                move |s, _, _, cx| {
                     if s.busy.is_none() {
                         s.picker.apply(&visible, !full);
                         cx.notify()
                     }
-                })),
-            )
-            .child(caption(format!(
+                },
+            )))
+            .child(caption(tf!(
                 "已选 {} / {} · 匹配 {total}",
+                "{} / {} selected · {total} match",
                 p.selected.len(),
                 p.cap
             )))
             .child(div().flex_1())
             .child(
-                icon_btn("pick-prev", I::ChevronLeft, "上一页")
+                icon_btn("pick-prev", I::ChevronLeft, tr("上一页"))
                     .disabled(page == 0)
                     .on_click(cx.listener(move |s, _, _, cx| {
                         s.picker.reset_page();
@@ -171,7 +173,7 @@ impl Studio {
             )
             .child(caption(format!("{} / {pages}", page + 1)))
             .child(
-                icon_btn("pick-next", I::ChevronRight, "下一页")
+                icon_btn("pick-next", I::ChevronRight, tr("下一页"))
                     .disabled(page + 1 >= pages)
                     .on_click(cx.listener(move |s, _, _, cx| {
                         s.picker.reset_page();
@@ -198,7 +200,11 @@ impl Studio {
                     )
                     .vertical_scrollbar(&p.scroll)
             } else {
-                blank(I::Search, "没有匹配的表", "请更换筛选词或查看全部表。")
+                blank(
+                    I::Search,
+                    tr("没有匹配的表"),
+                    tr("请更换筛选词或查看全部表。"),
+                )
             })
     }
 }

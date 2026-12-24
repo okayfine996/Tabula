@@ -1,6 +1,9 @@
 //! Stage, validate, undo and commit data changes.
 use super::*;
-use crate::state::QueryOutcome;
+use crate::{
+    i18n::{tf, tr},
+    state::QueryOutcome,
+};
 pub(super) mod conflict;
 pub(super) mod preview;
 use crate::db::schema::TableColumn;
@@ -11,13 +14,11 @@ pub(super) fn automatic_value(
     column: &TableColumn,
 ) -> bool {
     import::is_generated_column(kind, column)
-        || (*kind == DatabaseKind::Postgres && column.extra.ends_with("SERIAL"))
         || (column.primary_key && column.default_value.is_some())
-        || (*kind == DatabaseKind::Sqlite
-            && column.primary_key
-            && column.data_type.eq_ignore_ascii_case("INTEGER")
-            && schema.columns.iter().filter(|c| c.primary_key).count() == 1
-            && !schema.ddl.to_ascii_uppercase().contains("WITHOUT ROWID"))
+        || kind
+            .engine()
+            .data()
+            .is_some_and(|data| data.assigns(schema, column))
 }
 
 fn first_entry_column(
@@ -165,9 +166,9 @@ impl Workspace {
             .step(redo, current)
         else {
             *self.notice.lock() = if redo {
-                "没有可重做的修改"
+                tr("没有可重做的修改")
             } else {
-                "没有可撤销的修改"
+                tr("没有可撤销的修改")
             }
             .into();
             cx.notify();
@@ -180,9 +181,9 @@ impl Workspace {
         self.clear_cell_selection();
         self.focus_grid(window, cx);
         *self.notice.lock() = if redo {
-            "已重做修改"
+            tr("已重做修改")
         } else {
-            "已撤销最近的修改"
+            tr("已撤销最近的修改")
         }
         .into();
         cx.notify();
@@ -196,7 +197,7 @@ impl Workspace {
 
     pub(super) fn stage_grid_value(&mut self, value: &str, cx: &mut Context<Self>) {
         if self.grid_is_read_only() || !self.grid_query || self.is_importing {
-            *self.notice.lock() = "当前表格为只读".into();
+            *self.notice.lock() = tr("当前表格为只读").into();
             cx.notify();
             return;
         }
@@ -210,7 +211,7 @@ impl Workspace {
         let implicit = self.cell_uses_default(&cell);
         if implicit && value.eq_ignore_ascii_case("DEFAULT") {
             self.editing_cell = None;
-            *self.notice.lock() = "将使用数据库默认值".into();
+            *self.notice.lock() = tr("将使用数据库默认值").into();
             cx.notify();
             return;
         }
@@ -222,7 +223,7 @@ impl Workspace {
             .active
             .as_ref()
             .map(|a| a.config.kind.clone())
-            .unwrap_or(DatabaseKind::Sqlite);
+            .unwrap_or_default();
         let field = self
             .schema
             .lock()
@@ -232,7 +233,8 @@ impl Workspace {
         let updated_value = match parse_grid_input(value, previous, &kind, field.as_ref()) {
             Ok(value) => value,
             Err(error) => {
-                *self.notice.lock() = format!("无效的单元格值 · {error}");
+                *self.notice.lock() =
+                    tf!("无效的单元格值 · {error}", "Invalid cell value · {error}");
                 cx.notify();
                 return;
             }
@@ -252,7 +254,7 @@ impl Workspace {
             || self.is_running
             || self.staged_row_deletions.contains_key(&cell.row)
         {
-            *self.notice.lock() = "当前单元格不可编辑".into();
+            *self.notice.lock() = tr("当前单元格不可编辑").into();
             cx.notify();
             return;
         }
@@ -269,7 +271,7 @@ impl Workspace {
         };
         if &updated_value == previous && !implicit {
             self.editing_cell = None;
-            *self.notice.lock() = "数值未改变".into();
+            *self.notice.lock() = tr("数值未改变").into();
             cx.notify();
             return;
         }
@@ -308,7 +310,7 @@ impl Workspace {
         }
         self.grid_sql_preview = None;
         self.editing_cell = None;
-        *self.notice.lock() = "单元格修改已暂存".into();
+        *self.notice.lock() = tr("单元格修改已暂存").into();
         cx.notify();
     }
 
@@ -366,14 +368,14 @@ impl Workspace {
             });
             window.focus(&input.read(cx).focus_handle(cx), cx);
         }
-        *self.notice.lock() = "已还原原始值".into();
+        *self.notice.lock() = tr("已还原原始值").into();
         self.grid_sql_preview = None;
         cx.notify();
     }
 
     pub(super) fn cancel_grid_cell_edit(&mut self, cx: &mut Context<Self>) {
         self.editing_cell = None;
-        *self.notice.lock() = "已取消单元格编辑".into();
+        *self.notice.lock() = tr("已取消单元格编辑").into();
         cx.notify();
     }
 
@@ -383,12 +385,12 @@ impl Workspace {
             || self.editing_cell.is_some()
             || self.is_importing
         {
-            *self.notice.lock() = "请先结束编辑，并确认表格可写".into();
+            *self.notice.lock() = tr("请先结束编辑，并确认表格可写").into();
             cx.notify();
             return;
         }
         let Some(cell) = self.selected_cell.clone() else {
-            *self.notice.lock() = "请先选择一行".into();
+            *self.notice.lock() = tr("请先选择一行").into();
             cx.notify();
             return;
         };
@@ -396,9 +398,9 @@ impl Workspace {
         let row = cell.row;
         let notice = if let Some(index) = self.insert_index(row) {
             self.staged_row_inserts.remove(index);
-            "已移除新增行"
+            tr("已移除新增行")
         } else if self.staged_row_deletions.remove(&row).is_some() {
-            "已取消删除"
+            tr("已取消删除")
         } else {
             let original = self
                 .staged_row_edits
@@ -406,7 +408,7 @@ impl Workspace {
                 .map_or(cell.values, |s| s.original);
             self.staged_row_deletions
                 .insert(row, (cell.columns, original));
-            "已标记删除"
+            tr("已标记删除")
         };
         self.clear_cell_selection();
         self.grid_sql_preview = None;
@@ -419,7 +421,7 @@ impl Workspace {
             return;
         };
         if self.staged_row_deletions.contains_key(&cell.row) {
-            *self.notice.lock() = "所选行已标记删除，请先撤销删除".into();
+            *self.notice.lock() = tr("所选行已标记删除，请先撤销删除").into();
             cx.notify();
             return;
         }
@@ -433,7 +435,7 @@ impl Workspace {
         self.query_tabs[self.active_tab_index].edit_history.clear();
         self.grid_sql_preview = None;
         self.clear_cell_selection();
-        *self.notice.lock() = "已放弃表格修改".into();
+        *self.notice.lock() = tr("已放弃表格修改").into();
         cx.notify();
     }
 
@@ -466,7 +468,7 @@ impl Workspace {
             || self.editing_cell.is_some()
             || self.is_importing
         {
-            *self.notice.lock() = "请先结束编辑，并确认表格可写".into();
+            *self.notice.lock() = tr("请先结束编辑，并确认表格可写").into();
             cx.notify();
             return;
         }
@@ -488,7 +490,7 @@ impl Workspace {
                 .collect::<Vec<_>>(),
         );
         let Some(col) = first_entry_column(&order, &columns, schema.as_ref(), kind) else {
-            *self.notice.lock() = "请先显示至少一个可编辑字段".into();
+            *self.notice.lock() = tr("请先显示至少一个可编辑字段").into();
             cx.notify();
             return;
         };
@@ -538,9 +540,9 @@ impl Workspace {
         );
         self.begin_cell_edit(row, col, window, cx);
         *self.notice.lock() = if source.is_some() {
-            "已复制为新行，请核对唯一字段"
+            tr("已复制为新行，请核对唯一字段")
         } else {
-            "已新增一行 · 按回车暂存字段值"
+            tr("已新增一行 · 按回车暂存字段值")
         }
         .into();
         cx.notify();
@@ -553,7 +555,7 @@ impl Workspace {
         schema: &TableSchema,
     ) -> anyhow::Result<Vec<String>> {
         if schema.name != table {
-            anyhow::bail!("表结构与所选数据表不匹配，请刷新");
+            anyhow::bail!(tr("表结构与所选数据表不匹配，请刷新"));
         }
         let mut statements = Vec::new();
         for staged in self.staged_row_edits.values() {
@@ -588,25 +590,36 @@ impl Workspace {
                     .columns
                     .iter()
                     .find(|column| column.name == *name)
-                    .ok_or_else(|| anyhow::anyhow!("目标表中没有字段 {name}"))?;
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(tf!(
+                            "目标表中没有字段 {name}",
+                            "The target table has no column {name}"
+                        ))
+                    })?;
                 let explicitly_set = *explicitly_set;
                 if !explicitly_set {
                     if !column.nullable
                         && column.default_value.is_none()
                         && !automatic_value(kind, schema, column)
                     {
-                        anyhow::bail!("请填写必填字段 {name}");
+                        anyhow::bail!(tf!(
+                            "请填写必填字段 {name}",
+                            "Fill in the required column {name}"
+                        ));
                     }
                     continue;
                 }
                 if import::is_non_importable_column(kind, column) {
-                    anyhow::bail!("字段 {name} 由数据库生成，不能直接写入");
+                    anyhow::bail!(tf!(
+                        "字段 {name} 由数据库生成，不能直接写入",
+                        "The database generates column {name}. It cannot be written directly"
+                    ));
                 }
                 columns.push(name.clone());
                 values.push(value.clone());
             }
             if columns.is_empty() {
-                statements.push(import::build_default_insert_statement(kind, table));
+                statements.push(import::build_default_insert_statement(kind, table, schema)?);
             } else {
                 statements.extend(import::build_insert_statements(
                     kind,
@@ -619,7 +632,7 @@ impl Workspace {
             }
         }
         if statements.is_empty() {
-            anyhow::bail!("没有待提交的修改");
+            anyhow::bail!(tr("没有待提交的修改"));
         }
         Ok(statements)
     }
@@ -630,7 +643,7 @@ impl Workspace {
             self.selected_table.lock().clone(),
             self.schema.lock().clone(),
         ) else {
-            *self.notice.lock() = "暂存修改前请加载表结构".into();
+            *self.notice.lock() = tr("暂存修改前请加载表结构").into();
             cx.notify();
             return;
         };
@@ -640,8 +653,10 @@ impl Workspace {
                 let sql = preview::GridPreview::new(statements);
                 self.grid_conflict = None;
                 self.grid_sql_preview = Some(sql);
-                *self.notice.lock() = format!(
+                *self.notice.lock() = tf!(
                     "提交前核对 {} 条 SQL。若记录已变化，本批修改将回滚。",
+                    "Check {} SQL statements before you commit. If a record has changed, the \
+                     whole batch is rolled back.",
                     count
                 );
             }
@@ -656,12 +671,12 @@ impl Workspace {
             self.selected_table.lock().clone(),
             self.schema.lock().clone(),
         ) else {
-            *self.notice.lock() = "提交修改前请加载表结构".into();
+            *self.notice.lock() = tr("提交修改前请加载表结构").into();
             cx.notify();
             return;
         };
         if self.grid_is_read_only() {
-            *self.notice.lock() = "当前表格为只读".into();
+            *self.notice.lock() = tr("当前表格为只读").into();
             cx.notify();
             return;
         }
@@ -678,12 +693,12 @@ impl Workspace {
             .as_ref()
             .is_some_and(|approved| approved.matches(&statements))
         {
-            *self.notice.lock() = "修改内容已变化，请重新预览".into();
+            *self.notice.lock() = tr("修改内容已变化，请重新预览").into();
             cx.notify();
             return;
         }
         if self.is_running || self.is_importing || self.export_cancel.is_some() {
-            *self.notice.lock() = "请等待当前操作完成".into();
+            *self.notice.lock() = tr("请等待当前操作完成").into();
             cx.notify();
             return;
         }
@@ -695,8 +710,9 @@ impl Workspace {
         let history_database = history_database_name(&active.config);
         // Optimistic predicates contain the entire original row, including
         // untouched fields. Keep that data out of the on-disk query history.
-        let logged_sql = format!(
+        let logged_sql = tf!(
             "-- 表格修改 · {}  ·  新增 {}  更新 {}  删除 {}",
+            "-- Table changes · {}  ·  inserted {}  updated {}  deleted {}",
             table.replace(char::is_control, " "),
             self.staged_row_inserts.len(),
             self.staged_row_edits.len(),
@@ -705,7 +721,7 @@ impl Workspace {
         let started = std::time::Instant::now();
         let count = statements.len();
         self.is_importing = true;
-        *notice.lock() = format!("正在提交 {count} 条修改…");
+        *notice.lock() = tf!("正在提交 {count} 条修改…", "Committing {count} changes…");
         cx.spawn(async move |this, cx| {
             let result = runtime
                 .run(async move {
@@ -726,7 +742,10 @@ impl Workspace {
                             QueryOutcome::Success(affected),
                         )
                         .await;
-                    *notice.lock() = format!("已提交修改，影响 {affected} 行");
+                    *notice.lock() = tf!(
+                        "已提交修改，影响 {affected} 行",
+                        "Changes committed, {affected} rows affected"
+                    );
                     let _ = this.update(cx, |state, cx| {
                         state.is_importing = false;
                         state.staged_row_edits.clear();
@@ -740,11 +759,12 @@ impl Workspace {
                     });
                 }
                 Ok(Err(error)) | Err(error) => {
-                    let raw_error = format!("{error:#}");
+                    let raw_error = error_text(&error);
                     let failed_index = import::error_row_index(&raw_error, count);
                     let error_detail = match failed_index {
-                        Some(i) => format!(
+                        Some(i) => tf!(
                             "第 {} 条修改 · {}",
+                            "Change {} · {}",
                             i + 1,
                             import::import_error_detail(&raw_error, None)
                         ),
@@ -772,11 +792,22 @@ impl Workspace {
                         )
                         .await;
                     *notice.lock() = if rollback_failed {
-                        format!("无法确认事务已回滚，已保留修改 · {error_detail}")
+                        tf!(
+                            "无法确认事务已回滚，已保留修改 · {error_detail}",
+                            "Cannot confirm that the transaction was rolled back. Your changes \
+                             were kept · {error_detail}"
+                        )
                     } else if commit_uncertain {
-                        format!("无法确认提交结果，已保留修改 · {error_detail}")
+                        tf!(
+                            "无法确认提交结果，已保留修改 · {error_detail}",
+                            "Cannot confirm the commit result. Your changes were kept · \
+                             {error_detail}"
+                        )
                     } else {
-                        format!("提交失败，已保留修改 · {error_detail}")
+                        tf!(
+                            "提交失败，已保留修改 · {error_detail}",
+                            "Commit failed. Your changes were kept · {error_detail}"
+                        )
                     };
                     let _ = this.update(cx, |state, cx| {
                         state.is_importing = false;

@@ -1,0 +1,6 @@
+[unstable]
+codegen-backend = true
+
+# Keep dependencies on LLVM. GPUI’s macOS backend uses assembler symbols.
+[profile.dev.package.tabula]
+codegen-backend = "cranelift"

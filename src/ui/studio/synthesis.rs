@@ -1,6 +1,7 @@
 use dbtools::synthesis::{self as engine, Rule, Setting};
 
 use super::*;
+use crate::i18n::{tf, tr};
 
 pub(super) struct Synthesis {
     schema: Option<TableSchema>,
@@ -20,9 +21,9 @@ impl Synthesis {
             args: vec![],
             mask: false,
             overwrite: false,
-            count: text_input("行数", "100", w, cx),
-            seed: text_input("种子", "42", w, cx),
-            name: text_input("副本表名", "", w, cx),
+            count: text_input(tr("行数"), "100", w, cx),
+            seed: text_input(tr("种子"), "42", w, cx),
+            name: text_input(tr("副本表名"), "", w, cx),
         }
     }
     fn reset(&mut self, kind: &DatabaseKind) {
@@ -66,7 +67,7 @@ impl Studio {
         self.synthesis.fields.clear();
         self.synthesis.args.clear();
         self.run(
-            "读取表结构",
+            tr("读取表结构"),
             move |token| async move {
                 let schema = db.schema(&table).await?;
                 dbtools::check_cancel(&token)?;
@@ -101,7 +102,7 @@ impl Studio {
         if t.mask {
             let new = (!t.overwrite).then(|| t.name.read(cx).value().trim().to_string());
             self.run(
-                "正在准备脱敏预览",
+                tr("正在准备脱敏预览"),
                 move |token| async move { engine::mask(target, &name, fields, new, &token).await },
                 |s, plan, _| s.review_plan(plan),
                 cx,
@@ -111,12 +112,12 @@ impl Studio {
                 t.count.read(cx).value().trim().parse::<usize>(),
                 t.seed.read(cx).value().trim().parse::<u64>(),
             ) else {
-                self.error = Some("请填写正整数行数和非负整数种子".into());
+                self.error = Some(tr("请填写正整数行数和非负整数种子").into());
                 cx.notify();
                 return;
             };
             self.run(
-                "正在生成数据",
+                tr("正在生成数据"),
                 move |token| async move {
                     engine::generate(target, &name, fields, count, seed, &token).await
                 },
@@ -137,7 +138,7 @@ impl Studio {
             .schema
             .as_ref()
             .map(|s| s.name.clone())
-            .unwrap_or_else(|| "选择数据表".into());
+            .unwrap_or_else(|| tr("选择数据表").into());
         let mut bar = toolbar()
             .child(choice(
                 "data-generator-table",
@@ -148,7 +149,7 @@ impl Studio {
                 move |s, i, w, cx| s.load_synthesis(tables[i].clone(), w, cx),
             ))
             .child(separator());
-        for (i, label) in ["生成测试数据", "数据脱敏"].into_iter().enumerate() {
+        for (i, label) in [tr("生成测试数据"), tr("数据脱敏")].into_iter().enumerate() {
             let mask = i == 1;
             bar = bar.child(
                 chip(("generate-mode", i))
@@ -166,7 +167,7 @@ impl Studio {
             );
         }
         bar = bar.child(div().flex_1()).child(
-            tool("reset-rules", I::RotateCcw, "重置规则")
+            tool("reset-rules", I::RotateCcw, tr("重置规则"))
                 .disabled(self.busy.is_some())
                 .on_click(cx.listener(|s, _, _, cx| {
                     s.synthesis.reset(&s.active.config.kind);
@@ -175,7 +176,11 @@ impl Studio {
         );
         let mut root = column().flex_1().overflow_hidden().child(bar);
         let Some(schema) = &t.schema else {
-            return root.child(blank(I::Table2, "请选择数据表", "将按字段类型推荐规则。"));
+            return root.child(blank(
+                I::Table2,
+                tr("请选择数据表"),
+                tr("将按字段类型推荐规则。"),
+            ));
         };
         if t.mask {
             root = root.child(
@@ -184,7 +189,7 @@ impl Studio {
                         row()
                             .gap_3()
                             .child(
-                                switch("overwrite-mask", "直接覆盖原表", t.overwrite)
+                                switch("overwrite-mask", tr("直接覆盖原表"), t.overwrite)
                                     .when(t.overwrite, |c| {
                                         c.bg(faint_danger()).text_color(danger())
                                     })
@@ -196,39 +201,36 @@ impl Studio {
                                     })),
                             )
                             .when(!t.overwrite, |r| {
-                                r.child(caption("新表")).child(
-                                    div().w(px(206.)).child(
-                                        Input::new(&t.name).small().aria_label("脱敏副本表名"),
-                                    ),
-                                )
+                                r.child(caption(tr("新表"))).child(div().w(px(206.)).child(
+                                    Input::new(&t.name).small().aria_label(tr("脱敏副本表名")),
+                                ))
                             })
                             .when(t.overwrite, |r| {
                                 r.child(
-                                    caption("原值将被覆盖，请先做好备份。").text_color(danger()),
+                                    caption(tr("原值将被覆盖，请先做好备份。"))
+                                        .text_color(danger()),
                                 )
                             }),
                     )
-                    .child(caption(
-                        "请逐列复核规则，未选择的字段保留原数据。\
-                         随机代号只在本次处理的同一列内保持一致。",
-                    )),
+                    .child(caption(tr("请逐列复核规则，未选择的字段保留原数据。\
+                                       随机代号只在本次处理的同一列内保持一致。"))),
             );
         } else {
             root = root.child(
                 toolbar()
-                    .child(caption("生成行数"))
+                    .child(caption(tr("生成行数")))
                     .child(
                         div()
                             .w(px(108.))
-                            .child(Input::new(&t.count).small().aria_label("行数")),
+                            .child(Input::new(&t.count).small().aria_label(tr("行数"))),
                     )
-                    .child(caption("随机种子"))
+                    .child(caption(tr("随机种子")))
                     .child(
                         div()
                             .w(px(108.))
-                            .child(Input::new(&t.seed).small().aria_label("随机种子")),
+                            .child(Input::new(&t.seed).small().aria_label(tr("随机种子"))),
                     )
-                    .child(caption("最多 10,000 行")),
+                    .child(caption(tr("最多 10,000 行"))),
             );
         }
         let options = Rule::options(t.mask);
@@ -250,14 +252,14 @@ impl Studio {
             };
             let current = setting.rule;
             let note = match current {
-                Rule::Next => "从现有最大值加一开始",
-                Rule::Reference => "从关联表的前 1,000 个键值中选择",
-                Rule::Omit => "跳过此列，由数据库填充",
-                Rule::Alias => "生成随机代号",
-                Rule::MaskedEmail | Rule::Email => "使用 example.invalid 域名",
-                Rule::Keep => "保留字段内容",
-                Rule::Edges => "保留首尾字符，中间替换为 ***",
-                Rule::Null => "写入数据库空值",
+                Rule::Next => tr("从现有最大值加一开始"),
+                Rule::Reference => tr("从关联表的前 1,000 个键值中选择"),
+                Rule::Omit => tr("跳过此列，由数据库填充"),
+                Rule::Alias => tr("生成随机代号"),
+                Rule::MaskedEmail | Rule::Email => tr("使用 example.invalid 域名"),
+                Rule::Keep => tr("保留字段内容"),
+                Rule::Edges => tr("保留首尾字符，中间替换为 ***"),
+                Rule::Null => tr("写入数据库空值"),
                 _ => "",
             };
             let mut r = table_row().h(px(54.)).child(
@@ -277,9 +279,9 @@ impl Studio {
             if locked {
                 r = r.child(
                     caption(if t.mask {
-                        "保留主键、外键或系统字段"
+                        tr("保留主键、外键或系统字段")
                     } else {
-                        "由数据库生成"
+                        tr("由数据库生成")
                     })
                     .flex_1(),
                 );
@@ -305,11 +307,13 @@ impl Studio {
                 ));
                 if !current.hint().is_empty() {
                     r = r.child(
-                        div().flex_1().child(
-                            Input::new(input)
-                                .small()
-                                .aria_label(format!("{} 规则参数", col.name)),
-                        ),
+                        div()
+                            .flex_1()
+                            .child(Input::new(input).small().aria_label(tf!(
+                                "{} 规则参数",
+                                "{} rule parameters",
+                                col.name
+                            ))),
                     );
                 } else {
                     r = r.child(caption(note).flex_1().truncate());
@@ -319,24 +323,24 @@ impl Studio {
         }
         root.child(
             table_header()
-                .child(cell(field_w, "字段"))
-                .child(cell(172., "规则"))
-                .child(cell(0., "参数或说明")),
+                .child(cell(field_w, tr("字段")))
+                .child(cell(172., tr("规则")))
+                .child(cell(0., tr("参数或说明"))),
         )
         .child(scroll_body(list))
         .child(
             footer()
                 .child(
                     caption(if t.mask {
-                        "单表上限 50,000 行 · 预览后可导出副本数据"
+                        tr("单表上限 50,000 行 · 预览后可导出副本数据")
                     } else {
-                        "先预览生成值，再选择导出或写入。"
+                        tr("先预览生成值，再选择导出或写入。")
                     })
                     .flex_1()
                     .truncate(),
                 )
                 .child(
-                    tool("job-synthesis", I::Clock, "加入批处理")
+                    tool("job-synthesis", I::Clock, tr("加入批处理"))
                         .disabled(self.busy.is_some() || (t.mask && t.overwrite))
                         .on_click(cx.listener(|s, _, w, cx| {
                             let t = &s.synthesis;
@@ -357,7 +361,7 @@ impl Studio {
                                     t.count.read(cx).value().trim().parse(),
                                     t.seed.read(cx).value().trim().parse(),
                                 ) else {
-                                    s.error = Some("请核对行数与随机种子".into());
+                                    s.error = Some(tr("请核对行数与随机种子").into());
                                     cx.notify();
                                     return;
                                 };
@@ -372,7 +376,7 @@ impl Studio {
                         })),
                 )
                 .child(
-                    action_btn("plan-generate", I::ListChecks, "生成预览")
+                    action_btn("plan-generate", I::ListChecks, tr("生成预览"))
                         .disabled(self.busy.is_some())
                         .on_click(cx.listener(|s, _, _, cx| s.build_synthesis(cx))),
                 ),

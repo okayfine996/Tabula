@@ -1,4 +1,5 @@
 use super::*;
+use crate::i18n::{tf, tr};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Book {
@@ -101,28 +102,30 @@ impl Criterion {
         let path = self.path.trim();
         ensure!(
             OPERATORS.iter().any(|(k, _)| *k == self.op),
-            "不支持该运算符"
+            tr("不支持该运算符")
         );
         ensure!(
             !path.is_empty()
                 && path
                     .split('.')
                     .all(|s| !s.is_empty() && !s.starts_with('$') && !s.contains('\0')),
-            "请输入字段路径，例如 customer.name"
+            tr("请输入字段路径，例如 customer.name")
         );
         let value = if self.text {
             Bson::String(self.value.clone())
         } else {
-            parse_value(&self.value).context("值应为 JSON，例如 42、true 或 [1, 2]")?
+            parse_value(&self.value).context(tr("值应为 JSON，例如 42、true 或 [1, 2]"))?
         };
         match self.op.as_str() {
-            "$all" | "$in" | "$nin" => ensure!(value.as_array().is_some(), "该条件需要 JSON 数组"),
-            "$exists" => ensure!(value.as_bool().is_some(), "请输入 true 或 false"),
+            "$all" | "$in" | "$nin" => {
+                ensure!(value.as_array().is_some(), tr("该条件需要 JSON 数组"))
+            }
+            "$exists" => ensure!(value.as_bool().is_some(), tr("请输入 true 或 false")),
             "$size" => ensure!(
                 value.as_i32().is_some_and(|n| n >= 0),
-                "数组长度应为非负整数"
+                tr("数组长度应为非负整数")
             ),
-            "$regex" => ensure!(value.as_str().is_some(), "正则需要字符串"),
+            "$regex" => ensure!(value.as_str().is_some(), tr("正则需要字符串")),
             _ => {}
         }
         let op = &self.op;
@@ -134,35 +137,46 @@ impl Stage {
     pub fn bson(&self) -> Result<Document> {
         ensure!(
             STAGES.iter().any(|(key, _, _)| *key == self.op),
-            "不支持的聚合阶段 · {}",
-            self.op
+            tf!(
+                "不支持的聚合阶段 · {}",
+                "Unsupported pipeline stage · {}",
+                self.op
+            )
         );
-        let value = parse_value(&self.expression)
-            .with_context(|| format!("{} 需要有效的 JSON 参数", self.op))?;
+        let value = parse_value(&self.expression).with_context(|| {
+            tf!(
+                "{} 需要有效的 JSON 参数",
+                "{} needs valid JSON parameters",
+                self.op
+            )
+        })?;
         let key = &self.op;
         match key.as_str() {
             "$limit" | "$skip" => {
                 let n = value
                     .as_i64()
                     .or_else(|| value.as_i32().map(i64::from))
-                    .context("请输入整数")?;
+                    .context(tr("请输入整数"))?;
                 ensure!(
                     n >= if key == "$limit" { 1 } else { 0 },
-                    "请输入有效的记录数"
+                    tr("请输入有效的记录数")
                 )
             }
             "$unwind" | "$unionWith" => ensure!(
                 value.as_str().is_some() || value.as_document().is_some(),
-                "请输入路径或对象"
+                tr("请输入路径或对象")
             ),
             "$count" => ensure!(
                 value
                     .as_str()
                     .is_some_and(|s| !s.is_empty() && !s.contains('.') && !s.starts_with('$')),
-                "请输入计数字段名的 JSON 字符串"
+                tr("请输入计数字段名的 JSON 字符串")
             ),
             "$sortByCount" | "$unset" => (),
-            _ => ensure!(value.as_document().is_some(), "{key} 需要 JSON 对象"),
+            _ => ensure!(
+                value.as_document().is_some(),
+                tf!("{key} 需要 JSON 对象", "{key} needs a JSON object")
+            ),
         };
         Ok(doc! {key:value})
     }
@@ -191,7 +205,7 @@ impl Query {
             .map(Criterion::bson)
             .collect::<Result<Vec<_>>>()?;
         if !self.filter.trim().is_empty() {
-            let f = parse_document(&self.filter).context("筛选表达式需要 JSON 对象")?;
+            let f = parse_document(&self.filter).context(tr("筛选表达式需要 JSON 对象"))?;
             if !f.is_empty() {
                 terms.push(f)
             }
@@ -209,40 +223,39 @@ impl Query {
         collection(&self.collection)?;
         ensure!(
             self.stages.len() < 1000 && self.criteria.len() <= 256,
-            "请减少阶段或条件数量"
+            tr("请减少阶段或条件数量")
         );
         ensure!(
             (1..=10000).contains(&self.limit),
-            "记录数范围为 1 至 10,000"
+            tr("记录数范围为 1 至 10,000")
         );
         let mut command = if self.aggregate {
-            let mut pipeline = self
-                .stages
-                .iter()
-                .filter(|s| s.enabled)
-                .map(Stage::bson)
-                .collect::<Result<Vec<_>>>()?;
-            ensure!(!pipeline.is_empty(), "先添加或启用一个聚合阶段");
+            let mut pipeline = self.enabled_pipeline()?;
+            check_pipeline(&pipeline)?;
             pipeline.push(doc! {"$limit":self.limit as i32});
             doc! {"aggregate":&self.collection,"pipeline":pipeline,"cursor":{}}
         } else {
             let mut query = doc! {"find":&self.collection,"filter":self.predicate()?};
             for (key, expr) in [("projection", &self.fields), ("sort", &self.sort)] {
                 if !expr.trim().is_empty() {
-                    let spec =
-                        parse_document(expr).with_context(|| format!("{key} 需要 JSON 对象"))?;
+                    let spec = parse_document(expr).with_context(|| {
+                        tf!("{key} 需要 JSON 对象", "{key} needs a JSON object")
+                    })?;
                     if !spec.is_empty() {
                         query.insert(key, spec);
                     }
                 }
             }
             if self.skip > 0 {
-                query.insert("skip", i64::try_from(self.skip).context("跳过行数过大")?);
+                query.insert(
+                    "skip",
+                    i64::try_from(self.skip).context(tr("跳过行数过大"))?,
+                );
             }
             query.insert("limit", self.limit as i32);
             query
         };
-        ensure!(!is_write_command(&command), "生成器仅执行只读操作");
+        ensure!(!is_write_command(&command), tr("生成器仅执行只读操作"));
         command.insert("maxTimeMS", 30_000);
         Ok(command)
     }

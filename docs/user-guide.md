@@ -1,0 +1,87 @@
+# Tabula User Guide
+
+[简体中文](user-guide.zh-CN.md)
+
+## Install
+
+Download the package for your system from [Releases](https://github.com/okayfine996/Tabula/releases). `SHA256SUMS.txt` lists the checksum of each file.
+
+| System | File | Notes |
+| --- | --- | --- |
+| macOS, Apple Silicon | `Tabula_*_aarch64.dmg` | macOS 11 or later. Open it and drag Tabula to Applications |
+| macOS, Intel | `Tabula_*_x64.dmg` | The same |
+| Windows x64 | `*-setup.exe` or `.msi` | |
+| Windows ARM64 | `*-setup.exe` | |
+| Debian, Ubuntu 22.04 or later | `.deb` | `sudo apt install ./tabula_*.deb` also installs the libraries it needs |
+| Other Linux | `.AppImage` | `chmod +x` it, then run it. glibc 2.35 or later, a Vulkan driver and at least one font are required |
+
+**If the system warns about an unknown developer.** Release notes say whether the packages are signed. For one that is not, check its checksum first. On macOS, open Tabula once, then choose *System Settings → Privacy & Security → Open Anyway*. On Windows, choose *More info → Run anyway*.
+
+To update, install the new version over the old one. Connections, drafts and settings are kept.
+
+## First steps
+
+1. The first launch opens a sample store in memory. Nothing in it can break.
+2. Choose **New connection**, or paste a URI such as `postgres://user@host:5432/shop`. **Test connection** reports problems before you save.
+3. Set the environment of a production server to `Production`. Tabula then marks its window in red. Turn on read-only mode or safe mode for servers where a mistake is expensive.
+4. Open a table from the sidebar, or write SQL in a query tab and press `⌘ Enter` (`Ctrl Enter`).
+5. Edits in the grid stay local until you preview the SQL and commit it.
+
+`⌘ K` (`Ctrl K`) opens the command palette, which finds every tool, table and setting.
+
+## Run jobs without a window
+
+```sh
+tabula list-jobs
+tabula run-job "Nightly copy" --allow-write
+```
+
+The exit code is not zero when a step fails. On macOS the program is `/Applications/Tabula.app/Contents/MacOS/tabula`. On Windows, pipe the output to see it in a console: `tabula list-jobs | more`.
+
+## Limits
+
+- A query result holds up to 250,000 rows or 8 million values. For more, export the table, which streams to the file, or add a `LIMIT`.
+- Oracle, SQL Server, Snowflake and ODBC connections work, but new features go to the open-source databases first. Snowflake has been tested only against a mock server.
+- ODBC grids are read-only.
+- A plugin panel stays open until you restart Tabula.
+
+## Where your data is
+
+| | Settings and connections | Drafts, history and logs |
+| --- | --- | --- |
+| macOS | `~/Library/Application Support/dev.Tabula.Tabula` | The same folder |
+| Linux | `~/.config/tabula` | `~/.local/share/tabula` |
+| Windows | `%APPDATA%\Tabula\Tabula\config` | `%APPDATA%\Tabula\Tabula\data`; logs in `%LOCALAPPDATA%\Tabula\Tabula\data` |
+
+Passwords are in the credential store of the system: Keychain, Credential Manager or Secret Service. They are never in these folders. To move to another computer, use **Settings → Connections → Export encrypted package**.
+
+To remove everything, uninstall the program, delete these folders, and delete the entries of Tabula in the credential store.
+
+## Privacy
+
+Tabula has no account, no telemetry and no server of its own. It connects only to:
+
+- the databases, proxies and tunnels that you set up;
+- the AI service that you set up, when you send a question. You can check the content before it is sent;
+- the mail server and web addresses that you put into a job;
+- `api.github.com`, when you check for updates. The automatic check is off until you turn it on. The request holds the name `Tabula` and nothing else about you. GitHub sees your IP address, as with any request.
+
+Query history and drafts are stored on your computer and contain the SQL that you wrote. Logs and crash reports contain no SQL, data, host names or passwords.
+
+## Troubleshooting
+
+**Tabula quit unexpectedly.** Your drafts are saved while you type and come back at the next launch. *Settings → About* names the crash report. Read it, then attach it to an issue.
+
+**The saved connections cannot be read.** The file is damaged, or a newer version of Tabula wrote it. Install the newer version again to get them back. If you save a connection first, Tabula keeps the old file next to the new one as `connections.unreadable-<time>.toml`.
+
+**The window does not open on Linux.** Install a Vulkan driver, for example `mesa-vulkan-drivers`, and a font, for example `fonts-dejavu-core`. Start Tabula from a terminal to see the error.
+
+**The password is not saved, or the credential store cannot be read.** On Linux, a Secret Service such as GNOME Keyring or KWallet has to be running and unlocked. On macOS, unlock the login keychain. You can also set the connection to ask for the password each time.
+
+**A connection fails.** *Test connection* names the reason. Check the port, whether the server requires TLS, and whether the host is reachable only through an SSH tunnel.
+
+**ODBC shows no data sources.** See the [ODBC guide](odbc.md).
+
+## Get help
+
+Choose **Help → Report an Issue**, or open [the issue form](https://github.com/okayfine996/Tabula/issues/new/choose). *Settings → About → Copy version details* gives the version and system. Leave out real credentials and data. Report security problems as described in [`SECURITY.md`](../SECURITY.md).

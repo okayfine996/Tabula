@@ -5,15 +5,14 @@ use sqlparser::{
         AlterTableOperation, ColumnOption, Expr, ForeignKeyConstraint, IndexColumn, ObjectName,
         Statement, TableConstraint,
     },
-    dialect::{
-        Dialect, GenericDialect, MsSqlDialect, MySqlDialect, PostgreSqlDialect, SQLiteDialect,
-    },
+    dialect::{Dialect, GenericDialect},
     parser::Parser,
 };
 
 use super::*;
 use crate::{
     db::sql_splitter::split_sql_with_kind,
+    i18n::{tf, tr},
     local_file::{MIB, read_text},
 };
 
@@ -22,14 +21,14 @@ fn short(name: &ObjectName) -> Result<String> {
         .last()
         .and_then(|n| n.as_ident())
         .map(|n| n.value.clone())
-        .context("需要静态对象名")
+        .context(tr("需要静态对象名"))
 }
 fn fields(columns: &[IndexColumn]) -> Result<Vec<String>> {
     columns
         .iter()
         .map(|i| match &i.column.expr {
             Expr::Identifier(id) => Ok(id.value.clone()),
-            _ => bail!("模型只接受按列创建的普通索引"),
+            _ => bail!(tr("模型只接受按列创建的普通索引")),
         })
         .collect()
 }
@@ -48,7 +47,7 @@ fn reference(table: &mut TableSchema, source: Vec<String>, fk: ForeignKeyConstra
     let target = fk.referred_columns;
     ensure!(
         target.is_empty() || target.len() == source.len(),
-        "外键列数量不一致"
+        tr("外键列数量不一致")
     );
     let name = fk
         .name
@@ -87,7 +86,7 @@ fn constraint(
                     .columns
                     .iter_mut()
                     .find(|c| c.name == name)
-                    .context("主键引用了未知字段")?;
+                    .context(tr("主键引用了未知字段"))?;
                 col.primary_key = true;
                 col.nullable = false;
             }
@@ -109,7 +108,11 @@ fn constraint(
             fk.columns.iter().map(|n| n.value.clone()).collect(),
             fk,
         )?,
-        _ => warnings.push(format!("{} · 保留字段，跳过高级约束", table.name)),
+        _ => warnings.push(tf!(
+            "{} · 保留字段，跳过高级约束",
+            "{} · columns kept, advanced constraints skipped",
+            table.name
+        )),
     }
     Ok(())
 }
@@ -117,7 +120,7 @@ impl Document {
     pub fn read(path: &Path, engine: Db) -> Result<Self> {
         ensure!(
             path.metadata()?.len() <= 16 * 1024 * 1024,
-            "模型或 SQL 文件不能超过 16 MiB"
+            tr("模型或 SQL 文件不能超过 16 MiB")
         );
         let s = read_text(path, 16 * MIB)?;
         if path
@@ -141,18 +144,12 @@ impl Document {
             return Ok(doc);
         }
         Self::from_dictionary(
-            serde_json::from_str(&s).context("请选择模型 JSON、数据字典 JSON 或 SQL 文件")?,
+            serde_json::from_str(&s).context(tr("请选择模型 JSON、数据字典 JSON 或 SQL 文件"))?,
         )
     }
 
     pub fn parse_sql(name: String, engine: Db, sql: &str) -> Result<Self> {
-        let dialect: &dyn Dialect = match engine {
-            Db::Mysql => &MySqlDialect {},
-            Db::Sqlite => &SQLiteDialect {},
-            Db::Postgres => &PostgreSqlDialect {},
-            Db::SqlServer => &MsSqlDialect {},
-            _ => &GenericDialect {},
-        };
+        let dialect = engine.engine().parser();
         let mut model = Self::blank(name, engine.clone());
         let mut deferred = Vec::new();
         let mut ignored = 0;
@@ -166,9 +163,11 @@ impl Document {
             let statements = match parse(dialect).or_else(|_| parse(&GenericDialect {})) {
                 Ok(items) => items,
                 Err(_) => {
-                    model
-                        .warnings
-                        .push(format!("第 {} 段 SQL 未能解析，已跳过", i + 1));
+                    model.warnings.push(tf!(
+                        "第 {} 段 SQL 未能解析，已跳过",
+                        "SQL section {} could not be parsed and was skipped",
+                        i + 1
+                    ));
                     continue;
                 }
             };
@@ -214,9 +213,11 @@ impl Document {
                                     {
                                         c.extra = "auto_increment".into()
                                     }
-                                    _ => model.warnings.push(format!(
+                                    _ => model.warnings.push(tf!(
                                         "{}.{} 有未映射的列属性",
-                                        table.name, c.name
+                                        "{}.{} has column attributes that were not mapped",
+                                        table.name,
+                                        c.name
                                     )),
                                 }
                             }
@@ -271,13 +272,15 @@ impl Document {
             }
         }
         if ignored > 0 {
-            model.warnings.push(format!(
-                "跳过 {ignored} 条数据操作、视图或不支持的语句，未执行文件中的 SQL"
+            model.warnings.push(tf!(
+                "跳过 {ignored} 条数据操作、视图或不支持的语句，未执行文件中的 SQL",
+                "{ignored} data operations, views or unsupported statements were skipped. The SQL \
+                 in the file was not run"
             ))
         }
         ensure!(
             !model.entities.is_empty(),
-            "未解析到带字段的 CREATE TABLE 定义"
+            tr("未解析到带字段的 CREATE TABLE 定义")
         );
         let keys = model
             .entities
@@ -303,7 +306,7 @@ impl Document {
                     fk.referenced_column = keys
                         .get(&fk.referenced_table)
                         .and_then(|v| v.get(*part))
-                        .context("省略了引用字段，且未找到对应主键")?
+                        .context(tr("省略了引用字段，且未找到对应主键"))?
                         .clone();
                     *part += 1;
                 }

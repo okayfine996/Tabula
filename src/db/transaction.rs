@@ -15,9 +15,9 @@ impl Transaction {
         self != Self::Idle
     }
 
-    pub(super) fn observe(&mut self, kind: &DatabaseKind, statement: &str, success: bool) {
+    pub(crate) fn observe(&mut self, kind: &DatabaseKind, statement: &str, success: bool) {
         if !success {
-            if *kind == DatabaseKind::Postgres && self.is_open() {
+            if kind.rules().guard.errors_abort && self.is_open() {
                 *self = Self::NeedsRollback;
             }
             return;
@@ -45,7 +45,7 @@ impl Transaction {
             }
             "PREPARE" if next == Some("TRANSACTION") => *self = Self::Idle,
             "CREATE" | "ALTER" | "DROP" | "TRUNCATE" | "RENAME"
-                if *kind == DatabaseKind::Mysql && next != Some("TEMPORARY") =>
+                if kind.rules().guard.ddl_commits && next != Some("TEMPORARY") =>
             {
                 *self = Self::Idle;
             }

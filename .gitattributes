@@ -1,0 +1,4 @@
+# Sources have the same line endings on every system. Tests read them.
+* text=auto eol=lf
+# Vendored sources are checked by fingerprint, so they stay as published.
+vendor/** -text

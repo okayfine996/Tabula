@@ -3,6 +3,7 @@
 use results::result_switch;
 
 use super::*;
+use crate::i18n::{tf, tr};
 
 struct Step {
     preview: SharedString,
@@ -56,22 +57,22 @@ impl BatchReport {
                 preview: if matched {
                     preview(&statements[i]).into()
                 } else {
-                    format!("返回项 {}", i + 1).into()
+                    tf!("返回项 {}", "Returned item {}", i + 1).into()
                 },
                 table,
                 rows,
             });
         }
         let mut summary = if matched {
-            format!("已执行 {} 条语句", steps.len())
+            tf!("已执行 {} 条语句", "Ran {} statements", steps.len())
         } else {
-            format!("已接收 {} 项结果", steps.len())
+            tf!("已接收 {} 项结果", "Received {} results", steps.len())
         };
         if !tables.is_empty() {
-            summary.push_str(&format!(" · 返回 {returned} 行"));
+            summary.push_str(&tf!(" · 返回 {returned} 行", " · {returned} rows returned"));
         }
         if tables.len() < steps.len() {
-            summary.push_str(&format!(" · 影响 {affected} 行"));
+            summary.push_str(&tf!(" · 影响 {affected} 行", " · {affected} rows affected"));
         }
         Some(Self {
             steps,
@@ -103,7 +104,7 @@ impl BatchReport {
         let mut tabs = row().h_full().flex_1().gap_1().overflow_hidden();
         if arrows {
             tabs = tabs.child(
-                icon_btn("previous-result", I::ChevronLeft, "上一个结果")
+                icon_btn("previous-result", I::ChevronLeft, tr("上一个结果"))
                     .disabled(current == 0)
                     .when(current > 0, |b| {
                         let index = self.tables[current - 1];
@@ -121,11 +122,11 @@ impl BatchReport {
             let title = if compact && condensed {
                 format!("{}/{}", number + 1, count)
             } else if condensed {
-                format!("结果 {} / {count}", number + 1)
+                tf!("结果 {} / {count}", "Result {} / {count}", number + 1)
             } else if count > 1 {
-                format!("结果 {}", number + 1)
+                tf!("结果 {}", "Result {}", number + 1)
             } else {
-                "结果".into()
+                tr("结果").into()
             };
             let active = !messages && selected_index == index;
             if compact {
@@ -145,7 +146,7 @@ impl BatchReport {
         }
         if arrows {
             tabs = tabs.child(
-                icon_btn("next-result", I::ChevronRight, "下一个结果")
+                icon_btn("next-result", I::ChevronRight, tr("下一个结果"))
                     .disabled(current + 1 >= count)
                     .when_some(self.tables.get(current + 1).copied(), |b, index| {
                         b.on_click(cx.listener(move |s, _, _, cx| s.select_result(index, cx)))
@@ -154,13 +155,13 @@ impl BatchReport {
         }
         if compact && count > 0 {
             tabs.child(
-                icon_btn("batch-report", I::ListChecks, "执行记录")
+                icon_btn("batch-report", I::ListChecks, tr("执行记录"))
                     .when(messages, |b| b.text_color(accent()).bg(selected()))
                     .on_click(cx.listener(|s, _, _, cx| s.open_messages(cx))),
             )
         } else {
             tabs.child(
-                result_switch("batch-report", messages, I::ListChecks, "执行记录")
+                result_switch("batch-report", messages, I::ListChecks, tr("执行记录"))
                     .on_click(cx.listener(|s, _, _, cx| s.open_messages(cx))),
             )
         }
@@ -209,7 +210,11 @@ impl BatchReport {
                                         .flex_shrink_0()
                                         .text_color(accent())
                                         .child(glyph(I::Table2, 14.))
-                                        .child(format!("结果 {n} · {} 行", step.rows))
+                                        .child(tf!(
+                                            "结果 {n} · {} 行",
+                                            "Result {n} · {} rows",
+                                            step.rows
+                                        ))
                                         .child(glyph(I::ChevronRight, 14.)),
                                 )
                                 .on_click(move |_, _, app| {
@@ -217,12 +222,11 @@ impl BatchReport {
                                 })
                         })
                         .when(step.table.is_none(), |r| {
-                            r.child(
-                                div()
-                                    .text_color(muted())
-                                    .flex_shrink_0()
-                                    .child(format!("影响 {} 行", step.rows)),
-                            )
+                            r.child(div().text_color(muted()).flex_shrink_0().child(tf!(
+                                "影响 {} 行",
+                                "{} rows affected",
+                                step.rows
+                            )))
                         })
                 })
                 .collect::<Vec<_>>()

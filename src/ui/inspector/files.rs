@@ -3,7 +3,11 @@
 use anyhow::{Result, ensure};
 
 use super::*;
-use crate::{db::schema::TableColumn, local_file::read_limited};
+use crate::{
+    db::schema::TableColumn,
+    i18n::{tf, tr},
+    local_file::read_limited,
+};
 
 pub(super) const MAX_SIZE: u64 = 16 * 1024 * 1024;
 
@@ -23,6 +27,9 @@ impl Format {
         if import::is_non_importable_column(kind, field) {
             return None;
         }
+        // Only the stored value tells what a column without a fixed type holds.
+        let data = kind.engine().data();
+        let free = data.is_some_and(|data| !data.rules().reads.enforces_types);
         let ty = field.data_type.trim().to_ascii_lowercase();
         let base = ty.split(['(', ' ']).next().unwrap_or("");
         match base {
@@ -33,7 +40,7 @@ impl Format {
             | "longtext" | "clob" | "mediumtext" | "tinytext" | "citext" | "xml" => {
                 Some(Self::Utf8)
             }
-            _ if *kind == DatabaseKind::Sqlite => match value {
+            _ if free => match value {
                 DbValue::Bytes(_) => Some(Self::Bytes),
                 DbValue::Json(_) => Some(Self::Json),
                 DbValue::Text(_) if ty.is_empty() => Some(Self::Utf8),
@@ -45,9 +52,9 @@ impl Format {
 
     pub(super) fn label(self) -> &'static str {
         match self {
-            Self::Bytes => "载入文件为二进制",
-            Self::Utf8 => "载入 UTF-8 文本",
-            Self::Json => "载入 JSON 文件",
+            Self::Bytes => tr("载入文件为二进制"),
+            Self::Utf8 => tr("载入 UTF-8 文本"),
+            Self::Json => tr("载入 JSON 文件"),
         }
     }
 
@@ -62,46 +69,45 @@ impl Format {
         field: &TableColumn,
         strip_bom: bool,
     ) -> Result<DbValue> {
-        let ty = field.data_type.to_ascii_lowercase();
-        let base = ty.split(['(', ' ']).next().unwrap_or("");
-        ensure!(bytes.len() as u64 <= MAX_SIZE, "单元格文件不能超过 16 MiB");
+        let data = kind.engine().data();
+        ensure!(
+            bytes.len() as u64 <= MAX_SIZE,
+            tr("单元格文件不能超过 16 MiB")
+        );
         if self == Self::Bytes {
-            let limit = match (kind, base) {
-                (DatabaseKind::Mysql, "tinyblob") => Some(255),
-                (DatabaseKind::Mysql, "blob") => Some(65535),
-                (DatabaseKind::Mysql, "mediumblob") => Some(16777215),
-                (DatabaseKind::Mysql | DatabaseKind::SqlServer, "binary" | "varbinary") => ty
-                    .split_once('(')
-                    .and_then(|(_, s)| s.split_once(')'))
-                    .and_then(|(size, _)| size.trim().parse::<usize>().ok()),
-                _ => None,
-            };
+            let ty = field.data_type.to_ascii_lowercase();
+            let limit = data.and_then(|data| data.max_bytes(&ty));
             if let Some(max) = limit {
                 ensure!(
                     bytes.len() <= max,
-                    "{} 最多容纳 {max} 字节，文件有 {} 字节",
-                    field.name,
-                    bytes.len()
+                    tf!(
+                        "{} 最多容纳 {max} 字节，文件有 {} 字节",
+                        "{} holds at most {max} bytes, but the file has {} bytes",
+                        field.name,
+                        bytes.len()
+                    )
                 );
             }
             return Ok(DbValue::Bytes(bytes));
         }
-        let mut text = String::from_utf8(bytes).context("该字段需要 UTF-8 文本，请检查文件编码")?;
+        let mut text =
+            String::from_utf8(bytes).context(tr("该字段需要 UTF-8 文本，请检查文件编码"))?;
         if strip_bom && text.starts_with('\u{feff}') {
             text.remove(0);
         }
-        if matches!(kind, DatabaseKind::Postgres | DatabaseKind::SqlServer) {
-            ensure!(!text.contains('\0'), "文本包含零字节，请选择二进制字段");
+        if data.is_some_and(|data| !data.rules().text_holds_nul) {
+            ensure!(!text.contains('\0'), tr("文本包含零字节，请选择二进制字段"));
         }
         if self == Self::Json {
-            serde_json::from_str::<serde_json::Value>(&text).context("文件不是有效的 JSON")?;
+            serde_json::from_str::<serde_json::Value>(&text).context(tr("文件不是有效的 JSON"))?;
             return Ok(DbValue::Json(text));
         }
         Ok(DbValue::Text(text))
     }
 
     fn load(self, path: &Path, kind: &DatabaseKind, field: &TableColumn) -> Result<DbValue> {
-        let bytes = read_limited(path, MAX_SIZE).context("单元格文件须是 16 MiB 以内的普通文件")?;
+        let bytes =
+            read_limited(path, MAX_SIZE).context(tr("单元格文件须是 16 MiB 以内的普通文件"))?;
         self.parse(bytes, kind, field)
     }
 }
@@ -138,7 +144,13 @@ impl Workspace {
             let _ = this.update(cx, |s, cx| {
                 match result {
                     Ok(None) => return,
-                    Err(error) => *s.notice.lock() = format!("无法载入单元格文件 · {error:#}"),
+                    Err(error) => {
+                        *s.notice.lock() = tf!(
+                            "无法载入单元格文件 · {error}",
+                            "Cannot load the cell file · {error}",
+                            error = error_text(&error)
+                        )
+                    }
                     Ok(Some((value, name))) => {
                         s.apply_cell_file(revision, &active, value, &name, cx)
                     }
@@ -194,13 +206,16 @@ impl Workspace {
             .file_target(revision)
             .is_none_or(|(active, _, _)| !Arc::ptr_eq(&active.driver, &origin.driver))
         {
-            *self.notice.lock() = "单元格已切换或不可编辑，未载入文件".into();
+            *self.notice.lock() = tr("单元格已切换或不可编辑，未载入文件").into();
             return;
         }
         if let Some(cell) = self.selected_cell.clone() {
             self.stage_typed_cell(cell, value, cx);
             if self.selection_revision != revision {
-                *self.notice.lock() = format!("已暂存 {name}，请预览后提交");
+                *self.notice.lock() = tf!(
+                    "已暂存 {name}，请预览后提交",
+                    "{name} staged. Preview before you commit"
+                );
             }
         }
     }
@@ -211,7 +226,10 @@ mod tests {
     use anyhow::Result;
 
     use super::{super::write_cell, DatabaseKind as Db, DbValue, Format, MAX_SIZE, TableColumn};
-    use crate::{db::PageQueryRequest, studio::Source};
+    use crate::{
+        db::PageQueryRequest,
+        studio::{Source, checks::named},
+    };
 
     fn field(ty: &str) -> TableColumn {
         TableColumn {
@@ -288,14 +306,19 @@ mod tests {
         let (blob, json) = match db.kind {
             Db::Sqlite => ("BLOB", "JSON"),
             Db::Postgres => ("BYTEA", "JSONB"),
-            Db::Mysql => ("LONGBLOB", "JSON"),
+            Db::Mysql | Db::MariaDb => ("LONGBLOB", "JSON"),
+            Db::Oracle => ("BLOB", "JSON"),
+            Db::SqlServer => ("VARBINARY(MAX)", "NVARCHAR(MAX)"),
             _ => anyhow::bail!("unexpected driver"),
         };
         let name = "qa_cell_files";
         db.driver
-            .execute_sql(&format!(
-                "CREATE TABLE {name}(id INT PRIMARY KEY,payload {blob},note TEXT,document \
-                 {json});INSERT INTO {name}(id) VALUES(1);"
+            .execute_sql(&named(
+                &db.kind,
+                &format!(
+                    "CREATE TABLE {name}(id INT PRIMARY KEY,payload {blob},note TEXT,document \
+                     {json});INSERT INTO {name}(id) VALUES(1);"
+                ),
             ))
             .await?;
         let schema = db.schema(name).await?;
@@ -351,7 +374,9 @@ mod tests {
             let json = |s: &str| serde_json::from_str::<serde_json::Value>(s).unwrap();
             assert_eq!(json(&row[3].display()), json(doc));
         }
-        db.driver.execute_sql("DROP TABLE qa_cell_files").await?;
+        db.driver
+            .execute_sql(&named(&db.kind, "DROP TABLE qa_cell_files"))
+            .await?;
         Ok(())
     }
 
@@ -360,7 +385,9 @@ mod tests {
         file_roundtrip(Source {
             kind: Db::Sqlite,
             namespace: "main".into(),
-            driver: std::sync::Arc::new(crate::db::sqlite::SqliteDriver::open(":memory:")?),
+            driver: std::sync::Arc::new(crate::engine::sqlite::driver::SqliteDriver::open(
+                ":memory:",
+            )?),
         })
         .await
     }

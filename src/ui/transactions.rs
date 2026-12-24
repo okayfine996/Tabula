@@ -1,7 +1,7 @@
 //! Explicit transactions belong to the connected console, shared by SQL tabs.
 //! Managed grid writes and schema changes run outside that session.
 use super::*;
-use crate::db::Transaction;
+use crate::{db::Transaction, i18n::tr};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum TransactionAction {
@@ -14,30 +14,30 @@ pub(super) enum TransactionAction {
 impl TransactionAction {
     pub(super) fn title(self) -> &'static str {
         match self {
-            Self::Begin => "开启事务",
-            Self::Commit => "提交 SQL 事务",
-            Self::Rollback => "回滚 SQL 事务",
-            Self::Disconnect => "断开并放弃事务",
+            Self::Begin => tr("开启事务"),
+            Self::Commit => tr("提交 SQL 事务"),
+            Self::Rollback => tr("回滚 SQL 事务"),
+            Self::Disconnect => tr("断开并放弃事务"),
         }
     }
     pub(super) fn confirmation(self) -> &'static str {
         match self {
-            Self::Begin => "此连接的所有 SQL 标签页将共用一个事务。",
+            Self::Begin => tr("此连接的所有 SQL 标签页将共用一个事务。"),
             Self::Commit => {
-                "将提交此连接下所有 SQL 标签页在当前事务中所做的更改。提交后不能通过回滚撤销。"
+                tr("将提交此连接下所有 SQL 标签页在当前事务中所做的更改。提交后不能通过回滚撤销。")
             }
-            Self::Rollback => "将撤销此连接下所有 SQL 标签页在当前事务中尚未提交的更改。",
-            Self::Disconnect => {
-                "将关闭此连接及 SQL 会话，未提交的更改可能丢失。如果可以正常回滚，请优先选择回滚。"
-            }
+            Self::Rollback => tr("将撤销此连接下所有 SQL 标签页在当前事务中尚未提交的更改。"),
+            Self::Disconnect => tr("将关闭此连接及 SQL \
+                                    会话，未提交的更改可能丢失。如果可以正常回滚，\
+                                    请优先选择回滚。"),
         }
     }
     pub(super) fn completed(self) -> &'static str {
         match self {
-            Self::Begin => "已开启事务，当前连接的 SQL 标签页共用该事务",
-            Self::Commit => "已提交 SQL 事务",
-            Self::Rollback => "已回滚 SQL 事务",
-            Self::Disconnect => "已断开连接",
+            Self::Begin => tr("已开启事务，当前连接的 SQL 标签页共用该事务"),
+            Self::Commit => tr("已提交 SQL 事务"),
+            Self::Rollback => tr("已回滚 SQL 事务"),
+            Self::Disconnect => tr("已断开连接"),
         }
     }
 }
@@ -50,17 +50,19 @@ impl Workspace {
     }
     pub(super) fn has_transaction_controls(&self) -> bool {
         self.active.as_ref().is_some_and(|a| {
-            matches!(
-                a.config.kind,
-                DatabaseKind::Sqlite | DatabaseKind::Postgres | DatabaseKind::Mysql
-            )
+            a.config.kind.info().editor_transactions && a.driver.supports_transactions()
         })
     }
     pub(super) fn warn_about_transaction(&self, cx: &mut Context<Self>) {
-        *self.notice.lock() = "事务尚未结束，请在底栏提交或回滚 SQL 事务".into();
+        *self.notice.lock() = tr("事务尚未结束，请在底栏提交或回滚 SQL 事务").into();
         cx.notify();
     }
     pub(super) fn permit_session_change(&self, cx: &mut Context<Self>) -> bool {
+        if self.tools_in_use(cx) {
+            *self.notice.lock() = tr("工具中仍有未完成的操作或修改，请先处理。").into();
+            cx.notify();
+            return false;
+        }
         if self.editor_transaction().is_open() {
             self.warn_about_transaction(cx);
             return false;
@@ -79,7 +81,7 @@ impl Workspace {
             return;
         }
         if self.grid_locked() {
-            *self.notice.lock() = "请先完成当前操作并处理表格修改".into();
+            *self.notice.lock() = tr("请先完成当前操作并处理表格修改").into();
             cx.notify();
             return;
         }
@@ -89,12 +91,12 @@ impl Workspace {
             return;
         }
         if action != TransactionAction::Begin && !state.is_open() {
-            *self.notice.lock() = "没有进行中的 SQL 事务".into();
+            *self.notice.lock() = tr("没有进行中的 SQL 事务").into();
             cx.notify();
             return;
         }
         if action == TransactionAction::Commit && state == Transaction::NeedsRollback {
-            *self.notice.lock() = "事务出错，请先回滚".into();
+            *self.notice.lock() = tr("事务出错，请先回滚").into();
             cx.notify();
             return;
         }
@@ -128,28 +130,32 @@ impl Workspace {
             .px_2()
             .icon(glyph(I::GitBranch, 14.))
             .text_color(if failed { danger() } else { warning() })
-            .label(if failed { "需回滚" } else { "事务中" })
+            .label(if failed {
+                tr("需回滚")
+            } else {
+                tr("事务中")
+            })
             .dropdown_caret(true)
-            .tooltip("此连接的 SQL 标签页共用一个事务，表格暂时只读")
+            .tooltip(tr("此连接的 SQL 标签页共用一个事务，表格暂时只读"))
             .disabled(self.is_running || self.is_importing || self.export_cancel.is_some())
             .dropdown_menu(move |menu, _, _| {
-                menu.label("所有 SQL 标签页共用")
+                menu.label(tr("所有 SQL 标签页共用"))
                     .item(
                         item(
                             &owner,
-                            "提交事务…",
+                            tr("提交事务…"),
                             I::GitCommitHorizontal,
                             |s, _, cx| s.transaction_action(TransactionAction::Commit, cx),
                         )
                         .disabled(failed),
                     )
-                    .item(item(&owner, "回滚事务…", I::Undo2, |s, _, cx| {
+                    .item(item(&owner, tr("回滚事务…"), I::Undo2, |s, _, cx| {
                         s.transaction_action(TransactionAction::Rollback, cx)
                     }))
                     .separator()
                     .item(item(
                         &owner,
-                        "断开并放弃事务…",
+                        tr("断开并放弃事务…"),
                         I::Unplug,
                         |s, _, cx| s.transaction_action(TransactionAction::Disconnect, cx),
                     ))

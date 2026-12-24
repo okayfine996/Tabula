@@ -1,14 +1,20 @@
-use std::time::{Duration, Instant};
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant},
+};
 
 use dbtools::monitor::{self, Report, Topic};
 
 use super::*;
+use crate::i18n::{tf, tr};
 
 const LIMIT: usize = 50;
+const SPARKLINE_LIMIT: usize = 40;
 pub(super) struct Monitor {
     filter: Entity<InputState>,
     topic: Topic,
     report: Option<Report>,
+    history: VecDeque<f64>,
     offset: usize,
     sort: Option<(usize, bool)>,
     selected: Option<usize>,
@@ -17,7 +23,7 @@ pub(super) struct Monitor {
 }
 impl Monitor {
     pub fn new(w: &mut Window, cx: &mut Context<Studio>) -> Self {
-        let filter = text_input("筛选监控结果", "", w, cx);
+        let filter = text_input(tr("筛选监控结果"), "", w, cx);
         cx.subscribe(&filter, |s, _, e: &InputEvent, cx| {
             if matches!(e, InputEvent::Change) {
                 s.monitor.offset = 0;
@@ -30,6 +36,7 @@ impl Monitor {
             filter,
             topic: Topic::Summary,
             report: None,
+            history: VecDeque::new(),
             offset: 0,
             sort: None,
             selected: None,
@@ -101,9 +108,15 @@ impl Studio {
                 })
                 .collect();
             self.monitor.report = Some(Report::new(
-                ["状态", "耗时 ms", "记录数", "命令", "错误详情"]
-                    .map(str::to_owned)
-                    .to_vec(),
+                [
+                    tr("状态"),
+                    tr("耗时 ms"),
+                    tr("记录数"),
+                    tr("命令"),
+                    tr("错误详情"),
+                ]
+                .map(str::to_owned)
+                .to_vec(),
                 entries,
                 start,
             ));
@@ -113,13 +126,26 @@ impl Studio {
             return;
         }
         self.run(
-            "读取服务器指标",
+            tr("读取服务器指标"),
             move |cancel| async move {
                 let report = monitor::read(&db, topic).await?;
                 dbtools::check_cancel(&cancel)?;
                 Ok(report)
             },
-            |s, r, _| s.monitor.report = Some(r),
+            |s, r, _| {
+                let sample = r
+                    .rows
+                    .iter()
+                    .find_map(|row| row.get(1).and_then(|v| v.trim().parse::<f64>().ok()))
+                    .unwrap_or(r.rows.len() as f64);
+                if sample.is_finite() {
+                    if s.monitor.history.len() >= SPARKLINE_LIMIT {
+                        s.monitor.history.pop_front();
+                    }
+                    s.monitor.history.push_back(sample);
+                }
+                s.monitor.report = Some(r);
+            },
             cx,
         )
     }
@@ -180,7 +206,7 @@ impl Studio {
                             .child(value.clone()),
                     )
                     .child(
-                        icon_btn(("copy-field-value", j), I::Copy, "复制字段值").on_click(
+                        icon_btn(("copy-field-value", j), I::Copy, tr("复制字段值")).on_click(
                             cx.listener(move |_, _, _, cx| {
                                 cx.write_to_clipboard(copy.clone().into())
                             }),
@@ -195,32 +221,38 @@ impl Studio {
         let back = table_header()
             .h(px(42.))
             .child(
-                tool("all-monitor-rows", I::ArrowLeft, "返回").on_click(cx.listener(
+                tool("all-monitor-rows", I::ArrowLeft, tr("返回")).on_click(cx.listener(
                     |s, _, _, cx| {
                         s.monitor.selected = None;
                         cx.notify()
                     },
                 )),
             )
-            .child(caption(format!("记录 {} · 已暂停刷新", i + 1)))
+            .child(caption(tf!(
+                "记录 {} · 已暂停刷新",
+                "Record {} · refresh paused",
+                i + 1
+            )))
             .child(div().flex_1())
             .when(can_cancel, |bar| {
                 bar.child(
-                    tool("session-cancel", I::CircleStop, "取消查询 SQL")
+                    tool("session-cancel", I::CircleStop, tr("取消查询 SQL"))
                         .disabled(self.active.config.read_only)
                         .on_click(cx.listener(move |s, _, w, cx| s.session_sql(i, false, w, cx))),
                 )
             })
             .when(can_end, |bar| {
                 bar.child(
-                    tool("session-kill", I::Unplug, "断开会话 SQL")
+                    tool("session-kill", I::Unplug, tr("断开会话 SQL"))
                         .disabled(self.active.config.read_only)
                         .on_click(cx.listener(move |s, _, w, cx| s.session_sql(i, true, w, cx))),
                 )
             })
-            .child(icon_btn("copy-row-detail", I::Copy, "复制整行").on_click(
-                cx.listener(move |_, _, _, cx| cx.write_to_clipboard(all.clone().into())),
-            ));
+            .child(
+                icon_btn("copy-row-detail", I::Copy, tr("复制整行")).on_click(
+                    cx.listener(move |_, _, _, cx| cx.write_to_clipboard(all.clone().into())),
+                ),
+            );
         column()
             .flex_1()
             .overflow_hidden()
@@ -232,7 +264,10 @@ impl Studio {
             && let Ok(sql) = report.statement(self.kind(), i, execute)
         {
             self.to_editor(
-                format!("-- 核对当前会话编号。编号可能已被服务器重新分配。\n{sql}"),
+                tf!(
+                    "-- 核对当前会话编号。编号可能已被服务器重新分配。\n{sql}",
+                    "-- Check the session id first. The server may have reused it.\n{sql}"
+                ),
                 false,
                 w,
                 cx,
@@ -247,9 +282,9 @@ impl Studio {
         let seconds = [0u64, 5, 15, 30, 60, 120];
         let rate = |n| {
             if n == 0 {
-                "手动刷新".into()
+                tr("手动刷新").into()
             } else {
-                format!("{n} 秒")
+                tf!("{n} 秒", "{n} seconds")
             }
         };
         let top = toolbar()
@@ -265,6 +300,7 @@ impl Studio {
                     m.topic = topics[i];
                     m.offset = 0;
                     m.report = None;
+                    m.history.clear();
                     m.sort = None;
                     s.monitor_load(cx);
                 },
@@ -272,7 +308,7 @@ impl Studio {
             .child(
                 div()
                     .flex_1()
-                    .child(Input::new(&m.filter).small().aria_label("筛选监控结果")),
+                    .child(Input::new(&m.filter).small().aria_label(tr("筛选监控结果"))),
             )
             .child(choice(
                 "monitor-rate",
@@ -283,13 +319,13 @@ impl Studio {
                 move |s, i, _, cx| s.monitor_interval(seconds[i], cx),
             ))
             .child(
-                icon_btn("monitor-refresh", I::RefreshCw, "刷新")
+                icon_btn("monitor-refresh", I::RefreshCw, tr("刷新"))
                     .disabled(busy)
                     .on_click(cx.listener(|s, _, _, cx| s.monitor_load(cx))),
             )
             .when_some(m.topic.query(self.kind()), |b, sql| {
                 b.child(
-                    icon_btn("monitor-query", I::SquareTerminal, "在查询中查看命令")
+                    icon_btn("monitor-query", I::SquareTerminal, tr("在查询中查看命令"))
                         .disabled(busy)
                         .on_click(cx.listener(move |s, _, w, cx| {
                             s.to_editor(sql.to_owned(), false, w, cx)
@@ -299,7 +335,7 @@ impl Studio {
             .child(
                 tool("monitor-export", I::Download, "CSV")
                     .disabled(busy || m.report.is_none())
-                    .tooltip("导出全部监控结果")
+                    .tooltip(tr("导出全部监控结果"))
                     .on_click(cx.listener(|s, _, _, cx| {
                         if let Some(r) = &s.monitor.report {
                             match r.csv() {
@@ -317,15 +353,18 @@ impl Studio {
             return root.child(blank(
                 I::Activity,
                 if busy {
-                    "正在查询"
+                    tr("正在查询")
                 } else {
-                    "无法读取监控数据"
+                    tr("无法读取监控数据")
                 },
-                "部分系统视图需要额外权限，其他监控项仍可单独使用。",
+                tr("部分系统视图需要额外权限，其他监控项仍可单独使用。"),
             ));
         };
         if let Some(i) = m.selected.filter(|i| *i < r.rows.len()) {
             return root.child(self.monitor_row(r, i, cx));
+        }
+        if let Some(note) = r.note {
+            return root.child(blank(I::Activity, tr("没有可显示的记录"), note));
         }
         let hits = m.matches(r, cx);
         let offset = m.offset.min(hits.len().saturating_sub(1) / LIMIT * LIMIT);
@@ -380,15 +419,20 @@ impl Studio {
             body = body.child(line.child(glyph(I::ChevronRight, 14.).text_color(muted()).mr_2()));
         }
         let status = if r.fields.len() > take {
-            format!(" · 共 {} 列，点击行查看全部", r.fields.len())
+            tf!(
+                " · 共 {} 列，点击行查看全部",
+                " · {} columns in total. Click a row to see all",
+                r.fields.len()
+            )
         } else {
             String::new()
         };
         let footer = footer()
             .h(px(44.))
             .child(
-                caption(format!(
+                caption(tf!(
                     "{} · {} ms · {count} / {} 行{status}",
+                    "{} · {} ms · {count} / {} rows{status}",
                     r.when,
                     r.elapsed,
                     r.rows.len()
@@ -398,7 +442,7 @@ impl Studio {
             .child(div().flex_1())
             .when(count > LIMIT, |r| {
                 r.child(
-                    icon_btn("monitor-prev", I::ChevronLeft, "上页")
+                    icon_btn("monitor-prev", I::ChevronLeft, tr("上页"))
                         .disabled(offset == 0)
                         .on_click(cx.listener(move |s, _, _, cx| {
                             s.monitor.offset = offset.saturating_sub(LIMIT);
@@ -411,7 +455,7 @@ impl Studio {
                     count.div_ceil(LIMIT)
                 )))
                 .child(
-                    icon_btn("monitor-next", I::ChevronRight, "下页")
+                    icon_btn("monitor-next", I::ChevronRight, tr("下页"))
                         .disabled(offset + LIMIT >= count)
                         .on_click(cx.listener(move |s, _, _, cx| {
                             s.monitor.offset = offset + LIMIT;
@@ -419,12 +463,48 @@ impl Studio {
                         })),
                 )
             });
+        let mut root = root;
+        if m.history.len() >= 2 {
+            let min = m.history.iter().copied().fold(f64::INFINITY, f64::min);
+            let max = m.history.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let span = (max - min).max(1.0);
+            let latest = m.history.back().copied().unwrap_or(0.0);
+            let bars = m.history.iter().enumerate().map(|(idx, &val)| {
+                let frac = ((val - min) / span).clamp(0.15, 1.0) as f32;
+                div()
+                    .id(("spark-bar", idx))
+                    .w(px(6.))
+                    .h(px(20. * frac))
+                    .rounded(px(2.))
+                    .bg(accent())
+            });
+            root = root.child(
+                row()
+                    .h(px(32.))
+                    .px_4()
+                    .gap_2()
+                    .flex_shrink_0()
+                    .border_b_1()
+                    .border_color(hairline())
+                    .child(caption(tf!(
+                        "趋势 ({} 次采样)",
+                        "Trend ({} samples)",
+                        m.history.len()
+                    )))
+                    .child(row().items_end().gap(px(2.)).h(px(22.)).children(bars))
+                    .child(div().flex_1())
+                    .child(caption(tf!(
+                        "最小 {min:.0} · 当前 {latest:.0} · 最大 {max:.0}",
+                        "Min {min:.0} · now {latest:.0} · max {max:.0}"
+                    ))),
+            );
+        }
         root.child(head)
             .child(if hits.is_empty() {
                 blank(
                     I::Activity,
-                    "没有匹配的记录",
-                    "可以更换指标、清除筛选或稍后刷新。",
+                    tr("没有匹配的记录"),
+                    tr("可以更换指标、清除筛选或稍后刷新。"),
                 )
             } else {
                 scroll_body(body)

@@ -1,7 +1,7 @@
 //! Local object URIs land in the command palette. An explicit choice is
 //! required before opening a saved connection or fetching any object.
 use super::*;
-use crate::studio::collections::ObjectLink;
+use crate::{i18n::tr, studio::collections::ObjectLink};
 
 #[derive(Default)]
 pub(super) struct Links {
@@ -34,10 +34,10 @@ impl Workspace {
         }
         self.configs.iter().find(|cfg| {
             link.matches(cfg)
-                || cfg.kind == DatabaseKind::Postgres
-                    && cfg.schema.is_none()
+                || cfg.schema.is_none()
+                    && cfg.kind.info().default_schema.is_some()
                     && link.matches(&ConnectionConfig {
-                        schema: Some("public".into()),
+                        schema: cfg.kind.info().default_schema.map(Into::into),
                         ..(*cfg).clone()
                     })
         })
@@ -57,17 +57,11 @@ impl Workspace {
             } else if self.objects.lock().contains(&link.name) {
                 self.open_sidebar_table(&link.name, w, cx);
             } else {
-                *self.notice.lock() = "当前数据库中未找到链接指向的对象，请刷新目录".into();
+                *self.notice.lock() = tr("当前数据库中未找到链接指向的对象，请刷新目录").into();
             }
         } else if let Some(config) = self.link_profile(link).cloned() {
-            if config.kind == DatabaseKind::Sqlite
-                && !config.is_demo
-                && !config
-                    .sqlite_path
-                    .as_ref()
-                    .is_some_and(|path| std::path::Path::new(path).is_file())
-            {
-                *self.notice.lock() = "链接指向的 SQLite 文件不存在".into();
+            if !config.is_demo && config.lacks_file() {
+                *self.notice.lock() = tr("链接指向的 SQLite 文件不存在").into();
                 cx.notify();
                 return;
             }
@@ -79,7 +73,7 @@ impl Workspace {
                 self.links.opening = Some((link.clone(), revision + 1));
             }
         } else {
-            *self.notice.lock() = "没有匹配此链接的连接和数据库".into();
+            *self.notice.lock() = tr("没有匹配此链接的连接和数据库").into();
         }
         cx.notify();
     }
@@ -111,7 +105,7 @@ impl Workspace {
                 if matches {
                     self.open_link(&link, w, cx);
                 } else {
-                    *self.notice.lock() = "已连接的数据库与链接不符，请检查当前架构".into();
+                    *self.notice.lock() = tr("已连接的数据库与链接不符，请检查当前架构").into();
                     cx.notify();
                 }
             }

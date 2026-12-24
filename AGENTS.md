@@ -90,6 +90,32 @@ For docs, explore ./docs directory and put it to the right place, and update ind
 - Enable all rustc lints in Cargo.toml: `#![warn(rust_2024_compatibility, missing_docs, missing_debug_implementations)]`.
 - DO NOT use `cargo clean` at any time. If you indeed need it, ask user for permission
 
+## UI & GPUI Kit
+
+Tabula's desktop UI is built on `gpui-kit`. Whenever designing, implementing, refactoring, debugging, testing, or reviewing any UI or GPUI code (e.g., `src/ui/`, `src/app_menu.rs`, `src/main.rs`, components, layouts, themes, overlays, actions/keybindings, focus, or UI tests), **you must load and follow the project-installed GPUI Kit skills** rather than relying on training data or copying patterns blindly from existing screens:
+
+- **Design first (`gpui-kit-design-guides`)**: Before any change with a visible surface — layout, spacing, visual hierarchy, color/theme tokens, density, component selection, interaction states, overlays, motion, data-heavy views, interface copy, or UI design review — read the `gpui-kit-design-guides` skill and its normative guide (`references/design-guides.md`). Read the full guide for new screens or redesigns; for narrow changes, read *Design thesis*, *Start from the task*, *Guidance for AI-generated interfaces*, and the relevant topic sections. Run the *Accessibility checklist* and *Design review checklist* before finishing.
+- **Implementation (`gpui-kit`)**: Before any GPUI architecture, component usage, state ownership (`RenderOnce` vs `Entity<T>`), `ElementId`, events/subscriptions, actions/keybindings, focus, async tasks, theming, custom elements, or UI testing decision, read the `gpui-kit` skill, `references/conventions.md`, `references/coding-guides.md` (*Architecture at a glance*, *Rules for coding agents*, and relevant sections — or the full guide for new modules/features), and the matching `references/gpui/*.md` topic files. Run the *Implementation checklist* before finishing.
+- **Never invent GPUI / `gpui-kit` APIs**: Always verify exact signatures against the installed crate source or official Markdown docs (`https://gpui-kit.com/llms.txt` and `https://gpui-kit.com/component/{name}.md`).
+- **Core UI non-negotiables**:
+  - Use `cx.theme()` semantic tokens and rem-based helpers — no raw hex or `rgb(...)` literals.
+  - Follow desktop conventions: keyboard navigation, `Button` for in-app commands (`Link` only for external URLs/email), visible interaction states (hover/focus/selected/disabled/loading/validation/danger), Escape-dismissible overlays that restore focus, and object+verb copy.
+  - Use domain-derived `ElementId`s (never list indexes) for repeated elements; own stateful handles (`Entity<State>`) outside `render`; reserve `cx` for GPUI `Context`.
+- **UI verification**: Prefer `#[gpui_kit::test]` UI integration tests (see `references/gpui/test.md`) for interactive behavior. For visible changes, inspect the rendered UI (e.g., via `gpui_kit::driver` when configured) rather than reasoning from code alone.
+- **Skill sync hygiene**: Keep `AGENTS.md` and `CLAUDE.md` byte-for-byte identical, and keep `.claude/skills/` and `.agents/skills/` in sync via `make check-agent-sync` (install/update skills with `--copy`, not symlinks).
+
+## Database Engines
+
+Database support follows [the engine architecture](specs/database-engine-design.md): each database is one engine, and the rest of the app asks the engine instead of matching on `DatabaseKind`.
+
+**Load the `database-engine` skill before** adding a database, changing engine-specific behavior (connecting, quoting, literals, paging, splitting, DDL, import/export, explain, monitoring, read-only or safe mode), or editing code that matches on `DatabaseKind`. The skill says which of its references each task needs. Do not read them all up front.
+
+These rules always apply:
+
+- Do not add engine behavior through a `DatabaseKind` match outside the locations the design allows, and never choose it with `_ =>`. Add a method or a rule to the engine contract instead. A test in `src/engine/tests.rs` enforces this.
+- When an engine's behavior is unknown or untested, return an error or hide the feature. Do not borrow another engine's behavior.
+- A new engine is one directory in `src/engine/`. Leave optional contracts out until they have a test against a real server.
+
 ## Error Handling
 
 - Never use `unwrap()` or `expect()` in production code. Always handle errors properly with `?` operator or explicit match.

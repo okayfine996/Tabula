@@ -3,6 +3,7 @@ use std::{collections::VecDeque, time::Duration};
 use r::{Event, Message};
 
 use super::*;
+use crate::i18n::{tf, tr};
 
 pub(super) struct Channels {
     channel: Entity<InputState>,
@@ -22,10 +23,10 @@ pub(super) struct Channels {
 impl Channels {
     pub(super) fn new(w: &mut Window, cx: &mut Context<Studio>) -> Self {
         Self {
-            channel: text_input("订阅频道或模式", "", w, cx),
+            channel: text_input(tr("订阅频道或模式"), "", w, cx),
             glob: false,
-            destination: text_input("发布频道", "", w, cx),
-            payload: text_input("消息正文", "", w, cx),
+            destination: text_input(tr("发布频道"), "", w, cx),
+            payload: text_input(tr("消息正文"), "", w, cx),
             hex: false,
             connection: None,
             revision: 0,
@@ -57,7 +58,7 @@ impl Studio {
         let c = &mut self.redis.channel;
         let channel = value(&c.channel, cx);
         if channel.is_empty() {
-            self.error = Some("请输入频道名或模式".into());
+            self.error = Some(tr("请输入频道名或模式").into());
             cx.notify();
             return;
         }
@@ -77,7 +78,7 @@ impl Studio {
         let (tx, rx) = async_channel::bounded(180);
         runtime.spawn(async move {
             if let Err(e) = r::subscribe(db, channel, glob, cancel, tx.clone()).await {
-                let _ = tx.send(Event::Closed(format!("{e:#}"))).await;
+                let _ = tx.send(Event::Closed(error_text(&e))).await;
             }
         });
         cx.spawn(async move |this, cx| {
@@ -139,9 +140,14 @@ impl Studio {
         }
         self.writing = true;
         self.run(
-            "发布消息",
+            tr("发布消息"),
             move |_| async move { r::publish(&db, &channel, &message, hex, readonly).await },
-            |s, n, _| s.message = Some(format!("已发布 · {n} 个订阅者收到消息")),
+            |s, n, _| {
+                s.message = Some(tf!(
+                    "已发布 · {n} 个订阅者收到消息",
+                    "Published · {n} subscribers received the message"
+                ))
+            },
             cx,
         );
     }
@@ -154,7 +160,7 @@ impl Studio {
             "*".into()
         };
         self.run(
-            "读取活跃频道",
+            tr("读取活跃频道"),
             move |_| async move { r::active_channels(&db, &pattern).await },
             |s, data, _| {
                 s.redis.channel.active = data;
@@ -181,16 +187,16 @@ impl Studio {
                         format!(
                             "{} · {name}",
                             if c.connected {
-                                "订阅中"
+                                tr("订阅中")
                             } else {
-                                "正在连接"
+                                tr("正在连接")
                             }
                         ),
                     )
                     .font_medium(),
                 )
                 .child(
-                    tool("disconnect-sub", I::Square, "停止订阅").on_click(cx.listener(
+                    tool("disconnect-sub", I::Square, tr("停止订阅")).on_click(cx.listener(
                         |s, _, _, cx| {
                             s.redis.stop();
                             s.message = None;
@@ -200,15 +206,15 @@ impl Studio {
                 )
         } else {
             bar = bar
-                .child(field(&c.channel, "订阅频道或模式", 0.))
+                .child(field(&c.channel, tr("订阅频道或模式"), 0.))
                 .child(
-                    switch("glob", "模式", c.glob).on_click(cx.listener(|s, _, _, cx| {
+                    switch("glob", tr("模式"), c.glob).on_click(cx.listener(|s, _, _, cx| {
                         s.redis.channel.glob = !s.redis.channel.glob;
                         cx.notify()
                     })),
                 )
                 .child(
-                    action_btn("do-subscribe", I::Play, "订阅")
+                    action_btn("do-subscribe", I::Play, tr("订阅"))
                         .disabled(busy || value(&c.channel, cx).is_empty())
                         .on_click(cx.listener(|s, _, w, cx| s.start_channel(w, cx))),
                 );
@@ -220,9 +226,9 @@ impl Studio {
                     "sub-list",
                     I::List,
                     if c.show_active {
-                        "消息流"
+                        tr("消息流")
                     } else {
-                        "活跃频道"
+                        tr("活跃频道")
                     },
                 )
                 .disabled(busy)
@@ -236,7 +242,7 @@ impl Studio {
                 })),
             )
             .child(
-                icon_btn("clear-events", I::Trash, "清空消息视图")
+                icon_btn("clear-events", I::Trash, tr("清空消息视图"))
                     .disabled(c.entries.is_empty())
                     .on_click(cx.listener(|s, _, _, cx| {
                         s.redis.channel.entries.clear();
@@ -252,9 +258,12 @@ impl Studio {
                 list = list.child(
                     table_row()
                         .child(cell(0., name.clone()))
-                        .child(cell(132., format!("{n} 个直接订阅者")))
+                        .child(cell(
+                            132.,
+                            tf!("{n} 个直接订阅者", "{n} direct subscribers"),
+                        ))
                         .child(
-                            tool(("choose-channel", i), I::ArrowUp, "填入频道").on_click(
+                            tool(("choose-channel", i), I::ArrowUp, tr("填入频道")).on_click(
                                 cx.listener(move |s, _, w, cx| {
                                     let c = &mut s.redis.channel;
                                     if c.connection.is_none() {
@@ -275,25 +284,25 @@ impl Studio {
                 .child(if c.active.is_empty() {
                     blank(
                         I::Network,
-                        "没有匹配的活跃频道",
-                        "模式订阅不会计入直接订阅者。",
+                        tr("没有匹配的活跃频道"),
+                        tr("模式订阅不会计入直接订阅者。"),
                     )
                 } else {
                     scroll_body(list)
                 })
-                .child(table_header().child(cell(0., "仅列出最多 500 个有直接订阅者的频道")));
+                .child(table_header().child(cell(0., tr("仅列出最多 500 个有直接订阅者的频道"))));
         } else if c.entries.is_empty() {
             main = main.child(blank(
                 I::Network,
                 if live {
-                    "等待新消息"
+                    tr("等待新消息")
                 } else {
-                    "订阅实时消息"
+                    tr("订阅实时消息")
                 },
                 if live {
-                    "只有订阅后发布的消息会出现在这里。"
+                    tr("只有订阅后发布的消息会出现在这里。")
                 } else {
-                    "可以订阅一个频道，或使用 orders:* 模式监听多个频道。"
+                    tr("可以订阅一个频道，或使用 orders:* 模式监听多个频道。")
                 },
             ));
         } else {
@@ -301,10 +310,10 @@ impl Studio {
             let width = if compact { 134. } else { 192. };
             main = main.child(
                 table_header()
-                    .child(cell(106., "时间"))
-                    .child(cell(width, "频道"))
-                    .child(cell(0., "消息"))
-                    .child(cell(64., "字节"))
+                    .child(cell(106., tr("时间")))
+                    .child(cell(width, tr("频道")))
+                    .child(cell(0., tr("消息")))
+                    .child(cell(64., tr("字节")))
                     .child(div().w(px(30.))),
             );
             for (i, msg) in c.entries.iter().enumerate() {
@@ -320,7 +329,7 @@ impl Studio {
                         .child(cell(0., r::label(&msg.data, 256)))
                         .child(cell(64., size).text_color(muted()))
                         .child(
-                            icon_btn(("copy-message", i), I::Copy, "复制消息，最多 64 KiB")
+                            icon_btn(("copy-message", i), I::Copy, tr("复制消息，最多 64 KiB"))
                                 .on_click(cx.listener({
                                     let data = msg.data.clone();
                                     move |_, _, _, cx| {
@@ -337,10 +346,17 @@ impl Studio {
             main = main.child(scroll_body(list))
         }
         let status = if c.dropped > 0 {
-            format!("已收 {} 条 · 队列已满，跳过 {} 条", c.count, c.dropped)
+            tf!(
+                "已收 {} 条 · 队列已满，跳过 {} 条",
+                "{} received · queue full, {} skipped",
+                c.count,
+                c.dropped
+            )
         } else {
-            format!(
+            tf!(
                 "已收 {} 条 · 保留最近 200 条，每条最多 64 KiB · 离开页面停止订阅",
+                "{} received · the last 200 are kept, at most 64 KiB each · leaving the page \
+                 unsubscribes",
                 c.count
             )
         };
@@ -348,10 +364,10 @@ impl Studio {
             footer()
                 .child(field(
                     &c.destination,
-                    "发布频道",
+                    tr("发布频道"),
                     if compact { 152. } else { 194. },
                 ))
-                .child(field(&c.payload, "消息内容", 0.))
+                .child(field(&c.payload, tr("消息内容"), 0.))
                 .child(
                     switch("publish-hex", "HEX", c.hex).on_click(cx.listener(|s, _, _, cx| {
                         s.redis.channel.hex = !s.redis.channel.hex;
@@ -359,7 +375,7 @@ impl Studio {
                     })),
                 )
                 .child(
-                    action_btn("publish-redis", I::ArrowUpRight, "发布")
+                    action_btn("publish-redis", I::ArrowUpRight, tr("发布"))
                         .disabled(
                             busy || value(&c.destination, cx).is_empty()
                                 || self.active.config.read_only,

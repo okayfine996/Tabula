@@ -14,11 +14,15 @@ use tokio_util::sync::CancellationToken;
 
 use super::*;
 use crate::{
+    error_text::error_text,
+    i18n::{tf, tr},
     local_file::{FileLease, publish},
     runtime::AppRuntime,
+    studio::mail::Letter,
 };
 
 const HISTORY: usize = 40;
+const FAILED_STEP: &str = "步骤失败，详情见应用内运行记录";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Event {
@@ -35,18 +39,25 @@ pub struct Run {
     pub events: Vec<Event>,
     pub ok: bool,
     pub cancelled: bool,
+    /// What happened to the mail notification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
 }
 impl Run {
     pub fn label(&self) -> String {
         let result = if self.cancelled {
-            "已停止"
+            tr("已停止")
         } else if self.ok {
-            "已完成"
+            tr("已完成")
         } else {
-            "失败"
+            tr("失败")
         };
         let n = self.events.iter().filter(|e| e.ok).count();
-        format!("{result} · {n}/{} 步成功", self.events.len())
+        tf!(
+            "{result} · {n}/{} 步成功",
+            "{result} · {n}/{} steps succeeded",
+            self.events.len()
+        )
     }
 }
 
@@ -102,7 +113,7 @@ impl Hub {
             && s.active
         {
             s.stop.cancel();
-            s.progress = "正在停止，已提交的步骤会保留".into();
+            s.progress = tr("正在停止，已提交的步骤会保留").into();
         }
     }
     pub fn forget(&self, id: &str) {
@@ -123,6 +134,28 @@ impl Hub {
         });
         Ok(())
     }
+    pub async fn run_once(
+        &self,
+        job: Job,
+        provider: Arc<dyn Connector>,
+        allow_write: bool,
+    ) -> Result<Run> {
+        let id = job.id.clone();
+        let dir = crate::config::connection::config_path()?.with_file_name("job-locks");
+        let worker = self.reserve(job, provider, false, allow_write, &dir)?;
+        worker.run().await;
+        let status = self.status(&id);
+        if let Some(run) = status.history.front().cloned() {
+            Ok(run)
+        } else {
+            bail!(
+                "{}",
+                status
+                    .error
+                    .unwrap_or_else(|| tr("任务未生成运行记录").to_owned())
+            )
+        }
+    }
     fn reserve(
         &self,
         job: Job,
@@ -134,32 +167,32 @@ impl Hub {
         job.validate()?;
         ensure!(
             !armed || job.schedule != Schedule::Manual,
-            "请先设置运行周期"
+            tr("请先设置运行周期")
         );
-        ensure!(!job.writes() || allow_write, "写入任务需要明确确认");
-        ensure!(job.output.is_dir(), "输出目录不存在");
+        ensure!(!job.writes() || allow_write, tr("写入任务需要明确确认"));
+        ensure!(job.output.is_dir(), tr("输出目录不存在"));
         for step in &job.steps {
             let readonly = provider.readonly(&step.source)?;
-            if let Action::Transfer { target, .. } = &step.action {
-                ensure!(!provider.readonly(target)?, "目标连接只读");
+            if let Some(target) = step.action.target() {
+                ensure!(!provider.readonly(target)?, tr("目标连接只读"));
             } else {
-                ensure!(!step.action.writes() || !readonly, "连接只读");
+                ensure!(!step.action.writes() || !readonly, tr("连接只读"));
             }
         }
         let lease = FileLease::acquire(&dir.join(format!("{}.lock", job.id)))
-            .context("任务已在其他窗口运行或已排期")?;
+            .context(tr("任务已在其他窗口运行或已排期"))?;
         let stop = CancellationToken::new();
         {
             let mut state = self.0.lock();
             let status = state.entry(job.id.clone()).or_default();
-            ensure!(!status.active, "该任务已经运行");
+            ensure!(!status.active, tr("该任务已经运行"));
             status.active = true;
             status.stop = stop.clone();
             status.error = None;
             status.progress = if armed {
-                "准备定时运行"
+                tr("准备定时运行")
             } else {
-                "正在准备"
+                tr("正在准备")
             }
             .into();
             status.schedule = armed.then(|| job.schedule.label());
@@ -198,7 +231,7 @@ impl Worker {
     }
     async fn run(self) {
         if let Err(e) = self.repeat().await {
-            self.update(|s| s.error = Some(format!("{e:#}")));
+            self.update(|s| s.error = Some(error_text(&e)));
         }
     }
     async fn repeat(&self) -> Result<()> {
@@ -208,7 +241,11 @@ impl Worker {
                     return Ok(());
                 };
                 self.update(|s| {
-                    s.progress = format!("下次运行 · {}", next.format("%m-%d %H:%M:%S"))
+                    s.progress = tf!(
+                        "下次运行 · {}",
+                        "Next run · {}",
+                        next.format("%m-%d %H:%M:%S")
+                    )
                 });
                 if !wait_until(next, &self.stop).await {
                     return Ok(());
@@ -224,14 +261,14 @@ impl Worker {
             // A partial batch might include a committed import or append.
             // Never resubmit it automatically following a failed run.
             if !ok {
-                bail!("本次运行未成功，已暂停定时任务，请检查记录")
+                bail!(tr("本次运行未成功，已暂停定时任务，请检查记录"))
             }
         }
     }
 
     async fn once(&self) -> Result<bool> {
         let now = Local::now();
-        let id = self.job.id.get(..8).context("任务编号无效")?;
+        let id = self.job.id.get(..8).context(tr("任务编号无效"))?;
         let prefix = format!("tabula-{}-{id}-", now.format("%Y%m%d-%H%M%S"));
         let destination = self.job.output.clone();
         let folder = timeout(
@@ -243,8 +280,8 @@ impl Worker {
             }),
         )
         .await
-        .context("创建运行目录超时")?
-        .context("创建运行目录失败")??
+        .context(tr("创建运行目录超时"))?
+        .context(tr("创建运行目录失败"))??
         .keep();
         let mut run = Run {
             at: now.format("%Y-%m-%d %H:%M:%S").to_string(),
@@ -252,6 +289,7 @@ impl Worker {
             events: vec![],
             ok: false,
             cancelled: false,
+            notice: None,
         };
         let mut failed = false;
         for (i, step) in self.job.steps.iter().enumerate() {
@@ -264,13 +302,13 @@ impl Worker {
             let target = folder.join(format!("{index:02}"));
             timeout(Duration::from_secs(10), fs::create_dir(&target))
                 .await
-                .context("创建步骤目录超时")??;
+                .context(tr("创建步骤目录超时"))??;
             let started = Instant::now();
             let result = execute::run(step, self.provider.as_ref(), &target, &self.stop).await;
             let ok = result.is_ok();
             let note = match result {
                 Ok(v) => v,
-                Err(e) => format!("{e:#}").chars().take(1500).collect(),
+                Err(e) => error_text(&e).chars().take(1500).collect(),
             };
             run.events.push(Event {
                 step: index,
@@ -290,12 +328,13 @@ impl Worker {
             self.stop.is_cancelled() && (failed || run.events.len() != self.job.steps.len());
         run.ok = !failed && !run.cancelled && run.events.len() == self.job.steps.len();
         let ok = run.ok;
+        run.notice = self.notify(&run).await;
         // The detailed server error is useful in memory. It may contain
         // query fragments or row values, so leave it out of disk logs.
         let mut manifest = run.clone();
         for e in &mut manifest.events {
             if !e.ok {
-                e.note = "步骤失败，详情见应用内运行记录".into();
+                e.note = tr(FAILED_STEP).into();
             }
         }
         let saved = publish(
@@ -307,9 +346,87 @@ impl Worker {
             s.history.push_front(run);
             s.history.truncate(HISTORY);
         });
-        saved.context("步骤已结束，但无法保存运行摘要")?;
+        saved.context(tr("步骤已结束，但无法保存运行摘要"))?;
         Ok(ok)
     }
+
+    /// Mails the outcome. A mail that cannot be sent does not change the result of the run.
+    async fn notify(&self, run: &Run) -> Option<String> {
+        let notify = self.job.notify.as_ref()?;
+        let wanted = if run.ok {
+            notify.on_success
+        } else {
+            notify.on_failure && !run.cancelled
+        };
+        if !wanted {
+            return None;
+        }
+        self.update(|s| s.progress = tr("正在发送邮件").into());
+        Some(match self.mail(notify, run).await {
+            Ok(note) => note,
+            Err(error) => tf!(
+                "邮件未发送 · {error}",
+                "Email not sent · {error}",
+                error = error_text(&error)
+            ),
+        })
+    }
+
+    async fn mail(&self, notify: &Notify, run: &Run) -> Result<String> {
+        let provider = self.provider.clone();
+        let account = spawn_blocking(move || provider.mail()).await??;
+        let mut letter = Letter {
+            to: notify.to.clone(),
+            subject: format!("[Tabula] {} · {}", self.job.name, run.label()),
+            text: summary(&self.job.name, run),
+            files: vec![],
+        };
+        if notify.attach {
+            let folder = run.directory.clone();
+            let (files, skipped) = spawn_blocking(move || mail::collect(&folder)).await??;
+            letter.files = files;
+            if !skipped.is_empty() {
+                letter.text.push_str(&tf!(
+                    "\n以下文件过大，未附在邮件中：\n{}\n",
+                    "\nThe following files are too large and were not attached:\n{}\n",
+                    skipped.join("\n")
+                ));
+            }
+        }
+        account.send(letter).await?;
+        Ok(tf!(
+            "已通知 {} 位收件人",
+            "{} recipients notified",
+            notify.to.len()
+        ))
+    }
+}
+
+/// The text of a notification. Server errors may contain row values, so they stay in the app.
+fn summary(name: &str, run: &Run) -> String {
+    let mut text = tf!(
+        "{name}\n{} · {}\n输出目录 {}\n\n",
+        "{name}\n{} · {}\nOutput folder {}\n\n",
+        run.at,
+        run.label(),
+        run.directory.display()
+    );
+    for event in &run.events {
+        let note = if event.ok {
+            event.note.as_str()
+        } else {
+            tr(FAILED_STEP)
+        };
+        text.push_str(&tf!(
+            "{}. {} · {} · {:.1} 秒\n   {note}\n",
+            "{}. {} · {} · {:.1} s\n   {note}\n",
+            event.step,
+            event.title,
+            if event.ok { tr("成功") } else { tr("失败") },
+            event.elapsed_ms as f64 / 1000.
+        ));
+    }
+    text
 }
 
 #[cfg(test)]

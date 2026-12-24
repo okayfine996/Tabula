@@ -1,5 +1,8 @@
 use crate::sql_read_bytes::SqlReadBytes;
 
+/// The most memory to reserve before the data has arrived.
+pub(crate) const MAX_RESERVE: usize = 1 << 20;
+
 // Decode a partially length-prefixed type.
 pub(crate) async fn decode<R>(src: &mut R, len: usize) -> crate::Result<Option<Vec<u8>>>
 where
@@ -34,7 +37,7 @@ where
                 // Unknown size
                 0xfffffffffffffffe => Vec::new(),
                 // Known size
-                _ => Vec::with_capacity(len as usize),
+                _ => Vec::with_capacity(len.min(MAX_RESERVE as u64) as usize),
             };
 
             let mut chunk_data_left = 0;

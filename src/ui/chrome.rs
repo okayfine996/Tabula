@@ -1,6 +1,10 @@
 use gpui_kit::component::TitleBar;
 
 use super::*;
+use crate::{
+    engine::DataModel,
+    i18n::{reads_as_failure, tf, tr},
+};
 
 fn brand(size: f32) -> Svg {
     svg()
@@ -17,14 +21,18 @@ impl SqlEditorDockPanel {
         } else if let Some(schema) = &self.structure_context {
             (
                 I::Columns3,
-                format!("{} · 结构", schema.source.qualified_title(&schema.table)),
+                tf!(
+                    "{} · 结构",
+                    "{} · Structure",
+                    schema.source.qualified_title(&schema.table)
+                ),
             )
         } else if let Some(name) = self.script_path.as_ref().and_then(|p| p.file_name()) {
             (I::FileCode, name.to_string_lossy().into_owned())
         } else if self.title == "Welcome" {
-            (I::House, "开始".into())
+            (I::House, tr("开始").into())
         } else {
-            (I::SquareTerminal, self.title.replace("Query ", "查询 "))
+            (I::SquareTerminal, self.title.replace("Query ", tr("查询 ")))
         };
         let owner = self.workspace.clone();
         let id = self.editor.entity_id();
@@ -128,7 +136,7 @@ impl Workspace {
             current.right_dock = saved.right_dock.clone();
             current.bottom_dock = saved.bottom_dock.clone();
         }
-        current
+        studio::host::layout::persistent(current)
     }
     pub(super) fn toggle_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(dock) = self.dock_area.clone() else {
@@ -194,7 +202,7 @@ impl Workspace {
             || self.is_importing
             || self.export_cancel.is_some()
         {
-            *self.notice.lock() = "请先完成当前操作，或处理暂存的修改".into();
+            *self.notice.lock() = tr("请先完成当前操作，或处理暂存的修改").into();
             cx.notify();
             return;
         }
@@ -246,14 +254,12 @@ impl Workspace {
                     .max_w(px(if compact { 150. } else { 215. }))
                     .h(px(32.))
                     .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-                    .child(dot(active
-                        .map(|c| environment_color(&c.environment))
-                        .unwrap_or_else(soft_icon)))
+                    .child(dot(active.map(connection_color).unwrap_or_else(soft_icon)))
                     .child(
                         div().truncate().child(
                             active
                                 .map(|c| c.name.clone())
-                                .unwrap_or_else(|| "选择连接".into()),
+                                .unwrap_or_else(|| tr("选择连接").into()),
                         ),
                     )
                     .child(glyph(I::ChevronsUpDown, 13.).text_color(muted()))
@@ -266,7 +272,7 @@ impl Workspace {
                 let dbs = self.databases.clone();
                 let schemas = self.schemas.clone();
                 let schema = self.active_schema.clone();
-                let name = if config.kind == DatabaseKind::Redis {
+                let name = if config.kind.info().model == DataModel::KeyValue {
                     format!("DB {label}")
                 } else if let Some(schema) = &schema
                     && !schema.is_empty()
@@ -291,7 +297,7 @@ impl Workspace {
                                     .min_w(px(190.))
                                     .max_h(px(400.))
                                     .scrollable(true)
-                                    .label("数据库");
+                                    .label(tr("数据库"));
                                 for db in &dbs {
                                     let target = db.clone();
                                     menu = menu.item(
@@ -321,7 +327,7 @@ impl Workspace {
                                 }
                                 menu.separator().item(item(
                                     &db_owner,
-                                    "刷新对象",
+                                    tr("刷新对象"),
                                     I::RefreshCw,
                                     |this, _, cx| this.refresh_objects(cx),
                                 ))
@@ -345,7 +351,9 @@ impl Workspace {
                     .text_size(px(12.))
                     .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                     .child(glyph(I::Search, 14.))
-                    .when(!compact, |b| b.child("搜索命令").child(div().w(px(34.))))
+                    .when(!compact, |b| {
+                        b.child(tr("搜索命令")).child(div().w(px(34.)))
+                    })
                     .child(
                         div()
                             .font_medium()
@@ -361,17 +369,21 @@ impl Workspace {
                 |bar, page| {
                     bar.child(
                         (if compact {
-                            icon_btn("studio", I::LayoutGrid, "数据库工具")
+                            icon_btn("studio", I::LayoutGrid, tr("数据库工具"))
                         } else {
-                            tool("studio", I::LayoutGrid, "工具")
+                            tool("studio", I::LayoutGrid, tr("工具"))
                         })
                         .on_click(cx.listener(move |s, _, w, cx| s.show_tool(page, None, w, cx))),
                     )
                 },
             )
             .child(
-                tool("workspace-new-query", I::Plus, "新建查询")
-                    .tooltip(format!("新建查询  {}", self.shortcut_hint("new_query", cx)))
+                tool("workspace-new-query", I::Plus, tr("新建查询"))
+                    .tooltip(tf!(
+                        "新建查询  {}",
+                        "New query  {}",
+                        self.shortcut_hint("new_query", cx)
+                    ))
                     .on_click(cx.listener(|this, _, window, cx| this.new_query_tab(window, cx))),
             )
             .child(separator())
@@ -381,21 +393,21 @@ impl Workspace {
                         (
                             "left-dock",
                             I::PanelLeft,
-                            "数据库与历史",
+                            tr("数据库与历史"),
                             DockPlacement::Left,
                             left,
                         ),
                         (
                             "bottom-dock",
                             I::PanelBottom,
-                            "查询日志",
+                            tr("查询日志"),
                             DockPlacement::Bottom,
                             bottom,
                         ),
                         (
                             "right-dock",
                             I::PanelRight,
-                            "单元格检查器",
+                            tr("单元格检查器"),
                             DockPlacement::Right,
                             right,
                         ),
@@ -413,12 +425,13 @@ impl Workspace {
             })
             .child(
                 (if focus {
-                    tool("focus-window", I::Minimize2, "退出专注")
+                    tool("focus-window", I::Minimize2, tr("退出专注"))
                 } else {
-                    icon_btn("focus-window", I::Maximize2, "专注模式")
+                    icon_btn("focus-window", I::Maximize2, tr("专注模式"))
                 })
-                .tooltip(format!(
+                .tooltip(tf!(
                     "切换专注模式  {}",
+                    "Toggle focus mode  {}",
                     self.shortcut_hint("focus_mode", cx)
                 ))
                 .when(focus, |b| b.text_color(accent()).bg(selected()))
@@ -426,7 +439,7 @@ impl Workspace {
             )
             .child(separator())
             .child(
-                icon_btn("preferences", I::Settings2, "设置")
+                icon_btn("preferences", I::Settings2, tr("设置"))
                     .on_click(cx.listener(|this, _, window, cx| this.preferences(0, window, cx))),
             );
         TitleBar::new()
@@ -459,9 +472,9 @@ impl Workspace {
         let exporting = self.export_cancel.is_some();
         let metrics = self.output.lock().clone();
         let caption = match status.as_str() {
-            "未连接" | "查询完成" => String::new(),
-            s if s.starts_with("已连接 · ") => String::new(),
-            s if s.starts_with("正在连接 ") => "正在连接…".to_owned(),
+            s if s == tr("未连接") || s == tr("查询完成") => String::new(),
+            s if s.starts_with(tr("已连接 · ")) => String::new(),
+            s if s.starts_with(tr("正在连接 ")) => tr("正在连接…").to_owned(),
             other => other.to_owned(),
         };
         let read_only = config.is_some_and(|c| c.read_only);
@@ -482,15 +495,15 @@ impl Workspace {
             } else {
                 soft_icon()
             }))
-            .when(config.is_none(), |bar| bar.child("未连接"))
+            .when(config.is_none(), |bar| bar.child(tr("未连接")))
             .when_some(config, |bar, c| {
                 let is_prod = production(&c.environment);
                 let env = if c.is_demo {
-                    "内存示例".to_owned()
+                    tr("内存示例").to_owned()
                 } else {
                     c.environment.clone()
                 };
-                let engine = engine_name(&c.kind);
+                let engine = c.kind.info().name;
                 let version = self
                     .connection_server_version
                     .as_deref()
@@ -535,16 +548,11 @@ impl Workspace {
                         .rounded(px(4.))
                         .cursor_pointer()
                         .hover(|s| s.bg(hover()))
-                        .text_color(
-                            if ["fail", "失败", "无效", "未粘贴", "中止", "无法", "错误"]
-                                .iter()
-                                .any(|term| caption.contains(term))
-                            {
-                                danger()
-                            } else {
-                                subtext()
-                            },
-                        )
+                        .text_color(if reads_as_failure(&caption) {
+                            danger()
+                        } else {
+                            subtext()
+                        })
                         .child(div().truncate().min_w_0().child(caption.clone()))
                         .on_click(cx.listener(move |s, _, _, cx| {
                             s.status_detail = Some(caption.clone());
@@ -555,22 +563,25 @@ impl Workspace {
             .when_some(
                 self.last_export
                     .clone()
-                    .filter(|_| status.starts_with("已导出")),
+                    .filter(|_| status.starts_with(tr("已导出"))),
                 |bar, path| {
                     bar.child(
                         chip("reveal-export")
                             .h(px(22.))
                             .text_color(accent())
                             .child(glyph(I::FolderOpen, 14.))
-                            .child("显示文件")
+                            .child(tr("显示文件"))
                             .on_click(move |_, _, cx| cx.reveal_path(&path)),
                     )
                 },
             )
-            .when_some(running, |bar, ms| bar.child(format!("正在执行  {ms} ms")))
+            .when_some(running, |bar, ms| {
+                bar.child(tf!("正在执行  {ms} ms", "Running  {ms} ms"))
+            })
             .when(exporting, |bar| {
-                bar.child(format!(
+                bar.child(tf!(
                     "已处理 {} 行",
+                    "{} rows processed",
                     self.export_progress.load(Ordering::Relaxed)
                 ))
             })
@@ -579,7 +590,7 @@ impl Workspace {
                     chip("cancel-job")
                         .text_color(danger())
                         .h(px(21.))
-                        .child("取消")
+                        .child(tr("取消"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.cancel_query();
                             cx.notify();
@@ -599,9 +610,9 @@ impl Workspace {
                         .text_color(if safe { muted() } else { warning() })
                         .child(glyph(if safe { I::ShieldCheck } else { I::ShieldOff }, 14.))
                         .child(if safe {
-                            "安全模式"
+                            tr("安全模式")
                         } else {
-                            "安全模式已关"
+                            tr("安全模式已关")
                         })
                         .on_click(
                             cx.listener(move |this, _, _, cx| this.set_active_safe_mode(!safe, cx)),
@@ -621,7 +632,11 @@ impl Workspace {
                             },
                             13.,
                         ))
-                        .child(if read_only { "只读" } else { "可读写" })
+                        .child(if read_only {
+                            tr("只读")
+                        } else {
+                            tr("可读写")
+                        })
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.set_active_read_only(!read_only, cx)
                         })),
@@ -663,15 +678,18 @@ impl Workspace {
             let writable = !config.read_only && active.driver.supports_transactions();
             let count = self.objects.lock().len();
             let detail = if self.object_catalog_loading {
-                "正在读取对象…".into()
+                tr("正在读取对象…").into()
             } else if count == 0 {
                 if writable {
-                    "数据库中还没有表。可以新建表，或从 Excel、CSV、JSON 等文件导入。".into()
+                    tr("数据库中还没有表。可以新建表，或从 Excel、CSV、JSON 等文件导入。").into()
                 } else {
-                    "当前数据库中没有可浏览的对象。".into()
+                    tr("当前数据库中没有可浏览的对象。").into()
                 }
             } else {
-                format!("共 {count} 个数据对象，在侧栏选择对象即可浏览数据。")
+                tf!(
+                    "共 {count} 个数据对象，在侧栏选择对象即可浏览数据。",
+                    "{count} data objects. Select one in the sidebar to browse its data."
+                )
             };
             let mut content = column()
                 .max_w(px(490.))
@@ -683,7 +701,11 @@ impl Workspace {
                         .gap_2()
                         .text_color(good())
                         .child(dot(good()))
-                        .child(format!("已连接 · {}", engine_name(&config.kind))),
+                        .child(tf!(
+                            "已连接 · {}",
+                            "Connected · {}",
+                            config.kind.info().name
+                        )),
                 )
                 .child(
                     row().gap_3().child(brand(34.)).child(
@@ -701,30 +723,30 @@ impl Workspace {
                         .gap_2()
                         .mt_2()
                         .child(
-                            action_btn("start-query", I::SquareTerminal, "新建查询")
+                            action_btn("start-query", I::SquareTerminal, tr("新建查询"))
                                 .on_click(cx.listener(|s, _, w, cx| s.new_query_tab(w, cx))),
                         )
                         .child(
-                            tool("open-script", I::FolderOpen, "打开脚本")
+                            tool("open-script", I::FolderOpen, tr("打开脚本"))
                                 .on_click(cx.listener(|s, _, w, cx| s.open_script(w, cx))),
                         )
                         .when(writable, |r| {
-                            r.child(tool("start-table", I::Table2, "新建表").on_click(
+                            r.child(tool("start-table", I::Table2, tr("新建表")).on_click(
                                 cx.listener(|s, _, w, cx| s.open_ddl_designer(true, w, cx)),
                             ))
                             .child(
-                                tool("start-import", I::FileUp, "导入建表").on_click(cx.listener(
-                                    |s, _, _, cx| {
+                                tool("start-import", I::FileUp, tr("导入建表")).on_click(
+                                    cx.listener(|s, _, _, cx| {
                                         s.pick_data_file(grid::DataFileAction::Create, cx)
-                                    },
-                                )),
+                                    }),
+                                ),
                             )
                         }),
                 );
             if count > 0 {
                 content = content
                     .child(rule().mt_2())
-                    .child(div().text_xs().text_color(muted()).child("快速打开"));
+                    .child(div().text_xs().text_color(muted()).child(tr("快速打开")));
                 for (i, name) in self.objects.lock().iter().take(4).enumerate() {
                     let table = name.clone();
                     content = content.child(
@@ -778,22 +800,22 @@ impl Workspace {
                 div()
                     .text_sm()
                     .text_color(muted())
-                    .child("打开数据库，或从一个新的 SQL 查询开始。"),
+                    .child(tr("打开数据库，或从一个新的 SQL 查询开始。")),
             )
             .child(
                 row()
                     .gap_2()
                     .mt_2()
                     .child(
-                        action_btn("welcome-connect", I::DatabasePlus, "新建连接")
+                        action_btn("welcome-connect", I::DatabasePlus, tr("新建连接"))
                             .on_click(cx.listener(|s, _, w, cx| s.new_connection(w, cx))),
                     )
                     .child(
-                        tool("welcome-new-query", I::SquareTerminal, "新建查询")
+                        tool("welcome-new-query", I::SquareTerminal, tr("新建查询"))
                             .on_click(cx.listener(|s, _, w, cx| s.new_query_tab(w, cx))),
                     )
                     .child(
-                        tool("welcome-open-query", I::FolderOpen, "打开脚本")
+                        tool("welcome-open-query", I::FolderOpen, tr("打开脚本"))
                             .on_click(cx.listener(|s, _, w, cx| s.open_script(w, cx))),
                     ),
             )
@@ -804,7 +826,7 @@ impl Workspace {
                         .text_xs()
                         .font_medium()
                         .text_color(muted())
-                        .child("最近的连接"),
+                        .child(tr("最近的连接")),
                 )
             })
             .children(recent.into_iter().take(4).map(|i| {
@@ -818,7 +840,7 @@ impl Workspace {
                         div()
                             .text_xs()
                             .text_color(muted())
-                            .child(engine_name(&config.kind)),
+                            .child(config.kind.info().name),
                     )
                     .child(glyph(I::ArrowRight, 14.))
                     .on_click(cx.listener(move |s, _, _, cx| s.connect(i, cx)))
@@ -828,13 +850,13 @@ impl Workspace {
                     .h(px(36.))
                     .text_color(accent())
                     .child(glyph(I::Database, 16.))
-                    .child("打开示例商店")
+                    .child(tr("打开示例商店"))
                     .child(div().flex_1())
                     .child(
                         div()
                             .text_xs()
                             .text_color(muted())
-                            .child("SQLite · 仅保存在内存中"),
+                            .child(tr("SQLite · 仅保存在内存中")),
                     )
                     .child(glyph(I::ArrowRight, 14.))
                     .on_click(cx.listener(|s, _, w, cx| s.open_demo(w, cx))),
@@ -858,24 +880,24 @@ impl Workspace {
         let config = self.configs.iter().find(|c| c.id == source.connection_id);
         let target = config.and_then(|config| source.reconnect_config(config));
         let status = self.notice.lock().clone();
-        let connecting = status.starts_with("正在连接 ");
-        let name = config.map_or("原连接已移除", |c| c.name.as_str());
+        let connecting = status.starts_with(tr("正在连接 "));
+        let name = config.map_or(tr("原连接已移除"), |c| c.name.as_str());
         let catalog = source.breadcrumb();
         let label = [name, &catalog, table]
             .into_iter()
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>()
             .join("   /   ");
-        let prompt = if status.contains("连接失败") {
+        let prompt = if status.contains(tr("连接失败")) {
             status
         } else if connecting {
-            "正在连接数据库…".into()
+            tr("正在连接数据库…").into()
         } else if config.is_none() {
-            "关闭此标签或选择其他连接".into()
+            tr("关闭此标签或选择其他连接").into()
         } else if target.is_none() {
-            "连接地址已更改，请从侧栏重新打开对象".into()
+            tr("连接地址已更改，请从侧栏重新打开对象").into()
         } else {
-            "连接后重新加载该对象".into()
+            tr("连接后重新加载该对象").into()
         };
         column()
             .size_full()
@@ -901,13 +923,13 @@ impl Workspace {
             )
             .when(target.is_none(), |r| {
                 r.child(
-                    tool("choose-other", I::Database, "选择连接")
+                    tool("choose-other", I::Database, tr("选择连接"))
                         .on_click(cx.listener(|s, _, w, cx| s.open_palette(true, w, cx))),
                 )
             })
             .when_some(target, |r, config| {
                 r.child(
-                    action_btn("resume-object", I::Plug, "重新连接")
+                    action_btn("resume-object", I::Plug, tr("重新连接"))
                         .disabled(connecting)
                         .on_click(cx.listener(move |s, _, _, cx| {
                             if s.active.as_ref().is_some_and(|a| a.config.id == config.id) {

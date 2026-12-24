@@ -1,4 +1,8 @@
 use super::*;
+use crate::{
+    engine::CatalogScope,
+    i18n::{reads_as_failure, tf, tr},
+};
 
 pub(super) fn field_icon(ty: &str) -> I {
     let ty = ty.to_ascii_lowercase();
@@ -106,12 +110,12 @@ impl Workspace {
     fn columns_grid(&self, schema: &TableSchema, width: f32) -> Div {
         let total = width.max(835.);
         let columns = &[
-            ("字段", 198.),
-            ("数据类型", 167.),
-            ("约束", 102.),
-            ("允许空值", 93.),
-            ("默认值", 170.),
-            ("备注", 0.),
+            (tr("字段"), 198.),
+            (tr("数据类型"), 167.),
+            (tr("约束"), 102.),
+            (tr("允许空值"), 93.),
+            (tr("默认值"), 170.),
+            (tr("备注"), 0.),
         ];
         column()
             .w(px(total))
@@ -130,7 +134,7 @@ impl Workspace {
                                 .gap_1()
                                 .text_color(warning())
                                 .child(glyph(I::KeyRound, 14.))
-                                .child("主键"),
+                                .child(tr("主键")),
                         )
                     })
                     .when(fk && !col.primary_key, |c| {
@@ -139,7 +143,7 @@ impl Workspace {
                                 .gap_1()
                                 .text_color(info())
                                 .child(glyph(I::Link2, 14.))
-                                .child("外键"),
+                                .child(tr("外键")),
                         )
                     })
                     .when(!fk && !col.primary_key, |c| {
@@ -162,7 +166,7 @@ impl Workspace {
                         cell(93.)
                             .text_color(if nullable { good() } else { muted() })
                             .child(glyph(if nullable { I::Check } else { I::Minus }, 14.))
-                            .child(if nullable { "是" } else { "否" }),
+                            .child(if nullable { tr("是") } else { tr("否") }),
                     )
                     .child(
                         label(170., col.default_value.as_deref().unwrap_or(""))
@@ -176,14 +180,14 @@ impl Workspace {
                         let name = name.clone();
                         let ty = ty.clone();
                         m.item(
-                            PopupMenuItem::new("复制字段名")
+                            PopupMenuItem::new(tr("复制字段名"))
                                 .icon(glyph(I::Copy, 15.))
                                 .on_click(move |_, _, cx| {
                                     cx.write_to_clipboard(name.clone().into())
                                 }),
                         )
                         .item(
-                            PopupMenuItem::new("复制数据类型")
+                            PopupMenuItem::new(tr("复制数据类型"))
                                 .icon(glyph(I::Type, 15.))
                                 .on_click(move |_, _, cx| cx.write_to_clipboard(ty.clone().into())),
                         )
@@ -194,18 +198,18 @@ impl Workspace {
         if schema.indexes.is_empty() {
             return blank(
                 I::ListOrdered,
-                "没有独立索引",
-                "该对象没有返回可查看的索引。",
+                tr("没有独立索引"),
+                tr("该对象没有返回可查看的索引。"),
             );
         }
         column()
             .w(px(width.max(740.)))
             .flex_shrink_0()
             .child(fields(&[
-                ("索引名称", 265.),
-                ("类型", 130.),
-                ("唯一索引", 103.),
-                ("索引字段", 0.),
+                (tr("索引名称"), 265.),
+                (tr("类型"), 130.),
+                (tr("唯一索引"), 103.),
+                (tr("索引字段"), 0.),
             ]))
             .children(schema.indexes.iter().enumerate().map(|(i, idx)| {
                 record(i)
@@ -215,13 +219,17 @@ impl Workspace {
                             .child(div().truncate().font_medium().child(idx.name.clone())),
                     )
                     .child(label(130., &idx.index_type).text_color(info()))
-                    .child(label(103., if idx.unique { "是" } else { "否" }))
+                    .child(label(103., if idx.unique { tr("是") } else { tr("否") }))
                     .child(label(0., &idx.columns.join(", ")).font_family(mono_font()))
             }))
     }
     fn foreign_keys_grid(&self, schema: &TableSchema, width: f32, cx: &mut Context<Self>) -> Div {
         if schema.foreign_keys.is_empty() {
-            return blank(I::Link2, "没有外键", "该对象没有引用其他表的外键约束。");
+            return blank(
+                I::Link2,
+                tr("没有外键"),
+                tr("该对象没有引用其他表的外键约束。"),
+            );
         }
         let db_schema = self
             .active
@@ -231,12 +239,12 @@ impl Workspace {
             .w(px(width.max(870.)))
             .flex_shrink_0()
             .child(fields(&[
-                ("字段", 170.),
-                ("引用表", 200.),
-                ("引用字段", 155.),
-                ("更新规则", 132.),
-                ("删除规则", 132.),
-                ("外键名称", 0.),
+                (tr("字段"), 170.),
+                (tr("引用表"), 200.),
+                (tr("引用字段"), 155.),
+                (tr("更新规则"), 132.),
+                (tr("删除规则"), 132.),
+                (tr("外键名称"), 0.),
             ]))
             .children(schema.foreign_keys.iter().enumerate().map(|(i, fk)| {
                 let table = fk.referenced_table.clone();
@@ -284,7 +292,11 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Div {
         if schema.ddl.is_empty() {
-            return blank(I::FileCode, "没有可用的 DDL", "当前数据库未返回定义语句。");
+            return blank(
+                I::FileCode,
+                tr("没有可用的 DDL"),
+                tr("当前数据库未返回定义语句。"),
+            );
         }
         let language = self.active.as_ref().map_or("sql", |a| {
             crate::sql_highlighting::language_for(&a.config.kind)
@@ -313,7 +325,7 @@ impl Workspace {
                         .readonly(true)
                         .bordered(false)
                         .appearance(false)
-                        .aria_label("表定义 SQL")
+                        .aria_label(tr("表定义 SQL"))
                         .text_size(px(self.editor_font_size as f32))
                         .line_height(relative(1.6)),
                 ),
@@ -327,10 +339,10 @@ impl Workspace {
                     .border_color(line())
                     .gap_2()
                     .child(glyph(I::LockKeyhole, 13.).text_color(muted()))
-                    .child(div().text_xs().text_color(muted()).child("只读定义"))
+                    .child(div().text_xs().text_color(muted()).child(tr("只读定义")))
                     .child(div().flex_1())
                     .child(
-                        tool("ddl-new-query", I::SquareTerminal, "在查询中打开")
+                        tool("ddl-new-query", I::SquareTerminal, tr("在查询中打开"))
                             .on_click(cx.listener(move |s, _, w, cx| s.open_sql_copy(&sql, w, cx))),
                     ),
             )
@@ -338,20 +350,17 @@ impl Workspace {
 
     fn comparison(&self, cx: &mut Context<Self>) -> Div {
         let Some(diffs) = self.schema_diffs.lock().clone() else {
-            return blank(I::GitCompare, "比较表结构", &self.notice.lock());
+            return blank(I::GitCompare, tr("比较表结构"), &self.notice.lock());
         };
         if diffs.is_empty() {
-            return blank(I::CircleCheck, "表结构一致", "没有检测到差异。");
+            return blank(I::CircleCheck, tr("表结构一致"), tr("没有检测到差异。"));
         }
         column()
             .p_4()
             .gap_3()
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(muted())
-                    .child("请核对同步 SQL。涉及删除、主键或外键的变更需要手动处理。"),
-            )
+            .child(div().text_xs().text_color(muted()).child(tr(
+                "请核对同步 SQL。涉及删除、主键或外键的变更需要手动处理。"
+            )))
             .children(diffs.into_iter().enumerate().map(|(i, diff)| {
                 let sql = diff.sync_sql;
                 let copy = sql.clone();
@@ -389,16 +398,20 @@ impl Workspace {
                         .child(
                             row()
                                 .gap_2()
-                                .child(tool(("copy-sync", i), I::Copy, "复制 SQL").on_click(
+                                .child(tool(("copy-sync", i), I::Copy, tr("复制 SQL")).on_click(
                                     cx.listener(move |_, _, _, cx| {
                                         cx.write_to_clipboard(copy.clone().into())
                                     }),
                                 ))
                                 .child(
-                                    tool(("apply-sync", i), I::SquareTerminal, "在新查询中打开")
-                                        .on_click(cx.listener(move |s, _, w, cx| {
-                                            s.open_sql_copy(&apply, w, cx)
-                                        })),
+                                    tool(
+                                        ("apply-sync", i),
+                                        I::SquareTerminal,
+                                        tr("在新查询中打开"),
+                                    )
+                                    .on_click(cx.listener(
+                                        move |s, _, w, cx| s.open_sql_copy(&apply, w, cx),
+                                    )),
                                 ),
                         )
                     })
@@ -415,21 +428,22 @@ impl Workspace {
         let view = self.selected_table_is_view;
         let schema = self.schema.lock().clone().filter(|s| s.name == table);
         let can_compare = !view
-            && self.active.as_ref().is_some_and(|a| match a.config.kind {
-                DatabaseKind::Postgres => self.schemas.len() > 1,
-                DatabaseKind::Mysql => self.databases.len() > 1,
-                _ => false,
-            });
+            && self
+                .active
+                .as_ref()
+                .is_some_and(|a| match a.config.kind.compares() {
+                    Some(CatalogScope::Schemas) => self.schemas.len() > 1,
+                    Some(CatalogScope::Databases) => self.databases.len() > 1,
+                    None => false,
+                });
         let editable = !view
             && self.active.as_ref().is_some_and(|a| {
                 !a.config.read_only
-                    && matches!(
-                        a.config.kind,
-                        DatabaseKind::Sqlite
-                            | DatabaseKind::Mysql
-                            | DatabaseKind::Postgres
-                            | DatabaseKind::SqlServer
-                    )
+                    && a.config
+                        .kind
+                        .engine()
+                        .design()
+                        .is_some_and(|design| !design.rules().changes.is_empty())
             });
         let sql = schema.as_ref().map(|s| s.ddl.clone()).unwrap_or_default();
         let ix = self.structure_tab.min(if can_compare { 5 } else { 4 });
@@ -450,7 +464,7 @@ impl Workspace {
                     .child(table),
             )
             .child(
-                icon_btn("refresh-structure", I::RefreshCw, "刷新结构").on_click(cx.listener(
+                icon_btn("refresh-structure", I::RefreshCw, tr("刷新结构")).on_click(cx.listener(
                     move |s, _, _, cx| match ix {
                         4 => s.generate_er_diagram(cx),
                         5 => s.compare_table_across_schemas(cx),
@@ -461,40 +475,40 @@ impl Workspace {
             .child(div().flex_1());
         if width > 480. {
             bar = bar.child(
-                tool("data-from-structure", I::Table2, "数据")
+                tool("data-from-structure", I::Table2, tr("数据"))
                     .on_click(cx.listener(move |s, _, w, cx| s.open_sidebar_table(&data, w, cx))),
             );
         }
         let copy = if width > 515. {
-            tool("copy-ddl", I::Copy, "复制 DDL")
+            tool("copy-ddl", I::Copy, tr("复制 DDL"))
         } else {
-            icon_btn("copy-ddl", I::Copy, "复制 DDL")
+            icon_btn("copy-ddl", I::Copy, tr("复制 DDL"))
         };
         bar = bar
             .child(
                 copy.disabled(sql.is_empty())
                     .on_click(cx.listener(move |s, _, _, cx| {
                         cx.write_to_clipboard(sql.clone().into());
-                        *s.notice.lock() = "已复制定义语句".into();
+                        *s.notice.lock() = tr("已复制定义语句").into();
                         cx.notify();
                     })),
             )
             .when(editable, |r| {
                 r.child(separator()).child(
-                    action_btn("edit-structure", I::Pencil, "设计表")
+                    action_btn("edit-structure", I::Pencil, tr("设计表"))
                         .disabled(schema.is_none())
                         .on_click(cx.listener(|s, _, w, cx| s.open_ddl_designer(false, w, cx))),
                 )
             });
         let mut tabs = vec![
-            (I::Columns3, "字段"),
-            (I::ListOrdered, "索引"),
-            (I::Link2, "外键"),
+            (I::Columns3, tr("字段")),
+            (I::ListOrdered, tr("索引")),
+            (I::Link2, tr("外键")),
             (I::FileCode, "DDL"),
-            (I::Network, "关系图"),
+            (I::Network, tr("关系图")),
         ];
         if can_compare {
-            tabs.push((I::GitCompare, "结构对比"));
+            tabs.push((I::GitCompare, tr("结构对比")));
         }
         let strip = row()
             .h(px(38.))
@@ -559,10 +573,10 @@ impl Workspace {
             let status = self.notice.lock().clone();
             blank(
                 I::TableProperties,
-                if status.contains("失败") {
-                    "无法读取表结构"
+                if reads_as_failure(&status) {
+                    tr("无法读取表结构")
                 } else {
-                    "正在读取表结构…"
+                    tr("正在读取表结构…")
                 },
                 &status,
             )
@@ -592,7 +606,7 @@ impl Workspace {
         let label = if grid.is_some() {
             table.to_owned()
         } else {
-            format!("{table} · 结构")
+            tf!("{table} · 结构", "{table} · structure")
         };
         let mut page = column().size_full().overflow_hidden().bg(paper()).child(
             row()
@@ -614,17 +628,25 @@ impl Workspace {
                     .text_color(accent()),
                 )
                 .child(div().flex_1().truncate().font_medium().child(label))
-                .child(div().text_xs().text_color(muted()).child("点击聚焦")),
+                .child(div().text_xs().text_color(muted()).child(tr("点击聚焦"))),
         );
         if !connected {
-            return page.child(blank(I::Unplug, "需要重新连接", "点击此面板以选择连接"));
+            return page.child(blank(
+                I::Unplug,
+                tr("需要重新连接"),
+                tr("点击此面板以选择连接"),
+            ));
         }
         if let Some(grid) = grid {
             let session = &grid.session;
             if !session.loaded {
-                return page.child(blank(I::RefreshCw, "点击加载数据", ""));
+                return page.child(blank(I::RefreshCw, tr("点击加载数据"), ""));
             }
-            let mut filters = session.visual_conditions.clone();
+            let mut filters: Vec<String> = session
+                .visual_conditions
+                .iter()
+                .map(|c| c.expr.clone())
+                .collect();
             if !session.filter.is_empty() {
                 filters.push(session.filter.clone());
             }
@@ -643,7 +665,7 @@ impl Workspace {
                                 .text_color(muted())
                                 .truncate()
                                 .child(if filters.is_empty() {
-                                    "无筛选条件".into()
+                                    tr("无筛选条件").into()
                                 } else {
                                     filters.join(" AND ")
                                 }),
@@ -665,8 +687,9 @@ impl Workspace {
                         .text_color(muted())
                         .border_t_1()
                         .border_color(line())
-                        .child(format!(
+                        .child(tf!(
                             "{}–{} 行",
+                            "Rows {}–{}",
                             if count == 0 {
                                 0
                             } else {
@@ -691,14 +714,15 @@ impl Workspace {
                 4 => self.relationships(width, cx),
                 _ => self.columns_grid(schema, width),
             };
-            page = page.child(
-                div()
-                    .flex_1()
-                    .overflow_hidden()
-                    .child(content.overflow_scrollbar()),
-            );
+            // The diagram fills its pane and scrolls by itself.
+            let content = if section == 4 {
+                content.into_any_element()
+            } else {
+                content.overflow_scrollbar().into_any_element()
+            };
+            page = page.child(div().flex_1().overflow_hidden().child(content));
         } else {
-            page = page.child(blank(I::TableProperties, "点击读取表结构", ""));
+            page = page.child(blank(I::TableProperties, tr("点击读取表结构"), ""));
         }
         page
     }

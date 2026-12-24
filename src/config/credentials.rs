@@ -3,18 +3,33 @@
 use anyhow::{Context, Result, bail, ensure};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
-use super::{
-    connection::{ConnectionConfig, DatabaseKind},
-    keyring,
-    ssh::SshAuth,
-};
+use super::{connection::ConnectionConfig, keyring, ssh::SshAuth};
+use crate::i18n::{list_separator, tf, tr};
+
+/// The saved password of a connection.
+pub(crate) fn get_database_password(
+    config: &ConnectionConfig,
+) -> Result<Option<Zeroizing<String>>> {
+    keyring::get_password_if_present(&config.id)
+        .with_context(|| {
+            tf!(
+                "无法从系统密钥库读取 {} 的密码",
+                "Cannot read the password of {} from the system keychain",
+                config.name
+            )
+        })
+        .map(|password| password.map(Zeroizing::new))
+}
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum CredentialKind {
     DatabasePassword,
     SshPassword,
     SshPassphrase,
+    HttpTunnelSecret,
+    ProxyPassword,
 }
 
 impl CredentialKind {
@@ -27,10 +42,14 @@ impl CredentialKind {
     }
 
     pub(super) fn active(self, config: &ConnectionConfig) -> bool {
-        if self == Self::DatabasePassword {
-            !config.prompt_password && config.kind != DatabaseKind::Sqlite
-        } else {
-            Self::ssh(config) == Some(self)
+        match self {
+            Self::DatabasePassword => !config.prompt_password && config.kind.info().has_login(),
+            Self::SshPassword | Self::SshPassphrase => Self::ssh(config) == Some(self),
+            Self::HttpTunnelSecret => config
+                .http_tunnel
+                .as_ref()
+                .is_some_and(|t| t.auth.has_secret()),
+            Self::ProxyPassword => config.proxy.as_ref().is_some_and(|p| p.has_auth()),
         }
     }
 
@@ -39,8 +58,10 @@ impl CredentialKind {
             Self::DatabasePassword => keyring::get_password_if_present(id),
             Self::SshPassword => keyring::get_ssh_secret_if_present(id, "password"),
             Self::SshPassphrase => keyring::get_ssh_secret_if_present(id, "passphrase"),
+            Self::HttpTunnelSecret => keyring::get_tunnel_secret_if_present(id),
+            Self::ProxyPassword => keyring::get_proxy_password_if_present(id),
         }
-        .context("无法从系统密钥库读取连接凭据")?;
+        .context(tr("无法从系统密钥库读取连接凭据"))?;
         Ok(value.map(SecretString::from))
     }
 }
@@ -68,7 +89,7 @@ impl Change {
             self.secret.as_ref().map(ExposeSecret::expose_secret),
         ) {
             (CredentialKind::DatabasePassword, Some(value)) => keyring::set_password(id, value)
-                .context("无法保存数据库密码，可改用「每次输入密码」"),
+                .context(tr("无法保存数据库密码，可改用「每次输入密码」")),
             (CredentialKind::DatabasePassword, None) => keyring::delete_password(id),
             (CredentialKind::SshPassword, Some(value)) => {
                 keyring::set_ssh_secret(id, "password", value)
@@ -78,8 +99,14 @@ impl Change {
                 keyring::set_ssh_secret(id, "passphrase", value)
             }
             (CredentialKind::SshPassphrase, None) => keyring::delete_ssh_secret(id, "passphrase"),
+            (CredentialKind::HttpTunnelSecret, Some(value)) => {
+                keyring::set_tunnel_secret(id, value)
+            }
+            (CredentialKind::HttpTunnelSecret, None) => keyring::delete_tunnel_secret(id),
+            (CredentialKind::ProxyPassword, Some(value)) => keyring::set_proxy_password(id, value),
+            (CredentialKind::ProxyPassword, None) => keyring::delete_proxy_password(id),
         }
-        .context("无法更新系统密钥库")
+        .context(tr("无法更新系统密钥库"))
     }
 }
 
@@ -93,6 +120,8 @@ pub(crate) fn for_copy(
         CredentialKind::DatabasePassword,
         CredentialKind::SshPassword,
         CredentialKind::SshPassphrase,
+        CredentialKind::HttpTunnelSecret,
+        CredentialKind::ProxyPassword,
     ] {
         if kind.active(config)
             && let Some(value) = kind.read(original_id)?
@@ -141,6 +170,46 @@ pub(crate) fn for_edit(
     changes
 }
 
+pub(crate) fn for_transport_edit(
+    old: Option<&ConnectionConfig>,
+    config: &ConnectionConfig,
+    http_tunnel_secret: Option<SecretString>,
+    proxy_password: Option<SecretString>,
+) -> Vec<Change> {
+    let mut changes = Vec::new();
+    let tunnel_active = CredentialKind::HttpTunnelSecret.active(config);
+    let tunnel_changed = old.is_some_and(|o| o.http_tunnel != config.http_tunnel);
+    if http_tunnel_secret.is_some()
+        || (tunnel_changed && !tunnel_active)
+        || (old.is_some_and(|o| CredentialKind::HttpTunnelSecret.active(o)) && !tunnel_active)
+    {
+        changes.push(Change::new(
+            &config.id,
+            CredentialKind::HttpTunnelSecret,
+            tunnel_active
+                .then_some(http_tunnel_secret)
+                .flatten()
+                .filter(|s| !s.expose_secret().is_empty()),
+        ));
+    }
+    let proxy_active = CredentialKind::ProxyPassword.active(config);
+    let proxy_changed = old.is_some_and(|o| o.proxy != config.proxy);
+    if proxy_password.is_some()
+        || (proxy_changed && !proxy_active)
+        || (old.is_some_and(|o| CredentialKind::ProxyPassword.active(o)) && !proxy_active)
+    {
+        changes.push(Change::new(
+            &config.id,
+            CredentialKind::ProxyPassword,
+            proxy_active
+                .then_some(proxy_password)
+                .flatten()
+                .filter(|s| !s.expose_secret().is_empty()),
+        ));
+    }
+    changes
+}
+
 pub(crate) fn commit_locked<T>(
     changes: &[Change],
     commit: impl FnOnce() -> Result<T>,
@@ -159,7 +228,7 @@ fn commit_with<T>(
     mut write: impl FnMut(&Change) -> Result<()>,
     commit: impl FnOnce() -> Result<T>,
 ) -> Result<(T, bool)> {
-    ensure!(changes.len() <= 3 * 4096, "一次更新的凭据过多");
+    ensure!(changes.len() <= 5 * 4096, tr("一次更新的凭据过多"));
     let mut previous = Vec::new();
     let result = (|| {
         for change in changes {
@@ -186,7 +255,11 @@ fn commit_with<T>(
             if errors.is_empty() {
                 return Err(error);
             }
-            bail!("{error:#}，部分凭据未能还原 · {}", errors.join("，"))
+            bail!(tf!(
+                "{error:#}，部分凭据未能还原 · {}",
+                "{error:#}. Some credentials could not be restored · {}",
+                errors.join(list_separator())
+            ))
         }
     }
 }

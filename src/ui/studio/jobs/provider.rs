@@ -2,6 +2,10 @@ use anyhow::{Context, Result, ensure};
 use dbtools::{Source, charts::board::Board, library::Library};
 
 use super::*;
+use crate::{
+    engine as engines,
+    i18n::{tf, tr},
+};
 
 pub(super) struct Connections {
     pub all: Vec<ConnectionConfig>,
@@ -9,9 +13,7 @@ pub(super) struct Connections {
     pub session: Option<(String, Source)>,
 }
 fn temporary(c: &ConnectionConfig) -> bool {
-    c.is_demo
-        || c.prompt_password
-        || (c.kind == DatabaseKind::Sqlite && c.sqlite_path.as_deref() == Some(":memory:"))
+    c.is_demo || c.prompt_password || c.is_in_memory()
 }
 
 impl Studio {
@@ -31,18 +33,19 @@ impl Studio {
         let mut session = None;
         for step in &job.steps {
             let mut bindings = vec![&step.source];
-            if let Action::Transfer { target, .. } = &step.action {
-                bindings.push(target)
-            }
+            bindings.extend(step.action.target());
             for binding in bindings {
                 let c = binding.resolve(&all)?;
                 if temporary(c) {
                     ensure!(
                         c.id == self.active.config.id,
-                        "{} 需要在当前连接中运行",
-                        c.name
+                        tf!(
+                            "{} 需要在当前连接中运行",
+                            "{} must run in the current connection",
+                            c.name
+                        )
                     );
-                    ensure!(!armed || c.is_demo, "定时运行需要可独立重新打开的连接");
+                    ensure!(!armed || c.is_demo, tr("定时运行需要可独立重新打开的连接"));
                     self.active.driver.ensure_can_reopen()?;
                     session = Some((c.id.clone(), self.source()));
                 }
@@ -80,38 +83,19 @@ impl engine::Connector for Connections {
         let original = saved
             .iter()
             .find(|c| c.id == binding.id)
-            .context("保存的连接已被移除")?;
+            .context(tr("保存的连接已被移除"))?;
         let mut origin = original.clone();
         // Connection pickers can override a catalog on the live workspace.
         // For a job require the saved origin, including database and schema.
-        if origin.kind == DatabaseKind::Postgres
-            && origin.schema.is_none()
-            && config.schema.as_deref() == Some("public")
-        {
-            origin.schema = Some("public".into());
+        let default = origin.kind.info().default_schema;
+        if origin.schema.is_none() && default.is_some() && config.schema.as_deref() == default {
+            origin.schema = default.map(Into::into);
         }
         binding.resolve(&[origin])?;
-        if config.kind == DatabaseKind::Sqlite {
-            let path = config
-                .sqlite_path
-                .as_deref()
-                .context("SQLite 文件路径缺失")?;
-            ensure!(
-                std::path::Path::new(path).is_file(),
-                "SQLite 文件已移动或删除"
-            );
-        }
+        ensure!(!config.lacks_file(), tr("SQLite 文件已移动或删除"));
         let logger = self.state.raw_query_logger(config.name.clone());
-        let driver = crate::ui::connections::open_driver(config, None, true, logger).await?;
-        let namespace =
-            if config.kind == DatabaseKind::Postgres && config.catalog_namespace().is_empty() {
-                driver
-                    .current_schema()
-                    .await?
-                    .context("PostgreSQL 没有可用架构")?
-            } else {
-                config.catalog_namespace().into()
-            };
+        let driver = engines::open(config, None, true, logger).await?;
+        let namespace = dbtools::namespace(config, driver.as_ref()).await?;
         Ok(Source {
             driver,
             kind: config.kind.clone(),

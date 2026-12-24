@@ -242,3 +242,146 @@ async fn partial_binary_exports_never_publish() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn test_should_keep_html_data_distinct_from_markup_and_nulls() -> Result<()> {
+    let data = result(
+        &["备注", "缺失", "字面值", "空串"],
+        vec![vec![
+            DbValue::Text("  <script> & 中文\n🙂  ".into()),
+            DbValue::Null,
+            DbValue::Text("NULL".into()),
+            DbValue::Text("".into()),
+        ]],
+    );
+    let decoded = roundtrip(StreamFormat::Html, &data)?;
+    assert_eq!(decoded.columns, ["备注", "缺失", "字面值", "空串"]);
+    assert_eq!(decoded.rows.len(), 2);
+    assert_eq!(decoded.rows[1], data.rows[0]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_should_select_html_tables_expand_spans_and_ignore_inert_content() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("报表.HTM");
+    fs::write(
+        &path,
+        r#"
+        <script>const x="<table><tr><td>fake</table>";</script>
+        <template><table><tr><td>inert</table></template>
+        <table id="meta"><tr><td>report generated</table>
+        <TABLE><caption>收入 &amp; 支出</caption>
+        <thead><tr><th>区域<th>Q1<th>Q2</thead>
+        <tr><td rowspan='2'> 华 <b>南</b><style>.abc{}</style>
+            <td colspan="2">A&amp;B<br>C&#x1f600;
+        <tr><td>1<table><tr><td>inner</table><td>2</TABLE>
+        <table id="end"><tr><th>文本<th>编号<tr><td><td>045</table>
+    "#,
+    )
+    .await?;
+    let (data, file) = load_file(&path, FileOptions::default())?;
+    assert_eq!(
+        file.sheets,
+        ["表 1 · meta", "表 2 · 收入 & 支出", "表 3 · end"]
+    );
+    assert_eq!(file.options.sheet.as_deref(), Some("表 2 · 收入 & 支出"));
+    assert_eq!(data.columns, ["区域", "Q1", "Q2"]);
+    let header = DbValue::Text("华 南".into());
+    let value = DbValue::Text("A&B\nC😀".into());
+    assert_eq!(data.rows[0], [header.clone(), value.clone(), value]);
+    assert_eq!(
+        data.rows[1],
+        [header, DbValue::Text("1".into()), DbValue::Text("2".into())]
+    );
+    let (other, _) = load_file(
+        &path,
+        FileOptions {
+            sheet: Some(file.sheets[2].clone()),
+            empty_null: true,
+            ..file.options
+        },
+    )?;
+    assert_eq!(other.columns, ["文本", "编号"]);
+    assert_eq!(other.rows[0], [DbValue::Null, DbValue::Text("045".into())]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_should_reject_unsafe_html_expansion_and_missing_tables() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("input.html");
+    for (text, reason) in [
+        ("<table><tr><td rowspan=999999999999>bad</table>", "rowspan"),
+        ("<table><tr><td rowspan=2>bad</table>", "末行"),
+        (
+            "<table><tr><td>x<td rowspan=2>y<tr><td colspan=2>z</table>",
+            "重叠",
+        ),
+        (
+            "<table><tr><td colspan=16384>xxxxxxxx</table><script>ignored</script>",
+            "",
+        ),
+        (
+            "<script>const text='<table><tr><td>not data</table>';</script>",
+            "未找到",
+        ),
+    ] {
+        fs::write(&path, text).await?;
+        let loaded = load_file(&path, Default::default());
+        if reason.is_empty() {
+            assert_eq!(loaded?.0.columns.len(), 16384);
+        } else {
+            let error = loaded.err().context("invalid HTML should fail")?;
+            assert!(format!("{error:#}").contains(reason), "{error:#}");
+        }
+    }
+    let body = format!("<table><tr><td colspan=16384>{}</table>", "x".repeat(8193));
+    fs::write(&path, body).await?;
+    let error = load_file(&path, Default::default())
+        .err()
+        .context("expansion should fail")?;
+    assert!(error.to_string().contains("128 MiB"));
+    Ok(())
+}
+
+#[test]
+fn test_should_not_misidentify_utf8_samples_split_inside_a_code_point() {
+    let bytes = "中文预览".as_bytes();
+    for len in 1..=bytes.len() {
+        assert_eq!(
+            TextEncoding::detect(&bytes[..len], true),
+            TextEncoding::Utf8
+        );
+    }
+    assert_eq!(TextEncoding::detect(&[0xaa, 0xee], true), TextEncoding::Gbk);
+}
+
+#[tokio::test]
+async fn test_should_only_apply_null_tokens_to_data_not_column_names() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    for (name, body) in [
+        ("data.fwf", "NULLid\nNULL01"),
+        (
+            "data.htm",
+            "<table><tr><th rowspan=2>NULL<th>id<tr><td>01</table>",
+        ),
+        ("data.csv", "NULL,id\nNULL,01"),
+    ] {
+        let path = root.path().join(name);
+        fs::write(&path, body).await?;
+        let options = FileOptions {
+            null_text: Some("NULL".into()),
+            fixed_widths: if name.ends_with("fwf") {
+                Some("4,2".parse()?)
+            } else {
+                None
+            },
+            ..Default::default()
+        };
+        let (data, _) = load_file(&path, options)?;
+        assert_eq!(data.columns, ["NULL", "id"]);
+        assert_eq!(data.rows, [vec![DbValue::Null, DbValue::Text("01".into())]]);
+    }
+    Ok(())
+}
