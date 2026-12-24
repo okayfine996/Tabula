@@ -2,7 +2,33 @@ name: Package
 
 on:
   workflow_dispatch:
+    inputs:
+      target:
+        description: Platform target to package
+        type: choice
+        default: all
+        options:
+          - all
+          - macos-arm64
+          - macos-x64
+          - windows-x64
+          - windows-arm64
+          - linux-x64
+          - linux-arm64
+      skip_validate:
+        description: Skip source validation (clippy, deny, tests) for manual packaging runs
+        type: boolean
+        default: false
   pull_request:
+    branches:
+      - master
+    paths:
+      - "Packager.toml"
+      - "packaging/**"
+      - "icons/**"
+      - "scripts/third-party-licenses.py"
+      - ".github/workflows/package.yml"
+      - ".github/actions/**"
   push:
     tags:
       - "v*"
@@ -10,61 +36,122 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   validate:
     name: Validate source
-    runs-on: macos-15
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
     steps:
       - uses: actions/checkout@v7
       - name: Check that the tag and the manifests have the same version
         run: make check-version TAG="${{ github.ref_type == 'tag' && github.ref_name || '' }}"
+      - name: Select packaging targets
+        id: plan
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          TARGET: ${{ inputs.target || 'all' }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+
+          all_targets = [
+              {"os": "macos-15-intel", "artifact": "macos-x64"},
+              {"os": "macos-15", "artifact": "macos-arm64"},
+              {"os": "windows-2022", "artifact": "windows-x64"},
+              {"os": "windows-11-arm", "artifact": "windows-arm64"},
+              {"os": "ubuntu-22.04", "artifact": "linux-x64"},
+              {"os": "ubuntu-22.04-arm", "artifact": "linux-arm64"},
+          ]
+          target = os.environ.get("TARGET", "all")
+          if os.environ.get("EVENT_NAME") == "workflow_dispatch" and target != "all":
+              selected = [item for item in all_targets if item["artifact"] == target]
+              if not selected:
+                  sys.exit(f"Unknown target: {target}")
+          else:
+              selected = all_targets
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write("matrix=" + json.dumps({"include": selected}) + "\n")
+          PY
+      - name: Check agent instructions sync
+        if: github.event_name != 'workflow_dispatch' || !inputs.skip_validate
+        run: make check-agent-sync
+      - name: Install Linux libraries
+        if: github.event_name != 'workflow_dispatch' || !inputs.skip_validate
+        uses: ./.github/actions/linux-libraries
       - name: Install pinned Rust
+        if: github.event_name != 'workflow_dispatch' || !inputs.skip_validate
         run: rustup show active-toolchain
       - name: Install nightly rustfmt
+        if: github.event_name != 'workflow_dispatch' || !inputs.skip_validate
         run: rustup toolchain install nightly --profile minimal --component rustfmt --no-self-update
+      - name: Install nextest
+        if: github.event_name != 'workflow_dispatch' || !inputs.skip_validate
+        uses: taiki-e/install-action@nextest
       - uses: Swatinem/rust-cache@v2
+        if: github.event_name != 'workflow_dispatch' || !inputs.skip_validate
+        with:
+          cache-on-failure: true
       - name: Check formatting
+        if: github.event_name != 'workflow_dispatch' || !inputs.skip_validate
         run: cargo +nightly fmt --all -- --check
+      - name: Check dependencies (advisories, licenses, bans, sources)
+        if: github.event_name != 'workflow_dispatch' || !inputs.skip_validate
+        uses: EmbarkStudios/cargo-deny-action@v2
+      - name: Lint rust sources
+        if: github.event_name != 'workflow_dispatch' || !inputs.skip_validate
+        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
       - name: Run acceptance tests
-        run: cargo test --locked --all-targets
+        if: github.event_name != 'workflow_dispatch' || !inputs.skip_validate
+        run: cargo nextest run --locked --workspace --all-features --no-fail-fast
 
   package:
-    name: Package ${{ matrix.os }}
+    name: Package ${{ matrix.artifact }} (${{ matrix.os }})
     if: github.event_name != 'pull_request'
     needs: validate
+    timeout-minutes: 90
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - os: macos-15-intel
-            artifact: macos-x64
-          - os: macos-15
-            artifact: macos-arm64
-          - os: windows-2022
-            artifact: windows-x64
-          - os: windows-11-arm
-            artifact: windows-arm64
-          - os: ubuntu-22.04
-            artifact: linux-x64
-          - os: ubuntu-22.04-arm
-            artifact: linux-arm64
+      matrix: ${{ fromJSON(needs.validate.outputs.matrix) }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
       - name: Install pinned Rust
         run: rustup show active-toolchain
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
       - name: Install Linux libraries
         if: runner.os == 'Linux'
         uses: ./.github/actions/linux-libraries
       - name: Build release binary
         env:
           TABULA_COMMIT: ${{ github.sha }}
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
         run: cargo build --locked --release
       - name: List third-party licenses
         run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} -I scripts/third-party-licenses.py target/licenses/THIRD-PARTY-LICENSES.txt
+      - name: Cache cargo-packager
+        uses: actions/cache@v5
+        with:
+          path: ~/.cargo/bin/cargo-packager*
+          key: cargo-packager-0.11.8-${{ matrix.os }}-${{ runner.arch }}
       - name: Install cargo-packager
-        run: cargo install cargo-packager --version 0.11.8 --locked
+        shell: bash
+        run: |
+          if command -v cargo-packager >/dev/null 2>&1 && [ "$(cargo-packager --version)" = "cargo-packager 0.11.8" ]; then
+            echo "Using cached cargo-packager 0.11.8"
+          else
+            cargo install cargo-packager --version 0.11.8 --locked
+          fi
       - name: Set executable permissions on AppImage runtime
         if: runner.os == 'Linux'
         run: |
@@ -100,14 +187,37 @@ jobs:
             fi
           done
           # The packager reads these names, and takes an empty value for a real one.
+          cert_b64="$(printf '%s' "$CERTIFICATE" | tr -d '\r\n')"
           {
-            echo "APPLE_CERTIFICATE=$(printf '%s' "$CERTIFICATE" | tr -d '\n')"
-            echo "APPLE_CERTIFICATE_PASSWORD=$CERTIFICATE_PASSWORD"
-            echo "APPLE_ID=$ACCOUNT"
-            echo "APPLE_PASSWORD=$PASSWORD"
-            echo "APPLE_TEAM_ID=$TEAM"
+            printf 'APPLE_CERTIFICATE<<__EOF_CERT__\n%s\n__EOF_CERT__\n' "$cert_b64"
+            printf 'APPLE_CERTIFICATE_PASSWORD<<__EOF_PASS__\n%s\n__EOF_PASS__\n' "$CERTIFICATE_PASSWORD"
+            printf 'APPLE_ID<<__EOF_ID__\n%s\n__EOF_ID__\n' "$ACCOUNT"
+            printf 'APPLE_PASSWORD<<__EOF_APP_PASS__\n%s\n__EOF_APP_PASS__\n' "$PASSWORD"
+            printf 'APPLE_TEAM_ID<<__EOF_TEAM__\n%s\n__EOF_TEAM__\n' "$TEAM"
           } >> "$GITHUB_ENV"
-          IDENTITY="$IDENTITY" perl -pi -e 's/^signing-identity = .*/signing-identity = "$ENV{IDENTITY}"/' Packager.toml
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          from pathlib import Path
+
+          path = Path("Packager.toml")
+          text = path.read_text(encoding="utf-8")
+          quoted = json.dumps(os.environ["IDENTITY"])
+          updated, count = re.subn(
+              r'^signing-identity = .*$',
+              f'signing-identity = {quoted}',
+              text,
+              count=1,
+              flags=re.MULTILINE,
+          )
+          if count != 1:
+              raise SystemExit("Failed to update signing-identity in Packager.toml")
+          path.write_text(updated, encoding="utf-8")
+          PY
+      - name: Note unsigned Windows packages
+        if: runner.os == 'Windows'
+        run: echo "::warning::Windows packages are not code-signed"
       - name: Create native package
         if: matrix.artifact != 'windows-arm64'
         run: cargo packager --release --config Packager.toml
@@ -116,23 +226,63 @@ jobs:
         run: cargo packager --release --config Packager.toml --formats nsis
       - name: Check the macOS packages
         if: runner.os == 'macOS'
+        shell: bash
         run: |
           codesign --verify --deep --strict dist/Tabula.app
-          hdiutil verify dist/*.dmg
-          if [ -n "$APPLE_CERTIFICATE" ]; then
+          shopt -s nullglob
+          dmgs=(dist/*.dmg)
+          if (( ${#dmgs[@]} == 0 )); then
+            echo "No .dmg found in dist/" >&2
+            exit 1
+          fi
+          for dmg in "${dmgs[@]}"; do
+            hdiutil verify "$dmg"
+          done
+          if [ -n "${APPLE_CERTIFICATE:-}" ]; then
             xcrun stapler validate dist/Tabula.app
             spctl --assess --type execute dist/Tabula.app
           fi
-      - name: Preserve architecture-specific Pacman build recipe
+      - name: Preserve and verify Linux packages
         if: runner.os == 'Linux'
+        shell: bash
         run: |
           if [ -f dist/PKGBUILD ]; then
             mv dist/PKGBUILD "dist/PKGBUILD-${{ matrix.artifact }}"
           fi
+          for pattern in "dist/*.deb" "dist/*.AppImage" "dist/*.tar.gz" "dist/PKGBUILD-${{ matrix.artifact }}"; do
+            if ! compgen -G "$pattern" >/dev/null; then
+              echo "Missing expected Linux artifact: $pattern" >&2
+              exit 1
+            fi
+          done
+      - name: Verify Windows packages
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          shopt -s nullglob
+          exes=(dist/*-setup.exe)
+          if (( ${#exes[@]} == 0 )); then
+            echo "Missing expected Windows NSIS installer in dist/" >&2
+            exit 1
+          fi
+          if [ "${{ matrix.artifact }}" = "windows-x64" ]; then
+            msis=(dist/*.msi)
+            if (( ${#msis[@]} == 0 )); then
+              echo "Missing expected Windows MSI installer in dist/" >&2
+              exit 1
+            fi
+          fi
       - uses: actions/upload-artifact@v7
         with:
           name: tabula-${{ matrix.artifact }}
-          path: dist/*
+          path: |
+            dist/*.dmg
+            dist/*.msi
+            dist/*-setup.exe
+            dist/*.AppImage
+            dist/*.deb
+            dist/*.tar.gz
+            dist/PKGBUILD-*
           if-no-files-found: error
 
   release:
@@ -140,21 +290,75 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: package
     runs-on: ubuntu-22.04
+    timeout-minutes: 15
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
           pattern: tabula-*
           path: release-assets
           merge-multiple: true
+      - name: Verify all 6 platform assets exist
+        shell: bash
+        run: |
+          cd release-assets
+          shopt -s nullglob
+          required=(
+            "Tabula_*_aarch64.dmg"
+            "Tabula_*_x64.dmg"
+            "tabula_*_x64_*.msi"
+            "tabula_*_x64-setup.exe"
+            "tabula_*_arm64-setup.exe"
+            "tabula_*_amd64.deb"
+            "tabula_*_x86_64.AppImage"
+            "tabula_*_x86_64.tar.gz"
+            "PKGBUILD-linux-x64"
+            "tabula_*_arm64.deb"
+            "tabula_*_aarch64.AppImage"
+            "tabula_*_aarch64.tar.gz"
+            "PKGBUILD-linux-arm64"
+          )
+          missing=0
+          for pattern in "${required[@]}"; do
+            if ! compgen -G "$pattern" >/dev/null; then
+              echo "::error::Missing release asset matching $pattern"
+              missing=1
+            fi
+          done
+          if (( missing != 0 )); then
+            echo "Found assets:"
+            ls -la
+            exit 1
+          fi
       - name: Write checksums
         working-directory: release-assets
         run: |
           find . -maxdepth 1 -type f \( -name '*.dmg' -o -name '*.msi' -o -name '*-setup.exe' \
             -o -name '*.AppImage' -o -name '*.deb' -o -name '*.tar.gz' \) -printf '%f\n' \
-            | sort | xargs -d '\n' sha256sum > SHA256SUMS.txt
+            | sort | xargs -r -d '\n' sha256sum > SHA256SUMS.txt
           cat SHA256SUMS.txt
+      - name: Extract release notes from CHANGELOG.md
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          version = os.environ["TAG"].removeprefix("v")
+          changelog = Path("CHANGELOG.md").read_text(encoding="utf-8")
+          pattern = re.compile(
+              rf"^## \[{re.escape(version)}\](?:[^\n]*)\n(.*?)(?=^## \[|<!-- generated by|\Z)",
+              re.MULTILINE | re.DOTALL,
+          )
+          match = pattern.search(changelog)
+          notes = match.group(1).strip() + "\n" if match else ""
+          Path("release-notes.md").write_text(notes, encoding="utf-8")
+          PY
       # A draft, so that a person tries the packages before users see them.
       - name: Create a draft release
         uses: softprops/action-gh-release@v3
@@ -168,6 +372,8 @@ jobs:
             release-assets/*.tar.gz
             release-assets/PKGBUILD-*
             release-assets/SHA256SUMS.txt
+          body_path: release-notes.md
           draft: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
           fail_on_unmatched_files: true
           generate_release_notes: true

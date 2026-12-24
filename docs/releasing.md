@@ -22,14 +22,28 @@ Windows packages are not signed. Signing needs a certificate, and `sign-command`
 ## Each release
 
 1. Set the same version in `Cargo.toml` and `Packager.toml`, run `cargo check` to update `Cargo.lock`, and run `make check-version`.
-2. Run `make ci` and `make test-docker`.
+2. Run `make ci`, `make check-workflows`, and `make test-docker`.
 3. Run `make changelog`, which drafts the entry from the commits, and edit it. For 0.1.0 the entry exists: give it the version and date instead. Name what is not verified, and whether the packages are signed.
-4. Merge to `master`, and wait for the *build* workflow to pass on macOS, Linux and Windows.
-5. Run `make release` on `master`. It tags the commit, for example `v0.1.0`, and pushes the tag. The *Package* workflow checks that it matches the version, builds the six targets, writes `SHA256SUMS.txt`, and creates a **draft** release.
+4. Merge to `master`, and wait for the *build* workflow to pass its static checks (`ubuntu-22.04`) and native build/test jobs (`ubuntu-22.04`, `macos-15`, `windows-2022`).
+5. Run `make release` on `master`. It tags the commit, for example `v0.1.0` (or a pre-release such as `v0.1.0-rc.1`), and pushes the tag. The *Package* workflow checks that the tag matches the version, runs validation on `ubuntu-22.04`, builds the six targets, verifies all expected assets exist, writes `SHA256SUMS.txt`, extracts the matching `CHANGELOG.md` section into the release notes, and creates a **draft** release. Tags containing `-` are marked as pre-releases automatically.
 6. Download each package from the draft. On a computer without the development tools, install it, open the sample store, connect to a database, and look at *Settings → About* for the version and commit.
 7. Publish the draft. From then on, the update check in the app finds the version.
 
 If a package is broken after publishing, do not replace its file: checksums would change. Mark the release as a pre-release, which hides it from the update check, and publish a new patch version.
+
+## Manual packaging runs
+
+You can trigger the *Package* workflow manually without creating a tag:
+
+```sh
+# Package all 6 platforms
+gh workflow run package.yml
+
+# Package a single target, optionally skipping validation if build.yml already passed
+gh workflow run package.yml -f target=windows-x64 -f skip_validate=true
+```
+
+Valid `target` values are `all`, `macos-arm64`, `macos-x64`, `windows-x64`, `windows-arm64`, `linux-x64`, and `linux-arm64`.
 
 ## Try it locally
 

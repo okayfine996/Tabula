@@ -82,9 +82,12 @@ check-version:
 	fi; \
 	echo "version $$cargo_version"
 
+check-workflows:
+	@actionlint .github/workflows/*.yml
+
 # Builds the packages of this platform. FORMATS and OUT_DIR are optional.
 package: check-version
-	@TABULA_COMMIT=$$(git rev-parse HEAD) cargo build --locked --release
+	@$(if $(filter Darwin,$(shell uname -s)),MACOSX_DEPLOYMENT_TARGET=11.0 )TABULA_COMMIT=$$(git rev-parse HEAD) cargo build --locked --release
 	@$(MAKE) licenses
 	@CI=true cargo packager --release --config Packager.toml \
 		$(if $(FORMATS),--formats $(FORMATS)) $(if $(OUT_DIR),--out-dir $(OUT_DIR))
@@ -106,4 +109,4 @@ release: check-version
 update-submodule:
 	@git submodule update --init --recursive --remote
 
-.PHONY: build build-cranelift check fmt lint test test-docker test-docker-redis test-docker-secure audit ci doc-backend check-agent-sync licenses check-version package changelog site release update-submodule
+.PHONY: build build-cranelift check fmt lint test test-docker test-docker-redis test-docker-secure audit ci doc-backend check-agent-sync check-workflows licenses check-version package changelog site release update-submodule
