@@ -147,6 +147,13 @@ impl App {
     }
 
     fn connect(&self, path: &Path, cx: &mut TestAppContext) -> anyhow::Result<()> {
+        // The app opens the sample at launch and runs a query. It does not switch connections
+        // until that query is done.
+        let workspace = self.workspace.clone();
+        self.wait("the sample", cx, move |_, cx| {
+            let workspace = workspace.read(cx);
+            workspace.active.is_some() && !workspace.is_running
+        })?;
         self.click("new-connection", cx)?;
         self.click("engine-SQLite", cx)?;
         let path = path.to_string_lossy().into_owned();
