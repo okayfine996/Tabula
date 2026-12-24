@@ -563,6 +563,59 @@ async fn test_should_scroll_a_wide_table_in_one_direction(cx: &mut TestAppContex
 }
 
 #[gpui_kit::test]
+async fn test_should_keep_pinned_columns_still_while_the_others_scroll(cx: &mut TestAppContext) {
+    with_cities(cx, |app, cx| {
+        let columns = (0..12).map(|n| format!("c{n} TEXT DEFAULT 'value'"));
+        let columns = columns.collect::<Vec<_>>().join(", ");
+        Connection::open(app.folder.path().join("shop.db"))?.execute_batch(&format!(
+            "CREATE TABLE wide (id INTEGER PRIMARY KEY, {columns});
+             INSERT INTO wide (id) VALUES (1), (2);"
+        ))?;
+        app.act(cx, |_, cx| {
+            app.workspace
+                .update(cx, |workspace, cx| workspace.refresh_objects(cx))
+        })?;
+        // The first table is too narrow to scroll.
+        for (table, frozen) in [("city", "name"), ("wide", "c0")] {
+            app.open_table(table, cx)?;
+            app.act(cx, |_, cx| {
+                app.workspace.update(cx, |workspace, cx| {
+                    workspace.frozen_columns.insert(frozen.to_owned());
+                    cx.notify();
+                })
+            })?;
+            let pinned = |window: &Window| {
+                let number = window.try_find(("row-number", 0_usize))?;
+                let cell = window.try_find(format!("cell-0-0-{NAME}"))?;
+                Some((number.bounds().left(), cell.bounds().left()))
+            };
+            let start = app.act(cx, |window, _| pinned(window))?;
+            let start = start.context("the grid shows no pinned columns")?;
+            assert!(start.0 < start.1);
+            // Fractions of a pixel, then past the right end, then past the left end.
+            let steps = [-0.3, -0.25, -10.6, -77.7, -9000., -50., 33.3, 9000., 50.];
+            for step in steps {
+                let shown = app.act(cx, |window, cx| {
+                    let event = ScrollEvent {
+                        position: point(px(600.), px(260.)),
+                        delta: ScrollDelta::Pixels(point(px(step), px(0.))),
+                        ..Default::default()
+                    };
+                    window.pointer_move(event.position, None, cx);
+                    window.dispatch_event(event.to_platform_input(), cx);
+                    // The first frame after the event, before any correction.
+                    window.render_frame(cx);
+                    pinned(window)
+                })?;
+                assert_eq!(shown, Some(start), "{table} after a scroll of {step}");
+            }
+        }
+        Ok(())
+    })
+    .await;
+}
+
+#[gpui_kit::test]
 async fn test_should_explain_a_crash_until_the_user_dismisses_it(cx: &mut TestAppContext) {
     with_cities(cx, |app, cx| {
         let name = "crash-20260101-000000000.txt".to_owned();

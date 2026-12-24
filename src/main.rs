@@ -22,6 +22,8 @@ use gpui_kit::{
 
 mod db;
 mod diagnostics;
+#[cfg(target_os = "macos")]
+mod dock_icon;
 mod engine;
 mod error_text;
 mod export;
@@ -183,6 +185,8 @@ fn main() -> anyhow::Result<()> {
         }
     });
     app.run(move |cx| {
+        #[cfg(target_os = "macos")]
+        dock_icon::install();
         gpui_kit::init(cx);
         cx.set_quit_mode(gpui_kit::QuitMode::LastWindowClosed);
         let mut settings = config::settings::load();

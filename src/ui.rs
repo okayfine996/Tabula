@@ -80,6 +80,7 @@ mod overlays;
 mod panels;
 mod parameters;
 mod paste;
+mod pinned;
 mod pins;
 mod plan;
 mod plugins;

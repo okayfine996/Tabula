@@ -1,6 +1,6 @@
 use gpui_kit::component::input as input_action;
 
-use super::{preferences::colors::Family, *};
+use super::{pinned::pinned, preferences::colors::Family, *};
 use crate::i18n::{tf, tr};
 
 const GUTTER: f32 = 46.;
@@ -988,7 +988,7 @@ impl Workspace {
                 .sum::<f32>();
         let cell_formatters = self.plugin_formatters.lock().clone();
         let mut scrolling = Vec::new();
-        let mut pinned = Vec::new();
+        let mut frozen_headers = Vec::new();
         let mut frozen_width = gutter;
         let mut rendered_columns = Vec::new();
         for (index, col) in result.columns.iter().enumerate() {
@@ -1001,13 +1001,9 @@ impl Workspace {
             }
             let header = self.result_header(tab, result, index, width, frozen, cx);
             if frozen {
-                pinned.push(
-                    div()
-                        .absolute()
-                        .left(px(h_offset + frozen_width))
-                        .top_0()
-                        .child(header),
-                );
+                let left = px(frozen_width);
+                let header = div().absolute().left(left).top_0().child(header);
+                frozen_headers.push(pinned(&view.horizontal, left, header));
                 frozen_width += width;
             } else {
                 scrolling.push(header);
@@ -1029,12 +1025,14 @@ impl Workspace {
             .child(div().w(px(frozen_width + leading)).flex_shrink_0())
             .children(scrolling)
             .child(div().w(px(trailing)).flex_shrink_0())
-            .children(pinned)
-            .child(
+            .children(frozen_headers)
+            .child(pinned(
+                &view.horizontal,
+                px(0.),
                 row()
                     .absolute()
                     .top_0()
-                    .left(px(h_offset))
+                    .left_0()
                     .h(px(HEADER))
                     .w(px(gutter))
                     .justify_center()
@@ -1045,7 +1043,7 @@ impl Workspace {
                     .text_color(soft_icon())
                     .text_xs()
                     .child("#"),
-            );
+            ));
         let grid_query = tab.grid_context.is_some()
             && (focused && self.grid_query
                 || !focused
@@ -1138,6 +1136,7 @@ impl Workspace {
         };
         let editing_cell = if focused { self.editing_cell } else { None };
         let grid_edit_input = self.fields.grid_edit.clone();
+        let scroll_area = view.horizontal.clone();
         let grid_row_height = self.grid_row_height;
         let tab_id = tab.state.entity_id();
         let row_entity = entity.clone();
@@ -1393,9 +1392,10 @@ impl Workspace {
                         .child(div().w(px(frozen_width + leading)).flex_shrink_0())
                         .children(scrollable_cells)
                         .child(div().w(px(trailing)).flex_shrink_0());
-                    let mut left = h_offset + gutter;
+                    let mut left = gutter;
                     for (width, cell) in frozen_cells {
-                        row = row.child(cell.absolute().top_0().left(px(left)));
+                        let cell = cell.absolute().top_0().left(px(left));
+                        row = row.child(pinned(&scroll_area, px(left), cell));
                         left += width;
                     }
                     let row_selected = current_row == Some(absolute_row);
@@ -1408,12 +1408,15 @@ impl Workspace {
                     };
                     let focus = row_focus_handle.clone();
                     let owner = row_entity.clone();
-                    row.child(
+                    row.child(pinned(
+                        &scroll_area,
+                        px(0.),
                         div()
                             .id(("row-number", row_index))
+                            .test_support()
                             .absolute()
                             .top_0()
-                            .left(px(h_offset))
+                            .left_0()
                             .h(px(grid_row_height as f32))
                             .w(px(gutter))
                             .flex()
@@ -1446,7 +1449,7 @@ impl Workspace {
                                     w.focus(&focus, cx);
                                 })
                             }),
-                    )
+                    ))
                 })
                 .collect()
         })
@@ -1666,7 +1669,7 @@ impl Workspace {
             })
             .on_children_prepainted(move |_, window, cx| {
                 // Dragging the scrollbar thumb and programmatic scrolling do
-                // not dispatch a wheel event. Update pinned columns as well.
+                // not dispatch a wheel event. Update the visible columns as well.
                 if (-f32::from(handle.offset().x) - h_offset).abs() > 0.1 {
                     let owner = owner.clone();
                     window.defer(cx, move |_, cx| {
