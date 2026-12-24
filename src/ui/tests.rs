@@ -151,6 +151,13 @@ impl App {
     }
 
     fn connect(&self, path: &Path, cx: &mut TestAppContext) -> anyhow::Result<()> {
+        // The app opens the sample at launch and runs a query. It does not switch connections
+        // until that query is done.
+        let workspace = self.workspace.clone();
+        self.wait("the sample", cx, move |_, cx| {
+            let workspace = workspace.read(cx);
+            workspace.active.is_some() && !workspace.is_running
+        })?;
         self.click("new-connection", cx)?;
         self.click("engine-SQLite", cx)?;
         let path = path.to_string_lossy().into_owned();
@@ -557,6 +564,28 @@ async fn test_should_run_a_plugin_again_when_the_rows_change(cx: &mut TestAppCon
         app.wait("the rows of the river table", cx, |_, cx| counted(cx, 1))?;
         remove_dir_all(plugins)?;
         Ok(())
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn test_should_refresh_again_while_the_objects_load(cx: &mut TestAppContext) {
+    with_cities(cx, |app, cx| {
+        let database = Connection::open(app.folder.path().join("shop.db"))?;
+        app.act(cx, |_, cx| {
+            app.workspace.update(cx, |workspace, cx| {
+                workspace.refresh_objects(cx);
+                let first = workspace.catalog_revision;
+                assert!(workspace.object_catalog_loading);
+                database.execute_batch("CREATE TABLE street (id INTEGER PRIMARY KEY)")?;
+                workspace.refresh_objects(cx);
+                assert_ne!(workspace.catalog_revision, first);
+                anyhow::Ok(())
+            })
+        })??;
+        app.wait("the new table", cx, |window, _| {
+            window.try_find_by_label("street").is_some()
+        })
     })
     .await;
 }
