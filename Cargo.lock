@@ -10752,7 +10752,7 @@ dependencies = [
  "redis",
  "regex",
  "reqwest 0.13.5",
- "resvg 0.45.1",
+ "resvg 0.49.0",
  "roxmltree 0.21.2",
  "rusqlite",
  "russh",
