@@ -18,7 +18,8 @@ use std::{
 use anyhow::Context as _;
 use gpui_kit::{
     AnyWindowHandle, AppContext as _, Bounds, Entity, InputEvent as _, MouseButton, Pixels, Point,
-    ScrollDelta, ScrollEvent, TestAppContext, Window, WindowBounds, WindowOptions, point, px, size,
+    Role, ScrollDelta, ScrollEvent, Task, TestAppContext, Window, WindowBounds, WindowOptions,
+    point, px, size,
     test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _},
 };
 use rusqlite::Connection;
@@ -35,6 +36,7 @@ use crate::{
     },
     i18n::{Locale, set_current},
     runtime::AppRuntime,
+    shortcuts,
     update::Finding,
 };
 
@@ -60,6 +62,9 @@ impl App {
             let mut settings = AppSettings::default();
             initialize_theme(cx.window_appearance(), &mut settings, cx);
             bind_workspace_keys(cx);
+            if let Err(error) = shortcuts::install(&settings.shortcut_overrides, cx) {
+                return Task::ready(Err(error));
+            }
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::new(
                     Point::default(),
@@ -894,6 +899,10 @@ async fn test_should_reveal_and_collapse_find_and_grid_condition_bars(cx: &mut T
                 .try_find("add-condition")
                 .is_some_and(|e| e.visible())
         })?;
+        let value = app.act(cx, |window, _| {
+            window.find_by_label("比较值").bounds().size.width
+        })?;
+        assert!(value > px(200.), "no room to type a value: {value:?}");
         app.click("toggle-filter", cx)?;
         cx.executor().advance_clock(Duration::from_millis(500));
         app.wait("condition builder collapses", cx, |window, _| {
@@ -1140,6 +1149,220 @@ async fn test_should_move_a_query_to_another_connection_and_save_the_choice(
             assert_eq!(saved.get(&title), Some(&archive));
             anyhow::Ok(())
         })
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn test_should_keep_the_document_in_place_when_a_second_one_opens(cx: &mut TestAppContext) {
+    with_cities(cx, |app, cx| {
+        let toolbar = |cx: &mut TestAppContext| {
+            app.act(cx, |window, _| {
+                window.find("dock-sql-run-current").bounds().origin
+            })
+        };
+        let alone = |cx: &TestAppContext| {
+            app.workspace.read_with(cx, |workspace, cx| {
+                let tab = &workspace.query_tabs[workspace.active_tab_index];
+                tab.panel.read(cx).alone_in_group
+            })
+        };
+        assert!(!alone(cx), "the start page is still open");
+        let beside_another = toolbar(cx)?;
+        app.act(cx, |window, cx| {
+            app.workspace.update(cx, |workspace, cx| {
+                let other = 1 - workspace.active_tab_index;
+                workspace.query_tabs[other].is_welcome = false;
+                workspace.close_query_tab(other, window, cx);
+            });
+        })?;
+        assert!(alone(cx));
+        assert_eq!(toolbar(cx)?, beside_another);
+        app.act(cx, |window, cx| {
+            app.workspace
+                .update(cx, |workspace, cx| workspace.new_query_tab(window, cx));
+        })?;
+        assert!(!alone(cx));
+        assert_eq!(toolbar(cx)?, beside_another);
+        Ok(())
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn test_should_keep_the_tab_key_inside_an_open_overlay(cx: &mut TestAppContext) {
+    with_cities(cx, |app, cx| {
+        let inside = |cx: &mut TestAppContext| {
+            app.act(cx, |window, cx| {
+                let workspace = app.workspace.read(cx);
+                workspace.overlay_focus.contains_focused(window, cx)
+            })
+        };
+        assert!(!inside(cx)?);
+        app.act(cx, |window, cx| {
+            app.workspace
+                .update(cx, |workspace, cx| workspace.preferences(0, window, cx));
+        })?;
+        app.act(cx, |window, cx| window.simulate_next_frame(cx))?;
+        for step in 0..40 {
+            assert!(
+                inside(cx)?,
+                "the focus left the settings after {step} steps"
+            );
+            app.act(cx, |window, cx| window.press("tab", cx))?;
+        }
+        app.act(cx, |window, cx| window.press("escape", cx))?;
+        assert!(!inside(cx)?);
+        Ok(())
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn test_should_press_a_drawn_control_with_the_keyboard(cx: &mut TestAppContext) {
+    with_cities(cx, |app, cx| {
+        let page = |cx: &TestAppContext| {
+            app.workspace
+                .read_with(cx, |workspace, _| workspace.preferences_page)
+        };
+        app.act(cx, |window, cx| {
+            app.workspace
+                .update(cx, |workspace, cx| workspace.preferences(0, window, cx));
+        })?;
+        app.act(cx, |window, cx| window.simulate_next_frame(cx))?;
+        // The close button, the open page, then the next page.
+        for key in ["tab", "tab", "tab", "enter"] {
+            assert_eq!(page(cx), 0);
+            app.act(cx, |window, cx| window.press(key, cx))?;
+        }
+        assert_eq!(page(cx), 1);
+        Ok(())
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn test_should_leave_a_prose_field_with_the_tab_key(cx: &mut TestAppContext) {
+    with_cities(cx, |app, cx| {
+        app.click("studio", cx)?;
+        app.click("tool-page-Assistant", cx)?;
+        let question = |cx: &mut TestAppContext| {
+            app.act(cx, |window, _| {
+                let field = window
+                    .elements()
+                    .into_iter()
+                    .find(|e| e.label() == Some("助手问题"));
+                field.map(|e| (e.focused(), e.value().map(str::to_owned)))
+            })
+        };
+        let mut entered = false;
+        for _ in 0..80 {
+            app.act(cx, |window, cx| window.press("tab", cx))?;
+            let Some((focused, value)) = question(cx)? else {
+                anyhow::bail!("the assistant shows no question field");
+            };
+            assert_eq!(value.unwrap_or_default(), "");
+            if focused == Some(true) {
+                assert!(!entered, "the focus stayed in the question field");
+                entered = true;
+            } else if entered {
+                return Ok(());
+            }
+        }
+        anyhow::bail!("the focus never reached and left the question field")
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn test_should_name_the_table_before_it_is_dropped(cx: &mut TestAppContext) {
+    with_cities(cx, |app, cx| {
+        let ask = |drop: bool, cx: &mut TestAppContext| {
+            app.act(cx, |_, cx| {
+                app.workspace.update(cx, |workspace, cx| {
+                    workspace.confirm_table_action("city".into(), drop, cx);
+                    workspace.question_title()
+                })
+            })
+        };
+        assert_eq!(ask(false, cx)?.as_deref(), Some("清空表“city”？"));
+        assert_eq!(ask(true, cx)?.as_deref(), Some("删除表“city”？"));
+        app.click("cancel-risk", cx)?;
+        let open = app
+            .workspace
+            .read_with(cx, |workspace, _| workspace.danger_pending);
+        assert!(!open, "the dialog closes and nothing runs");
+        Ok(())
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn test_should_close_an_open_menu_before_anything_else_with_escape(cx: &mut TestAppContext) {
+    with_cities(cx, |app, cx| {
+        let entries = |cx: &mut TestAppContext| {
+            app.act(cx, |window, _| {
+                window.find_all_by_role(Role::MenuItem).len()
+            })
+        };
+        let searching = |cx: &TestAppContext| {
+            app.workspace
+                .read_with(cx, |workspace, _| workspace.find_replace_open)
+        };
+        app.click("editor-find", cx)?;
+        cx.executor().advance_clock(Duration::from_millis(500));
+        app.wait("the find bar", cx, |window, _| {
+            window.try_find("find-next").is_some_and(|e| e.visible())
+        })?;
+        app.click("query-more", cx)?;
+        app.wait("the menu", cx, |window, _| {
+            !window.find_all_by_role(Role::MenuItem).is_empty()
+        })?;
+        app.act(cx, |window, cx| window.press("escape", cx))?;
+        assert_eq!(entries(cx)?, 0);
+        assert!(searching(cx), "the bar behind the menu stays open");
+        app.act(cx, |window, cx| window.press("escape", cx))?;
+        assert!(!searching(cx), "the next press reaches the workspace");
+        Ok(())
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn test_should_leave_the_selected_table_behind_when_the_connection_changes(
+    cx: &mut TestAppContext,
+) {
+    with_cities(cx, |app, cx| {
+        let schema = |cx: &TestAppContext| {
+            app.workspace.read_with(cx, |workspace, _| {
+                let schema = workspace.schema.lock();
+                schema.as_ref().map(|schema| schema.name.clone())
+            })
+        };
+        app.open_table("city", cx)?;
+        let workspace = app.workspace.clone();
+        app.wait("the structure", cx, move |_, cx| {
+            workspace.read(cx).schema.lock().is_some()
+        })?;
+        let table = app.selected_title(cx);
+        app.add_archive(cx)?;
+        app.wait_for_front("archive.db", cx)?;
+        assert_eq!(schema(cx), None);
+        let selected = app
+            .workspace
+            .read_with(cx, |workspace, _| workspace.selected_table.lock().clone());
+        assert_eq!(selected, None);
+
+        // The tab of the table still has its own connection and structure.
+        app.click_connection("shop.db", cx)?;
+        app.wait_for_front("shop.db", cx)?;
+        app.select_tab(&table, cx)?;
+        let workspace = app.workspace.clone();
+        app.wait("the structure again", cx, move |_, cx| {
+            workspace.read(cx).schema.lock().is_some()
+        })?;
+        assert_eq!(schema(cx).as_deref(), Some("city"));
+        Ok(())
     })
     .await;
 }

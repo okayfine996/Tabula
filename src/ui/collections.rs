@@ -1,3 +1,5 @@
+use gpui_kit::component::Side;
+
 use super::*;
 use crate::{
     i18n::{tf, tr},
@@ -147,7 +149,8 @@ impl Workspace {
             })
             .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, cx| {
                 let saved = &owner.read(cx).session.collections.saved.data;
-                menu = menu.min_w(px(192.)).item(
+                // The icons tell favorites from groups, so the check mark goes on the other side.
+                menu = menu.min_w(px(192.)).check_side(Side::Right).item(
                     item(&owner, tr("全部对象"), I::Database, |s, _, cx| {
                         s.show_group(None, cx)
                     })
@@ -225,7 +228,7 @@ impl Workspace {
                         let group = Group::Folder(folder.clone());
                         let value = name.clone();
                         sub = sub.item(
-                            item(&owner, folder.clone(), I::Folder, move |s, _, cx| {
+                            option_item(&owner, folder.clone(), move |s, _, cx| {
                                 s.change_membership(group.clone(), &value, cx)
                             })
                             .disabled(!ready)

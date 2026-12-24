@@ -133,7 +133,7 @@ impl Studio {
         let foot = if search {
             table_header()
                 .child(cell(0., tr("按距离由近到远 · 最多显示 64 个成员")))
-                .child(caption(tf!("{total} 个结果", "{total} results")))
+                .child(caption(tf!("{total} 个结果", "Results: {total}")))
         } else {
             table_header()
                 .child(cell(0., tr("按 GEO 分数解释此有序集合")))

@@ -270,21 +270,17 @@ impl Studio {
         )
         .child(
             footer()
-                .child(
-                    caption(tf!(
-                        "{} · {}{} 行 · 频率按全部样本行计算",
-                        "{} · {}{} rows · frequency is computed over all sampled rows",
-                        report.label,
-                        if report.partial {
-                            tr("仅读取前 ")
-                        } else {
-                            tr("共 ")
-                        },
-                        report.rows
-                    ))
-                    .flex_1()
-                    .truncate(),
-                )
+                .child(footer_note(tf!(
+                    "{} · {}{} 行 · 频率按全部样本行计算",
+                    "{} · {}{} rows · frequency is computed over all sampled rows",
+                    report.label,
+                    if report.partial {
+                        tr("仅读取前 ")
+                    } else {
+                        tr("共 ")
+                    },
+                    report.rows
+                )))
                 .child(
                     (if slim {
                         icon_btn("save-profile-csv", I::FileSpreadsheet, tr("导出 CSV"))
@@ -352,7 +348,7 @@ impl Studio {
                 .child(
                     row()
                         .gap_2()
-                        .child(caption(tf!("{} 个值", "{} values", c.distinct)))
+                        .child(caption(tf!("{} 个值", "Values: {}", c.distinct)))
                         .child(div().flex_1())
                         .child(
                             caption(tf!("空值 {}", "Null {}", ratio(c.nulls, report.rows)))

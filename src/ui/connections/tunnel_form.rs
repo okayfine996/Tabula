@@ -104,11 +104,7 @@ impl TunnelForm {
             ),
             proxy_password: input(tr("留空保持现有密码"), None, true),
 
-            color: input(
-                tr("#007769（留空随环境色）"),
-                config.and_then(|c| c.color.as_deref()),
-                false,
-            ),
+            color: input("#RRGGBB", config.and_then(|c| c.color.as_deref()), false),
             connect_timeout: input(tr("默认"), conn_t.as_deref(), false),
             query_timeout: input(tr("默认"), query_t.as_deref(), false),
             keepalive: input(tr("默认"), keep_t.as_deref(), false),
@@ -219,11 +215,10 @@ impl TunnelForm {
             .gap_3()
             .child(
                 row().gap_2().child(
-                    chip("http-tunnel-toggle")
+                    choice_chip("http-tunnel-toggle", http_on)
                         .h(px(30.))
                         .border_1()
                         .border_color(line())
-                        .when(http_on, |b| b.bg(selected()).text_color(accent()))
                         .child(glyph(if http_on { I::SquareCheck } else { I::Square }, 15.))
                         .child(tr("启用 HTTP/HTTPS 隧道"))
                         .on_click(cx.listener(|s, _, _, cx| {
@@ -233,7 +228,7 @@ impl TunnelForm {
                 ),
             )
             .when(http_on, |col| {
-                col.child(field(tr("隧道地址"), &self.http_url))
+                col.child(row().child(field(tr("隧道地址"), &self.http_url)))
                     .child(
                         row().gap_2().children(
                             [
@@ -244,11 +239,10 @@ impl TunnelForm {
                             .into_iter()
                             .enumerate()
                             .map(|(ix, (mode, label))| {
-                                chip(("tunnel-auth", ix))
+                                choice_chip(("tunnel-auth", ix), auth == mode)
                                     .h(px(28.))
                                     .border_1()
                                     .border_color(line())
-                                    .when(auth == mode, |b| b.bg(selected()).text_color(accent()))
                                     .child(label)
                                     .on_click(cx.listener(move |s, _, _, cx| {
                                         s.tunnel_form.http_auth = mode;
@@ -266,7 +260,7 @@ impl TunnelForm {
                         )
                     })
                     .when(auth == TunnelAuth::Bearer, |c| {
-                        c.child(field("Bearer Token", &self.http_secret))
+                        c.child(row().child(field("Bearer Token", &self.http_secret)))
                     })
                     .child(
                         row()
@@ -274,11 +268,11 @@ impl TunnelForm {
                             .gap_3()
                             .child(field(tr("CA 证书（可选）"), &self.http_ca))
                             .child(
-                                chip("http-tunnel-insecure")
+                                choice_chip("http-tunnel-insecure", insecure)
                                     .h(px(32.))
                                     .border_1()
                                     .border_color(line())
-                                    .when(insecure, |b| b.bg(selected()).text_color(warning()))
+                                    .when(insecure, |b| b.text_color(warning()))
                                     .child(glyph(
                                         if insecure { I::SquareCheck } else { I::Square },
                                         15.,
@@ -294,11 +288,10 @@ impl TunnelForm {
             .child(rule())
             .child(
                 row().gap_2().child(
-                    chip("proxy-toggle")
+                    choice_chip("proxy-toggle", proxy_on)
                         .h(px(30.))
                         .border_1()
                         .border_color(line())
-                        .when(proxy_on, |b| b.bg(selected()).text_color(accent()))
                         .child(glyph(
                             if proxy_on { I::SquareCheck } else { I::Square },
                             15.,
@@ -317,11 +310,10 @@ impl TunnelForm {
                             .into_iter()
                             .enumerate()
                             .map(|(ix, (kind, label))| {
-                                chip(("proxy-kind", ix))
+                                choice_chip(("proxy-kind", ix), pkind == kind)
                                     .h(px(28.))
                                     .border_1()
                                     .border_color(line())
-                                    .when(pkind == kind, |b| b.bg(selected()).text_color(accent()))
                                     .child(label)
                                     .on_click(cx.listener(move |s, _, _, cx| {
                                         s.tunnel_form.proxy_kind = kind;
@@ -358,7 +350,7 @@ impl TunnelForm {
                         div()
                             .text_size(px(12.))
                             .text_color(muted())
-                            .child(tr("连接颜色")),
+                            .child(tr("连接颜色（留空随环境色）")),
                     )
                     .child(
                         row()
@@ -368,6 +360,8 @@ impl TunnelForm {
                                 let rgba = parse_hex_color(hex).unwrap_or_else(accent);
                                 div()
                                     .id(("conn-swatch", ix))
+                                    .map(pressable)
+                                    .aria_label(hex)
                                     .size(px(24.))
                                     .rounded_full()
                                     .bg(rgba)
@@ -380,7 +374,7 @@ impl TunnelForm {
                                         cx.notify();
                                     }))
                             }))
-                            .child(div().w(px(150.)).child(Input::new(&self.color).small()))
+                            .child(div().w(px(150.)).child(text_field(&self.color)))
                             .child(tool("clear-conn-color", I::X, tr("清除")).on_click(
                                 cx.listener(|s, _, w, cx| {
                                     s.tunnel_form.color.update(cx, |input, cx| {
@@ -399,10 +393,10 @@ impl TunnelForm {
                     .child(field(tr("保活间隔（秒）"), &self.keepalive)),
             )
             .when(kind.info().has(ConnectionOption::Charset), |c| {
-                c.child(field(tr("字符集覆盖（可选）"), &self.charset))
+                c.child(row().child(field(tr("字符集覆盖（可选）"), &self.charset)))
             })
             .when(kind.info().has(ConnectionOption::InitSql), |c| {
-                c.child(field(tr("初始化 SQL（可选）"), &self.init_sql))
+                c.child(row().child(field(tr("初始化 SQL（可选）"), &self.init_sql)))
             })
             .child(
                 div()

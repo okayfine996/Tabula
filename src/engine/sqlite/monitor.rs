@@ -16,11 +16,11 @@ UNION ALL SELECT '空闲页 / B', CAST(freelist_count*page_size AS TEXT) FROM pr
                  pragma_page_size
 UNION ALL SELECT '日志模式', journal_mode FROM pragma_journal_mode
 UNION ALL SELECT '外键约束', CAST(foreign_keys AS TEXT) FROM pragma_foreign_keys
-UNION ALL SELECT '表', CAST(count(*) AS TEXT) FROM main.sqlite_master WHERE type='table' AND name \
-                 NOT LIKE 'sqlite_%'
-UNION ALL SELECT '视图', CAST(count(*) AS TEXT) FROM main.sqlite_master WHERE type='view'
-UNION ALL SELECT '索引', CAST(count(*) AS TEXT) FROM main.sqlite_master WHERE type='index'
-UNION ALL SELECT '触发器', CAST(count(*) AS TEXT) FROM main.sqlite_master WHERE type='trigger'",
+UNION ALL SELECT '表数量', CAST(count(*) AS TEXT) FROM main.sqlite_master WHERE type='table' AND \
+                 name NOT LIKE 'sqlite_%'
+UNION ALL SELECT '视图数量', CAST(count(*) AS TEXT) FROM main.sqlite_master WHERE type='view'
+UNION ALL SELECT '索引数量', CAST(count(*) AS TEXT) FROM main.sqlite_master WHERE type='index'
+UNION ALL SELECT '触发器数量', CAST(count(*) AS TEXT) FROM main.sqlite_master WHERE type='trigger'",
             ),
             (
                 Topic::Tables,

@@ -32,8 +32,8 @@ enum Group {
 impl Group {
     fn icon(self) -> I {
         match self {
-            Self::Table => I::Table2,
-            Self::View => I::PanelsTopLeft,
+            Self::Table => table_icon(false),
+            Self::View => table_icon(true),
             Self::Index => I::ListTree,
             Self::Function => I::SquareFunction,
         }
@@ -259,12 +259,9 @@ impl Workspace {
                     cx.notify();
                 }))
         };
-        let tabs = TabBar::new("sidebar-tabs")
-            .underline()
-            .small()
-            .flex_shrink_0()
-            .h(px(38.))
-            .px_2()
+        let tabs = tab_strip("sidebar-tabs")
+            .pl_4()
+            .pr_2()
             .bg(panel())
             .selected_index(usize::from(history))
             .on_click(cx.listener(|s, ix: &usize, _, cx| {
@@ -281,7 +278,7 @@ impl Workspace {
                     .prefix(glyph(I::ClockArrowLeft, 14.))
                     .label(tr("历史")),
             )
-            .suffix(row().h_full().items_center().pr_1().child(trailing));
+            .suffix(trailing);
         let shell = column()
             .size_full()
             .bg(panel())
@@ -359,7 +356,11 @@ impl Workspace {
                     } else if c.is_demo {
                         tr("SQLite · 内存示例").to_owned()
                     } else {
-                        format!("{} · {}", c.kind.info().name, c.environment)
+                        format!(
+                            "{} · {}",
+                            c.kind.info().name,
+                            environment_label(&c.environment)
+                        )
                     };
                     connections = connections.child(
                         row()
@@ -368,14 +369,17 @@ impl Workspace {
                             .role(Role::TreeItem)
                             .aria_label(c.name.clone())
                             .aria_selected(current)
+                            .map(reachable)
                             .group("connection")
                             .h(px(52.))
                             .flex_shrink_0()
                             .rounded(px(8.))
-                            .pl(px(8.0 + depth as f32 * 14.0))
-                            .pr_2()
+                            .pl(px(7.0 + depth as f32 * 14.0))
                             .gap_2()
-                            .when(current, |r| r.bg(paper()).border_1().border_color(line()))
+                            // Always present, so selecting a connection does not move its content.
+                            .border_1()
+                            .border_color(transparent_black())
+                            .when(current, |r| r.bg(paper()).border_color(line()))
                             .when(!current, |r| r.hover(|s| s.bg(hover())))
                             .cursor_pointer()
                             .child(
@@ -420,7 +424,7 @@ impl Workspace {
                             )
                             .child(
                                 icon_btn(("conn-menu", i), I::Ellipsis, tr("连接操作"))
-                                    .size(px(23.))
+                                    .size(px(26.))
                                     .dropdown_menu(move |m, _, cx| {
                                         Self::connection_menu(&menu_owner, i, m, cx)
                                     }),
@@ -514,8 +518,7 @@ impl Workspace {
                 })
                 .child(
                     div()
-                        .mx_3()
-                        .mt_1()
+                        .mx_2()
                         .mb_2()
                         .capture_key_down(cx.listener(
                             move |s, event: &KeyDownEvent, window, cx| {
@@ -565,9 +568,7 @@ impl Workspace {
                             },
                         ))
                         .child(
-                            Input::new(input)
-                                .small()
-                                .h(px(30.))
+                            text_field(input)
                                 .aria_label(tr("搜索数据库对象"))
                                 .prefix(glyph(I::Search, 14.).text_color(muted()))
                                 .cleanable(true),
@@ -697,13 +698,18 @@ impl Workspace {
                 },
             ));
         } else {
-            menu = menu.item(item(owner, tr("连接"), I::Plug, move |s, w, cx| {
-                if s.configs.get(index).is_some_and(|c| c.is_demo) {
-                    s.open_demo(w, cx);
-                } else {
-                    s.connect(index, cx);
-                }
-            }));
+            menu = menu.item(item(
+                owner,
+                by_locale(tr("连接"), "Connect"),
+                I::Plug,
+                move |s, w, cx| {
+                    if s.configs.get(index).is_some_and(|c| c.is_demo) {
+                        s.open_demo(w, cx);
+                    } else {
+                        s.connect(index, cx);
+                    }
+                },
+            ));
         }
         if config.is_demo {
             return menu.item(item(
@@ -993,6 +999,7 @@ impl Workspace {
                                 return row.into_any_element();
                             }
                             return row
+                                .map(reachable)
                                 .cursor_pointer()
                                 .hover(|r| r.bg(hover()).text_color(ink()))
                                 .on_click(move |_, w, app| {
@@ -1009,7 +1016,15 @@ impl Workspace {
                                 .into_any_element();
                         }
                         row.cursor_pointer()
-                            .when(!current, |r| r.hover(|s| s.bg(hover()).text_color(ink())))
+                            // Set in both states, as in `choice_chip`, so that no old hover color
+                            // stays.
+                            .hover(move |s| {
+                                if current {
+                                    s.bg(selected()).text_color(accent())
+                                } else {
+                                    s.bg(hover()).text_color(ink())
+                                }
+                            })
                             .on_click(move |_, w, app| {
                                 owner.update(app, |s, cx| s.open_sidebar_table(&name, w, cx))
                             })
@@ -1055,34 +1070,27 @@ impl Workspace {
             .active
             .as_ref()
             .is_some_and(|active| active.config.kind.engine().design().is_some());
-        let rows = self
-            .grid_total_rows
-            .filter(|_| !filtered)
-            .map(|n| tf!("{n} 行", "{n} rows"))
-            .unwrap_or_default();
-        let summary = if rows.is_empty() {
-            tf!(
-                "{} 列 · {} 索引 · {} 外键",
-                "{} columns · {} indexes · {} foreign keys",
-                schema.columns.len(),
-                schema.indexes.len(),
+        // Each fact stays whole. The ones that do not fit go to the next line.
+        let mut facts = Vec::with_capacity(4);
+        if let Some(n) = self.grid_total_rows.filter(|_| !filtered) {
+            facts.push(tf!("{n} 行", "Rows: {n}"));
+        }
+        facts.push(tf!("{} 列", "Columns: {}", schema.columns.len()));
+        if !is_view {
+            facts.push(tf!("{} 索引", "Indexes: {}", schema.indexes.len()));
+            facts.push(tf!(
+                "{} 外键",
+                "Foreign keys: {}",
                 schema.foreign_keys.len()
-            )
-        } else {
-            tf!(
-                "{} 列 · {} 索引 · {} 外键 · {rows}",
-                "{} columns · {} indexes · {} foreign keys · {rows}",
-                schema.columns.len(),
-                schema.indexes.len(),
-                schema.foreign_keys.len()
-            )
-        };
+            ));
+        }
         let table_name = schema.name.clone();
         let struct_name = table_name.clone();
         Some(
             column()
                 .flex_shrink_0()
-                .px_3()
+                .pl_4()
+                .pr_3()
                 .py_2()
                 .gap_1()
                 .bg(stripe())
@@ -1091,10 +1099,7 @@ impl Workspace {
                 .child(
                     row()
                         .gap_2()
-                        .child(
-                            glyph(if is_view { I::PanelsTopLeft } else { I::Table2 }, 13.)
-                                .text_color(accent()),
-                        )
+                        .child(glyph(table_icon(is_view), 13.).text_color(accent()))
                         .child(
                             div()
                                 .flex_1()
@@ -1129,11 +1134,16 @@ impl Workspace {
                         ),
                 )
                 .child(
-                    div()
+                    row()
+                        .flex_wrap()
+                        .gap_x_3()
                         .text_size(px(11.))
                         .text_color(muted())
-                        .truncate()
-                        .child(summary),
+                        .children(
+                            facts
+                                .into_iter()
+                                .map(|fact| div().flex_shrink_0().child(fact)),
+                        ),
                 ),
         )
     }
@@ -1622,134 +1632,125 @@ impl Workspace {
                     s.insert_snippet_at_cursor(&insert_sql, w, cx);
                 }))
         });
-        let list =
-            column()
-                .gap_1()
-                .px_2()
-                .pb_2()
-                .when(!self.snippet_entries.is_empty(), |list| {
-                    list.child(
-                        div()
-                            .pl_2()
-                            .py_1()
-                            .text_xs()
-                            .text_color(muted())
-                            .child(tr("SQL 片段")),
-                    )
-                    .children(snippets)
-                })
-                .child(
+        let list = column()
+            .gap_1()
+            .px_2()
+            .pb_2()
+            .when(!self.snippet_entries.is_empty(), |list| {
+                list.child(
                     div()
                         .pl_2()
                         .py_1()
                         .text_xs()
                         .text_color(muted())
-                        .child(tr("常用模板")),
+                        .child(tr("SQL 片段")),
                 )
-                .children(builtins)
-                .child(
+                .children(snippets)
+            })
+            .child(
+                div()
+                    .pl_2()
+                    .py_1()
+                    .text_xs()
+                    .text_color(muted())
+                    .child(tr("常用模板")),
+            )
+            .children(builtins)
+            .child(
+                div()
+                    .pl_2()
+                    .py_1()
+                    .text_xs()
+                    .text_color(muted())
+                    .child(if favorites {
+                        tr("已收藏")
+                    } else {
+                        tr("最近执行")
+                    }),
+            )
+            .when(empty, |list| {
+                list.child(
                     div()
-                        .pl_2()
-                        .py_1()
+                        .p_3()
                         .text_xs()
                         .text_color(muted())
-                        .child(if favorites {
-                            tr("已收藏")
-                        } else {
-                            tr("最近执行")
-                        }),
+                        .child(tr("没有查询记录")),
                 )
-                .when(empty, |list| {
-                    list.child(
-                        div()
-                            .p_3()
-                            .text_xs()
-                            .text_color(muted())
-                            .child(tr("没有查询记录")),
+            })
+            .children(entries.into_iter().map(|entry| {
+                let id = entry.id;
+                let marked = entry.favorite;
+                let sql = entry.sql.clone();
+                let (outcome_color, outcome) = outcome_label(&entry.status, entry.rows);
+                let title = sql
+                    .lines()
+                    .find(|line| !line.trim().starts_with("--") && !line.trim().is_empty())
+                    .unwrap_or(&sql)
+                    .to_owned();
+                column()
+                    .id(format!("history-{id}"))
+                    .map(pressable)
+                    .flex_shrink_0()
+                    .px_2()
+                    .py_2()
+                    .gap_1()
+                    .cursor_pointer()
+                    .rounded(px(7.))
+                    .hover(|s| s.bg(hover()))
+                    .child(
+                        row()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .truncate()
+                                    .font_medium()
+                                    .text_size(px(13.))
+                                    .child(title),
+                            )
+                            .child(
+                                icon_btn(format!("star-{id}"), I::Star, tr("收藏或取消收藏"))
+                                    .size(px(22.))
+                                    .when(marked, |b| b.text_color(warning()))
+                                    .on_click(cx.listener(move |s, _, _, cx| {
+                                        cx.stop_propagation();
+                                        s.edit_history(
+                                            move |state| state.set_favorite(id, !marked),
+                                            cx,
+                                        );
+                                    })),
+                            ),
                     )
-                })
-                .children(entries.into_iter().map(|entry| {
-                    let id = entry.id;
-                    let marked = entry.favorite;
-                    let sql = entry.sql.clone();
-                    let title = sql
-                        .lines()
-                        .find(|line| !line.trim().starts_with("--") && !line.trim().is_empty())
-                        .unwrap_or(&sql)
-                        .to_owned();
-                    column()
-                        .id(format!("history-{id}"))
-                        .flex_shrink_0()
-                        .px_2()
-                        .py_2()
-                        .gap_1()
-                        .cursor_pointer()
-                        .rounded(px(7.))
-                        .hover(|s| s.bg(hover()))
-                        .child(
-                            row()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .truncate()
-                                        .font_medium()
-                                        .text_size(px(13.))
-                                        .child(title),
-                                )
-                                .child(
-                                    icon_btn(format!("star-{id}"), I::Star, tr("收藏或取消收藏"))
-                                        .size(px(22.))
-                                        .when(marked, |b| b.text_color(warning()))
-                                        .on_click(cx.listener(move |s, _, _, cx| {
-                                            cx.stop_propagation();
-                                            s.edit_history(
-                                                move |state| state.set_favorite(id, !marked),
-                                                cx,
-                                            );
-                                        })),
-                                ),
-                        )
-                        .child(
-                            row()
-                                .gap_1()
-                                .text_size(px(11.))
-                                .text_color(muted())
-                                .child(dot(if entry.status == "success" {
-                                    good()
+                    .child(
+                        row()
+                            .gap_1()
+                            .text_size(px(11.))
+                            .text_color(muted())
+                            .child(dot(outcome_color))
+                            .child(div().truncate().flex_1().child(
+                                if matches!(entry.database.as_str(), "" | ":memory:") {
+                                    entry.connection.clone()
                                 } else {
-                                    danger()
-                                }))
-                                .child(div().truncate().flex_1().child(
-                                    if entry.database.is_empty() {
-                                        entry.connection.clone()
-                                    } else {
-                                        format!("{} / {}", entry.connection, entry.database)
-                                    },
-                                ))
-                                .child(tf!(
-                                    "{} 行 · {}",
-                                    "{} rows · {}",
-                                    entry.rows,
-                                    duration_label(entry.elapsed_ms)
-                                )),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.))
-                                .text_color(muted())
-                                .truncate()
-                                .child(entry.created_at.clone()),
-                        )
-                        .on_click(cx.listener(move |s, _, w, cx| s.open_sql_copy(&sql, w, cx)))
-                }));
+                                    format!("{} / {}", entry.connection, entry.database)
+                                },
+                            ))
+                            .child(format!("{outcome} · {}", duration_label(entry.elapsed_ms))),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(muted())
+                            .truncate()
+                            .child(entry.created_at.clone()),
+                    )
+                    .on_click(cx.listener(move |s, _, w, cx| s.open_sql_copy(&sql, w, cx)))
+            }));
         column()
             .flex_1()
             .overflow_hidden()
             .child(
                 div().p_3().child(
-                    Input::new(search)
-                        .small()
+                    text_field(search)
                         .cleanable(true)
                         .prefix(glyph(I::Search, 14.).text_color(muted())),
                 ),
@@ -1762,11 +1763,7 @@ impl Workspace {
                     .gap_1()
                     .border_t_1()
                     .border_color(line())
-                    .child(
-                        div()
-                            .flex_1()
-                            .child(Input::new(&self.fields.snippet_name).small()),
-                    )
+                    .child(div().flex_1().child(text_field(&self.fields.snippet_name)))
                     .child(
                         icon_btn("save-snippet", I::BookmarkPlus, tr("保存当前 SQL 为片段"))
                             .disabled(

@@ -79,7 +79,7 @@ impl Studio {
         if let Some(path) = path {
             self.message = Some(tf!(
                 "已导出 {count} 个集合 · {} 条文档 · {path}",
-                "Exported {count} collections · {} documents · {path}",
+                "Collections exported: {count} · Documents: {} · {path}",
                 report.documents
             ));
         } else {
@@ -97,7 +97,7 @@ impl Studio {
             }
             self.message = Some(tf!(
                 "已新建 {count} 个集合 · 写入 {} 条文档",
-                "Created {count} collections · {} documents written",
+                "Collections created: {count} · Documents written: {}",
                 report.documents
             ));
         }
@@ -317,10 +317,10 @@ impl Studio {
                             .when(exists, |r| {
                                 r.child(caption(tr("已存在")).text_color(warning()))
                             })
-                            .child(cell(104., tf!("{} 条文档", "{} documents", entry.count)))
+                            .child(cell(104., tf!("{} 条文档", "Documents: {}", entry.count)))
                             .child(cell(
                                 84.,
-                                tf!("{} 个索引", "{} indexes", entry.indexes.len()),
+                                tf!("{} 个索引", "Indexes: {}", entry.indexes.len()),
                             )),
                     )
                     .child(caption(entry.example.clone()).truncate()),
@@ -336,7 +336,7 @@ impl Studio {
                     .child(cell(0., m.file.clone()))
                     .child(caption(tf!(
                         "{} 条 · {:.1} KiB",
-                        "{} documents · {:.1} KiB",
+                        "Documents: {} · {:.1} KiB",
                         p.documents(),
                         p.size as f64 / 1024.
                     ))),
@@ -376,10 +376,7 @@ impl Studio {
         let mut bar = toolbar();
         for (i, label) in [tr("导出与备份"), tr("导入与恢复")].into_iter().enumerate() {
             bar = bar.child(
-                chip(("archive-mode", i))
-                    .when(m.import == (i == 1), |r| {
-                        r.bg(selected()).text_color(accent())
-                    })
+                choice_chip(("archive-mode", i), m.import == (i == 1))
                     .child(label)
                     .on_click(cx.listener(move |s, _, _, cx| {
                         if s.busy.is_none() && s.mongo_backup.import != (i == 1) {
@@ -422,7 +419,7 @@ impl Studio {
                             0.,
                             tf!(
                                 "{} 条提示 · {}",
-                                "{} notices · {}",
+                                "Notices: {} · {}",
                                 m.notes.len(),
                                 m.notes[0]
                             ),

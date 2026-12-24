@@ -557,8 +557,7 @@ impl Studio {
             } else if !comparing && t.method == Method::Create {
                 dest.child(
                     div().w(px(if compact { 211. } else { 270. })).child(
-                        Input::new(&t.name)
-                            .small()
+                        text_field(&t.name)
                             .aria_label(tr("新建目标表名"))
                             .disabled(self.busy.is_some()),
                     ),
@@ -676,7 +675,7 @@ impl Studio {
     }
     pub(super) fn transfer_body(&self, compact: bool, cx: &Context<Self>) -> Div {
         let t = &self.transfer;
-        let mut modes = toolbar();
+        let mut modes = wrapping_toolbar();
         for (i, (mode, label)) in [
             (Method::Create, tr("复制到新表")),
             (Method::Append, tr("追加到已有表")),
@@ -686,9 +685,8 @@ impl Studio {
         .enumerate()
         {
             modes = modes.child(
-                chip(("transfer-mode", i))
+                choice_chip(("transfer-mode", i), t.method == mode)
                     .child(label)
-                    .when(t.method == mode, |b| b.bg(selected()).text_color(accent()))
                     .on_click(cx.listener(move |s, _, _, cx| {
                         if s.busy.is_none() {
                             s.transfer.method = mode;
@@ -738,10 +736,10 @@ impl Studio {
             modes = modes.child(choice(
                 "transfer-max",
                 if compact { 146. } else { 156. },
-                tf!("上限 {} 行", "At most {} rows", t.limit),
+                tf!("上限 {} 行", "Max {} rows", t.limit),
                 limits
                     .iter()
-                    .map(|n| tf!("上限 {n} 行", "At most {n} rows"))
+                    .map(|n| tf!("上限 {n} 行", "Max {n} rows"))
                     .collect(),
                 cx,
                 move |s, i, _, _| {
@@ -814,15 +812,11 @@ impl Studio {
             .child(scroll_body(body))
             .child(
                 footer()
-                    .child(
-                        caption(if stream {
-                            tr("逐批校验全部数据，确认后分批提交。需要源表有主键。")
-                        } else {
-                            tr("预览期间不会写入目标库。超过上限时停止。")
-                        })
-                        .flex_1()
-                        .truncate(),
-                    )
+                    .child(footer_note(if stream {
+                        tr("逐批校验全部数据，确认后分批提交。需要源表有主键。")
+                    } else {
+                        tr("预览期间不会写入目标库。超过上限时停止。")
+                    }))
                     .child(
                         action_btn(
                             "transfer-preview",

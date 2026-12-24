@@ -188,7 +188,7 @@ impl Studio {
                     div()
                         .flex_1()
                         .min_w_0()
-                        .child(Input::new(&group.name).small().aria_label(tr("分组名称"))),
+                        .child(text_field(&group.name).aria_label(tr("分组名称"))),
                 )
                 .when(group.current.is_some(), |r| {
                     r.child(
@@ -230,11 +230,7 @@ impl Studio {
         root = root.child(self.table_picker(cx));
         root.child(
             footer()
-                .child(
-                    caption(tr("仅保存本地分组，同一对象可加入多个分组。"))
-                        .flex_1()
-                        .truncate(),
-                )
+                .child(footer_note(tr("仅保存本地分组，同一对象可加入多个分组。")))
                 .child(
                     tool("groups-reload", I::RefreshCw, tr("重载"))
                         .disabled(self.busy.is_some())

@@ -217,7 +217,7 @@ impl Studio {
             .border_color(line())
             .child(table_header().child(cell(
                 0.,
-                tf!("执行顺序 · {n} 个阶段", "Execution order · {n} stages"),
+                tf!("执行顺序 · {n} 个阶段", "Execution order · stages: {n}"),
             )));
         left = left.child(if n == 0 {
             blank(I::Layers, tr("管道为空"), tr("在右侧配置并添加第一个阶段"))

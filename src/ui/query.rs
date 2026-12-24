@@ -261,7 +261,7 @@ impl Workspace {
                     completed_results = Some(r);
                     *output.lock() = tf!(
                         "{count} 行 · {}",
-                        "{count} rows · {}",
+                        "Rows: {count} · {}",
                         duration_label(elapsed)
                     );
                     *notice.lock() = tr("查询完成").into();

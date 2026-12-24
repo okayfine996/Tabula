@@ -283,12 +283,11 @@ impl Studio {
                                 }),
                             )),
                     )
-                    .child(
-                        Input::new(&arg.value)
-                            .small()
-                            .disabled(arg.null)
-                            .aria_label(tf!("参数 {}", "Parameter {}", arg.name)),
-                    ),
+                    .child(text_field(&arg.value).disabled(arg.null).aria_label(tf!(
+                        "参数 {}",
+                        "Parameter {}",
+                        arg.name
+                    ))),
             );
         }
         let reason = d.reason(&self.active.config);
@@ -365,9 +364,8 @@ impl Studio {
                 column()
                     .px_2()
                     .child(
-                        chip(("debug-frame", level as usize))
+                        choice_chip(("debug-frame", level as usize), current)
                             .w_full()
-                            .when(current, |r| r.bg(selected()).text_color(accent()))
                             .child(
                                 div()
                                     .text_xs()
@@ -421,6 +419,7 @@ impl Studio {
                     .child(
                         row()
                             .id(("dbg-var", index))
+                            .map(pressable)
                             .cursor_pointer()
                             .gap_1()
                             .hover(|b| b.bg(hover()))
@@ -701,7 +700,7 @@ impl Studio {
             footer()
                 .h(px(40.))
                 .child(dot(danger()).size(px(8.)))
-                .child(caption(tf!("{count} 个断点", "{count} breakpoints")))
+                .child(caption(tf!("{count} 个断点", "Breakpoints: {count}")))
                 .when(!d.live() && count > 0, |r| {
                     r.child(tool("clear-breaks", I::X, tr("清空")).on_click(cx.listener(
                         |s, _, _, cx| {

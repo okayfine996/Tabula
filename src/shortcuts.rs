@@ -1,12 +1,21 @@
 //! Settings, displayed shortcut hints, and GPUI bindings share this registry.
-use std::collections::{BTreeMap, HashSet};
+use std::{
+    collections::{BTreeMap, HashSet},
+    rc::Rc,
+};
 
-use gpui_kit::{Action, App, KeyBinding, Keystroke, OperatingSystem};
+use gpui_kit::{Action, App, KeyBinding, KeyBindingContextPredicate, Keystroke, OperatingSystem};
 
 use crate::{
     i18n::{tf, tr},
     ui,
 };
+
+/// The key context around everything in the main window.
+pub const WORKSPACE_CONTEXT: &str = "TabulaWorkspace";
+/// The key context around a tool, beside the queries or in its own window.
+pub const TOOL_CONTEXT: &str = "TabulaStudio";
+const ESCAPE: &str = "escape";
 
 pub type Overrides = BTreeMap<String, String>;
 
@@ -237,7 +246,7 @@ pub fn validate(overrides: &Overrides) -> Result<(), String> {
     }
     for entry in SHORTCUTS {
         for key in entry.keys(overrides) {
-            if key == "escape" && entry.id == "stop_query" {
+            if key == ESCAPE && entry.id == "stop_query" {
                 continue;
             }
             let normalized = parse(key)?.unparse(OperatingSystem::Mac);
@@ -258,6 +267,11 @@ pub fn validate(overrides: &Overrides) -> Result<(), String> {
 /// component contexts and any plugin keymaps registered since startup.
 pub fn install(overrides: &Overrides, cx: &mut App) -> anyhow::Result<()> {
     validate(overrides).map_err(anyhow::Error::msg)?;
+    // A binding without a context goes before the bindings of every component. That is right for a
+    // key combination, but Escape has to close an open menu or picker first.
+    let outermost: Rc<KeyBindingContextPredicate> =
+        KeyBindingContextPredicate::parse(&format!("{WORKSPACE_CONTEXT} || {TOOL_CONTEXT}"))?
+            .into();
     let mut ours = HashSet::new();
     let mut bindings = Vec::new();
     for entry in SHORTCUTS {
@@ -266,7 +280,7 @@ pub fn install(overrides: &Overrides, cx: &mut App) -> anyhow::Result<()> {
             bindings.push(KeyBinding::load(
                 key,
                 (entry.action)(),
-                None,
+                (key == ESCAPE).then(|| outermost.clone()),
                 false,
                 None,
                 cx,
@@ -277,7 +291,7 @@ pub fn install(overrides: &Overrides, cx: &mut App) -> anyhow::Result<()> {
         .key_bindings()
         .borrow()
         .bindings()
-        .filter(|b| b.predicate().is_some() || !ours.contains(&b.action().as_any().type_id()))
+        .filter(|b| !ours.contains(&b.action().as_any().type_id()))
         .cloned()
         .collect::<Vec<_>>();
     cx.clear_key_bindings();

@@ -748,7 +748,7 @@ fn heading(icon: I, title: impl Into<SharedString>) -> Div {
         .font_semibold()
         .text_color(ink())
         .child(glyph(icon, 15.).text_color(accent()))
-        .child(title.into())
+        .child(div().min_w_0().child(title.into()))
 }
 fn choice(
     id: impl Into<ElementId>,
@@ -823,6 +823,14 @@ fn footer() -> Div {
         .border_color(line())
         .flex_shrink_0()
 }
+/// A toolbar whose controls continue on a second line when the page is narrow.
+fn wrapping_toolbar() -> Div {
+    toolbar().h_auto().min_h(px(52.)).py_2().flex_wrap()
+}
+/// The text of a footer. It fills the row and gives way before the commands beside it do.
+fn footer_note(text: impl Into<SharedString>) -> Div {
+    caption(text).flex_1().min_w_0().truncate()
+}
 fn section() -> Div {
     column().p_4().gap_2().border_b_1().border_color(hairline())
 }
@@ -834,6 +842,7 @@ fn blank(icon: I, title: &str, description: &str) -> Div {
         .overflow_hidden()
         .items_center()
         .justify_center()
+        .px_4()
         .gap_2()
         .text_size(px(14.))
         .text_color(ink())
@@ -845,7 +854,7 @@ fn blank(icon: I, title: &str, description: &str) -> Div {
             }
         })
         .child(title.to_owned())
-        .child(caption(description.to_owned()))
+        .child(caption(description.to_owned()).text_center())
 }
 
 impl Render for Studio {
@@ -1182,8 +1191,7 @@ impl Studio {
         let save = open.clone();
         let copy = open.clone();
         footer()
-            .child(caption(tr("在查询编辑器中核对后执行")).truncate())
-            .child(div().flex_1())
+            .child(footer_note(tr("在查询编辑器中核对后执行")))
             .child(
                 icon_btn(
                     "copy-tool-sql",

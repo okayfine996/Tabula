@@ -57,8 +57,7 @@ impl Studio {
             .child(caption(tr("存储桶")))
             .child(
                 div().w(rems(if compact { 7. } else { 10. })).child(
-                    Input::new(&files.bucket)
-                        .small()
+                    text_field(&files.bucket)
                         .aria_label(tr("GridFS 存储桶"))
                         .disabled(busy),
                 ),
@@ -66,8 +65,7 @@ impl Studio {
             .child(self.bucket_picker(cx))
             .child(
                 div().flex_1().min_w_0().child(
-                    Input::new(&files.query)
-                        .small()
+                    text_field(&files.query)
                         .aria_label(tr("文件名筛选"))
                         .disabled(busy),
                 ),
@@ -204,7 +202,7 @@ impl Studio {
         content.child(
             caption(tf!(
                 "{} 字节 · {} 块{}",
-                "{} bytes · {} chunks{}",
+                "{} bytes · Chunks: {}{}",
                 file.size(),
                 file.chunks(),
                 file.sha256()
@@ -247,7 +245,7 @@ impl Studio {
                         tr("文件大小"),
                         tf!(
                             "{} 字节 · {} 块",
-                            "{} bytes · {} chunks",
+                            "{} bytes · Chunks: {}",
                             file.size(),
                             file.chunks()
                         ),
@@ -270,11 +268,9 @@ impl Studio {
         };
         let removing = matches!(change, Change::Delete(_));
         if !removing {
-            details = details.child(caption(tr("目标文件名"))).child(
-                Input::new(&self.gridfs.target)
-                    .small()
-                    .aria_label(tr("目标文件名")),
-            );
+            details = details
+                .child(caption(tr("目标文件名")))
+                .child(text_field(&self.gridfs.target).aria_label(tr("目标文件名")));
         }
         column().flex_1().child(scroll_body(details)).child(
             footer()
@@ -334,12 +330,11 @@ impl Studio {
         let prev = request.offset.saturating_sub(PAGE);
         let pager = footer()
             .h_11()
-            .child(caption(if list.items.is_empty() {
+            .child(footer_note(if list.items.is_empty() {
                 tr("没有文件").into()
             } else {
                 tf!("第 {start}–{end} 个版本", "Versions {start}–{end}")
             }))
-            .child(div().flex_1())
             .when(self.active.config.read_only, |r| {
                 r.child(caption(tr("只读连接")))
             })

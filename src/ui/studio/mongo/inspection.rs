@@ -138,7 +138,7 @@ impl Studio {
                 data.count
             )
         } else {
-            tf!("{} 条结果", "{} results", data.count)
+            tf!("{} 条结果", "Results: {}", data.count)
         };
         let body = if data.count == 0 {
             blank(

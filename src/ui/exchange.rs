@@ -529,7 +529,7 @@ fn choices<T: Copy + 'static>(
             for (name, value, selected) in &values {
                 let value = *value;
                 menu = menu.item(
-                    item(&owner, name.clone(), I::FileText, move |s, _, cx| {
+                    option_item(&owner, name.clone(), move |s, _, cx| {
                         edit(s, cx, |form| apply(form, value))
                     })
                     .checked(*selected),
@@ -571,7 +571,7 @@ impl Workspace {
                         for name in &names {
                             let key = name.clone();
                             menu = menu.item(
-                                item(&owner, name.clone(), I::FileText, move |s, _, cx| {
+                                option_item(&owner, name.clone(), move |s, _, cx| {
                                     edit(s, cx, |d| d.select(key.clone()))
                                 })
                                 .checked(name == &selected),
@@ -582,10 +582,9 @@ impl Workspace {
             )
             .child(
                 div().flex_1().min_w_0().child(
-                    Input::new(&self.fields.profile_name)
+                    text_field(&self.fields.profile_name)
                         .aria_label(tr("预设名称"))
-                        .disabled(disabled)
-                        .h(px(30.)),
+                        .disabled(disabled),
                 ),
             )
             .child(
@@ -703,11 +702,9 @@ impl Workspace {
                 bar = bar
                     .child(div().text_color(muted()).child(tr("跳过前")))
                     .child(
-                        div().w(px(70.)).child(
-                            Input::new(&self.fields.text_skip)
-                                .aria_label(tr("跳过行数"))
-                                .h(px(30.)),
-                        ),
+                        div()
+                            .w(px(70.))
+                            .child(text_field(&self.fields.text_skip).aria_label(tr("跳过行数"))),
                     )
                     .child(div().text_color(muted()).child(tr("行")));
             }
@@ -741,9 +738,8 @@ impl Workspace {
                     .child(div().text_color(muted()).child(tr("NULL 标记")))
                     .child(
                         div().flex_1().child(
-                            Input::new(&self.fields.text_null)
+                            text_field(&self.fields.text_null)
                                 .aria_label(tr("NULL 标记"))
-                                .h(px(30.))
                                 .disabled(opts.empty_null && form.writing()),
                         ),
                     ),
@@ -756,11 +752,9 @@ impl Workspace {
         if form.fixed {
             return group(tr("每列宽度"))
                 .child(
-                    div().flex_1().child(
-                        Input::new(&self.fields.text_widths)
-                            .aria_label(tr("每列字符数"))
-                            .h(px(30.)),
-                    ),
+                    div()
+                        .flex_1()
+                        .child(text_field(&self.fields.text_widths).aria_label(tr("每列字符数"))),
                 )
                 .child(
                     div()

@@ -564,7 +564,7 @@ impl Workspace {
                         let count = *progress_receiver.borrow_and_update();
                         if this.update(cx, |state, cx| {
                             if !state.restore_cancel.as_ref().is_some_and(|token| token.is_cancelled()) {
-                                *notice.lock() = tf!("正在执行 {filename} · {count} 条语句", "Running {filename} · {count} statements");
+                                *notice.lock() = tf!("正在执行 {filename} · {count} 条语句", "Running {filename} · Statements: {count}");
                             }
                             cx.notify();
                         }).is_err() {
@@ -653,7 +653,7 @@ impl Workspace {
                 Ok(Ok((path, tables, rows))) => {
                     *notice.lock() = tf!(
                         "已导出 {tables} 个对象、{rows} 行 · {}",
-                        "Exported {tables} objects, {rows} rows · {}",
+                        "Exported · Objects: {tables} · Rows: {rows} · {}",
                         path.file_name().unwrap_or_default().to_string_lossy()
                     );
                 }

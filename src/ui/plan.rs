@@ -180,19 +180,12 @@ impl Workspace {
             PlanMode::Graph => 1,
             PlanMode::Text => 2,
         };
-        let bar = row()
+        let bar = tab_strip_row()
             .w_full()
-            .h(px(41.))
-            .px_2()
+            .px_3()
             .gap_1()
-            .flex_shrink_0()
-            .border_b_1()
-            .border_color(line())
             .child(
-                TabBar::new("plan-mode-tabs")
-                    .underline()
-                    .small()
-                    .h_full()
+                tab_strip("plan-mode-tabs")
                     .bg(paper())
                     .selected_index(mode_ix)
                     .on_click(cx.listener(move |_, ix: &usize, _, cx| {
@@ -231,12 +224,11 @@ impl Workspace {
                 view.mode == PlanMode::Tree && report.scans > 0 && width > 390.,
                 |b| {
                     b.child(
-                        chip("plan-scans")
+                        choice_chip("plan-scans", view.scans)
                             .gap_1()
                             .text_color(warning())
-                            .when(view.scans, |c| c.bg(selected()))
                             .child(glyph(I::TriangleAlert, 14.))
-                            .child(tf!("{} 处扫描", "{} scans", report.scans))
+                            .child(tf!("{} 处扫描", "Scans: {}", report.scans))
                             .on_click(cx.listener(move |_, _, _, cx| {
                                 if let Some(v) = scans.lock().as_mut() {
                                     v.scans = !v.scans;
@@ -271,9 +263,8 @@ impl Workspace {
             .child(div().flex_1())
             .when(width > 500., |b| {
                 b.child(
-                    chip("plan-baseline")
+                    choice_chip("plan-baseline", has_baseline)
                         .gap_1()
-                        .when(has_baseline, |c| c.bg(selected()).text_color(accent()))
                         .child(if has_baseline {
                             tr("清除基线")
                         } else {
@@ -394,6 +385,7 @@ impl Workspace {
                     col = col.child(
                         column()
                             .id(("plan-graph-node", i))
+                            .map(pressable)
                             .w_full()
                             .p_2()
                             .gap_1()
@@ -557,6 +549,7 @@ impl Workspace {
             rows = rows.child(
                 row()
                     .id(("plan-step", i))
+                    .map(pressable)
                     .w_full()
                     .px_3()
                     .gap_2()

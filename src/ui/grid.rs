@@ -455,7 +455,6 @@ impl Workspace {
         let mut body = column()
             .flex_shrink_0()
             .px_3()
-            .gap_2()
             .py_2()
             .border_b_1()
             .border_color(line())
@@ -464,9 +463,7 @@ impl Workspace {
                     .gap_2()
                     .child(
                         div().min_w_0().flex_1().child(
-                            Input::new(filter)
-                                .small()
-                                .h(px(30.))
+                            text_field(filter)
                                 .disabled(locked)
                                 .aria_label(tf!("{language} 条件", "{language} filter"))
                                 .prefix(
@@ -493,6 +490,8 @@ impl Workspace {
                     .child(
                         Button::new("run-filter")
                             .small()
+                            .h(px(30.))
+                            .text_size(px(13.))
                             .icon(glyph(I::Funnel, 14.))
                             .label(tr("筛选"))
                             .disabled(locked)
@@ -538,13 +537,13 @@ impl Workspace {
                 .small()
                 .max_w(px((width * 0.27).clamp(106., 230.)))
                 .label(field.clone())
-                .icon(glyph(I::ChevronDown, 13.))
+                .dropdown_caret(true)
                 .dropdown_menu(move |mut menu, _, _| {
                     for name in &fields {
                         let name = name.clone();
                         let checked = name == field;
                         menu = menu.item(
-                            item(&owner, name.clone(), I::Columns2, move |s, _, cx| {
+                            option_item(&owner, name.clone(), move |s, _, cx| {
                                 s.condition_column = Some(name.clone());
                                 cx.notify();
                             })
@@ -556,11 +555,11 @@ impl Workspace {
             let op_picker = Button::new("filter-operator")
                 .small()
                 .label(OPERATORS[op])
-                .icon(glyph(I::ChevronDown, 13.))
+                .dropdown_caret(true)
                 .dropdown_menu(move |mut menu, _, _| {
                     for (ix, name) in OPERATORS.into_iter().enumerate() {
                         menu = menu.item(
-                            item(&op_owner, name, I::ListFilter, move |s, _, cx| {
+                            option_item(&op_owner, name, move |s, _, cx| {
                                 s.condition_operator = ix;
                                 cx.notify();
                             })
@@ -569,14 +568,15 @@ impl Workspace {
                     }
                     menu
                 });
+            // The space above belongs to the row, so it goes away when the row is collapsed.
             let condition_row = row()
+                .pt_2()
                 .gap_2()
                 .child(field_picker)
                 .child(op_picker)
                 .child(div().min_w_0().flex_1().when(op < 11, |r| {
                     r.child(
-                        Input::new(&self.fields.condition_value)
-                            .small()
+                        text_field(&self.fields.condition_value)
                             .disabled(locked)
                             .aria_label(if op == 10 {
                                 tr("最小值, 最大值")
@@ -600,7 +600,7 @@ impl Workspace {
             ));
         }
         if !self.visual_conditions.is_empty() {
-            body = body.child(row().gap_1().flex_wrap().children(
+            body = body.child(row().pt_2().gap_1().flex_wrap().children(
                 self.visual_conditions.iter().enumerate().map(|(i, cond)| {
                     row()
                         .gap_1()
@@ -693,28 +693,23 @@ impl Workspace {
             .ghost()
             .small()
             .label(tf!("每页 {size} 行", "{size} rows per page"))
-            .icon(glyph(I::ChevronDown, 13.))
+            .dropdown_caret(true)
             .disabled(locked)
             .dropdown_menu_with_anchor(Anchor::BottomRight, move |mut m, _, _| {
                 for n in [50, 100, 200, 500, 1000] {
                     m = m.item(
-                        item(
-                            &owner,
-                            tf!("{n} 行", "{n} rows"),
-                            I::Table2,
-                            move |s, _, cx| {
-                                if !s.grid_locked() {
-                                    s.page_size = n;
-                                    s.page_offset = 0;
-                                    s.apply_filter(cx);
-                                }
-                            },
-                        )
+                        option_item(&owner, tf!("{n} 行", "{n} rows"), move |s, _, cx| {
+                            if !s.grid_locked() {
+                                s.page_size = n;
+                                s.page_offset = 0;
+                                s.apply_filter(cx);
+                            }
+                        })
                         .checked(n == size),
                     );
                 }
                 m.separator().item(
-                    item(&owner, tr("精确统计总数"), I::Hash, |s, _, cx| {
+                    option_item(&owner, tr("精确统计总数"), |s, _, cx| {
                         if !s.grid_locked() {
                             s.estimated_count = !s.estimated_count;
                             s.apply_filter(cx);
@@ -855,7 +850,7 @@ impl Workspace {
             bar.child(glyph(I::CircleDot, 16.))
                 .child(div().flex_1().truncate().child(tf!(
                     "已暂存 {changed} 行修改",
-                    "{changed} changed rows staged"
+                    "Changed rows staged: {changed}"
                 )))
                 .child(
                     icon_btn("undo-grid", I::Undo2, tr("撤销最近的修改"))
@@ -892,7 +887,7 @@ impl Workspace {
         let table = self.selected_table.lock().clone().unwrap_or_default();
         let summary = tf!(
             "{active}  /  {table}     ·     新增 {}    更新 {}    删除 {}",
-            "{active}  /  {table}     ·     inserted {}    updated {}    deleted {}",
+            "{active}  /  {table}     ·     Inserted {}    Updated {}    Deleted {}",
             self.staged_row_inserts.len(),
             self.staged_row_edits.len(),
             self.staged_row_deletions.len()
@@ -907,7 +902,7 @@ impl Workspace {
                     .p_5()
                     .gap_3()
                     .child(div().text_sm().font_medium().child(summary))
-                    .child(sql.body(h, cx))
+                    .child(sql.body(h, self.session.language(), cx))
                     .child(
                         div()
                             .text_color(if reads_as_failure(&self.notice.lock()) {

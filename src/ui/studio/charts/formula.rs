@@ -131,8 +131,7 @@ impl Studio {
                     .child(caption(tr("计算字段")))
                     .child(
                         div().flex_1().min_w_0().child(
-                            Input::new(&draft.input)
-                                .small()
+                            text_field(&draft.input)
                                 .disabled(busy)
                                 .aria_label(tr("计算公式")),
                         ),

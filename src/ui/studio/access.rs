@@ -194,13 +194,10 @@ impl Studio {
         let mut body = column().p_2().gap_1();
         for &(i, user) in visible.iter().skip(offset).take(50) {
             body = body.child(
-                chip(("grant-person", i))
+                choice_chip(("grant-person", i), a.index == Some(i))
                     .w_full()
                     .h(px(34.))
                     .gap_2()
-                    .when(a.index == Some(i), |r| {
-                        r.bg(selected()).text_color(accent())
-                    })
                     .child(glyph(
                         if user.category == "角色" {
                             I::ShieldCheck
@@ -221,11 +218,9 @@ impl Studio {
             .border_r_1()
             .border_color(line())
             .child(
-                div().p_2().child(
-                    Input::new(&a.filter)
-                        .small()
-                        .aria_label(tr("筛选用户或角色")),
-                ),
+                div()
+                    .p_2()
+                    .child(text_field(&a.filter).aria_label(tr("筛选用户或角色"))),
             )
             .child(scroll_body(body))
             .child(
@@ -235,7 +230,7 @@ impl Studio {
                     .flex_shrink_0()
                     .border_t_1()
                     .border_color(line())
-                    .child(caption(tf!("{n} 项", "{n} items")))
+                    .child(caption(tf!("{n} 项", "Items: {n}")))
                     .child(div().flex_1())
                     .when(n > 50, |r| {
                         r.child(
@@ -276,11 +271,12 @@ impl Studio {
         }
         let foot = row()
             .px_3()
+            .gap_1()
             .h(px(39.))
             .flex_shrink_0()
             .border_t_1()
             .border_color(line())
-            .child(caption(if n < GRANT_LIMIT {
+            .child(footer_note(if n < GRANT_LIMIT {
                 tf!(
                     "{n} 条可见授权 · 不含全部继承权限",
                     "{n} visible grants · not all inherited permissions are included"
@@ -291,7 +287,6 @@ impl Studio {
                     "Only the first {n} grants · not all inherited permissions are included"
                 )
             }))
-            .child(div().flex_1())
             .when(n > 50, |r| {
                 r.child(
                     icon_btn("grant-prev", I::ChevronLeft, tr("上页"))
@@ -368,7 +363,13 @@ impl Studio {
                 .gap_2()
                 .flex_1()
                 .min_w_0()
-                .child(heading(I::User, user.label()).truncate())
+                .child(
+                    // The name matters more than the attributes, so those give way first.
+                    heading(I::User, user.label())
+                        .flex_shrink_0()
+                        .max_w(relative(0.7))
+                        .truncate(),
+                )
                 .child(caption(user.detail.clone()).truncate())
         } else {
             caption(tr("请选择用户"))
@@ -460,7 +461,7 @@ impl Studio {
                         .child(
                             div()
                                 .flex_1()
-                                .child(Input::new(&a.role).small().aria_label(tr("角色名称"))),
+                                .child(text_field(&a.role).aria_label(tr("角色名称"))),
                         )
                         .when(a.action != Action::CreateRole && !options.is_empty(), |r| {
                             r.child(choice(

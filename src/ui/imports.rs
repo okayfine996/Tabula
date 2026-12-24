@@ -92,7 +92,7 @@ impl Workspace {
                         });
                         *state.notice.lock() = tf!(
                             "已读取 {rows} 行，请核对字段映射。",
-                            "Read {rows} rows. Check the column mapping."
+                            "Rows read: {rows}. Check the column mapping."
                         );
                     }
                     Ok(Err(error)) | Err(error) => {
@@ -205,7 +205,7 @@ impl Workspace {
                         .await;
                     *notice.lock() = tf!(
                         "已导入 {affected} 行到 {}",
-                        "Imported {affected} rows into {}",
+                        "Imported into {} · Rows: {affected}",
                         preview.table
                     );
                     let _ = this.update(cx, |state, cx| {
@@ -329,7 +329,7 @@ impl Workspace {
                             let path = path.clone();
                             let next = next.clone();
                             m = m.item(
-                                item(&owner, name.clone(), I::FileText, move |s, _, cx| {
+                                option_item(&owner, name.clone(), move |s, _, cx| {
                                     s.reload_import_file(create, path.clone(), next.clone(), cx)
                                 })
                                 .checked(*checked),

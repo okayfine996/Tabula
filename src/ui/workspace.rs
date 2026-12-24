@@ -4,6 +4,7 @@ use super::*;
 use crate::{
     db::demo::{is_starter_sql, starter_sql},
     i18n::tf,
+    shortcuts::WORKSPACE_CONTEXT,
 };
 
 impl Render for Workspace {
@@ -634,6 +635,7 @@ impl Render for Workspace {
         let mut root = self
             .desktop(window, cx)
             .track_focus(&focus)
+            .key_context(WORKSPACE_CONTEXT)
             .capture_key_down(cx.listener(Self::overlay_key));
         #[cfg(target_os = "macos")]
         {
