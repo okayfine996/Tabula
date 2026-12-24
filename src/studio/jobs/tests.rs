@@ -8,12 +8,14 @@ use crate::studio::check_cancel;
 pub(super) struct TestSource {
     config: ConnectionConfig,
     db: Source,
+    mail: Option<Account>,
 }
 impl TestSource {
     pub(super) async fn demo() -> Result<Self> {
         Ok(Self {
             config: ConnectionConfig::demo(),
             db: crate::studio::demo().await?,
+            mail: None,
         })
     }
     fn step(&self, action: Action) -> Step {
@@ -33,6 +35,9 @@ impl Connector for TestSource {
         Ok(binding
             .resolve(std::slice::from_ref(&self.config))?
             .read_only)
+    }
+    fn mail(&self) -> Result<Account> {
+        self.mail.clone().context("no mail server")
     }
 }
 pub(super) fn job(source: &TestSource, dir: &Path) -> Result<Job> {
@@ -69,6 +74,9 @@ fn validation_rejects_credential_commands_writes_and_replaced_bindings() -> Resu
     );
     let mut cfg = ConnectionConfig::from_uri("live", "mysql://user:topsecret@host/test")?;
     let b = Binding::try_from(&cfg)?;
+    let mut profile = cfg.clone();
+    profile.profile_of = Some("parent".into());
+    assert_eq!(Binding::try_from(&profile)?.fingerprint, b.fingerprint);
     assert!(!serde_json::to_string(&b)?.contains("topsecret"));
     cfg.name = "new label".into();
     b.resolve(&[cfg.clone()])?;
@@ -150,11 +158,12 @@ async fn network() -> Result<TestSource> {
     ensure!(
         url.host_str() == Some("127.0.0.1")
             && url.port().is_some()
-            && matches!(url.path(), "/tabula_sandbox" | "/0")
+            && matches!(url.path(), "/tabula_sandbox" | "/0" | "/FREEPDB1")
     );
     Ok(TestSource {
         config: ConnectionConfig::from_uri("qa", &uri)?,
         db: crate::studio::checks::temporary().await?,
+        mail: None,
     })
 }
 
@@ -166,7 +175,12 @@ async fn live_job_steps_and_artifacts() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let folder = dir.path();
     let token = CancellationToken::new();
-    let table = "tabula_task_data";
+    // Oracle stores unquoted names in upper case.
+    let table = if db.kind == Db::Oracle {
+        "TABULA_TASK_DATA"
+    } else {
+        "tabula_task_data"
+    };
     let mut steps = vec![Action::Metrics, Action::Backup];
     let csv = Format::Stream(StreamFormat::Csv);
     let (query, cleanup, backup) = match db.kind {
@@ -231,6 +245,42 @@ async fn live_job_steps_and_artifacts() -> Result<()> {
             )
         }
     };
+    let relational = super::super::relational(&db.kind);
+    if relational {
+        let path = folder.join("changes.sql");
+        tokio::fs::write(
+            &path,
+            "INSERT INTO tabula_task_data VALUES (4,'Lima');\nUPDATE tabula_task_data SET \
+             city='Quito' WHERE id=4;\n",
+        )
+        .await?;
+        steps.extend([
+            Action::Script {
+                sql: "INSERT INTO tabula_task_data VALUES (5,'Oslo')".into(),
+            },
+            Action::SqlFile {
+                path,
+                destructive: false,
+            },
+            Action::Maintain {
+                task: maintenance::Task::Storage,
+                table: String::new(),
+            },
+            Action::Maintain {
+                task: maintenance::Task::Analyze,
+                table: table.into(),
+            },
+        ]);
+    }
+    if db.kind == Db::SqlServer {
+        use maintenance::Task::{CheckTable, Integrity, Rebuild};
+        steps.extend(
+            [Integrity, CheckTable, Rebuild].map(|task| Action::Maintain {
+                task,
+                table: table.into(),
+            }),
+        );
+    }
     steps.push(Action::Query {
         sql: query,
         format: csv,
@@ -242,8 +292,24 @@ async fn live_job_steps_and_artifacts() -> Result<()> {
                 .await
                 .with_context(|| title)?;
         }
-        if super::super::relational(&db.kind) {
-            assert_eq!(db.driver.count_rows(table, None).await?, 3);
+        if relational {
+            assert_eq!(db.driver.count_rows(table, None).await?, 5);
+            ensure!(folder.join("maintenance-01.csv").is_file());
+            let path = folder.join("unsafe.sql");
+            tokio::fs::write(&path, "DELETE FROM tabula_task_data;").await?;
+            let step = p.step(Action::SqlFile {
+                path,
+                destructive: false,
+            });
+            ensure!(
+                execute::run(&step, &p, folder, &token).await.is_err(),
+                "an unconfirmed DELETE must be refused"
+            );
+            let step = p.step(Action::Script {
+                sql: "BEGIN; INSERT INTO tabula_task_data VALUES (6,'Open')".into(),
+            });
+            ensure!(execute::run(&step, &p, folder, &token).await.is_err());
+            assert_eq!(db.driver.count_rows(table, None).await?, 5);
             ensure!(folder.join("model.svg").is_file());
         }
         ensure!(folder.join(backup).metadata()?.len() > 12);
@@ -282,11 +348,12 @@ impl Connector for Pair {
 #[tokio::test]
 #[ignore = "a pair of disposable servers launched by scripts/docker-tests.py"]
 async fn live_job_cross_server_sequence() -> Result<()> {
-    use crate::studio::checks::scratch;
+    use crate::studio::checks::{named, scratch};
     let a = network().await?;
     let b = TestSource {
         config: ConnectionConfig::from_uri("dest", &std::env::var("TABULA_TEST_DESTINATION_URI")?)?,
         db: scratch("TABULA_TEST_DESTINATION_URI").await?,
+        mail: None,
     };
     let dir = tempfile::tempdir()?;
     let provider = Arc::new(Pair(Arc::new(a), Arc::new(b)));
@@ -294,13 +361,19 @@ async fn live_job_cross_server_sequence() -> Result<()> {
         .0
         .db
         .driver
-        .execute_sql("CREATE TABLE job_items(id INT PRIMARY KEY)")
+        .execute_sql(&named(
+            &provider.0.db.kind,
+            "CREATE TABLE job_items(id INT PRIMARY KEY)",
+        ))
         .await?;
     provider
         .0
         .db
         .driver
-        .execute_sql("INSERT INTO job_items VALUES(1),(2)")
+        .execute_sql(&named(
+            &provider.0.db.kind,
+            "INSERT INTO job_items VALUES(1),(2)",
+        ))
         .await?;
     let mut recipe = Job::new("两库".into(), dir.path().into())?;
     recipe.steps = vec![
@@ -313,7 +386,10 @@ async fn live_job_cross_server_sequence() -> Result<()> {
             },
         }),
         provider.1.step(Action::Query {
-            sql: "SELECT COUNT(*) AS total FROM copy_job_items".into(),
+            sql: named(
+                &provider.1.db.kind,
+                "SELECT COUNT(*) AS total FROM copy_job_items",
+            ),
             format: Format::Stream(StreamFormat::Csv),
         }),
     ];
@@ -333,17 +409,147 @@ async fn live_job_cross_server_sequence() -> Result<()> {
             .trim(),
         "total\n2"
     );
+    let structure = provider.0.step(Action::Structure {
+        target: Binding::try_from(&provider.1.config)?,
+        alter: false,
+    });
+    let token = CancellationToken::new();
+    for expected in ["1 项变更", "结构一致"] {
+        let note = execute::run(&structure, provider.as_ref(), dir.path(), &token).await?;
+        ensure!(note.starts_with(expected), "{note}");
+    }
+    let created = &provider.1.db;
+    assert_eq!(created.schema("job_items").await?.columns.len(), 1);
+    created
+        .driver
+        .execute_sql(&named(&created.kind, "DROP TABLE job_items"))
+        .await?;
     provider
         .0
         .db
         .driver
-        .execute_sql("DROP TABLE job_items")
+        .execute_sql(&named(&provider.0.db.kind, "DROP TABLE job_items"))
         .await?;
     provider
         .1
         .db
         .driver
-        .execute_sql("DROP TABLE copy_job_items")
+        .execute_sql(&named(&provider.1.db.kind, "DROP TABLE copy_job_items"))
         .await?;
+    Ok(())
+}
+
+#[test]
+fn test_should_read_jobs_saved_before_notifications() -> Result<()> {
+    let job = Job::new("旧任务".into(), std::env::temp_dir())?;
+    let text = serde_json::to_string(&job)?;
+    assert!(!text.contains("notify"));
+    let mut job = serde_json::from_str::<Job>(&text)?;
+    assert_eq!(job.notify, None);
+    job.steps.push(Step {
+        source: Binding::try_from(&ConnectionConfig::demo())?,
+        action: Action::Backup,
+    });
+    job.validate()?;
+    job.notify = Some(Notify {
+        to: vec!["a@example.test".into()],
+        on_success: false,
+        on_failure: false,
+        attach: false,
+    });
+    assert!(job.validate().is_err());
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "a disposable mail server launched by scripts/docker-tests.py --mail"]
+async fn live_job_mail_notification() -> Result<()> {
+    let var = |name: &str| std::env::var(format!("TABULA_TEST_SMTP_{name}"));
+    let mut server = mail::Server {
+        host: "localhost".into(),
+        port: var("PORT")?.parse()?,
+        security: if var("SECURITY")? == "tls" {
+            mail::Security::Tls
+        } else {
+            mail::Security::StartTls
+        },
+        username: "tabula".into(),
+        from: "Tabula <tabula@example.test>".into(),
+        ca: Some(var("CA")?.into()),
+    };
+    let mut source = TestSource::demo().await?;
+    source.mail = Some(Account {
+        server: server.clone(),
+        password: Some(var("PASSWORD")?.into()),
+    });
+    let dir = tempfile::tempdir()?;
+    let mut recipe = job(&source, dir.path())?;
+    recipe.notify = Some(Notify {
+        to: vec!["小陈 <chen@example.test>".into(), "ops@example.test".into()],
+        on_success: true,
+        on_failure: true,
+        attach: true,
+    });
+    let hub = Hub::default();
+    let last = |hub: &Hub| hub.status(&recipe.id).history[0].clone();
+    hub.test_run(recipe.clone(), Arc::new(source), false, dir.path())
+        .await?;
+    let run = last(&hub);
+    assert!(run.ok);
+    assert_eq!(run.notice.as_deref(), Some("已通知 2 位收件人"));
+
+    let api = format!("http://127.0.0.1:{}/api/v1", var("API")?);
+    let inbox: serde_json::Value = reqwest::get(format!("{api}/messages"))
+        .await?
+        .json()
+        .await?;
+    let message = &inbox["messages"][0];
+    assert!(
+        message["Subject"]
+            .as_str()
+            .is_some_and(|s| s.contains("日报"))
+    );
+    assert_eq!(message["To"].as_array().map(Vec::len), Some(2));
+    assert_eq!(message["Attachments"], 2);
+
+    // A failure is reported without the server's error, which may contain row values.
+    let mut source = TestSource::demo().await?;
+    source.mail = Some(Account {
+        server: server.clone(),
+        password: Some(var("PASSWORD")?.into()),
+    });
+    let mut broken = recipe.clone();
+    broken.steps = vec![source.step(Action::Query {
+        sql: "SELECT secret_missing_field FROM orders".into(),
+        format: Format::Excel,
+    })];
+    hub.test_run(broken, Arc::new(source), false, dir.path())
+        .await?;
+    assert!(!last(&hub).ok);
+    let text = reqwest::get(format!("{api}/message/latest"))
+        .await?
+        .text()
+        .await?;
+    assert!(text.contains("失败") && !text.contains("secret_missing_field"));
+
+    // A rejected mail leaves the result of the run alone.
+    for (password, ca) in [("wrong", server.ca.take()), ("wrong", None)] {
+        let mut source = TestSource::demo().await?;
+        source.mail = Some(Account {
+            server: mail::Server {
+                ca: ca.clone(),
+                ..server.clone()
+            },
+            password: Some(password.into()),
+        });
+        hub.test_run(recipe.clone(), Arc::new(source), false, dir.path())
+            .await?;
+        let run = last(&hub);
+        assert!(run.ok);
+        assert!(
+            run.notice
+                .is_some_and(|note| note.starts_with("邮件未发送"))
+        );
+    }
     Ok(())
 }

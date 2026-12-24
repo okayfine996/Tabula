@@ -4,10 +4,15 @@ use dbtools::{
 };
 
 use super::*;
+use crate::i18n::{tf, tr};
+mod design;
 mod find;
+pub(in crate::ui::studio) mod gridfs;
+mod inspection;
 mod pipeline;
 
 pub(super) struct Mongo {
+    design: design::Designer,
     library: Option<Snapshot<Book>>,
     q: Query,
     name: Entity<InputState>,
@@ -24,6 +29,7 @@ pub(super) struct Mongo {
     stage_editor: Option<Entity<EditorState>>,
     edited: Option<usize>,
     preview: bool,
+    inspection: Option<inspection::Inspection>,
     store: bool,
     removing: Option<String>,
 }
@@ -46,10 +52,11 @@ impl Mongo {
     pub(super) fn new(w: &mut Window, cx: &mut Context<Studio>) -> Self {
         Self {
             library: None,
+            design: design::Designer::default(),
             q: Query::new(String::new()),
-            name: text_input("本地查询名称", "", w, cx),
-            path: text_input("字段路径，如 customer.city", "", w, cx),
-            arg: text_input("比较值", "", w, cx),
+            name: text_input(tr("本地查询名称"), "", w, cx),
+            path: text_input(tr("字段路径，如 customer.city"), "", w, cx),
+            arg: text_input(tr("比较值"), "", w, cx),
             op: 0,
             text: true,
             filter: text_input(r#"{"amount":{"$gte":100}}"#, "", w, cx),
@@ -61,6 +68,7 @@ impl Mongo {
             stage_editor: None,
             edited: None,
             preview: false,
+            inspection: None,
             store: false,
             removing: None,
         }
@@ -74,12 +82,12 @@ impl Mongo {
         q.limit = value(&self.limit, cx)
             .trim()
             .parse()
-            .map_err(|_| anyhow::anyhow!("返回条数需要正整数"))?;
+            .map_err(|_| anyhow::anyhow!(tr("返回条数需要正整数")))?;
         if !q.aggregate {
             q.skip = value(&self.skip, cx)
                 .trim()
                 .parse()
-                .map_err(|_| anyhow::anyhow!("跳过行数需要非负整数"))?;
+                .map_err(|_| anyhow::anyhow!(tr("跳过行数需要非负整数")))?;
         }
         Ok(q)
     }
@@ -103,6 +111,7 @@ impl Mongo {
         self.edited = None;
         self.stage_editor = None;
         self.preview = false;
+        self.inspection = None;
         self.store = false;
         self.removing = None;
     }
@@ -115,7 +124,7 @@ impl Studio {
         if self.mongo.library.is_none() {
             let cfg = self.active.config.clone();
             self.run(
-                "打开本地查询",
+                tr("打开本地查询"),
                 move |_| async move { Library::scoped("pipelines.json", &cfg)?.load::<Book>() },
                 |s, b, _| s.mongo.library = Some(b),
                 cx,
@@ -132,7 +141,7 @@ impl Studio {
         let cfg = self.active.config.clone();
         let name = value(&self.mongo.name, cx).trim().to_owned();
         if name.is_empty() {
-            self.error = Some("请输入查询名称".into());
+            self.error = Some(tr("请输入查询名称").into());
             cx.notify();
             return;
         }
@@ -144,7 +153,7 @@ impl Studio {
             });
             match q {
                 Err(e) => {
-                    self.error = Some(format!("{e:#}"));
+                    self.error = Some(error_text(&e));
                     cx.notify();
                     return;
                 }
@@ -153,16 +162,16 @@ impl Studio {
         }
         self.writing = true;
         self.run(
-            "正在更新本地查询",
+            tr("正在更新本地查询"),
             move |_| async move { Library::scoped("pipelines.json", &cfg)?.save(book) },
             move |s, b, _| {
                 s.mongo.library = Some(b);
                 s.mongo.store = false;
                 s.mongo.removing = None;
                 s.message = Some(if remove {
-                    format!("已移除 · {name}")
+                    tf!("已移除 · {name}", "Removed · {name}")
                 } else {
-                    format!("已保存到本机 · {name}")
+                    tf!("已保存到本机 · {name}", "Saved on this computer · {name}")
                 });
             },
             cx,
@@ -171,7 +180,7 @@ impl Studio {
     fn mongo_bar(&self, compact: bool, cx: &Context<Self>) -> Div {
         let m = &self.mongo;
         let q = &m.q;
-        let mut lists = vec!["新建查询".to_owned()];
+        let mut lists = vec![tr("新建查询").to_owned()];
         if let Some(b) = &m.library {
             lists.extend(b.data.queries.iter().map(|q| q.name.clone()))
         }
@@ -181,7 +190,7 @@ impl Studio {
                 "query-coll",
                 if compact { 142. } else { 202. },
                 if q.collection.is_empty() {
-                    "选择集合".to_owned()
+                    tr("选择集合").to_owned()
                 } else {
                     q.collection.clone()
                 },
@@ -194,7 +203,7 @@ impl Studio {
                 },
             ))
             .child(separator());
-        for (i, label) in ["查找", "聚合管道"].into_iter().enumerate() {
+        for (i, label) in [tr("查找"), tr("聚合管道")].into_iter().enumerate() {
             bar = bar.child(
                 chip(("mongo-tab", i))
                     .when(!m.preview && q.aggregate == (i == 1), |r| {
@@ -213,18 +222,27 @@ impl Studio {
         bar.child(
             chip("mongo-show")
                 .when(m.preview, |r| r.bg(selected()).text_color(accent()))
-                .child("命令")
+                .child(tr("命令"))
                 .on_click(cx.listener(|s, _, _, cx| {
                     s.mongo.preview = true;
                     s.error = None;
                     cx.notify()
                 })),
         )
+        .child(
+            tool("mongo-schema-validator", I::ShieldCheck, tr("校验规则…"))
+                .disabled(
+                    q.collection.is_empty()
+                        || self.busy.is_some()
+                        || self.views.contains(&q.collection),
+                )
+                .on_click(cx.listener(|s, _, w, cx| s.design_validation(w, cx))),
+        )
         .child(div().flex_1())
         .child(choice(
             "mongo-saved",
             if compact { 108. } else { 144. },
-            "本地查询",
+            tr("本地查询"),
             lists,
             cx,
             |s, i, w, cx| {
@@ -245,7 +263,7 @@ impl Studio {
             },
         ))
         .child(
-            tool("mongo-save", I::Save, "保存")
+            tool("mongo-save", I::Save, tr("保存"))
                 .disabled(m.library.is_none())
                 .on_click(cx.listener(|s, _, _, cx| {
                     s.mongo.store = !s.mongo.store;
@@ -261,6 +279,9 @@ impl Studio {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
+        if self.mongo.inspection.is_some() {
+            return self.inspection_body(w, cx);
+        }
         let mut out = column().size_full().child(self.mongo_bar(compact, cx));
         let m = &self.mongo;
         if m.store {
@@ -271,16 +292,16 @@ impl Studio {
                 .is_some_and(|b| b.data.queries.iter().any(|q| q.name == current.trim()));
             out = out.child(
                 toolbar()
-                    .child(field(&m.name, "本地查询名称", 0.))
+                    .child(field(&m.name, tr("本地查询名称"), 0.))
                     .when(exists, |b| {
                         b.child(
                             tool(
                                 "pipeline-remove",
                                 I::Trash,
                                 if m.removing.as_deref() == Some(current.trim()) {
-                                    "确认移除"
+                                    tr("确认移除")
                                 } else {
-                                    "移除"
+                                    tr("移除")
                                 },
                             )
                             .on_click(cx.listener(|s, _, _, cx| {
@@ -299,22 +320,20 @@ impl Studio {
                             "save-pipeline",
                             I::Save,
                             if exists {
-                                "更新查询"
+                                tr("更新查询")
                             } else {
-                                "保存查询"
+                                tr("保存查询")
                             },
                         )
                         .disabled(current.trim().is_empty())
                         .on_click(cx.listener(|s, _, _, cx| s.save_pipeline(false, cx))),
                     )
-                    .child(
-                        icon_btn("close-pipeline-save", I::X, "关闭").on_click(cx.listener(
-                            |s, _, _, cx| {
-                                s.mongo.store = false;
-                                cx.notify()
-                            },
-                        )),
-                    ),
+                    .child(icon_btn("close-pipeline-save", I::X, tr("关闭")).on_click(
+                        cx.listener(|s, _, _, cx| {
+                            s.mongo.store = false;
+                            cx.notify()
+                        }),
+                    )),
             );
         }
         if m.preview {
@@ -323,13 +342,13 @@ impl Studio {
                 Ok(json) => out
                     .child(self.sql_preview(&json, w, cx))
                     .child(self.sql_actions(Some(json), "query.json", cx)),
-                Err(e) => out.child(blank(I::Braces, "命令尚未就绪", &format!("{e:#}"))),
+                Err(e) => out.child(blank(I::Braces, tr("命令尚未就绪"), &error_text(&e))),
             };
         }
         let aggregate = m.q.aggregate;
         let footer = footer()
             .child(
-                tool("job-aggregate", I::Clock, "加入批处理")
+                tool("job-aggregate", I::Clock, tr("加入批处理"))
                     .disabled(self.busy.is_some() || m.q.collection.is_empty())
                     .on_click(cx.listener(|s, _, w, cx| {
                         match s.mongo.query(cx).and_then(|q| q.json()) {
@@ -344,7 +363,7 @@ impl Studio {
                                 cx,
                             ),
                             Err(e) => {
-                                s.error = Some(format!("{e:#}"));
+                                s.error = Some(error_text(&e));
                                 cx.notify();
                             }
                         }
@@ -352,28 +371,39 @@ impl Studio {
             )
             .when(!aggregate, |r| {
                 r.child(
-                    tool("as-stages", I::Workflow, "转为管道")
+                    tool("as-stages", I::Workflow, tr("转为管道"))
                         .on_click(cx.listener(|s, _, w, cx| s.convert_find(w, cx))),
                 )
             })
             .when(aggregate, |r| {
-                r.child(caption("结果末尾自动追加 $limit").truncate())
+                r.child(
+                    tool("mongo-save-view", I::Layers, tr("创建视图…"))
+                        .tooltip(tr("使用启用的阶段创建视图，不包含自动追加的结果上限"))
+                        .disabled(
+                            self.busy.is_some()
+                                || self.active.config.read_only
+                                || m.q.collection.is_empty()
+                                || !m.q.stages.iter().any(|s| s.enabled)
+                                || self.views.contains(&m.q.collection),
+                        )
+                        .on_click(cx.listener(|s, _, w, cx| s.design_pipeline_view(w, cx))),
+                )
             })
             .child(div().flex_1())
             .when(!aggregate, |r| {
-                r.child(caption("跳过"))
-                    .child(field(&m.skip, "跳过文档数", 64.))
+                r.child(caption(tr("跳过")))
+                    .child(field(&m.skip, tr("跳过文档数"), 64.))
             })
-            .child(caption("返回"))
-            .child(field(&m.limit, "最多返回", 72.))
+            .child(caption(tr("返回")))
+            .child(field(&m.limit, tr("最多返回"), 72.))
             .child(
                 action_btn(
                     "run-mongo",
                     I::Play,
                     if aggregate {
-                        "运行管道"
+                        tr("运行管道")
                     } else {
-                        "运行查询"
+                        tr("运行查询")
                     },
                 )
                 .disabled(self.busy.is_some() || m.q.collection.is_empty())
@@ -381,7 +411,7 @@ impl Studio {
                     match s.mongo.query(cx).and_then(|q| q.json()) {
                         Ok(json) => s.to_editor(json, true, w, cx),
                         Err(e) => {
-                            s.error = Some(format!("{e:#}"));
+                            s.error = Some(error_text(&e));
                             cx.notify()
                         }
                     }

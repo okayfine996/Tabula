@@ -20,58 +20,86 @@ pub fn init(cx: &mut App) {
     cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
 }
 
-/// Rebuild after a keymap change so AppKit's key equivalents stay in sync.
+/// Rebuild after a keymap or locale change so AppKit menus stay in sync.
 pub fn refresh(cx: &App) {
+    let locale = crate::i18n::current();
+    let label = |key| crate::i18n::menu(locale, key);
     cx.set_menus([
         Menu::new("Tabula").items([
-            Item::action("设置…", ui::OpenPreferences),
+            Item::action(label("menu.about"), ui::ShowAbout),
+            Item::action(label("menu.check_updates"), ui::CheckForUpdates),
             Item::separator(),
-            Item::os_submenu("服务", SystemMenuType::Services),
+            Item::action(label("menu.settings"), ui::OpenPreferences),
             Item::separator(),
-            Item::action("隐藏 Tabula", HideTabula),
-            Item::action("隐藏其他", HideOthers),
-            Item::action("全部显示", ShowAll),
+            Item::os_submenu(label("menu.services"), SystemMenuType::Services),
             Item::separator(),
-            Item::action("退出 Tabula", ui::QuitWorkspace),
+            Item::action(label("menu.hide"), HideTabula),
+            Item::action(label("menu.hide_others"), HideOthers),
+            Item::action(label("menu.show_all"), ShowAll),
+            Item::separator(),
+            Item::action(label("menu.quit"), ui::QuitWorkspace),
         ]),
-        Menu::new("文件").items([
-            Item::action("新建连接…", ui::NewConnection),
-            Item::action("新建查询", ui::NewQuery),
-            Item::action("打开 SQL 脚本…", ui::OpenScript),
-            Item::action("保存脚本或预览修改…", ui::CommitGridChanges),
+        Menu::new(label("menu.file")).items([
+            Item::action(label("menu.new_connection"), ui::NewConnection),
+            Item::action(label("menu.new_query"), ui::NewQuery),
+            Item::action(label("menu.open_script"), ui::OpenScript),
+            Item::action(label("menu.save_or_commit"), ui::CommitGridChanges),
             Item::separator(),
-            Item::action("关闭标签", ui::CloseQueryTab),
-            Item::action("重新打开已关闭的查询", ui::ReopenQuery),
+            Item::action(label("menu.close_tab"), ui::CloseQueryTab),
+            Item::action(label("menu.reopen_query"), ui::ReopenQuery),
         ]),
-        Menu::new("编辑").items([
-            Item::os_action("撤销", input::Undo, OsAction::Undo),
-            Item::os_action("重做", input::Redo, OsAction::Redo),
+        Menu::new(label("menu.edit")).items([
+            Item::os_action(label("menu.undo"), input::Undo, OsAction::Undo),
+            Item::os_action(label("menu.redo"), input::Redo, OsAction::Redo),
             Item::separator(),
-            Item::os_action("剪切", input::Cut, OsAction::Cut),
-            Item::os_action("复制", input::Copy, OsAction::Copy),
-            Item::os_action("粘贴", input::Paste, OsAction::Paste),
-            Item::os_action("全选", input::SelectAll, OsAction::SelectAll),
+            Item::os_action(label("menu.cut"), input::Cut, OsAction::Cut),
+            Item::os_action(label("menu.copy"), input::Copy, OsAction::Copy),
+            Item::os_action(label("menu.paste"), input::Paste, OsAction::Paste),
+            Item::os_action(
+                label("menu.select_all"),
+                input::SelectAll,
+                OsAction::SelectAll,
+            ),
             Item::separator(),
-            Item::action("查找", input::Search),
+            Item::action(label("menu.find"), input::Search),
         ]),
-        Menu::new("查询").items([
-            Item::action("执行当前语句或选区", ui::ExecuteQuery),
-            Item::action("执行全部语句", ui::ExecuteAllQuery),
-            Item::action("停止执行", ui::StopQuery),
-            Item::separator(),
-            Item::action("刷新", ui::RefreshObjects),
+        Menu::new(label("menu.connection")).items([
+            Item::action(label("menu.new_connection"), ui::NewConnection),
+            Item::action(label("menu.refresh"), ui::RefreshObjects),
         ]),
-        Menu::new("显示").items([
-            Item::action("命令面板", ui::ToggleCommandPalette),
-            Item::action("搜索数据库对象", ui::SearchObjects),
+        Menu::new(label("menu.query")).items([
+            Item::action(label("menu.run_current"), ui::ExecuteQuery),
+            Item::action(label("menu.run_all"), ui::ExecuteAllQuery),
+            Item::action(label("menu.stop"), ui::StopQuery),
             Item::separator(),
-            Item::action("专注模式", ui::ToggleFocus),
-            Item::action("切换侧栏", ui::ToggleSidebar),
-            Item::action("切换单元格检查器", ui::ToggleInspector),
-            Item::action("切换查询日志", ui::ToggleQueryLog),
-            Item::separator(),
-            Item::action("切换全屏幕", Fullscreen),
+            Item::action(label("menu.refresh"), ui::RefreshObjects),
         ]),
-        Menu::new("窗口").items([Item::action("最小化", Minimize), Item::action("缩放", Zoom)]),
+        Menu::new(label("menu.tools")).items([
+            Item::action(label("menu.command_palette"), ui::ToggleCommandPalette),
+            Item::action(label("menu.search_objects"), ui::SearchObjects),
+            Item::separator(),
+            Item::action(label("menu.settings"), ui::OpenPreferences),
+        ]),
+        Menu::new(label("menu.view")).items([
+            Item::action(label("menu.command_palette"), ui::ToggleCommandPalette),
+            Item::action(label("menu.search_objects"), ui::SearchObjects),
+            Item::separator(),
+            Item::action(label("menu.focus_mode"), ui::ToggleFocus),
+            Item::action(label("menu.toggle_sidebar"), ui::ToggleSidebar),
+            Item::action(label("menu.toggle_inspector"), ui::ToggleInspector),
+            Item::action(label("menu.toggle_query_log"), ui::ToggleQueryLog),
+            Item::separator(),
+            Item::action(label("menu.fullscreen"), Fullscreen),
+        ]),
+        Menu::new(label("menu.window")).items([
+            Item::action(label("menu.minimize"), Minimize),
+            Item::action(label("menu.zoom"), Zoom),
+        ]),
+        Menu::new(label("menu.help")).items([
+            Item::action(label("menu.guide"), ui::OpenGuide),
+            Item::action(label("menu.report_issue"), ui::ReportIssue),
+            Item::separator(),
+            Item::action(label("menu.open_logs"), ui::OpenLogs),
+        ]),
     ]);
 }

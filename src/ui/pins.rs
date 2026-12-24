@@ -2,6 +2,7 @@
 //! Published result indices contain live results first, followed by pins.
 //! Batch reports and query history always see the live results alone.
 use super::*;
+use crate::i18n::{tf, tr};
 
 pub(super) struct Pin {
     stamp: String,
@@ -53,7 +54,7 @@ impl Workspace {
         };
         drop(results);
         self.select_result(index, cx);
-        *self.notice.lock() = "已固定结果 · 同一标签再次运行后仍可查看".into();
+        *self.notice.lock() = tr("已固定结果 · 同一标签再次运行后仍可查看").into();
     }
 
     fn unpin(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -99,7 +100,7 @@ impl Workspace {
             && self.running_editor != Some(tab.state.entity_id());
         let pins = &tab.presentation.pins;
         if pins.is_empty() {
-            return icon_btn("pin-result", I::Pin, "固定当前结果 · 本次会话有效")
+            return icon_btn("pin-result", I::Pin, tr("固定当前结果 · 本次会话有效"))
                 .disabled(!enabled)
                 .on_click(cx.listener(|s, _, _, cx| s.pin_result(cx)))
                 .into_any_element();
@@ -107,14 +108,22 @@ impl Workspace {
         let labels = pins
             .iter()
             .enumerate()
-            .map(|(i, p)| format!("固定 {} · {} 行 · {}", i + 1, p.set.rows.len(), p.stamp))
+            .map(|(i, p)| {
+                tf!(
+                    "固定 {} · {} 行 · {}",
+                    "Pinned {} · {} rows · {}",
+                    i + 1,
+                    p.set.rows.len(),
+                    p.stamp
+                )
+            })
             .collect::<Vec<_>>();
         let selected = (!message)
             .then(|| tab.selected_result.checked_sub(live))
             .flatten();
         let title = match selected {
-            Some(i) => format!("固定 {}", i + 1),
-            None => format!("已固定 {}", labels.len()),
+            Some(i) => tf!("固定 {}", "Pinned {}", i + 1),
+            None => tf!("已固定 {}", "{} pinned", labels.len()),
         };
         let owner = cx.entity();
         (if compact {
@@ -130,16 +139,19 @@ impl Workspace {
                 menu = menu
                     .item(item(
                         &owner,
-                        "取消固定此结果",
+                        tr("取消固定此结果"),
                         I::PinOff,
                         move |s, _, cx| s.unpin(i, cx),
                     ))
                     .separator();
             } else if !message {
                 menu = menu
-                    .item(item(&owner, "固定当前结果", I::Pin, |s, _, cx| {
-                        s.pin_result(cx)
-                    }))
+                    .item(item(
+                        &owner,
+                        tr("固定当前结果"),
+                        I::Pin,
+                        |s, _, cx| s.pin_result(cx),
+                    ))
                     .separator();
             }
             for (i, label) in labels.iter().enumerate() {

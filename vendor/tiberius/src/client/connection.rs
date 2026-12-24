@@ -55,6 +55,8 @@ where
 {
     transport: Framed<MaybeTlsStream<S>, PacketCodec>,
     flushed: bool,
+    /// A request was only partly written, for example because its future was dropped.
+    sending: bool,
     context: Context,
     buf: BytesMut,
 }
@@ -85,6 +87,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
             transport,
             context,
             flushed: false,
+            sending: false,
             buf: BytesMut::new(),
         };
 
@@ -167,6 +170,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
         E: Sized + Encode<BytesMut>,
     {
         self.flushed = false;
+        self.sending = true;
         let packet_size = (self.context.packet_size() as usize) - HEADER_BYTES;
 
         let mut payload = BytesMut::new();
@@ -192,8 +196,52 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
         }
 
         self.flush_sink().await?;
+        self.sending = false;
 
         Ok(())
+    }
+
+    /// Interrupts the running request and reads up to its acknowledgement. See [MS-TDS] 2.2.1.7
+    /// and 3.2.5.
+    pub(crate) async fn attention(&mut self) -> crate::Result<()> {
+        // The final DONE token: type, status, command and row count.
+        const DONE_LEN: usize = 1 + 2 + 2 + 8;
+        const ATTENTION: u16 = 1 << 5;
+
+        if self.sending {
+            return Err(crate::Error::Protocol(
+                "the request was only partly sent".into(),
+            ));
+        }
+        self.buf.clear();
+        let id = self.context.next_packet_id();
+        self.write_to_wire(PacketHeader::attention(id), BytesMut::new())
+            .await?;
+        self.flush_sink().await?;
+
+        let mut tail: Vec<u8> = Vec::new();
+        while let Some(packet) = self.try_next().await? {
+            let last = packet.is_last();
+            let (_, payload) = packet.into_parts();
+            tail.extend_from_slice(&payload[payload.len().saturating_sub(DONE_LEN)..]);
+            tail.drain(..tail.len().saturating_sub(DONE_LEN));
+            if !last {
+                continue;
+            }
+            // The interrupted response may end in a message of its own before the acknowledgement.
+            if let [kind, low, high, ..] = tail[..] {
+                if tail.len() == DONE_LEN
+                    && kind == codec::TokenType::Done as u8
+                    && u16::from_le_bytes([low, high]) & ATTENTION != 0
+                {
+                    return Ok(());
+                }
+            }
+            tail.clear();
+        }
+        Err(crate::Error::Protocol(
+            "the connection closed before the request was cancelled".into(),
+        ))
     }
 
     /// Sends a packet of data to the database.
@@ -466,6 +514,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
                 transport,
                 context,
                 flushed: false,
+                sending: false,
                 buf: BytesMut::new(),
             })
         } else {

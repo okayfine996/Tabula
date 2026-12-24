@@ -11,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 use super::{
     Source,
     changes::{Change, Destination, Plan},
-    check_cancel, short_value,
+    check_cancel, listed_name, short_value,
     transfer::portable_table,
 };
 use crate::{
@@ -21,6 +21,7 @@ use crate::{
         schema::{TableColumn, TableSchema},
         value::DbValue,
     },
+    i18n::{tf, tr},
     import,
 };
 
@@ -42,50 +43,91 @@ pub enum Rule {
     Uuid,
     Reference,
     Json,
+    Company,
+    Address,
+    City,
+    Country,
+    CreditCard,
+    Iban,
+    Ipv4,
+    Url,
+    Lorem,
+    Status,
+    Currency,
+    Percentage,
+    Semver,
+    Username,
+    ColorHex,
     Keep,
     Cover,
     Edges,
     Alias,
     MaskedEmail,
+    NumericNoise,
+    DateShift,
+    HashToken,
+    RegexMask,
     Fixed,
     Null,
 }
 impl Rule {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Omit => "使用默认值",
-            Self::Sequence => "递增整数",
-            Self::Next => "最大值后递增",
-            Self::Numbers => "区间整数",
-            Self::Decimal => "两位小数",
-            Self::Date => "递增日期",
-            Self::DateTime => "递增时间",
-            Self::Labels => "示例姓名",
-            Self::Email => "示例邮箱",
-            Self::Phone => "示例号码",
-            Self::Word => "前缀 + 编号",
-            Self::Choice => "枚举值",
-            Self::Boolean => "布尔值",
+            Self::Omit => tr("使用默认值"),
+            Self::Sequence => tr("递增整数"),
+            Self::Next => tr("最大值后递增"),
+            Self::Numbers => tr("区间整数"),
+            Self::Decimal => tr("两位小数"),
+            Self::Date => tr("递增日期"),
+            Self::DateTime => tr("递增时间"),
+            Self::Labels => tr("示例姓名"),
+            Self::Email => tr("示例邮箱"),
+            Self::Phone => tr("示例号码"),
+            Self::Word => tr("前缀 + 编号"),
+            Self::Choice => tr("枚举值"),
+            Self::Boolean => tr("布尔值"),
             Self::Uuid => "UUID",
-            Self::Reference => "已有外键",
-            Self::Json => "JSON 对象",
-            Self::Keep => "保留",
-            Self::Cover => "全部遮盖",
-            Self::Edges => "保留首尾",
-            Self::Alias => "随机代号",
-            Self::MaskedEmail => "替换邮箱",
-            Self::Fixed => "固定值",
-            Self::Null => "设为 NULL",
+            Self::Reference => tr("已有外键"),
+            Self::Json => tr("JSON 对象"),
+            Self::Company => tr("公司名称"),
+            Self::Address => tr("街道地址"),
+            Self::City => tr("城市"),
+            Self::Country => tr("国家/地区"),
+            Self::CreditCard => tr("银行卡号 (Luhn)"),
+            Self::Iban => tr("IBAN 账号"),
+            Self::Ipv4 => tr("IPv4 地址"),
+            Self::Url => tr("示例 URL"),
+            Self::Lorem => tr("Lorem 文本"),
+            Self::Status => tr("业务状态"),
+            Self::Currency => tr("币种代码"),
+            Self::Percentage => tr("百分比"),
+            Self::Semver => tr("版本号"),
+            Self::Username => tr("用户名"),
+            Self::ColorHex => tr("十六进制颜色"),
+            Self::Keep => tr("保留"),
+            Self::Cover => tr("全部遮盖"),
+            Self::Edges => tr("保留首尾"),
+            Self::Alias => tr("随机代号"),
+            Self::MaskedEmail => tr("替换邮箱"),
+            Self::NumericNoise => tr("数值扰动 (±%)"),
+            Self::DateShift => tr("日期偏移 (±天)"),
+            Self::HashToken => tr("SHA-256 摘要脱敏"),
+            Self::RegexMask => tr("正则局部遮盖"),
+            Self::Fixed => tr("固定值"),
+            Self::Null => tr("设为 NULL"),
         }
     }
     pub fn hint(self) -> &'static str {
         match self {
-            Self::Sequence => "起点，默认 1",
-            Self::Numbers | Self::Decimal => "最小值..最大值，例如 10..200",
-            Self::Date | Self::DateTime => "起始日期 YYYY-MM-DD",
-            Self::Word => "文本前缀",
-            Self::Choice => "选项之间用 | 分隔",
-            Self::Fixed => "输入需要写入的值",
+            Self::Sequence => tr("起点，默认 1"),
+            Self::Numbers | Self::Decimal => tr("最小值..最大值，例如 10..200"),
+            Self::Date | Self::DateTime => tr("起始日期 YYYY-MM-DD"),
+            Self::Word => tr("文本前缀"),
+            Self::Choice => tr("选项之间用 | 分隔"),
+            Self::NumericNoise => tr("扰动百分比，例如 10"),
+            Self::DateShift => tr("偏移天数，例如 7"),
+            Self::RegexMask => tr("正则表达式，匹配部分替换为 ***"),
+            Self::Fixed => tr("输入需要写入的值"),
             _ => "",
         }
     }
@@ -97,6 +139,10 @@ impl Rule {
                 Self::Edges,
                 Self::Alias,
                 Self::MaskedEmail,
+                Self::NumericNoise,
+                Self::DateShift,
+                Self::HashToken,
+                Self::RegexMask,
                 Self::Fixed,
                 Self::Null,
             ]
@@ -112,6 +158,21 @@ impl Rule {
                 Self::Labels,
                 Self::Email,
                 Self::Phone,
+                Self::Username,
+                Self::Company,
+                Self::Address,
+                Self::City,
+                Self::Country,
+                Self::CreditCard,
+                Self::Iban,
+                Self::Ipv4,
+                Self::Url,
+                Self::Lorem,
+                Self::Status,
+                Self::Currency,
+                Self::Percentage,
+                Self::Semver,
+                Self::ColorHex,
                 Self::Word,
                 Self::Choice,
                 Self::Boolean,
@@ -141,10 +202,13 @@ pub fn defaults(schema: &TableSchema, kind: &DatabaseKind, mask: bool) -> Vec<Se
         .map(|c| {
             let name = c.name.to_ascii_lowercase();
             let ty = c.data_type.to_ascii_lowercase();
-            let numeric = contains(
-                &ty,
-                &["int", "numeric", "decimal", "real", "float", "double"],
-            );
+            // `NUMBER` without a scale usually holds whole numbers.
+            let number = ty.starts_with("number");
+            let integer = number && !ty.contains(',')
+                || ty.contains("int") && !contains(&ty, &["interval", "point"]);
+            let numeric = integer
+                || number
+                || contains(&ty, &["numeric", "decimal", "real", "float", "double"]);
             let foreign = schema.foreign_keys.iter().any(|k| k.column == c.name);
             let rule = if mask {
                 if c.primary_key || foreign || import::is_non_importable_column(kind, c) {
@@ -166,7 +230,7 @@ pub fn defaults(schema: &TableSchema, kind: &DatabaseKind, mask: bool) -> Vec<Se
                     if numeric { Rule::Keep } else { Rule::Edges }
                 } else if contains(
                     &name,
-                    &["secret", "password", "token", "address", "地址", "密码"],
+                    &["secret", "password", "token", "address", "地址", tr("密码")],
                 ) {
                     Rule::Cover
                 } else if contains(&name, &["name", "姓名", "联系人"]) {
@@ -178,7 +242,7 @@ pub fn defaults(schema: &TableSchema, kind: &DatabaseKind, mask: bool) -> Vec<Se
                 Rule::Omit
             } else if foreign {
                 Rule::Reference
-            } else if c.primary_key && ty.contains("int") {
+            } else if c.primary_key && integer {
                 Rule::Next
             } else if c.primary_key || ty == "uuid" {
                 Rule::Uuid
@@ -190,7 +254,7 @@ pub fn defaults(schema: &TableSchema, kind: &DatabaseKind, mask: bool) -> Vec<Se
                 Rule::DateTime
             } else if ty == "date" {
                 Rule::Date
-            } else if ty.contains("int") {
+            } else if integer {
                 Rule::Numbers
             } else if numeric {
                 Rule::Decimal
@@ -202,7 +266,7 @@ pub fn defaults(schema: &TableSchema, kind: &DatabaseKind, mask: bool) -> Vec<Se
                 Rule::Phone
             } else if contains(&name, &["name", "姓名"]) {
                 Rule::Labels
-            } else if contains(&ty, &["blob", "bytea", "binary"]) {
+            } else if contains(&ty, &["blob", "bytea", "binary", "raw"]) {
                 Rule::Omit
             } else {
                 Rule::Word
@@ -238,23 +302,23 @@ fn range(arg: &str, random: &mut Random, scale: i64) -> Result<i64> {
         ("1", "100")
     } else {
         arg.split_once("..")
-            .context("请使用整数区间，例如 1..100")?
+            .context(tr("请使用整数区间，例如 1..100"))?
     };
     let min = a
         .trim()
         .parse::<i64>()?
         .checked_mul(scale)
-        .context("最小值超出限制")?;
+        .context(tr("最小值超出限制"))?;
     let max = b
         .trim()
         .parse::<i64>()?
         .checked_mul(scale)
-        .context("最大值超出限制")?;
+        .context(tr("最大值超出限制"))?;
     let size = max
         .checked_sub(min)
         .and_then(|d| d.checked_add(1))
         .filter(|n| *n > 0)
-        .context("无效的数字区间")?;
+        .context(tr("无效的数字区间"))?;
     Ok(min + (random.next() % (size as u64)) as i64)
 }
 
@@ -263,7 +327,7 @@ async fn reference_values(db: &Source, table: &TableSchema, name: &str) -> Resul
         .foreign_keys
         .iter()
         .find(|f| f.column == name)
-        .context("这个字段没有外键")?;
+        .context(tr("这个字段没有外键"))?;
     ensure!(
         table
             .foreign_keys
@@ -271,10 +335,10 @@ async fn reference_values(db: &Source, table: &TableSchema, name: &str) -> Resul
             .filter(|k| k.name == fk.name)
             .count()
             == 1,
-        "复合外键请手动指定成组的值"
+        tr("复合外键请手动指定成组的值")
     );
     let mut db = db.clone();
-    if matches!(db.kind, DatabaseKind::Postgres | DatabaseKind::Mysql)
+    if db.kind.rules().text.qualified
         && let Some(namespace) = fk.referenced_schema.as_ref().filter(|n| !n.is_empty())
     {
         db.namespace = namespace.clone();
@@ -286,7 +350,7 @@ async fn reference_values(db: &Source, table: &TableSchema, name: &str) -> Resul
             .iter()
             .filter(|c| c.primary_key)
             .collect::<Vec<_>>();
-        ensure!(keys.len() == 1, "无法确定关联字段");
+        ensure!(keys.len() == 1, tr("无法确定关联字段"));
         keys[0].name.clone()
     } else {
         fk.referenced_column.clone()
@@ -299,8 +363,11 @@ async fn reference_values(db: &Source, table: &TableSchema, name: &str) -> Resul
     let result = db.rows(&db.limited(&column, &from, 1000)).await?;
     ensure!(
         !result.rows.is_empty(),
-        "引用表 {} 没有可用记录",
-        fk.referenced_table
+        tf!(
+            "引用表 {} 没有可用记录",
+            "Referenced table {} has no usable records",
+            fk.referenced_table
+        )
     );
     Ok(result
         .rows
@@ -324,7 +391,7 @@ fn make_value(
             } else {
                 arg.trim().parse::<i64>()?
             };
-            DbValue::Int(start.checked_add(row as i64).context("序列溢出")?)
+            DbValue::Int(start.checked_add(row as i64).context(tr("序列溢出"))?)
         }
         Rule::Numbers => DbValue::Int(range(arg, rng, 1)?),
         Rule::Decimal => {
@@ -345,15 +412,15 @@ fn make_value(
             if setting.rule == Rule::Date {
                 DbValue::DateTime(
                     date.checked_add_days(chrono::Days::new(row as u64))
-                        .context("日期超出范围")?
+                        .context(tr("日期超出范围"))?
                         .to_string(),
                 )
             } else {
                 DbValue::DateTime(
                     date.and_hms_opt(9, 0, 0)
-                        .context("无法构造起始时间")?
+                        .context(tr("无法构造起始时间"))?
                         .checked_add_signed(chrono::Duration::minutes(row as i64 * 15))
-                        .context("日期超出范围")?
+                        .context(tr("日期超出范围"))?
                         .format("%Y-%m-%d %H:%M:%S")
                         .to_string(),
                 )
@@ -380,7 +447,7 @@ fn make_value(
         Rule::Word => DbValue::Text(format!("{arg}{n:04}")),
         Rule::Choice => {
             let choices = arg.split('|').filter(|s| !s.is_empty()).collect::<Vec<_>>();
-            ensure!(!choices.is_empty(), "请输入枚举值");
+            ensure!(!choices.is_empty(), tr("请输入枚举值"));
             DbValue::Text(choices[rng.next() as usize % choices.len()].to_owned())
         }
         Rule::Boolean => DbValue::Bool(rng.next() % 2 == 1),
@@ -401,13 +468,112 @@ fn make_value(
             ))
         }
         Rule::Json => DbValue::Json(serde_json::json!({"sample":true,"number":n}).to_string()),
+        Rule::Company => {
+            const PREFIX: [&str; 6] = ["星河", "远航", "华章", "北辰", "青松", "云起"];
+            const SUFFIX: [&str; 4] = ["科技", "数据", "贸易", "信息"];
+            DbValue::Text(format!(
+                "{}{}有限公司",
+                PREFIX[rng.next() as usize % PREFIX.len()],
+                SUFFIX[rng.next() as usize % SUFFIX.len()]
+            ))
+        }
+        Rule::Address => {
+            const STREETS: [&str; 5] = ["中山路", "解放大道", "科技园路", "滨海西路", "长安街"];
+            DbValue::Text(format!(
+                "{} {} 号",
+                STREETS[rng.next() as usize % STREETS.len()],
+                1 + (rng.next() % 299)
+            ))
+        }
+        Rule::City => {
+            const CITIES: [&str; 8] = [
+                "北京", "上海", "深圳", "杭州", "成都", "Tokyo", "London", "Berlin",
+            ];
+            DbValue::Text(CITIES[rng.next() as usize % CITIES.len()].into())
+        }
+        Rule::Country => {
+            const COUNTRIES: [&str; 6] = ["CN", "US", "JP", "DE", "GB", "SG"];
+            DbValue::Text(COUNTRIES[rng.next() as usize % COUNTRIES.len()].into())
+        }
+        Rule::CreditCard => {
+            // Generate a valid 16-digit test card number with Luhn check digit (4242 prefix).
+            let mut digits = [0u8; 16];
+            digits[0] = 4;
+            digits[1] = 2;
+            digits[2] = 4;
+            digits[3] = 2;
+            for d in &mut digits[4..15] {
+                *d = (rng.next() % 10) as u8;
+            }
+            let sum: u32 = digits[..15]
+                .iter()
+                .rev()
+                .enumerate()
+                .map(|(i, &d)| {
+                    let v = u32::from(d);
+                    if i % 2 == 0 {
+                        let doubled = v * 2;
+                        if doubled > 9 { doubled - 9 } else { doubled }
+                    } else {
+                        v
+                    }
+                })
+                .sum();
+            digits[15] = ((10 - (sum % 10)) % 10) as u8;
+            DbValue::Text(digits.iter().map(|d| (b'0' + *d) as char).collect())
+        }
+        Rule::Iban => DbValue::Text(format!(
+            "DE{:02}50010517{:010}",
+            10 + (rng.next() % 89),
+            rng.next() % 10_000_000_000
+        )),
+        Rule::Ipv4 => {
+            let v = rng.next();
+            DbValue::Text(format!("192.0.{}.{}", (v >> 8) & 255, 1 + (v & 253)))
+        }
+        Rule::Url => DbValue::Text(format!("https://example.invalid/items/{n}")),
+        Rule::Lorem => {
+            const WORDS: [&str; 8] = [
+                "lorem",
+                "ipsum",
+                "dolor",
+                "sit",
+                "amet",
+                "consectetur",
+                "adipiscing",
+                "elit",
+            ];
+            let count = 4 + (rng.next() as usize % 5);
+            let text = (0..count)
+                .map(|_| WORDS[rng.next() as usize % WORDS.len()])
+                .collect::<Vec<_>>()
+                .join(" ");
+            DbValue::Text(text)
+        }
+        Rule::Status => {
+            const STATES: [&str; 5] = ["pending", "active", "processing", "completed", "archived"];
+            DbValue::Text(STATES[rng.next() as usize % STATES.len()].into())
+        }
+        Rule::Currency => {
+            const CODES: [&str; 6] = ["CNY", "USD", "EUR", "JPY", "GBP", "HKD"];
+            DbValue::Text(CODES[rng.next() as usize % CODES.len()].into())
+        }
+        Rule::Percentage => DbValue::Float(((rng.next() % 10001) as f64) / 100.0),
+        Rule::Semver => DbValue::Text(format!(
+            "{}.{}.{}",
+            1 + (rng.next() % 5),
+            rng.next() % 20,
+            rng.next() % 50
+        )),
+        Rule::Username => DbValue::Text(format!("user_{n}_{:03x}", rng.next() & 0xfff)),
+        Rule::ColorHex => DbValue::Text(format!("#{:06X}", rng.next() & 0xFF_FFFF)),
         Rule::Reference => {
-            ensure!(!reference.is_empty(), "引用表没有可选记录");
+            ensure!(!reference.is_empty(), tr("引用表没有可选记录"));
             reference[rng.next() as usize % reference.len()].clone()
         }
         Rule::Fixed => DbValue::Text(arg.clone()),
         Rule::Null => DbValue::Null,
-        _ => anyhow::bail!("不适用的生成规则"),
+        _ => anyhow::bail!(tr("不适用的生成规则")),
     };
     Ok(v)
 }
@@ -417,13 +583,17 @@ fn column<'a>(table: &'a TableSchema, name: &str) -> Result<&'a TableColumn> {
         .columns
         .iter()
         .find(|f| f.name == name)
-        .with_context(|| format!("字段 {name} 不存在，请刷新表结构"))
+        .with_context(|| {
+            tf!(
+                "字段 {name} 不存在，请刷新表结构",
+                "Column {name} does not exist. Refresh the table structure"
+            )
+        })
 }
 fn validate(kind: &DatabaseKind, field: &TableColumn, v: DbValue, row: usize) -> Result<DbValue> {
     ensure!(
         field.nullable || !matches!(v, DbValue::Null),
-        "{} 不能为空",
-        field.name
+        tf!("{} 不能为空", "{} must not be null", field.name)
     );
     import::checked_value(kind, field, &v, row + 1)
 }
@@ -443,11 +613,14 @@ pub async fn generate(
     seed: u64,
     cancel: &CancellationToken,
 ) -> Result<Plan> {
-    ensure!((1..=10_000).contains(&count), "一次可生成 1 至 10,000 行");
+    ensure!(
+        (1..=10_000).contains(&count),
+        tr("一次可生成 1 至 10,000 行")
+    );
     let db = dest.db.clone();
     let table = db.schema(name).await?;
     settings.retain(|s| s.rule != Rule::Omit);
-    ensure!(!settings.is_empty(), "请至少选择一个需要生成的字段");
+    ensure!(!settings.is_empty(), tr("请至少选择一个需要生成的字段"));
     let names = settings.iter().map(|s| s.field.clone()).collect::<Vec<_>>();
     let mut references = BTreeMap::new();
     for (i, setting) in settings.iter_mut().enumerate() {
@@ -455,8 +628,11 @@ pub async fn generate(
         let field = column(&table, &setting.field)?;
         ensure!(
             !import::is_non_importable_column(&db.kind, field),
-            "字段 {} 由数据库生成",
-            field.name
+            tf!(
+                "字段 {} 由数据库生成",
+                "The database generates column {}",
+                field.name
+            )
         );
         if setting.rule == Rule::Next {
             let sql = format!(
@@ -472,9 +648,9 @@ pub async fn generate(
                 .filter(|v| !matches!(v, DbValue::Null))
                 .map(|v| v.display().parse::<i64>())
                 .transpose()
-                .context("最大值不是有效整数")?
+                .context(tr("最大值不是有效整数"))?
                 .unwrap_or_default();
-            setting.arg = last.checked_add(1).context("序列超出范围")?.to_string();
+            setting.arg = last.checked_add(1).context(tr("序列超出范围"))?.to_string();
         } else if setting.rule == Rule::Reference {
             references.insert(i, reference_values(&db, &table, &field.name).await?);
         }
@@ -488,7 +664,7 @@ pub async fn generate(
         for (i, setting) in settings.iter().enumerate() {
             let fk = references.get(&i).map(Vec::as_slice).unwrap_or_default();
             let value = make_value(setting, row, fk, &mut rng)
-                .with_context(|| format!("字段 {}", setting.field))?;
+                .with_context(|| tf!("字段 {}", "Column {}", setting.field))?;
             let field = column(&plan.table, &setting.field)?;
             values.push(validate(&db.kind, field, value, row)?);
         }
@@ -496,7 +672,7 @@ pub async fn generate(
         if plan.differences.len() < 200 {
             plan.differences.push(Change {
                 action: "新增",
-                key: format!("第 {} 行", row + 1),
+                key: tf!("第 {} 行", "Row {}", row + 1),
                 before: String::new(),
                 after: names
                     .iter()
@@ -539,7 +715,7 @@ fn masked_value(
             let key = (rule.field.clone(), v.display());
             if !aliases.contains_key(&key) {
                 let mut bytes = [0u8; 10];
-                getrandom::fill(&mut bytes).context("生成随机代号失败")?;
+                getrandom::fill(&mut bytes).context(tr("生成随机代号失败"))?;
                 let code = crate::db::value::hex_bytes(&bytes);
                 aliases.insert(key.clone(), code);
             }
@@ -550,7 +726,72 @@ fn masked_value(
                 format!("id_{alias}")
             })
         }
-        _ => anyhow::bail!("不适用的脱敏规则"),
+        Rule::NumericNoise => {
+            let pct = if rule.arg.trim().is_empty() {
+                10.0
+            } else {
+                rule.arg
+                    .trim()
+                    .parse::<f64>()
+                    .context(tr("扰动百分比必须是数字"))?
+                    .clamp(0.0, 100.0)
+            };
+            let base = match v {
+                DbValue::Int(n) => *n as f64,
+                DbValue::Float(f) => *f,
+                _ => v.display().trim().parse::<f64>().unwrap_or(0.0),
+            };
+            let mut bytes = [0u8; 8];
+            getrandom::fill(&mut bytes).context(tr("生成随机扰动失败"))?;
+            let unit = (u64::from_le_bytes(bytes) as f64 / u64::MAX as f64) * 2.0 - 1.0;
+            let adjusted = base * (1.0 + unit * (pct / 100.0));
+            match v {
+                DbValue::Int(_) => DbValue::Int(adjusted.round() as i64),
+                _ => DbValue::Float((adjusted * 100.0).round() / 100.0),
+            }
+        }
+        Rule::DateShift => {
+            let days = if rule.arg.trim().is_empty() {
+                7i64
+            } else {
+                rule.arg
+                    .trim()
+                    .parse::<i64>()
+                    .context(tr("日期偏移必须是整数"))?
+                    .clamp(-3650, 3650)
+            };
+            let text = v.display();
+            if let Ok(date) = chrono::NaiveDate::parse_from_str(text.trim(), "%Y-%m-%d") {
+                let shifted = date
+                    .checked_add_signed(chrono::Duration::days(days))
+                    .context(tr("日期偏移溢出"))?;
+                DbValue::DateTime(shifted.to_string())
+            } else {
+                DbValue::Text(text)
+            }
+        }
+        Rule::HashToken => {
+            use sha2::{Digest, Sha256};
+            let digest = Sha256::digest(format!("{}:{}", rule.field, v.display()).as_bytes());
+            DbValue::Text(format!(
+                "tok_{}",
+                &crate::db::value::hex_bytes(&digest)[..16]
+            ))
+        }
+        Rule::RegexMask => {
+            let pat = rule.arg.trim();
+            ensure!(
+                !pat.is_empty() && pat.len() <= 256,
+                tr("请输入 1..=256 字节的正则表达式")
+            );
+            let re = regex::RegexBuilder::new(pat)
+                .size_limit(1 << 20)
+                .dfa_size_limit(1 << 20)
+                .build()
+                .context(tr("正则表达式无效"))?;
+            DbValue::Text(re.replace_all(&v.display(), "***").into_owned())
+        }
+        _ => anyhow::bail!(tr("不适用的脱敏规则")),
     })
 }
 
@@ -564,16 +805,17 @@ pub async fn mask(
     let db = dest.db.clone();
     let schema = db.schema(name).await?;
     let (target, create) = if let Some(new) = new_name {
+        let new = listed_name(&db.kind, &new);
         ensure!(
             new != name && !db.driver.list_tables(&db.namespace).await?.contains(&new),
-            "请使用尚未存在的新表名"
+            tr("请使用尚未存在的新表名")
         );
-        let (table, ddl) = portable_table(&db, &new, &schema)?;
+        let (table, ddl) = portable_table(&db, &new, &schema, true)?;
         (table, Some(ddl))
     } else {
         ensure!(
             schema.columns.iter().any(|c| c.primary_key),
-            "原表没有主键，请使用创建副本"
+            tr("原表没有主键，请使用创建副本")
         );
         (schema.clone(), None)
     };
@@ -581,10 +823,13 @@ pub async fn mask(
         .into_iter()
         .filter(|s| s.rule != Rule::Keep)
         .collect::<Vec<_>>();
-    ensure!(!settings.is_empty(), "请选择至少一个需要脱敏的字段");
+    ensure!(!settings.is_empty(), tr("请选择至少一个需要脱敏的字段"));
     let sample = db.sample(name, 50_000).await?;
     check_cancel(cancel)?;
-    ensure!(!sample.partial(), "超过 50,000 行，已停止，未写入数据库");
+    ensure!(
+        !sample.partial(),
+        tr("超过 50,000 行，已停止，未写入数据库")
+    );
     let names = sample
         .set
         .columns
@@ -594,23 +839,36 @@ pub async fn mask(
     let mut changes = vec![];
     for setting in settings {
         let field = column(&schema, &setting.field)?;
-        ensure!(!field.primary_key, "不支持修改主键 {}", field.name);
+        ensure!(
+            !field.primary_key,
+            tf!(
+                "不支持修改主键 {}",
+                "Primary key {} cannot be changed",
+                field.name
+            )
+        );
         if create.is_none() {
             ensure!(
                 !schema.foreign_keys.iter().any(|fk| fk.column == field.name),
-                "请在副本中处理外键 {}",
-                field.name
+                tf!(
+                    "请在副本中处理外键 {}",
+                    "Handle foreign key {} in the copy",
+                    field.name
+                )
             );
             ensure!(
                 !import::is_non_importable_column(&db.kind, field),
-                "无法修改生成列 {}",
-                field.name
+                tf!(
+                    "无法修改生成列 {}",
+                    "Generated column {} cannot be changed",
+                    field.name
+                )
             );
         }
         let index = names
             .iter()
             .position(|c| c == &field.name)
-            .context("字段不在查询结果中")?;
+            .context(tr("字段不在查询结果中"))?;
         changes.push((index, setting));
     }
     let mut aliases = HashMap::new();
@@ -635,12 +893,12 @@ pub async fn mask(
         if plan.differences.len() < 200 {
             plan.differences.push(Change {
                 action: if plan.create.is_some() {
-                    "新增"
+                    tr("新增")
                 } else {
-                    "更新"
+                    tr("更新")
                 },
-                key: format!("第 {} 行", row + 1),
-                before: "原值已隐藏".into(),
+                key: tf!("第 {} 行", "Row {}", row + 1),
+                before: tr("原值已隐藏").into(),
                 after: changes
                     .iter()
                     .map(|(i, s)| format!("{}={}", s.field, short_value(&values[*i])))
@@ -720,6 +978,83 @@ mod tests {
                 .display(),
             "Anna"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_should_generate_luhn_card_and_apply_new_mask_rules() -> Result<()> {
+        let mut rng = Random(42);
+        let card = make_value(
+            &Setting {
+                field: "card".into(),
+                rule: Rule::CreditCard,
+                arg: String::new(),
+            },
+            0,
+            &[],
+            &mut rng,
+        )?
+        .display();
+        assert_eq!(card.len(), 16);
+        let luhn_sum: u32 = card
+            .bytes()
+            .rev()
+            .enumerate()
+            .map(|(i, b)| {
+                let v = u32::from(b - b'0');
+                if i % 2 == 1 {
+                    let d = v * 2;
+                    if d > 9 { d - 9 } else { d }
+                } else {
+                    v
+                }
+            })
+            .sum();
+        assert_eq!(luhn_sum % 10, 0);
+
+        let mut aliases = HashMap::new();
+        let h1 = masked_value(
+            &Setting {
+                field: "email".into(),
+                rule: Rule::HashToken,
+                arg: String::new(),
+            },
+            &DbValue::Text("alice@example.org".into()),
+            &mut aliases,
+        )?;
+        let h2 = masked_value(
+            &Setting {
+                field: "email".into(),
+                rule: Rule::HashToken,
+                arg: String::new(),
+            },
+            &DbValue::Text("alice@example.org".into()),
+            &mut aliases,
+        )?;
+        assert_eq!(h1, h2);
+        assert!(h1.display().starts_with("tok_"));
+
+        let shifted = masked_value(
+            &Setting {
+                field: "dt".into(),
+                rule: Rule::DateShift,
+                arg: "5".into(),
+            },
+            &DbValue::DateTime("2026-01-10".into()),
+            &mut aliases,
+        )?;
+        assert_eq!(shifted.display(), "2026-01-15");
+
+        let rx = masked_value(
+            &Setting {
+                field: "note".into(),
+                rule: Rule::RegexMask,
+                arg: r"\d{4}".into(),
+            },
+            &DbValue::Text("code-1234-ok".into()),
+            &mut aliases,
+        )?;
+        assert_eq!(rx.display(), "code-***-ok");
         Ok(())
     }
 }

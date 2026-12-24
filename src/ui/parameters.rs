@@ -1,5 +1,17 @@
+use std::sync::OnceLock;
+
 use super::*;
-use crate::studio::parameters::{Template, ValueType};
+use crate::{
+    i18n::{tf, tr},
+    studio::parameters::{Template, ValueType},
+};
+
+const MAX_CACHED_PARAMS: usize = 256;
+
+fn last_param_values() -> &'static Mutex<HashMap<String, (ValueType, String)>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, (ValueType, String)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 pub(super) struct Prompt {
     model: Template,
@@ -40,7 +52,7 @@ impl Workspace {
             || self.is_importing
             || self.export_cancel.is_some()
         {
-            *self.notice.lock() = "请先完成当前操作".into();
+            *self.notice.lock() = tr("请先完成当前操作").into();
             cx.notify();
             return;
         }
@@ -48,24 +60,37 @@ impl Workspace {
             return;
         };
         if model.names.len() > 128 {
-            *self.notice.lock() = "单次查询最多支持 128 个不同的命名参数".into();
+            *self.notice.lock() = tr("单次查询最多支持 128 个不同的命名参数").into();
             cx.notify();
             return;
         }
-        let fields = model
-            .names
-            .iter()
-            .map(|_| {
-                let input = cx.new(|cx| InputState::new(w, cx).placeholder("输入参数值"));
-                cx.subscribe(&input, |_, _, e: &InputEvent, cx| {
-                    if matches!(e, InputEvent::Change) {
-                        cx.notify()
-                    }
+        let fields = {
+            let cache = last_param_values().lock();
+            model
+                .names
+                .iter()
+                .map(|name| {
+                    let (saved_ty, saved_val) = cache
+                        .get(name)
+                        .cloned()
+                        .unwrap_or((ValueType::Text, String::new()));
+                    let input = cx.new(|cx| {
+                        let mut state = InputState::new(w, cx).placeholder(tr("输入参数值"));
+                        if !saved_val.is_empty() {
+                            state.set_value(saved_val, w, cx);
+                        }
+                        state
+                    });
+                    cx.subscribe(&input, |_, _, e: &InputEvent, cx| {
+                        if matches!(e, InputEvent::Change) {
+                            cx.notify()
+                        }
+                    })
+                    .detach();
+                    (saved_ty, input)
                 })
-                .detach();
-                (ValueType::Text, input)
-            })
-            .collect::<Vec<_>>();
+                .collect::<Vec<_>>()
+        };
         w.focus(fields[0].1.read(cx).presentation().focus_handle(), cx);
         self.param_prompt = Some(Prompt {
             model,
@@ -81,6 +106,15 @@ impl Workspace {
             return;
         };
         let Ok(sql) = prompt.render(cx) else { return };
+        {
+            let mut cache = last_param_values().lock();
+            for (name, (ty, input)) in prompt.model.names.iter().zip(prompt.fields.iter()) {
+                if cache.len() >= MAX_CACHED_PARAMS && !cache.contains_key(name) {
+                    cache.clear();
+                }
+                cache.insert(name.clone(), (*ty, input.read(cx).value().to_string()));
+            }
+        }
         let intent = prompt.intent.clone();
         let valid = self
             .input
@@ -94,7 +128,7 @@ impl Workspace {
         if valid {
             self.run_query(cx, sql, intent, false);
         } else {
-            *self.notice.lock() = "连接或编辑器已切换，请重新执行".to_owned();
+            *self.notice.lock() = tr("连接或编辑器已切换，请重新执行").to_owned();
         }
         cx.notify()
     }
@@ -156,9 +190,9 @@ impl Workspace {
         let expanded = p.render(cx);
         let disabled = expanded.is_err();
         let action = match p.intent {
-            QueryIntent::Explain(false) => "查看执行计划",
-            QueryIntent::Explain(true) => "执行并分析",
-            _ => "运行查询",
+            QueryIntent::Explain(false) => tr("查看执行计划"),
+            QueryIntent::Explain(true) => tr("执行并分析"),
+            _ => tr("运行查询"),
         };
         let preview = match expanded {
             Ok(sql) => {
@@ -173,7 +207,7 @@ impl Workspace {
         column()
             .w(px(678.))
             .text_size(px(13.))
-            .child(self.modal_header(I::Braces, "查询参数", cx))
+            .child(self.modal_header(I::Braces, tr("查询参数"), cx))
             .child(
                 div()
                     .max_h(px((h - 380.).clamp(90., 330.)))
@@ -189,14 +223,13 @@ impl Workspace {
                     .border_t_1()
                     .border_color(line())
                     .child(glyph(I::SquareTerminal, 15.).text_color(accent()))
-                    .child(div().font_semibold().child("SQL 预览"))
+                    .child(div().font_semibold().child(tr("SQL 预览")))
                     .child(div().flex_1())
-                    .child(
-                        div()
-                            .text_color(muted())
-                            .text_size(px(12.))
-                            .child(format!("{} 个参数", p.model.names.len())),
-                    ),
+                    .child(div().text_color(muted()).text_size(px(12.)).child(tf!(
+                        "{} 个参数",
+                        "{} parameters",
+                        p.model.names.len()
+                    ))),
             )
             .child(
                 div().max_h(px(136.)).overflow_y_scrollbar().child(
@@ -223,10 +256,10 @@ impl Workspace {
                             .flex_1()
                             .text_size(px(12.))
                             .text_color(muted())
-                            .child("执行记录将包含参数值，请勿填写密码等敏感信息。"),
+                            .child(tr("执行记录将包含参数值，请勿填写密码等敏感信息。")),
                     )
                     .child(
-                        tool("cancel-params", I::X, "取消")
+                        tool("cancel-params", I::X, tr("取消"))
                             .on_click(cx.listener(|s, _, w, cx| s.dismiss_overlay(w, cx))),
                     )
                     .child(

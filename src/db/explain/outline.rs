@@ -2,7 +2,10 @@
 //! are kept verbatim, including vendor-specific EXPLAIN ANALYZE output.
 use std::collections::BTreeSet;
 
-use crate::studio::html;
+use crate::{
+    i18n::{tf, tr},
+    studio::html,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Operation {
@@ -18,14 +21,14 @@ pub enum Operation {
 impl Operation {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Scan => "扫描",
-            Self::Lookup => "索引",
-            Self::Join => "连接",
-            Self::Sort => "排序",
-            Self::Group => "聚合",
-            Self::Filter => "过滤",
-            Self::Limit => "限制",
-            Self::Other => "算子",
+            Self::Scan => tr("扫描"),
+            Self::Lookup => tr("索引"),
+            Self::Join => tr("连接"),
+            Self::Sort => tr("排序"),
+            Self::Group => tr("聚合"),
+            Self::Filter => tr("过滤"),
+            Self::Limit => tr("限制"),
+            Self::Other => tr("算子"),
         }
     }
     fn detect(s: &str) -> Self {
@@ -68,6 +71,13 @@ pub struct Node {
     pub rows: Option<f64>,
     pub actual: Option<f64>,
     pub duration: Option<f64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlanDiff {
+    pub cost_delta: f64,
+    pub scan_delta: isize,
+    pub node_delta: isize,
 }
 
 #[derive(Debug)]
@@ -178,15 +188,24 @@ impl Plan {
         }
         out
     }
+    pub fn diff(&self, baseline: &Plan) -> PlanDiff {
+        PlanDiff {
+            cost_delta: self.peak - baseline.peak,
+            scan_delta: self.scans as isize - baseline.scans as isize,
+            node_delta: self.nodes.len() as isize - baseline.nodes.len() as isize,
+        }
+    }
+
     pub fn html(&self) -> String {
-        let mut out = String::from(
+        let mut out = String::from(tr(
             r#"<!doctype html><html lang="zh"><meta charset="utf-8"><title>Tabula · 执行计划</title>
 <style>body{background:#fcfdfd;color:#1f2936;margin:28px;font:14px/1.6 system-ui}small{color:#657585}
 section{padding:10px 12px;border-bottom:1px solid #e5ebef;border-left:2px solid #c3e6df;overflow-wrap:anywhere}
 b{color:#007769;margin-right:12px}.scan{background:#fff7ec}.scan b{color:#99510e}code{white-space:pre-wrap}</style>"#,
-        );
-        out.push_str(&format!(
+        ));
+        out.push_str(&tf!(
             "<h2>执行计划</h2><p>{} 个算子 · {} 处扫描</p>",
+            "<h2>Explain plan</h2><p>{} operators · {} scans</p>",
             self.nodes.len(),
             self.scans
         ));
@@ -212,7 +231,14 @@ b{color:#007769;margin-right:12px}.scan{background:#fff7ec}.scan b{color:#99510e
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
+    use crate::{
+        config::connection::DatabaseKind,
+        db::{Column, QueryResultSet, explain::render_plan, value::DbValue},
+    };
+
     #[test]
     fn collapse_keeps_other_branches_and_scan_filter_ignores_folding() {
         let plan = Plan::parse(
@@ -236,14 +262,29 @@ mod tests {
     #[test]
     fn mysql_ordering_and_cost_paths_survive_normalization() {
         let value = serde_json::json!({"query_block":{"cost_info":{"query_cost":"2.50"},"ordering_operation":{"using_filesort":true,"table":{"table_name":"events","access_type":"ALL","rows_examined_per_scan":9,"cost_info":{"read_cost":"1.3"}}}}});
-        let mut lines = vec![];
-        super::super::render_mysql_node(&value, 0, &mut lines);
-        let plan = Plan::parse(lines.join("\n"));
+        let result = QueryResultSet {
+            columns: vec![Column {
+                name: "EXPLAIN".into(),
+            }],
+            rows: Arc::new(vec![vec![DbValue::Json(value.to_string())]]),
+            affected_rows: 0,
+        };
+        let plan = Plan::parse(render_plan(&DatabaseKind::Mysql, &[result]).unwrap());
         assert_eq!(plan.nodes[0].cost, Some(2.5));
         assert_eq!(plan.nodes[1].operation, Operation::Sort);
         assert_eq!(plan.nodes[2].cost, Some(1.3));
         assert_eq!(plan.nodes[2].rows, Some(9.));
         assert_eq!(plan.nodes[2].depth, 2);
         assert_eq!(plan.scans, 1);
+    }
+
+    #[test]
+    fn test_should_compute_plan_diff_against_baseline() {
+        let base = Plan::parse("Seq Scan on orders · cost 100.0\nSort · cost 120.0".into());
+        let improved = Plan::parse("Index Scan on orders · cost 12.5".into());
+        let delta = improved.diff(&base);
+        assert!((delta.cost_delta - (-107.5)).abs() < 1e-6);
+        assert_eq!(delta.scan_delta, -1);
+        assert_eq!(delta.node_delta, -1);
     }
 }

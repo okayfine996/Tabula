@@ -3,7 +3,10 @@
 use anyhow::{Result, ensure};
 
 use super::*;
-use crate::db::{PageQueryRequest, schema::TableColumn};
+use crate::{
+    db::{PageQueryRequest, schema::TableColumn},
+    i18n::{tf, tr},
+};
 
 #[derive(Clone)]
 struct Draft {
@@ -41,7 +44,7 @@ impl Draft {
             .await?;
         ensure!(
             same_fields(&schema.columns, &current_schema.columns),
-            "表结构已改变，无法自动合并。请保留草稿并重新载入表结构"
+            tr("表结构已改变，无法自动合并。请保留草稿并重新载入表结构")
         );
         let result = active
             .driver
@@ -54,7 +57,7 @@ impl Draft {
                 where_clause: Some(predicate),
             })
             .await?;
-        ensure!(result.rows.len() <= 1, "主键匹配了多行，无法自动合并");
+        ensure!(result.rows.len() <= 1, tr("主键匹配了多行，无法自动合并"));
         let Some(row) = result.rows.first() else {
             return Ok(None);
         };
@@ -65,11 +68,11 @@ impl Draft {
                 .map(|c| &c.name)
                 .eq(self.columns.iter())
                 && row.len() == self.columns.len(),
-            "结果字段已改变，请重新加载表格"
+            tr("结果字段已改变，请重新加载表格")
         );
         ensure!(
             row != self.original.values(),
-            "未找到可合并的不同值，请核对数据库权限、字段类型和触发器"
+            tr("未找到可合并的不同值，请核对数据库权限、字段类型和触发器")
         );
         Ok(Some(Arc::new(row.clone())))
     }
@@ -110,11 +113,14 @@ impl Conflict {
     }
 
     fn merge(&self) -> Result<Option<Vec<DbValue>>> {
-        let server = self.server.as_ref().context("该记录已被删除或主键已变化")?;
+        let server = self
+            .server
+            .as_ref()
+            .context(tr("该记录已被删除或主键已变化"))?;
         let Some(mine) = self.draft.edited.as_ref() else {
             return Ok(None);
         };
-        ensure!(self.pending() == 0, "请为每个冲突字段选择要保留的值");
+        ensure!(self.pending() == 0, tr("请为每个冲突字段选择要保留的值"));
         let mut result = server.as_ref().clone();
         for (i, field) in result.iter_mut().enumerate() {
             if mine[i] != self.draft.original.values()[i]
@@ -162,7 +168,11 @@ impl Workspace {
         let runtime = self.runtime.clone();
         let request = draft.clone();
         self.is_importing = true;
-        *self.notice.lock() = format!("已回滚整批修改，正在核对第 {} 行…", draft.row + 1);
+        *self.notice.lock() = tf!(
+            "已回滚整批修改，正在核对第 {} 行…",
+            "The whole batch was rolled back. Checking row {}…",
+            draft.row + 1
+        );
         cx.spawn(async move |this, cx| {
             let result = runtime
                 .run(async move { request.fetch(&active, &schema).await })
@@ -184,7 +194,7 @@ impl Workspace {
                 }
                 match result {
                     Ok(server) => {
-                        *s.notice.lock() = "已回滚整批修改，请核对冲突行".into();
+                        *s.notice.lock() = tr("已回滚整批修改，请核对冲突行").into();
                         s.grid_conflict = Some(Conflict {
                             draft,
                             server,
@@ -192,7 +202,13 @@ impl Workspace {
                             expanded: None,
                         });
                     }
-                    Err(e) => *s.notice.lock() = format!("整批已回滚，已保留草稿 · {e:#}"),
+                    Err(e) => {
+                        *s.notice.lock() = tf!(
+                            "整批已回滚，已保留草稿 · {e}",
+                            "The whole batch was rolled back and the draft was kept · {e}",
+                            e = error_text(&e)
+                        )
+                    }
                 }
                 cx.notify();
             });
@@ -290,13 +306,13 @@ impl Workspace {
         let deleted = conflict.server.is_none();
         let removing = conflict.draft.edited.is_none();
         let description = if deleted {
-            "数据库里已找不到原主键。记录可能已删除，或主键已被修改。"
+            tr("数据库里已找不到原主键。记录可能已删除，或主键已被修改。")
         } else if removing {
-            "这条记录在你标记删除后被改动。请核对数据库现值，再决定是否保留删除操作。"
+            tr("这条记录在你标记删除后被改动。请核对数据库现值，再决定是否保留删除操作。")
         } else if pending > 0 {
-            "双方修改了同一字段。请选择要保留的值，其余字段会自动合并。"
+            tr("双方修改了同一字段。请选择要保留的值，其余字段会自动合并。")
         } else {
-            "已合并未冲突的字段。下一步可核对新的 SQL，再决定是否提交。"
+            tr("已合并未冲突的字段。下一步可核对新的 SQL，再决定是否提交。")
         };
         let mut body = column();
         for (i, name) in conflict.draft.columns.iter().enumerate() {
@@ -382,8 +398,8 @@ impl Workspace {
                                 })),
                         )
                         .child(preview(Some(base), "", "conf-base"))
-                        .child(preview(remote, "已不存在", "conf-remote"))
-                        .child(preview(local, "准备删除", "conf-local")),
+                        .child(preview(remote, tr("已不存在"), "conf-remote"))
+                        .child(preview(local, tr("准备删除"), "conf-local")),
                 );
             if overlap {
                 let mut controls = row()
@@ -395,15 +411,15 @@ impl Workspace {
                             .text_xs()
                             .text_color(muted())
                             .child(if choice.is_some() {
-                                "已选择"
+                                tr("已选择")
                             } else {
-                                "需要选择"
+                                tr("需要选择")
                             }),
                     )
                     .child(div().flex_1());
                 for (side, id, label) in [
-                    (Choice::Server, "server-version", "保留数据库现值"),
-                    (Choice::Local, "local-version", "保留暂存值"),
+                    (Choice::Server, "server-version", tr("保留数据库现值")),
+                    (Choice::Local, "local-version", tr("保留暂存值")),
                 ] {
                     controls = controls.child(
                         chip((id, i))
@@ -426,11 +442,11 @@ impl Workspace {
                 item = item.child(controls);
             } else if !deleted && !removing {
                 let note = if remote == local {
-                    "双方已一致"
+                    tr("双方已一致")
                 } else if local == Some(base) {
-                    "保留数据库现值"
+                    tr("保留数据库现值")
                 } else {
-                    "保留暂存值"
+                    tr("保留暂存值")
                 };
                 item = item.child(
                     div()
@@ -444,7 +460,7 @@ impl Workspace {
         }
         column()
             .w(px(762.))
-            .child(self.modal_header(I::GitCompare, "记录已变化", cx))
+            .child(self.modal_header(I::GitCompare, tr("记录已变化"), cx))
             .child(
                 column()
                     .p_4()
@@ -453,18 +469,15 @@ impl Workspace {
                         row()
                             .gap_2()
                             .child(glyph(I::Table2, 15.).text_color(accent()))
-                            .child(
-                                div()
-                                    .font_medium()
-                                    .flex_1()
-                                    .truncate()
-                                    .child(format!("{table}  /  第 {row_number} 行")),
-                            )
+                            .child(div().font_medium().flex_1().truncate().child(tf!(
+                                "{table}  /  第 {row_number} 行",
+                                "{table}  /  row {row_number}"
+                            )))
                             .child(
                                 div()
                                     .text_size(px(12.))
                                     .text_color(warning())
-                                    .child("本批事务已回滚 · 草稿已保留"),
+                                    .child(tr("本批事务已回滚 · 草稿已保留")),
                             ),
                     )
                     .child(
@@ -487,10 +500,10 @@ impl Workspace {
                                     .bg(panel())
                                     .text_color(muted())
                                     .text_xs()
-                                    .child(div().w(px(123.)).child("字段"))
-                                    .child(div().flex_1().child("原值"))
-                                    .child(div().flex_1().child("数据库现值"))
-                                    .child(div().flex_1().child("暂存值")),
+                                    .child(div().w(px(123.)).child(tr("字段")))
+                                    .child(div().flex_1().child(tr("原值")))
+                                    .child(div().flex_1().child(tr("数据库现值")))
+                                    .child(div().flex_1().child(tr("暂存值"))),
                             )
                             .child(
                                 div()
@@ -499,14 +512,14 @@ impl Workspace {
                                     .child(body),
                             ),
                     )
-                    .child(div().text_xs().text_color(muted()).child(
+                    .child(div().text_xs().text_color(muted()).child(tr(
                         "点击字段名查看详情。处理此行后会重置本页撤销记录，其他草稿不受影响。",
-                    ))
+                    )))
                     .child(
                         row()
                             .gap_2()
                             .child(
-                                tool("discard-this-draft", I::Undo2, "放弃本行修改").on_click(
+                                tool("discard-this-draft", I::Undo2, tr("放弃本行修改")).on_click(
                                     cx.listener(|s, _, _, cx| s.resolve_grid_conflict(false, cx)),
                                 ),
                             )
@@ -515,7 +528,7 @@ impl Workspace {
                                 Button::new("back-to-staged")
                                     .ghost()
                                     .small()
-                                    .label("返回编辑")
+                                    .label(tr("返回编辑"))
                                     .on_click(cx.listener(|s, _, w, cx| s.dismiss_overlay(w, cx))),
                             )
                             .when(!deleted, |r| {
@@ -524,9 +537,9 @@ impl Workspace {
                                         "resolve-current-draft",
                                         I::FileCode,
                                         if removing {
-                                            "保留删除并预览"
+                                            tr("保留删除并预览")
                                         } else {
-                                            "合并并预览"
+                                            tr("合并并预览")
                                         },
                                     )
                                     .disabled(pending != 0)

@@ -1,0 +1,167 @@
+//! Rows of Oracle. The literals do not depend on the session.
+use anyhow::Result;
+
+use super::dialect::RULES as SQL;
+use crate::{
+    db::{
+        schema::{TableColumn, TableSchema},
+        value::DbValue,
+    },
+    engine::{
+        ColumnTypes, Conflicts, DataRules, IdentityInsert, Merge, ReadRules, TableData,
+        data::literal, oracle::driver::literal as literals,
+    },
+};
+
+pub(super) struct Data;
+
+static RULES: DataRules = DataRules {
+    types: ColumnTypes {
+        unknown: "VARCHAR2(4000)",
+        text: "CLOB",
+        key_text: "VARCHAR2(255 CHAR)",
+        sized_text: Some(("VARCHAR2({} CHAR)", 1000)),
+        integer: "NUMBER",
+        any_integer: "NUMBER(19)",
+        number: Some("NUMBER"),
+        exact: |precision, _| (precision <= 38).then(|| "NUMBER".into()),
+        double: "BINARY_DOUBLE",
+        flag: "NUMBER(1)",
+        boolean: "NUMBER(1)",
+        binary: "BLOB",
+        json: "CLOB",
+        datetime: "TIMESTAMP(6)",
+        zoned_datetime: Some("TIMESTAMP(6) WITH TIME ZONE"),
+    },
+    reads: ReadRules {
+        booleans: &["bool", "boolean"],
+        binaries: &["blob", "raw", "long raw"],
+        json: &["json"],
+        decimals: &["decimal", "numeric", "number"],
+        integers: &[],
+        unsigned: &[],
+        unsigned_modifier: false,
+        inexact_decimals: false,
+        date_has_time: true,
+        timestamp_is_zoned: false,
+        whole_minutes: &[],
+        enforces_types: true,
+        fraction_digits: |data_type| Some(if data_type == "date" { 0 } else { 6 }),
+        row_versions: &[],
+    },
+    table_suffix: "",
+    case_sensitive_names: false,
+    conflicts: Conflicts::Merge,
+    identity: IdentityInsert::ChangesColumn,
+    multiple_rows: false,
+    streams: true,
+    stores_non_finite: false,
+    text_holds_nul: true,
+    triggers: None,
+};
+
+impl TableData for Data {
+    fn rules(&self) -> &'static DataRules {
+        &RULES
+    }
+
+    fn literal(&self, value: &DbValue) -> String {
+        match value {
+            DbValue::Bytes(bytes) => literals::bytes(bytes),
+            DbValue::DateTime(value) => literals::datetime(value),
+            // Oracle converts the number for BOOLEAN columns, which exist only since version 23.
+            _ => literal(value, ["0", "1"], literals::text, str::to_owned),
+        }
+    }
+
+    fn stored_literal(&self, value: &DbValue) -> String {
+        match value {
+            DbValue::Text(value) | DbValue::Json(value) => literals::stored_text(value),
+            _ => self.literal(value),
+        }
+    }
+
+    fn matches(&self, column: &str, data_type: &str, value: &DbValue, literal: &str) -> String {
+        literals::matches(column, data_type, value, literal)
+    }
+
+    fn refuses_value(&self, column: &TableColumn) -> bool {
+        column
+            .extra
+            .to_ascii_lowercase()
+            .starts_with("generated always as identity")
+    }
+
+    fn is_computed(&self, column: &TableColumn) -> bool {
+        column.extra.to_ascii_uppercase().ends_with("VIRTUAL")
+    }
+
+    fn reads_date_time(&self, data_type: &str, value: &str) -> bool {
+        data_type.contains("time zone") && literals::zoned(value).is_some()
+    }
+
+    fn empty_row(&self, target: &str, schema: &TableSchema) -> Result<String> {
+        literals::default_row(target, schema)
+    }
+
+    fn merge(&self, merge: &Merge<'_>) -> Option<String> {
+        let row = merge
+            .values
+            .iter()
+            .zip(merge.columns)
+            .map(|(value, column)| format!("{value} AS {column}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let source = merge
+            .columns
+            .iter()
+            .map(|column| format!("source.{column}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        Some(literals::with_declarations(format!(
+            "MERGE INTO {} target USING (SELECT {row} FROM DUAL) source ON ({}){} WHEN NOT \
+             MATCHED THEN INSERT ({}) VALUES ({source})",
+            merge.target,
+            merge.predicate,
+            merge.matched,
+            merge.columns.join(", ")
+        )))
+    }
+
+    fn insert_all(&self, rows: &[String]) -> Option<String> {
+        Some(literals::insert_all(rows))
+    }
+
+    fn declared(&self, statement: String) -> String {
+        literals::with_declarations(statement)
+    }
+
+    fn undeclared(&self, statement: String) -> String {
+        literals::without_declarations(statement)
+    }
+
+    fn terminated(&self, statement: &str) -> String {
+        literals::terminated(statement)
+    }
+
+    /// An ALWAYS column rejects values. Afterwards the sequence has to continue after the highest.
+    fn identity_statements(&self, table: &str, schema: &TableSchema, accept: bool) -> Vec<String> {
+        schema
+            .columns
+            .iter()
+            .filter(|column| literals::identity(column))
+            .map(|column| {
+                let change = if accept {
+                    "GENERATED BY DEFAULT AS IDENTITY".to_owned()
+                } else {
+                    format!("{} (START WITH LIMIT VALUE)", column.extra)
+                };
+                format!(
+                    "ALTER TABLE {} MODIFY {} {change};",
+                    SQL.quote(table),
+                    SQL.quote(&column.name)
+                )
+            })
+            .collect()
+    }
+}

@@ -39,6 +39,11 @@ impl Collation {
 
     /// return an encoding for a given collation
     pub fn encoding(&self) -> crate::Result<&'static Encoding> {
+        // fUTF8 in the collation flags of [MS-TDS] 2.2.5.1.2.
+        if self.info & (1 << 26) != 0 {
+            return Ok(encoding_rs::UTF_8);
+        }
+
         let res = if self.sort_id == 0 {
             lcid_to_encoding(self.lcid())
         } else {

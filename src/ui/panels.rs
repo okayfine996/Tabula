@@ -1,4 +1,5 @@
 use super::*;
+use crate::i18n::{tf, tr};
 
 impl DockBasePanel for RawLogDockPanel {
     fn panel_name(&self) -> &'static str {
@@ -37,7 +38,7 @@ impl DockBasePanel for RawLogDockPanel {
 }
 impl DockPanel for RawLogDockPanel {
     fn tab_name(&self, _: &App) -> Option<SharedString> {
-        Some("查询日志".into())
+        Some(tr("查询日志").into())
     }
     fn title(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         row()
@@ -46,7 +47,7 @@ impl DockPanel for RawLogDockPanel {
             .font_medium()
             .text_size(px(13.))
             .child(glyph(I::SquareTerminal, 15.).text_color(accent()))
-            .child("查询日志")
+            .child(tr("查询日志"))
     }
     fn title_bar(&self, _: &App) -> bool {
         true
@@ -77,7 +78,7 @@ impl Render for RawLogDockPanel {
                         .p_3()
                         .text_size(px(13.))
                         .text_color(muted())
-                        .child("连接数据库后，底层查询会显示在这里。"),
+                        .child(tr("连接数据库后，底层查询会显示在这里。")),
                 )
             })
             .child(column().flex_1().overflow_y_scrollbar().children(
@@ -142,7 +143,7 @@ impl Render for RawLogDockPanel {
                                         .text_right()
                                         .w(px(65.))
                                         .text_color(muted())
-                                        .child(format!("{} 行", entry.rows)),
+                                        .child(tf!("{} 行", "{} rows", entry.rows)),
                                 )
                                 .child(
                                     div()
@@ -152,7 +153,7 @@ impl Render for RawLogDockPanel {
                                         .child(duration_label(entry.elapsed_ms)),
                                 )
                                 .child(
-                                    icon_btn(("copy-log", i), I::Copy, "复制 SQL")
+                                    icon_btn(("copy-log", i), I::Copy, tr("复制 SQL"))
                                         .size(px(24.))
                                         .on_click(move |_, _, cx| {
                                             cx.stop_propagation();

@@ -1,0 +1,415 @@
+//! Local JavaScript plugins: the list, the access they ask for, and their panels.
+use std::{
+    fs as files,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use gpui_shell::{
+    ScriptView,
+    plugin::{PluginManager, PluginManifest},
+};
+use serde_json::Value;
+use tokio::{fs, time::timeout};
+
+use super::*;
+use crate::{
+    config::dirs::project_dirs,
+    i18n::{tf, tr},
+};
+
+pub(super) const PLUGIN_PANEL: &str = "tabula_plugin";
+const MANIFEST: &str = "gpui-shell.json";
+
+/// The dock tab of a plugin. The script draws the content, and Tabula draws the title.
+struct PluginPanel {
+    title: SharedString,
+    view: Entity<ScriptView>,
+    focus: FocusHandle,
+}
+
+impl DockBasePanel for PluginPanel {
+    fn panel_name(&self) -> &'static str {
+        PLUGIN_PANEL
+    }
+    fn closable(&self, _: &App) -> bool {
+        false
+    }
+}
+impl DockPanel for PluginPanel {
+    fn tab_name(&self, _: &App) -> Option<SharedString> {
+        Some(self.title.clone())
+    }
+    fn title(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        row()
+            .gap_2()
+            .child(glyph(I::Puzzle, 14.).text_color(accent()))
+            .child(div().truncate().child(self.title.clone()))
+    }
+    fn inner_padding(&self, _: &App) -> bool {
+        false
+    }
+}
+impl EventEmitter<PanelEvent> for PluginPanel {}
+impl Focusable for PluginPanel {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+impl Render for PluginPanel {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .track_focus(&self.focus)
+            .size_full()
+            .child(self.view.clone())
+    }
+}
+
+/// The access that a plugin asks for, one line each. `None` if the file no longer holds the
+/// manifest that was read, so that the list never describes another plugin than the one that runs.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "The plugin manager reads the same small files synchronously just before"
+)]
+fn requested_access(folder: &Path, manifest: &PluginManifest) -> Option<Vec<String>> {
+    let nested = files::read_dir(folder).into_iter().flatten().flatten();
+    std::iter::once(folder.to_path_buf())
+        .chain(nested.map(|entry| entry.path()))
+        .filter_map(|root| files::read_to_string(root.join(MANIFEST)).ok())
+        .find(|source| PluginManifest::parse(source).is_ok_and(|read| read == *manifest))
+        .and_then(|source| serde_json::from_str::<Value>(&source).ok())
+        .map(|source| describe_access(&source))
+}
+
+fn describe_access(manifest: &Value) -> Vec<String> {
+    let asked = &manifest["capabilities"];
+    let list = |value: &Value| {
+        let items = value.as_array().into_iter().flatten();
+        items
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut lines = Vec::new();
+    let mut add = |names: String, line: fn(&str) -> String| {
+        if !names.is_empty() {
+            lines.push(line(&names));
+        }
+    };
+    add(list(&asked["fs"]["read"]), |v| {
+        tf!("读取文件 · {v}", "Read files · {v}")
+    });
+    add(list(&asked["fs"]["write"]), |v| {
+        tf!("写入文件 · {v}", "Write files · {v}")
+    });
+    add(list(&asked["fs"]["execute"]), |v| {
+        tf!("运行程序 · {v}", "Run programs · {v}")
+    });
+    add(
+        asked["fs"]["execute"].as_str().unwrap_or_default().into(),
+        |_| tr("运行任何程序").into(),
+    );
+    add(list(&asked["network"]["hosts"]), |v| {
+        tf!("访问网络 · {v}", "Use the network · {v}")
+    });
+    for request in asked["network"]["http"].as_array().into_iter().flatten() {
+        let host = request["host"].as_str().unwrap_or_default();
+        let scheme = request["scheme"].as_str().unwrap_or("https");
+        let port = request["port"].as_u64().map(|port| format!(":{port}"));
+        let methods = list(&request["methods"]);
+        let exact = list(&request["paths"]);
+        let prefixes = request["path_prefixes"].as_array().into_iter().flatten();
+        let paths = prefixes
+            .filter_map(Value::as_str)
+            .map(|prefix| format!("{prefix}*"))
+            .chain((!exact.is_empty()).then_some(exact))
+            .collect::<Vec<_>>()
+            .join(", ");
+        add(
+            format!(
+                "{methods} {scheme}://{host}{} {paths}",
+                port.unwrap_or_default()
+            ),
+            |v| tf!("访问网络 · {v}", "Use the network · {v}"),
+        );
+    }
+    let granted = |value: &Value| value.as_bool().unwrap_or_default().then_some("yes");
+    add(
+        granted(&asked["clipboard"]["read"])
+            .unwrap_or_default()
+            .into(),
+        |_| tr("读取剪贴板").into(),
+    );
+    add(
+        granted(&asked["clipboard"]["write"])
+            .unwrap_or_default()
+            .into(),
+        |_| tr("写入剪贴板").into(),
+    );
+    add(
+        granted(&asked["process"]["exit"])
+            .unwrap_or_default()
+            .into(),
+        |_| tr("退出应用").into(),
+    );
+    add(list(&asked["process"]["env"]), |v| {
+        tf!("读取环境变量 · {v}", "Read environment variables · {v}")
+    });
+    let packages = manifest["dependencies"].as_object().into_iter().flatten();
+    let sources = packages.map(|(name, source)| match source["git"].as_str() {
+        Some(address) => format!("{name} ({address})"),
+        None => name.clone(),
+    });
+    add(sources.collect::<Vec<_>>().join(", "), |v| {
+        tf!("使用外部代码 · {v}", "Use outside code · {v}")
+    });
+    lines
+}
+
+impl Workspace {
+    pub(super) fn refresh_plugin_catalog(&mut self, cx: &mut Context<Self>) {
+        if self.plugin_refreshing {
+            return;
+        }
+        let Some(project_dirs) = project_dirs() else {
+            self.plugin_manager_error = Some(tr("无法访问应用数据目录").into());
+            return;
+        };
+        let plugin_dir = project_dirs.data_dir().join("plugins");
+        self.plugin_refreshing = true;
+        self.plugin_manager_error = None;
+        let runtime = self.runtime.clone();
+        cx.spawn(async move |this, cx| {
+            let result = runtime
+                .run(async move {
+                    timeout(Duration::from_secs(10), fs::create_dir_all(&plugin_dir))
+                        .await
+                        .context(tr("创建插件目录超时"))??;
+                    Ok::<_, anyhow::Error>(plugin_dir)
+                })
+                .await;
+            let _ = this.update(cx, |s, cx| {
+                s.plugin_refreshing = false;
+                match result.and_then(|dir| s.discover_plugins(dir?)) {
+                    Ok(()) => s.plugin_manager_error = None,
+                    Err(e) => {
+                        s.plugin_manager_error = Some(tf!(
+                            "无法读取插件目录 · {e}",
+                            "Cannot read the plugin folder · {e}"
+                        ))
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    // The GPUI plugin manager owns the loaded panels on the window thread.
+    fn discover_plugins(&mut self, plugin_dir: PathBuf) -> anyhow::Result<()> {
+        let manager = match self.plugin_manager.as_mut() {
+            Some(manager) => manager,
+            None => {
+                let host = crate::plugin_api::host_module(
+                    self.plugin_formatters.clone(),
+                    self.plugin_rows.clone(),
+                );
+                let manager = PluginManager::new(vec![plugin_dir.clone()])
+                    .with_host_module(host)
+                    .map_err(|error| {
+                        anyhow::anyhow!(tf!(
+                            "无法注册插件接口 · {error}",
+                            "Cannot register the plugin interface · {error}"
+                        ))
+                    })?;
+                self.plugin_manager.insert(manager)
+            }
+        };
+        let failures = manager
+            .discover()
+            .into_iter()
+            .filter_map(Result::err)
+            .map(|error| PluginCatalogItem {
+                name: tr("插件清单格式错误").into(),
+                manifest_error: Some(error.to_string()),
+                ..Default::default()
+            })
+            .collect::<Vec<_>>();
+        self.plugin_catalog = manager
+            .available()
+            .map(|manifest| {
+                let access = requested_access(&plugin_dir, manifest);
+                PluginCatalogItem {
+                    id: manifest.id().to_owned(),
+                    name: manifest.name().to_owned(),
+                    version: manifest.version().to_owned(),
+                    manifest_error: access
+                        .is_none()
+                        .then(|| tr("清单在读取时发生了变化，请刷新后再加载").to_owned()),
+                    access: access.unwrap_or_default(),
+                    load_error: None,
+                }
+            })
+            .chain(failures)
+            .collect();
+        Ok(())
+    }
+
+    pub(super) fn load_plugin_panel(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.opened_plugins.contains(id) {
+            *self.notice.lock() = tf!("插件 {id} 已打开", "Plugin {id} is open");
+            cx.notify();
+            return;
+        }
+        if self.plugin_runtime.is_none() {
+            let runtime = gpui_shell::components::components()
+                .map_err(anyhow::Error::from)
+                .and_then(|components| {
+                    gpui_shell::ShellRuntime::new_with_components(&mut *cx, components)
+                });
+            match runtime {
+                Ok(runtime) => self.plugin_runtime = Some(runtime),
+                Err(error) => {
+                    self.plugin_manager_error = Some(tf!(
+                        "无法启动插件运行环境 · {error}",
+                        "Cannot start the plugin runtime · {error}"
+                    ));
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+        let Some(runtime) = self.plugin_runtime.clone() else {
+            return;
+        };
+        self.refresh_plugin_rows(cx);
+        let Some(manager) = self.plugin_manager.as_mut() else {
+            self.plugin_manager_error = Some(tr("加载插件前请刷新插件列表").into());
+            cx.notify();
+            return;
+        };
+        if let Err(error) = manager.load(&runtime, id, |_| true, window, &mut *cx) {
+            if let Some(item) = self.plugin_catalog.iter_mut().find(|item| item.id == id) {
+                item.load_error = Some(tf!("加载失败 · {error:#}", "Could not load · {error:#}"));
+            }
+            cx.notify();
+            return;
+        }
+        if let Some(item) = self.plugin_catalog.iter_mut().find(|item| item.id == id) {
+            item.load_error = None;
+        }
+        let Some(plugin) = manager.plugin(id) else {
+            return;
+        };
+        let title = SharedString::from(plugin.manifest().name().to_owned());
+        let view = plugin.view().clone();
+        let panel = cx.new(|cx| PluginPanel {
+            title: title.clone(),
+            view,
+            focus: cx.focus_handle(),
+        });
+        if let Some(area) = self.dock_area.clone() {
+            area.update(cx, |area, cx| {
+                area.add_panel_view(panel_handle(panel), DockPlacement::Right, None, window, cx);
+                if !area.is_dock_open(DockPlacement::Right) {
+                    area.toggle_dock(DockPlacement::Right, window, cx);
+                }
+            });
+            self.opened_plugins.insert(id.to_owned());
+            self.plugin_manager_error = None;
+            *self.notice.lock() = tf!(
+                "插件 {title} 已在右侧面板打开",
+                "Plugin {title} opened in the right panel"
+            );
+        } else {
+            self.plugin_manager_error = Some(tr("工作区还在加载").into());
+        }
+        cx.notify();
+    }
+
+    /// Gives the open plugins the rows of the selected result. A plugin draws from a snapshot, so
+    /// its script runs again when they change.
+    pub(super) fn refresh_plugin_rows(&mut self, cx: &mut Context<Self>) {
+        let results = self.results.lock();
+        let selected = results.get(self.selected_result);
+        let cache_key = Some(PluginRowsCacheKey {
+            result_sets: Arc::as_ptr(&self.results) as usize,
+            selected_result: self.selected_result,
+            columns: selected.map_or(0, |result| result.columns.as_ptr() as usize),
+            column_count: selected.map_or(0, |result| result.columns.len()),
+            rows: selected.map_or(0, |result| result.rows.as_ptr() as usize),
+            row_count: selected.map_or(0, |result| result.rows.len().min(1_000)),
+        });
+        if cache_key == self.plugin_rows_cache_key {
+            return;
+        }
+        let visible_rows = selected.map_or_else(Vec::new, |result| {
+            crate::plugin_api::result_rows(
+                &result.columns,
+                &result.rows[..result.rows.len().min(1_000)],
+            )
+        });
+        drop(results);
+        *self.plugin_rows.lock() = visible_rows;
+        self.plugin_rows_cache_key = cache_key;
+        for plugin in self.plugin_manager.iter().flat_map(PluginManager::loaded) {
+            plugin.view().update(cx, |view, cx| view.refresh(cx));
+        }
+    }
+
+    pub(super) fn invalidate_plugin_rows(&mut self) {
+        invalidate_plugin_rows_cache(&mut self.plugin_rows_cache_key, &self.plugin_rows);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::describe_access;
+    use crate::i18n::{Locale, set_current};
+
+    #[test]
+    fn test_should_name_every_access_that_a_plugin_asks_for() {
+        set_current(Locale::ZhCn);
+        assert!(describe_access(&json!({"capabilities": {}})).is_empty());
+        assert!(
+            describe_access(&json!({"capabilities": {"clipboard": {"read": false}}})).is_empty()
+        );
+        let lines = describe_access(&json!({
+            "capabilities": {
+                "fs": {"read": ["${homeDir}/a", "b"], "write": ["c"], "execute": "*"},
+                "network": {
+                    "hosts": ["one.example"],
+                    "http": [{
+                        "host": "two.example", "port": 8443, "methods": ["GET", "POST"],
+                        "paths": ["/x"], "path_prefixes": ["/v1/"],
+                    }],
+                },
+                "clipboard": {"read": true, "write": true},
+                "process": {"exit": true, "env": ["PATH"]},
+            },
+            "dependencies": {"kit": {"git": "https://git.example/kit"}},
+        }));
+        assert_eq!(
+            lines,
+            [
+                "读取文件 · ${homeDir}/a, b",
+                "写入文件 · c",
+                "运行任何程序",
+                "访问网络 · one.example",
+                "访问网络 · GET, POST https://two.example:8443 /v1/*, /x",
+                "读取剪贴板",
+                "写入剪贴板",
+                "退出应用",
+                "读取环境变量 · PATH",
+                "使用外部代码 · kit (https://git.example/kit)",
+            ]
+        );
+    }
+}

@@ -4,7 +4,10 @@ use lsp_types::{Diagnostic, DiagnosticSeverity, Position, Range as LspRange};
 use regex::Regex;
 
 use super::{refactor::Query, *};
-use crate::db::sql_splitter::statement_range;
+use crate::{
+    db::sql_splitter::statement_range,
+    i18n::{tf, tr},
+};
 
 pub struct Symbol {
     pub origin: Range<usize>,
@@ -16,7 +19,7 @@ pub struct Symbol {
 }
 
 pub fn symbol(sql: &str, cursor: usize, kind: &Db) -> Option<Symbol> {
-    if sql.len() > 64 * 1024 || matches!(kind, Db::Redis | Db::MongoDb) {
+    if sql.len() > 64 * 1024 || !kind.is_sql() {
         return None;
     }
     let within = statement_range(sql, cursor, Some(kind))?;
@@ -49,7 +52,7 @@ pub fn symbol(sql: &str, cursor: usize, kind: &Db) -> Option<Symbol> {
             if matches!(group[1].token, Token::Period)
                 && relation.references.contains(&group[0].bytes)
                 && let Token::Word(field) = &group[2].token
-                && if *kind == Db::Postgres
+                && if kind.rules().lexical.quoted_case
                     && (field.quote_style.is_some() || name.quote_style.is_some())
                 {
                     field.value == name.value
@@ -93,7 +96,7 @@ pub fn lsp_range(sql: &str, range: Range<usize>) -> LspRange {
 /// Local parser warnings are advisory. Dialect-specific statements and
 /// completed parameter scripts still go to the normal execution path.
 pub fn warning(sql: &str, kind: &Db) -> Option<Diagnostic> {
-    if sql.len() > 64 * 1024 || matches!(kind, Db::Redis | Db::MongoDb) {
+    if sql.len() > 64 * 1024 || !kind.is_sql() {
         return None;
     }
     let tokens = scan(sql, kind);
@@ -127,12 +130,12 @@ pub fn warning(sql: &str, kind: &Db) -> Option<Diagnostic> {
                 )
             ) && matches!(&lexeme.token,Token::Word(w) if w.quote_style.is_none()&&matches!(w.value.to_ascii_uppercase().as_str(),"FROM"|"WHERE"|"HAVING"|"LIMIT"))
             {
-                return diagnostic(sql, lexeme.bytes.clone(), "运算符后缺少表达式");
+                return diagnostic(sql, lexeme.bytes.clone(), tr("运算符后缺少表达式"));
             }
             previous = Some(&lexeme.token);
         }
     }
-    let err = Parser::new(dialect(kind))
+    let err = Parser::new(kind.engine().parser())
         .with_recursion_limit(64)
         .try_with_sql(sql)
         .and_then(|mut p| p.parse_statements())
@@ -152,7 +155,7 @@ pub fn warning(sql: &str, kind: &Db) -> Option<Diagnostic> {
             .find(|t| !t.trivia())?
             .bytes
             .clone();
-        return diagnostic(sql, span, "语句结尾不完整");
+        return diagnostic(sql, span, tr("语句结尾不完整"));
     };
     let row = caps
         .get(1)?
@@ -198,8 +201,9 @@ fn diagnostic(sql: &str, bytes: Range<usize>, detail: &str) -> Option<Diagnostic
         range: lsp_range(sql, bytes),
         severity: Some(DiagnosticSeverity::WARNING),
         source: Some("Tabula SQL".into()),
-        message: format!(
+        message: tf!(
             "本地语法检查 · {}",
+            "Local syntax check · {}",
             detail.chars().take(220).collect::<String>()
         ),
         ..Default::default()

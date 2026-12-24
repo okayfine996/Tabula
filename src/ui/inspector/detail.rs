@@ -10,7 +10,10 @@ use super::{
     picture::{self, Picture},
     *,
 };
-use crate::db::schema::TableColumn;
+use crate::{
+    db::schema::TableColumn,
+    i18n::{tf, tr},
+};
 
 mod view;
 
@@ -71,7 +74,7 @@ impl Workspace {
             return;
         }
         let Some(pick) = self.selected_cell.clone() else {
-            *self.notice.lock() = "请先选择一个单元格".into();
+            *self.notice.lock() = tr("请先选择一个单元格").into();
             cx.notify();
             return;
         };
@@ -122,9 +125,9 @@ impl Workspace {
         self.cell_detail = Some(cx.new(|cx: &mut Context<CellDetail>| {
             let query = cx.new(|cx| {
                 InputState::new(w, cx).placeholder(if binary {
-                    "查找字节，如 89 50 4e 47"
+                    tr("查找字节，如 89 50 4e 47")
                 } else {
-                    "查找全文，区分大小写"
+                    tr("查找全文，区分大小写")
                 })
             });
             let page_number = cx.new(|cx| InputState::new(w, cx));
@@ -199,7 +202,7 @@ impl CellDetail {
                 s.image = image.ok().flatten();
                 if s.image.is_none() && s.mode == Mode::Picture {
                     s.mode = Mode::Value;
-                    s.error = Some("图片损坏或超出预览限制，已显示十六进制内容".into());
+                    s.error = Some(tr("图片损坏或超出预览限制，已显示十六进制内容").into());
                 }
                 cx.notify();
             });
@@ -280,7 +283,10 @@ impl CellDetail {
         match self.page_number.read(cx).value().trim().parse::<usize>() {
             Ok(n) if n > 0 && n <= pages => self.navigate(n - 1, w, cx),
             _ => {
-                self.error = Some(format!("请输入 1 到 {pages} 之间的页码"));
+                self.error = Some(tf!(
+                    "请输入 1 到 {pages} 之间的页码",
+                    "Enter a page number from 1 to {pages}"
+                ));
                 cx.notify();
             }
         }
@@ -291,7 +297,7 @@ impl CellDetail {
         }
         let text = self.query.read(cx).value();
         let parsed = if text.len() > 4096 {
-            Err(anyhow::anyhow!("查找内容不能超过 4096 字节"))
+            Err(anyhow::anyhow!(tr("查找内容不能超过 4096 字节")))
         } else if self.binary {
             unhex(&text)
         } else {
@@ -300,7 +306,7 @@ impl CellDetail {
         let needle = match parsed {
             Ok(n) if !n.is_empty() => n,
             Ok(_) => {
-                self.error = Some("请输入查找内容".into());
+                self.error = Some(tr("请输入查找内容").into());
                 cx.notify();
                 return;
             }
@@ -327,7 +333,7 @@ impl CellDetail {
             self.load_page(page, Some(hit), w, cx);
         } else {
             self.load_page(self.page, None, w, cx);
-            self.error = Some("完整内容中没有匹配项".into());
+            self.error = Some(tr("完整内容中没有匹配项").into());
             cx.notify();
         }
     }
@@ -345,18 +351,18 @@ impl CellDetail {
             return;
         }
         if let Err(error) = self.try_stage(w, cx) {
-            self.error = Some(format!("{error:#}"));
+            self.error = Some(error_text(&error));
             cx.notify();
         }
     }
     fn try_stage(&self, w: &mut Window, cx: &mut Context<Self>) -> Result<()> {
         let Some(target) = &self.target else {
-            anyhow::bail!("字段为只读");
+            anyhow::bail!(tr("字段为只读"));
         };
         let value = self.input.read(cx).value();
         ensure!(
             value.len() <= 1024 * 1024,
-            "单页编辑内容过大，请从检查器载入完整文件"
+            tr("单页编辑内容过大，请从检查器载入完整文件")
         );
         let result = self.content().replace(
             self.page,
@@ -389,7 +395,7 @@ impl CellDetail {
                 true
             })
             .unwrap_or_default();
-        ensure!(accepted, "选区或连接已变化，未暂存本页");
+        ensure!(accepted, tr("选区或连接已变化，未暂存本页"));
         Ok(())
     }
 }

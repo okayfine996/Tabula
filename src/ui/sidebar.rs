@@ -1,4 +1,8 @@
 use super::*;
+use crate::{
+    engine::{DataModel, PLAIN},
+    i18n::{by_locale, tf, tr},
+};
 
 impl Render for SidebarDockPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -28,10 +32,10 @@ impl Group {
     }
     fn label(self) -> &'static str {
         match self {
-            Self::Table => "表",
-            Self::View => "视图",
-            Self::Index => "索引",
-            Self::Function => "函数",
+            Self::Table => by_locale("表", "Tables"),
+            Self::View => by_locale("视图", "Views"),
+            Self::Index => by_locale("索引", "Indexes"),
+            Self::Function => by_locale("函数", "Functions"),
         }
     }
 }
@@ -134,13 +138,13 @@ impl TreeKey {
         views: &BTreeSet<String>,
         groups: [(Group, &[String], bool); 4],
     ) -> Vec<Node> {
+        let model = self.kind.as_ref().map(|kind| kind.info().model);
         let query = self.filter.trim();
         let mut nodes = Vec::new();
         for ((group, items, loaded), expanded) in groups.into_iter().zip(self.expanded) {
             if self.grouped && !matches!(group, Group::Table | Group::View)
-                || matches!(self.kind, Some(DatabaseKind::Redis)) && !matches!(group, Group::Table)
-                || matches!(self.kind, Some(DatabaseKind::MongoDb))
-                    && matches!(group, Group::Function)
+                || model == Some(DataModel::KeyValue) && !matches!(group, Group::Table)
+                || model == Some(DataModel::Document) && matches!(group, Group::Function)
             {
                 continue;
             }
@@ -169,19 +173,19 @@ impl TreeKey {
             nodes[header] = Node::Header(group, open, loaded.then_some(count));
             if open && count == 0 {
                 nodes.push(Node::Hint(if self.loading && !loaded {
-                    "正在加载…"
+                    tr("正在加载…")
                 } else {
-                    "暂无对象"
+                    tr("暂无对象")
                 }));
             }
         }
         if nodes.is_empty() {
             nodes.push(Node::Hint(if self.loading {
-                "正在加载…"
+                tr("正在加载…")
             } else if self.grouped && query.is_empty() {
-                "此分组暂无可用对象"
+                tr("此分组暂无可用对象")
             } else {
-                "没有匹配的对象"
+                tr("没有匹配的对象")
             }));
         }
         nodes
@@ -195,7 +199,7 @@ impl Workspace {
             return;
         }
         if self.editing_cell.is_some() {
-            *self.notice.lock() = "请先完成当前单元格编辑".into();
+            *self.notice.lock() = tr("请先完成当前单元格编辑").into();
             cx.notify();
             return;
         }
@@ -232,8 +236,8 @@ impl Workspace {
             .border_color(line())
             .children(
                 [
-                    ("sidebar-databases", "数据库", I::Database, false),
-                    ("sidebar-history", "历史", I::ClockArrowLeft, true),
+                    ("sidebar-databases", tr("数据库"), I::Database, false),
+                    ("sidebar-history", tr("历史"), I::ClockArrowLeft, true),
                 ]
                 .into_iter()
                 .map(|(id, title, icon, active)| {
@@ -261,14 +265,14 @@ impl Workspace {
             .child(div().flex_1())
             .when(!history, |bar| {
                 bar.child(
-                    icon_btn("refresh-objects", I::RefreshCw, "刷新数据库对象")
+                    icon_btn("refresh-objects", I::RefreshCw, tr("刷新数据库对象"))
                         .disabled(self.active.is_none() || self.object_catalog_loading)
                         .on_click(cx.listener(|s, _, _, cx| s.refresh_objects(cx))),
                 )
             })
             .when(history, |bar| {
                 bar.child(
-                    icon_btn("only-favorites", I::Star, "只看收藏")
+                    icon_btn("only-favorites", I::Star, tr("只看收藏"))
                         .when(self.history_favorites_only, |b| {
                             b.text_color(warning()).bg(hover())
                         })
@@ -289,135 +293,137 @@ impl Workspace {
         }
         let active = self.active.as_ref().map(|a| &a.config);
         let mut connections = column().gap_1().py_2().px_2();
-        let mut folders = Vec::new();
-        for config in &self.configs {
-            if !folders.contains(&config.folder) {
-                folders.push(config.folder.clone());
-            }
-        }
-        for folder in folders {
-            if let Some(name) = &folder {
-                let target = name.clone();
-                let group = name.clone();
-                let collapsed = self.collapsed_connection_folders.contains(name);
-                connections = connections.child(
-                    chip(format!("folder-{name}"))
-                        .w_full()
-                        .child(glyph(
-                            if collapsed {
-                                I::ChevronRight
-                            } else {
-                                I::ChevronDown
-                            },
-                            13.,
-                        ))
-                        .child(glyph(I::Folder, 15.))
-                        .child(div().truncate().child(name.clone()))
-                        .on_click(cx.listener(move |s, _, _, cx| {
-                            if !s.collapsed_connection_folders.remove(&group) {
-                                s.collapsed_connection_folders.insert(group.clone());
-                            }
-                            cx.notify();
-                        }))
-                        .drag_over::<String>(|s, _, _, _| s.bg(selected()))
-                        .on_drop(cx.listener(move |s, source: &String, _, cx| {
-                            s.move_connection_to_folder(source, &target, cx)
-                        })),
-                );
-                if collapsed {
-                    continue;
+        let entries = connection_tree(&self.configs, &self.collapsed_connection_folders);
+        for entry in entries {
+            match entry {
+                ConnectionEntry::Folder {
+                    full_path,
+                    label,
+                    depth,
+                    collapsed,
+                } => {
+                    let target = full_path.clone();
+                    let group = full_path.clone();
+                    connections = connections.child(
+                        chip(format!("folder-{full_path}"))
+                            .w_full()
+                            .pl(px(8.0 + depth as f32 * 14.0))
+                            .child(glyph(
+                                if collapsed {
+                                    I::ChevronRight
+                                } else {
+                                    I::ChevronDown
+                                },
+                                13.,
+                            ))
+                            .child(glyph(I::Folder, 15.))
+                            .child(div().truncate().child(label))
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                if !s.collapsed_connection_folders.remove(&group) {
+                                    s.collapsed_connection_folders.insert(group.clone());
+                                }
+                                cx.notify();
+                            }))
+                            .drag_over::<String>(|s, _, _, _| s.bg(selected()))
+                            .on_drop(cx.listener(move |s, source: &String, _, cx| {
+                                s.move_connection_to_folder(source, &target, cx)
+                            })),
+                    );
                 }
-            }
-            for (i, c) in self
-                .configs
-                .iter()
-                .enumerate()
-                .filter(|(_, c)| c.folder == folder)
-            {
-                let current = active.is_some_and(|a| a.id == c.id);
-                let id = c.id.clone();
-                let owner = cx.entity();
-                let menu_owner = owner.clone();
-                let context_owner = owner.clone();
-                let label = if c.is_demo {
-                    "SQLite · 内存示例".to_owned()
-                } else {
-                    format!("{} · {}", engine_name(&c.kind), c.environment)
-                };
-                connections = connections.child(
-                    row()
-                        .id(("connection", i))
-                        .group("connection")
-                        .h(px(52.))
-                        .flex_shrink_0()
-                        .rounded(px(8.))
-                        .px_2()
-                        .gap_2()
-                        .when(current, |r| r.bg(paper()).border_1().border_color(line()))
-                        .when(!current, |r| r.hover(|s| s.bg(hover())))
-                        .cursor_pointer()
-                        .child(
-                            row()
-                                .size(px(29.))
-                                .flex_shrink_0()
-                                .justify_center()
-                                .rounded(px(7.))
-                                .bg(tone(0xeaf1fd, 0x273750))
-                                .child(engine_icon(&c.kind)),
-                        )
-                        .child(
-                            column()
-                                .flex_1()
-                                .gap(px(1.))
-                                .overflow_hidden()
-                                .child(
-                                    row()
-                                        .gap_2()
-                                        .child(
-                                            div()
-                                                .truncate()
-                                                .font_semibold()
-                                                .text_size(px(13.))
-                                                .child(c.name.clone()),
-                                        )
-                                        .when(current, |r| {
-                                            r.child(dot(environment_color(&c.environment)))
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(11.))
-                                        .text_color(muted())
-                                        .truncate()
-                                        .child(label),
-                                ),
-                        )
-                        .child(
-                            icon_btn(("conn-menu", i), I::Ellipsis, "连接操作")
-                                .size(px(23.))
-                                .dropdown_menu(move |m, _, cx| {
-                                    Self::connection_menu(&menu_owner, i, m, cx)
-                                }),
-                        )
-                        .on_drag(id.clone(), |_, _, _, cx| cx.new(|_| Empty))
-                        .drag_over::<String>(|s, _, _, _| s.bg(selected()))
-                        .on_drop(cx.listener(move |s, source: &String, _, cx| {
-                            s.reorder_connection_before(source, &id, cx)
-                        }))
-                        .on_click(cx.listener(move |s, _, w, cx| {
-                            if current {
-                                return;
-                            }
-                            if s.configs.get(i).is_some_and(|c| c.is_demo) {
-                                s.open_demo(w, cx);
-                            } else {
-                                s.connect(i, cx);
-                            }
-                        }))
-                        .context_menu(move |m, _, cx| {
-                            Self::connection_menu(&context_owner, i, m, cx)
-                        }),
-                );
+                ConnectionEntry::Item { index: i, depth } => {
+                    let Some(c) = self.configs.get(i) else {
+                        continue;
+                    };
+                    let current = active.is_some_and(|a| a.id == c.id);
+                    let id = c.id.clone();
+                    let owner = cx.entity();
+                    let menu_owner = owner.clone();
+                    let context_owner = owner.clone();
+                    let label = if c.is_demo {
+                        tr("SQLite · 内存示例").to_owned()
+                    } else {
+                        format!("{} · {}", c.kind.info().name, c.environment)
+                    };
+                    connections = connections.child(
+                        row()
+                            .id(("connection", i))
+                            .test_support()
+                            .role(Role::TreeItem)
+                            .aria_label(c.name.clone())
+                            .aria_selected(current)
+                            .group("connection")
+                            .h(px(52.))
+                            .flex_shrink_0()
+                            .rounded(px(8.))
+                            .pl(px(8.0 + depth as f32 * 14.0))
+                            .pr_2()
+                            .gap_2()
+                            .when(current, |r| r.bg(paper()).border_1().border_color(line()))
+                            .when(!current, |r| r.hover(|s| s.bg(hover())))
+                            .cursor_pointer()
+                            .child(
+                                row()
+                                    .size(px(29.))
+                                    .flex_shrink_0()
+                                    .justify_center()
+                                    .rounded(px(7.))
+                                    .bg(tone(0xeaf1fd, 0x273750))
+                                    .child(engine_icon(&c.kind)),
+                            )
+                            .child(
+                                column()
+                                    .flex_1()
+                                    .gap(px(1.))
+                                    .overflow_hidden()
+                                    .child(
+                                        row()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .font_semibold()
+                                                    .text_size(px(13.))
+                                                    .child(c.name.clone()),
+                                            )
+                                            .when(current || c.color.is_some(), |r| {
+                                                r.child(dot(connection_color(c)))
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(muted())
+                                            .truncate()
+                                            .child(label),
+                                    ),
+                            )
+                            .child(
+                                icon_btn(("conn-menu", i), I::Ellipsis, tr("连接操作"))
+                                    .size(px(23.))
+                                    .dropdown_menu(move |m, _, cx| {
+                                        Self::connection_menu(&menu_owner, i, m, cx)
+                                    }),
+                            )
+                            .on_drag(id.clone(), |_, _, _, cx| cx.new(|_| Empty))
+                            .drag_over::<String>(|s, _, _, _| s.bg(selected()))
+                            .on_drop(cx.listener(move |s, source: &String, _, cx| {
+                                s.reorder_connection_before(source, &id, cx)
+                            }))
+                            .on_click(cx.listener(move |s, _, w, cx| {
+                                if current {
+                                    return;
+                                }
+                                if s.configs.get(i).is_some_and(|c| c.is_demo) {
+                                    s.open_demo(w, cx);
+                                } else {
+                                    s.connect(i, cx);
+                                }
+                            }))
+                            .context_menu(move |m, _, cx| {
+                                Self::connection_menu(&context_owner, i, m, cx)
+                            }),
+                    );
+                }
             }
         }
         sidebar = sidebar.child(
@@ -449,7 +455,7 @@ impl Workspace {
                 .or(self.active_schema.as_deref())
                 .unwrap_or_else(|| database_name(config))
                 .to_owned();
-            let title = if config.kind == DatabaseKind::Redis {
+            let title = if config.kind.info().model == DataModel::KeyValue {
                 use crate::config::redis::{Mode, Options};
                 match Options::parse(config.uri_options.as_deref()).map(|opts| opts.mode) {
                     Ok(Mode::Cluster) => format!("DB {title} · Cluster"),
@@ -538,7 +544,7 @@ impl Workspace {
                             Input::new(input)
                                 .small()
                                 .h(px(30.))
-                                .aria_label("搜索数据库对象")
+                                .aria_label(tr("搜索数据库对象"))
                                 .prefix(glyph(I::Search, 14.).text_color(muted()))
                                 .cleanable(true),
                         ),
@@ -560,35 +566,28 @@ impl Workspace {
                                 .child(title),
                         )
                         .child(self.group_menu(cx))
-                        .when(
-                            !matches!(config.kind, DatabaseKind::MongoDb | DatabaseKind::Redis),
-                            |r| r.child(self.database_file_menu(cx)),
-                        )
+                        .when(config.kind.is_sql(), |r| {
+                            r.child(self.database_file_menu(cx))
+                        })
                         .child(
                             icon_btn(
                                 "new-table",
                                 I::Plus,
-                                match config.kind {
-                                    DatabaseKind::MongoDb => "新建集合",
-                                    DatabaseKind::Redis => "新建键",
-                                    _ => "新建表",
+                                match config.kind.info().model {
+                                    DataModel::Document => tr("新建集合"),
+                                    DataModel::KeyValue => tr("新建键"),
+                                    _ => tr("新建表"),
                                 },
                             )
                             .disabled(config.read_only)
                             .on_click(cx.listener(|s, _, w, cx| {
-                                if s.active
-                                    .as_ref()
-                                    .is_some_and(|a| a.config.kind == DatabaseKind::MongoDb)
-                                {
+                                let model = s.active.as_ref().map(|a| a.config.kind.info().model);
+                                if model == Some(DataModel::Document) {
                                     s.show_tool(studio::Page::Documents, None, w, cx);
                                     if let Some(p) = &s.studio {
                                         p.update(cx, |s, cx| s.create_collection_form(cx));
                                     }
-                                } else if s
-                                    .active
-                                    .as_ref()
-                                    .is_some_and(|a| a.config.kind == DatabaseKind::Redis)
-                                {
+                                } else if model == Some(DataModel::KeyValue) {
                                     s.show_tool(studio::Page::Redis, None, w, cx);
                                     if let Some(p) = &s.studio {
                                         p.update(cx, |s, cx| s.new_key_form(w, cx));
@@ -600,6 +599,7 @@ impl Workspace {
                         ),
                 )
                 .child(list)
+                .when_some(self.object_info_strip(cx), |s, card| s.child(card))
         } else {
             sidebar.child(div().flex_1())
         };
@@ -614,25 +614,27 @@ impl Workspace {
                 .px_2()
                 .child(
                     chip("new-connection")
+                        .test_support()
+                        .aria_label(tr("新建连接"))
                         .flex_1()
                         .h(px(32.))
                         .text_color(accent())
                         .child(glyph(I::DatabasePlus, 16.))
-                        .child("新建连接")
+                        .child(tr("新建连接"))
                         .on_click(cx.listener(|s, _, w, cx| s.new_connection(w, cx))),
                 )
                 .child(
-                    icon_btn("connection-tools", I::Ellipsis, "管理连接")
+                    icon_btn("connection-tools", I::Ellipsis, tr("管理连接"))
                         .dropdown_menu_with_anchor(Anchor::BottomLeft, move |m, _, _| {
                             m.item(item(
                                 &owner,
-                                "导入、导出与同步",
+                                tr("导入、导出与同步"),
                                 I::ArrowLeftRight,
                                 |s, w, cx| s.preferences(2, w, cx),
                             ))
                             .item(item(
                                 &owner,
-                                "打开示例商店",
+                                tr("打开示例商店"),
                                 I::Database,
                                 |s, w, cx| s.open_demo(w, cx),
                             ))
@@ -650,13 +652,14 @@ impl Workspace {
             .active
             .as_ref()
             .is_some_and(|a| a.config.id == config.id);
+        let profile = profile_parent(&owner.read(cx).configs, &config).is_some();
         let mut menu = menu.min_w(px(190.)).label(config.name.clone());
         if active {
-            menu = menu.item(item(owner, "断开连接", I::Unplug, |s, _, cx| {
+            menu = menu.item(item(owner, tr("断开连接"), I::Unplug, |s, _, cx| {
                 s.disconnect(cx);
             }));
         } else {
-            menu = menu.item(item(owner, "连接", I::Plug, move |s, w, cx| {
+            menu = menu.item(item(owner, tr("连接"), I::Plug, move |s, w, cx| {
                 if s.configs.get(index).is_some_and(|c| c.is_demo) {
                     s.open_demo(w, cx);
                 } else {
@@ -667,32 +670,52 @@ impl Workspace {
         if config.is_demo {
             return menu.item(item(
                 owner,
-                "打开示例查询",
+                tr("打开示例查询"),
                 I::SquareTerminal,
                 |s, w, cx| s.open_demo(w, cx),
             ));
         }
-        if config.kind != DatabaseKind::Sqlite {
+        if config.kind.info().has_login() {
             let target = config.clone();
             menu = menu.item(item(
                 owner,
-                "使用临时密码连接…",
+                tr("使用临时密码连接…"),
                 I::KeyRound,
                 move |s, _, cx| s.prompt_login(target.clone(), false, false, cx),
             ));
         }
-        menu.item(item(owner, "测试连接", I::Activity, move |s, _, cx| {
-            s.test_connection(index, cx)
-        }))
-        .item(item(owner, "编辑连接", I::Pencil, move |s, w, cx| {
-            s.edit_connection(&config, w, cx)
-        }))
-        .item(item(owner, "复制连接", I::Copy, move |s, _, cx| {
+        menu.item(item(
+            owner,
+            tr("测试连接"),
+            I::Activity,
+            move |s, _, cx| s.test_connection(index, cx),
+        ))
+        .item(item(
+            owner,
+            tr("编辑连接"),
+            I::Pencil,
+            move |s, w, cx| s.edit_connection(&config, w, cx),
+        ))
+        .item(item(owner, tr("复制连接"), I::Copy, move |s, _, cx| {
             s.duplicate_connection(index, cx)
         }))
+        .item(item(
+            owner,
+            tr("新增连接配置…"),
+            I::CopyPlus,
+            move |s, w, cx| s.add_connection_profile(index, w, cx),
+        ))
+        .when(profile, |menu| {
+            menu.item(item(
+                owner,
+                tr("转为独立连接"),
+                I::Unlink,
+                move |s, _, cx| s.detach_connection_profile(index, cx),
+            ))
+        })
         .separator()
         .item(
-            item(owner, "移除连接…", I::Trash, move |s, _, cx| {
+            item(owner, tr("移除连接…"), I::Trash, move |s, _, cx| {
                 s.remove_connection_id = s.configs.get(index).map(|c| c.id.clone());
                 cx.notify();
             })
@@ -718,7 +741,7 @@ impl Workspace {
             })
             .map(|(_, table)| table.to_owned());
         let owner = cx.entity();
-        let kind = self.active.as_ref().map(|a| a.config.kind.clone());
+        let model = self.active.as_ref().map(|a| a.config.kind.info().model);
         let list = uniform_list("object-browser", nodes.len(), move |range, _, app| {
             range
                 .map(|ix| match &nodes[ix] {
@@ -745,9 +768,9 @@ impl Workspace {
                                 glyph(if *open { I::FolderOpen } else { I::Folder }, 15.)
                                     .text_color(muted()),
                             )
-                            .child(div().flex_1().child(match (&kind, group) {
-                                (Some(DatabaseKind::MongoDb), Group::Table) => "集合",
-                                (Some(DatabaseKind::Redis), Group::Table) => "键",
+                            .child(div().flex_1().child(match (model, group) {
+                                (Some(DataModel::Document), Group::Table) => tr("集合"),
+                                (Some(DataModel::KeyValue), Group::Table) => tr("键"),
                                 _ => group.label(),
                             }))
                             .when_some(*count, |r, n| {
@@ -759,33 +782,99 @@ impl Workspace {
                                         .child(n.to_string()),
                                 )
                             })
-                            .on_click(move |_, _, app| {
-                                owner.update(app, |s, cx| {
-                                    match group {
-                                        Group::Table => s.toggle_object_category(
-                                            ObjectCatalogCategory::Tables,
-                                            cx,
-                                        ),
-                                        Group::View => {
-                                            s.views_expanded = !s.views_expanded;
-                                            if s.views_expanded && !s.tables_loaded {
-                                                s.load_object_category(
-                                                    ObjectCatalogCategory::Tables,
-                                                    cx,
-                                                );
+                            .on_click({
+                                let click_owner = owner.clone();
+                                move |_, _, app| {
+                                    click_owner.update(app, |s, cx| {
+                                        match group {
+                                            Group::Table => s.toggle_object_category(
+                                                ObjectCatalogCategory::Tables,
+                                                cx,
+                                            ),
+                                            Group::View => {
+                                                s.views_expanded = !s.views_expanded;
+                                                if s.views_expanded && !s.tables_loaded {
+                                                    s.load_object_category(
+                                                        ObjectCatalogCategory::Tables,
+                                                        cx,
+                                                    );
+                                                }
                                             }
+                                            Group::Index => s.toggle_object_category(
+                                                ObjectCatalogCategory::Indexes,
+                                                cx,
+                                            ),
+                                            Group::Function => s.toggle_object_category(
+                                                ObjectCatalogCategory::Functions,
+                                                cx,
+                                            ),
                                         }
-                                        Group::Index => s.toggle_object_category(
-                                            ObjectCatalogCategory::Indexes,
-                                            cx,
-                                        ),
-                                        Group::Function => s.toggle_object_category(
-                                            ObjectCatalogCategory::Functions,
-                                            cx,
-                                        ),
+                                        cx.notify();
+                                    })
+                                }
+                            })
+                            .context_menu({
+                                let header_owner = owner.clone();
+                                move |menu, _, cx| {
+                                    let mut menu = menu.min_w(px(164.));
+                                    match group {
+                                        Group::Table => {
+                                            menu = menu.item(item(
+                                                &header_owner,
+                                                tr("新建表"),
+                                                I::Plus,
+                                                |s, w, cx| s.open_ddl_designer(true, w, cx),
+                                            ));
+                                            menu = Self::paste_table_item(menu, &header_owner, cx);
+                                        }
+                                        Group::View => {
+                                            menu = menu.item(item(
+                                                &header_owner,
+                                                tr("新建视图"),
+                                                I::Plus,
+                                                |s, w, cx| {
+                                                    s.show_tool_target(
+                                                        studio::Page::Objects,
+                                                        None,
+                                                        Some((
+                                                            crate::studio::object::Kind::View,
+                                                            String::new(),
+                                                        )),
+                                                        w,
+                                                        cx,
+                                                    )
+                                                },
+                                            ));
+                                        }
+                                        Group::Index | Group::Function => {
+                                            let target_kind = if matches!(group, Group::Index) {
+                                                crate::studio::object::Kind::Index
+                                            } else {
+                                                crate::studio::object::Kind::Function
+                                            };
+                                            menu = menu.item(item(
+                                                &header_owner,
+                                                tr("打开对象设计器"),
+                                                I::Boxes,
+                                                move |s, w, cx| {
+                                                    s.show_tool_target(
+                                                        studio::Page::Objects,
+                                                        None,
+                                                        Some((target_kind, String::new())),
+                                                        w,
+                                                        cx,
+                                                    )
+                                                },
+                                            ));
+                                        }
                                     }
-                                    cx.notify();
-                                })
+                                    menu.separator().item(item(
+                                        &header_owner,
+                                        tr("刷新对象目录"),
+                                        I::RefreshCw,
+                                        |s, _, cx| s.refresh_objects(cx),
+                                    ))
+                                }
                             })
                             .into_any_element()
                     }
@@ -800,6 +889,10 @@ impl Workspace {
                         let menu_owner = owner.clone();
                         let row = row()
                             .id(("db-object", ix))
+                            .test_support()
+                            .role(Role::TreeItem)
+                            .aria_label(name.clone())
+                            .aria_selected(current)
                             .h(px(30.))
                             .w_full()
                             .pl(px(37.))
@@ -812,9 +905,9 @@ impl Workspace {
                             .when(pointed, |r| r.bg(hover()).text_color(ink()).font_medium())
                             .child(
                                 glyph(
-                                    match (&kind, group) {
-                                        (Some(DatabaseKind::MongoDb), Group::Table) => I::Braces,
-                                        (Some(DatabaseKind::Redis), Group::Table) => I::KeyRound,
+                                    match (model, group) {
+                                        (Some(DataModel::Document), Group::Table) => I::Braces,
+                                        (Some(DataModel::KeyValue), Group::Table) => I::KeyRound,
                                         _ => group.icon(),
                                     },
                                     14.,
@@ -899,6 +992,98 @@ impl Workspace {
             .child(list)
     }
 
+    fn object_info_strip(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let schema = self.schema.lock().clone()?;
+        let is_view = self.selected_table_is_view;
+        let filtered =
+            !self.visual_conditions.is_empty() || !self.fields.filter.read(cx).value().is_empty();
+        let designable = self
+            .active
+            .as_ref()
+            .is_some_and(|active| active.config.kind.engine().design().is_some());
+        let rows = self
+            .grid_total_rows
+            .filter(|_| !filtered)
+            .map(|n| tf!("{n} 行", "{n} rows"))
+            .unwrap_or_default();
+        let summary = if rows.is_empty() {
+            tf!(
+                "{} 列 · {} 索引 · {} 外键",
+                "{} columns · {} indexes · {} foreign keys",
+                schema.columns.len(),
+                schema.indexes.len(),
+                schema.foreign_keys.len()
+            )
+        } else {
+            tf!(
+                "{} 列 · {} 索引 · {} 外键 · {rows}",
+                "{} columns · {} indexes · {} foreign keys · {rows}",
+                schema.columns.len(),
+                schema.indexes.len(),
+                schema.foreign_keys.len()
+            )
+        };
+        let table_name = schema.name.clone();
+        let struct_name = table_name.clone();
+        Some(
+            column()
+                .flex_shrink_0()
+                .px_3()
+                .py_2()
+                .gap_1()
+                .bg(stripe())
+                .border_t_1()
+                .border_color(hairline())
+                .child(
+                    row()
+                        .gap_2()
+                        .child(
+                            glyph(if is_view { I::PanelsTopLeft } else { I::Table2 }, 13.)
+                                .text_color(accent()),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .truncate()
+                                .font_semibold()
+                                .text_size(px(12.))
+                                .child(table_name),
+                        )
+                        .when(!is_view && designable, |r| {
+                            r.child(
+                                chip("info-design")
+                                    .h(px(22.))
+                                    .px_1()
+                                    .text_size(px(11.))
+                                    .child(tr("设计"))
+                                    .on_click(
+                                        cx.listener(|s, _, w, cx| {
+                                            s.open_ddl_designer(false, w, cx)
+                                        }),
+                                    ),
+                            )
+                        })
+                        .child(
+                            chip("info-struct")
+                                .h(px(22.))
+                                .px_1()
+                                .text_size(px(11.))
+                                .child(tr("结构"))
+                                .on_click(cx.listener(move |s, _, w, cx| {
+                                    s.open_structure_tab(&struct_name, is_view, w, cx)
+                                })),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(muted())
+                        .truncate()
+                        .child(summary),
+                ),
+        )
+    }
+
     pub(super) fn nosql_menu(
         mut menu: PopupMenu,
         owner: &Entity<Self>,
@@ -911,7 +1096,10 @@ impl Workspace {
             Page::Redis,
             Page::Channels,
             Page::RedisBackup,
+            Page::RedisDiagnostics,
             Page::Documents,
+            Page::MongoDesign,
+            Page::GridFs,
             Page::Mongo,
             Page::Profile,
             Page::Charts,
@@ -929,14 +1117,14 @@ impl Workspace {
         let copy = table.to_owned();
         menu = menu
             .separator()
-            .item(item(owner, "复制名称", I::Copy, move |_, _, cx| {
+            .item(item(owner, tr("复制名称"), I::Copy, move |_, _, cx| {
                 cx.write_to_clipboard(copy.clone().into())
             }));
-        if *kind == DatabaseKind::MongoDb {
+        if kind.info().model == DataModel::Document {
             let name = table.to_owned();
             menu = menu.item(item(
                 owner,
-                "生成删除集合命令…",
+                tr("生成删除集合命令…"),
                 I::Trash,
                 move |s, w, cx| {
                     if let Ok(json) =
@@ -948,6 +1136,18 @@ impl Workspace {
             ))
         }
         menu
+    }
+
+    fn paste_table_item(menu: PopupMenu, owner: &Entity<Self>, cx: &App) -> PopupMenu {
+        let Some(copied) = owner.read(cx).pasteable_table() else {
+            return menu;
+        };
+        menu.item(item(
+            owner,
+            tf!("粘贴表 {}…", "Paste table {}…", copied.table),
+            I::ClipboardPaste,
+            |s, w, cx| s.paste_table(w, cx),
+        ))
     }
 
     fn table_menu(
@@ -963,12 +1163,12 @@ impl Workspace {
             .active
             .as_ref()
             .map(|a| a.config.kind.clone())
-            && matches!(kind, DatabaseKind::MongoDb | DatabaseKind::Redis)
+            && !kind.is_sql()
         {
             let data = table.clone();
             let menu = menu.min_w(px(200.)).label(table.clone()).item(item(
                 owner,
-                "打开数据",
+                tr("打开数据"),
                 I::Table2,
                 move |s, w, cx| s.open_sidebar_table(&data, w, cx),
             ));
@@ -977,77 +1177,195 @@ impl Workspace {
         }
         let data = table.clone();
         let structure = table.clone();
+        let design = table.clone();
+        let dup_struct = table.clone();
+        let dup_data = table.clone();
+        let rename_name = table.clone();
         let copy = table.clone();
         let ddl = table.clone();
         let mut menu = menu
             .min_w(px(192.))
             .label(table.clone())
-            .item(item(owner, "打开数据", I::Table2, move |s, w, cx| {
-                s.open_sidebar_table(&data, w, cx)
-            }))
             .item(item(
                 owner,
-                "查看结构与 DDL",
+                tr("打开数据"),
+                I::Table2,
+                move |s, w, cx| s.open_sidebar_table(&data, w, cx),
+            ))
+            .when(!view, |m| {
+                m.item(item(owner, tr("设计表"), I::Pencil, move |s, w, cx| {
+                    *s.selected_table.lock() = Some(design.clone());
+                    s.selected_table_is_view = false;
+                    s.open_ddl_designer(false, w, cx);
+                }))
+            })
+            .item(item(
+                owner,
+                tr("查看结构与 DDL"),
                 I::Columns3,
                 move |s, w, cx| s.open_structure_tab(&structure, view, w, cx),
-            ));
+            ))
+            .when(!view, |m| {
+                let d1 = dup_struct.clone();
+                let d2 = dup_data.clone();
+                let rn = rename_name.clone();
+                let copied = dup_struct.clone();
+                let m =
+                    m.separator()
+                        .item(item(owner, tr("复制表"), I::Copy, move |s, _, cx| {
+                            s.copy_table(copied.clone(), cx)
+                        }));
+                Self::paste_table_item(m, owner, cx)
+                    .item(item(
+                        owner,
+                        tr("生成副本 SQL（仅结构）"),
+                        I::Copy,
+                        move |s, w, cx| {
+                            if let Some(active) = &s.active {
+                                let ns = active.config.catalog_namespace().to_owned();
+                                let target = format!("{d1}_copy");
+                                if let Ok(sql) = ddl::duplicate_table_sql(
+                                    &active.config.kind,
+                                    &ns,
+                                    &d1,
+                                    &target,
+                                    false,
+                                ) {
+                                    s.open_sql_copy(&sql, w, cx);
+                                }
+                            }
+                        },
+                    ))
+                    .item(item(
+                        owner,
+                        tr("生成副本 SQL（结构与数据）"),
+                        I::CopyPlus,
+                        move |s, w, cx| {
+                            if let Some(active) = &s.active {
+                                let ns = active.config.catalog_namespace().to_owned();
+                                let target = format!("{d2}_copy");
+                                if let Ok(sql) = ddl::duplicate_table_sql(
+                                    &active.config.kind,
+                                    &ns,
+                                    &d2,
+                                    &target,
+                                    true,
+                                ) {
+                                    s.open_sql_copy(&sql, w, cx);
+                                }
+                            }
+                        },
+                    ))
+                    .item(item(
+                        owner,
+                        tr("重命名表…"),
+                        I::PencilLine,
+                        move |s, w, cx| {
+                            s.show_tool_target(
+                                studio::Page::Objects,
+                                Some(rn.clone()),
+                                Some((crate::studio::object::Kind::Table, rn.clone())),
+                                w,
+                                cx,
+                            )
+                        },
+                    ))
+            });
         menu = Self::membership_menu(menu, owner, &table, w, cx)
-            .submenu_with_icon(Some(glyph(I::LayoutGrid, 15.)), "数据库工具", w, cx, {
+            .submenu_with_icon(
+                Some(glyph(I::LayoutGrid, 15.)),
+                tr("数据库工具"),
+                w,
+                cx,
+                {
+                    let owner = owner.clone();
+                    let name = table.clone();
+                    move |mut submenu, _, cx| {
+                        use studio::Page;
+                        let Some(db) = owner
+                            .read(cx)
+                            .active
+                            .as_ref()
+                            .map(|a| a.config.kind.clone())
+                        else {
+                            return submenu;
+                        };
+                        let mut list = vec![
+                            Page::Mongo,
+                            Page::Documents,
+                            Page::MongoDesign,
+                            Page::GridFs,
+                            Page::Query,
+                            Page::Objects,
+                            Page::Model,
+                            Page::Profile,
+                            Page::Charts,
+                            Page::Search,
+                        ];
+                        if !view {
+                            list.extend([
+                                Page::MongoBackup,
+                                Page::Transfer,
+                                Page::Bulk,
+                                Page::Compare,
+                                Page::Synthesis,
+                                Page::Maintenance,
+                            ]);
+                        }
+                        for page in list.into_iter().filter(|p| p.supported(&db)) {
+                            let (label, icon, _) = page.info();
+                            let name = name.clone();
+                            submenu = submenu.item(item(&owner, label, icon, move |s, w, cx| {
+                                let target = (page == Page::Objects).then(|| {
+                                    use crate::studio::object::Kind;
+                                    (if view { Kind::View } else { Kind::Table }, name.clone())
+                                });
+                                s.show_tool_target(page, Some(name.clone()), target, w, cx)
+                            }));
+                        }
+                        submenu
+                    }
+                },
+            )
+            .submenu_with_icon(Some(glyph(I::Sparkles, 15.)), tr("AI 助手"), w, cx, {
                 let owner = owner.clone();
                 let name = table.clone();
-                move |mut submenu, _, cx| {
-                    use studio::Page;
-                    let Some(db) = owner
-                        .read(cx)
-                        .active
-                        .as_ref()
-                        .map(|a| a.config.kind.clone())
-                    else {
-                        return submenu;
-                    };
-                    let mut list = vec![
-                        Page::Mongo,
-                        Page::Documents,
-                        Page::Query,
-                        Page::Objects,
-                        Page::Model,
-                        Page::Profile,
-                        Page::Charts,
-                        Page::Search,
-                    ];
-                    if !view {
-                        list.extend([
-                            Page::MongoBackup,
-                            Page::Transfer,
-                            Page::Bulk,
-                            Page::Compare,
-                            Page::Synthesis,
-                            Page::Maintenance,
-                        ]);
-                    }
-                    for page in list.into_iter().filter(|p| p.supported(&db)) {
-                        let (label, icon, _) = page.info();
+                move |mut submenu, _, _| {
+                    for (label, action) in [
+                        (tr("补充注释…"), tr("补充注释")),
+                        (tr("生成样例数据…"), tr("生成样例数据")),
+                        (tr("审查表结构…"), tr("设计表结构")),
+                    ] {
                         let name = name.clone();
-                        submenu = submenu.item(item(&owner, label, icon, move |s, w, cx| {
-                            let target = (page == Page::Objects).then(|| {
-                                use crate::studio::object::Kind;
-                                (if view { Kind::View } else { Kind::Table }, name.clone())
-                            });
-                            s.show_tool_target(page, Some(name.clone()), target, w, cx)
-                        }));
+                        submenu =
+                            submenu.item(item(&owner, label, I::Sparkles, move |s, w, cx| {
+                                s.ask_assistant(
+                                    studio::Preset {
+                                        action,
+                                        tables: vec![name.clone()],
+                                        question: String::new(),
+                                        with_sql: false,
+                                    },
+                                    w,
+                                    cx,
+                                )
+                            }));
                     }
                     submenu
                 }
             })
             .separator()
-            .item(item(owner, "复制名称", I::Copy, move |_, _, cx| {
+            .item(item(owner, tr("复制名称"), I::Copy, move |_, _, cx| {
                 cx.write_to_clipboard(copy.clone().into())
             }))
-            .item(item(owner, "复制 DDL", I::FileCode, move |s, _, cx| {
-                s.copy_definition(ddl.clone(), view, cx)
-            }))
+            .item(item(
+                owner,
+                tr("复制 DDL"),
+                I::FileCode,
+                move |s, _, cx| s.copy_definition(ddl.clone(), view, cx),
+            ))
             .separator();
-        menu = menu.submenu_with_icon(Some(glyph(I::Download, 15.)), "导出整表", w, cx, {
+        menu = menu.submenu_with_icon(Some(glyph(I::Download, 15.)), tr("导出整表"), w, cx, {
             let table = table.clone();
             let owner = owner.clone();
             move |menu, _, cx| Self::table_export_options(&owner, &table, menu, cx)
@@ -1057,13 +1375,13 @@ impl Workspace {
             menu = menu
                 .separator()
                 .item(
-                    item(owner, "清空表…", I::Eraser, move |s, _, cx| {
+                    item(owner, tr("清空表…"), I::Eraser, move |s, _, cx| {
                         s.confirm_table_action(truncate.clone(), false, cx)
                     })
                     .danger(),
                 )
                 .item(
-                    item(owner, "删除表…", I::Trash, move |s, _, cx| {
+                    item(owner, tr("删除表…"), I::Trash, move |s, _, cx| {
                         s.confirm_table_action(table.clone(), true, cx)
                     })
                     .danger(),
@@ -1076,10 +1394,7 @@ impl Workspace {
         let Some(active) = self.active.clone() else {
             return;
         };
-        let db = if matches!(
-            active.config.kind,
-            DatabaseKind::Postgres | DatabaseKind::Odbc
-        ) {
+        let db = if active.config.kind.info().switches_schema() {
             active.config.schema.clone().unwrap_or_default()
         } else {
             database_name(&active.config).to_owned()
@@ -1104,9 +1419,9 @@ impl Workspace {
                 *s.notice.lock() = match result {
                     Ok(ddl) => {
                         cx.write_to_clipboard(ddl.into());
-                        "已复制 DDL".into()
+                        tr("已复制 DDL").into()
                     }
-                    Err(e) => format!("无法读取 DDL · {e}"),
+                    Err(e) => tf!("无法读取 DDL · {e}", "Cannot read the DDL · {e}"),
                 };
                 cx.notify();
             });
@@ -1139,11 +1454,32 @@ impl Workspace {
                 if let Err(error) = result {
                     *s.notice.lock() = error.to_string();
                 }
-                s.requested_history_filter = None;
+                s.requested_history = None;
                 cx.notify();
             });
         })
         .detach();
+    }
+    fn insert_snippet_at_cursor(&mut self, snippet: &str, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(input) = self.input.clone() {
+            input.update(cx, |editor, cx| {
+                let mut text = editor.value().to_string();
+                let range = editor.selected_range();
+                let start = range.start.min(text.len());
+                let end = range.end.min(text.len()).max(start);
+                if text.is_char_boundary(start) && text.is_char_boundary(end) {
+                    text.replace_range(start..end, snippet);
+                    let focus = editor.presentation().focus_handle().clone();
+                    editor.replace_all(text, w, cx);
+                    editor.set_selected_range(start..start + snippet.len(), cx);
+                    w.focus(&focus, cx);
+                }
+            });
+            *self.notice.lock() = tr("已插入代码片段").into();
+            cx.notify();
+        } else {
+            self.open_sql_copy(snippet, w, cx);
+        }
     }
     fn history_sidebar(&self, cx: &mut Context<Self>) -> Div {
         let favorites = self.history_favorites_only;
@@ -1159,9 +1495,35 @@ impl Workspace {
             .filter(|entry| !favorites || fuzzy_match(&query, &entry.sql))
             .collect::<Vec<_>>();
         let empty = entries.is_empty();
+        let active_kind = self.active.as_ref().map(|a| &a.config.kind);
+        let builtins =
+            builtin_snippets(active_kind)
+                .iter()
+                .enumerate()
+                .map(|(i, &(title, sql))| {
+                    let insert_sql = sql.to_owned();
+                    let open_sql = sql.to_owned();
+                    chip(("builtin-snippet", i))
+                        .w_full()
+                        .h(px(34.))
+                        .child(glyph(I::FileCode, 13.).text_color(muted()))
+                        .child(div().flex_1().min_w_0().truncate().child(tr(title)))
+                        .child(
+                            icon_btn(("open-builtin-snippet", i), I::Plus, tr("在新标签页打开"))
+                                .size(px(21.))
+                                .on_click(cx.listener(move |s, _, w, cx| {
+                                    cx.stop_propagation();
+                                    s.open_sql_copy(&open_sql, w, cx);
+                                })),
+                        )
+                        .on_click(cx.listener(move |s, _, w, cx| {
+                            s.insert_snippet_at_cursor(&insert_sql, w, cx);
+                        }))
+                });
         let snippets = self.snippet_entries.iter().map(|snippet| {
             let name = snippet.name.clone();
-            let sql = snippet.sql.clone();
+            let insert_sql = snippet.sql.clone();
+            let open_sql = snippet.sql.clone();
             chip(format!("snippet-{name}"))
                 .w_full()
                 .h(px(46.))
@@ -1180,7 +1542,19 @@ impl Workspace {
                         ),
                 )
                 .child(
-                    icon_btn(format!("delete-snippet-{name}"), I::X, "删除片段")
+                    icon_btn(
+                        format!("open-snippet-{name}"),
+                        I::Plus,
+                        tr("在新标签页打开"),
+                    )
+                    .size(px(21.))
+                    .on_click(cx.listener(move |s, _, w, cx| {
+                        cx.stop_propagation();
+                        s.open_sql_copy(&open_sql, w, cx);
+                    })),
+                )
+                .child(
+                    icon_btn(format!("delete-snippet-{name}"), I::X, tr("删除片段"))
                         .size(px(21.))
                         .on_click(cx.listener(move |s, _, _, cx| {
                             cx.stop_propagation();
@@ -1188,7 +1562,9 @@ impl Workspace {
                             s.edit_history(move |state| state.delete_snippet(&name), cx);
                         })),
                 )
-                .on_click(cx.listener(move |s, _, w, cx| s.open_sql_copy(&sql, w, cx)))
+                .on_click(cx.listener(move |s, _, w, cx| {
+                    s.insert_snippet_at_cursor(&insert_sql, w, cx);
+                }))
         });
         let list =
             column()
@@ -1202,7 +1578,7 @@ impl Workspace {
                             .py_1()
                             .text_xs()
                             .text_color(muted())
-                            .child("SQL 片段"),
+                            .child(tr("SQL 片段")),
                     )
                     .children(snippets)
                 })
@@ -1212,10 +1588,19 @@ impl Workspace {
                         .py_1()
                         .text_xs()
                         .text_color(muted())
+                        .child(tr("常用模板")),
+                )
+                .children(builtins)
+                .child(
+                    div()
+                        .pl_2()
+                        .py_1()
+                        .text_xs()
+                        .text_color(muted())
                         .child(if favorites {
-                            "已收藏"
+                            tr("已收藏")
                         } else {
-                            "最近执行"
+                            tr("最近执行")
                         }),
                 )
                 .when(empty, |list| {
@@ -1224,7 +1609,7 @@ impl Workspace {
                             .p_3()
                             .text_xs()
                             .text_color(muted())
-                            .child("没有查询记录"),
+                            .child(tr("没有查询记录")),
                     )
                 })
                 .children(entries.into_iter().map(|entry| {
@@ -1257,7 +1642,7 @@ impl Workspace {
                                         .child(title),
                                 )
                                 .child(
-                                    icon_btn(format!("star-{id}"), I::Star, "收藏或取消收藏")
+                                    icon_btn(format!("star-{id}"), I::Star, tr("收藏或取消收藏"))
                                         .size(px(22.))
                                         .when(marked, |b| b.text_color(warning()))
                                         .on_click(cx.listener(move |s, _, _, cx| {
@@ -1286,8 +1671,9 @@ impl Workspace {
                                         format!("{} / {}", entry.connection, entry.database)
                                     },
                                 ))
-                                .child(format!(
+                                .child(tf!(
                                     "{} 行 · {}",
+                                    "{} rows · {}",
                                     entry.rows,
                                     duration_label(entry.elapsed_ms)
                                 )),
@@ -1326,7 +1712,7 @@ impl Workspace {
                             .child(Input::new(&self.fields.snippet_name).small()),
                     )
                     .child(
-                        icon_btn("save-snippet", I::BookmarkPlus, "保存当前 SQL 为片段")
+                        icon_btn("save-snippet", I::BookmarkPlus, tr("保存当前 SQL 为片段"))
                             .disabled(
                                 !self
                                     .query_tabs
@@ -1346,6 +1732,10 @@ impl Workspace {
                     ),
             )
     }
+}
+
+fn builtin_snippets(kind: Option<&DatabaseKind>) -> &'static [(&'static str, &'static str)] {
+    kind.map_or(&PLAIN, |kind| kind.engine().editor()).snippets
 }
 
 #[cfg(test)]
@@ -1421,4 +1811,210 @@ mod tests {
             [Node::Hint("没有匹配的对象")]
         ));
     }
+
+    #[test]
+    fn test_should_list_profiles_below_their_connection() -> anyhow::Result<()> {
+        use super::{ConnectionEntry, connection_tree};
+        use crate::config::connection::ConnectionConfig;
+
+        let named = |id: &str, parent: Option<&str>| {
+            let mut config = ConnectionConfig::from_uri(id, ":memory:")?;
+            config.id = id.into();
+            config.profile_of = parent.map(str::to_owned);
+            anyhow::Ok(config)
+        };
+        let mut configs = vec![
+            named("orphan", Some("missing"))?,
+            named("staging", Some("main"))?,
+            named("other", None)?,
+            named("main", None)?,
+        ];
+        configs[3].folder = Some("Shop".into());
+        let order = |collapsed: &BTreeSet<String>| {
+            connection_tree(&configs, collapsed)
+                .iter()
+                .filter_map(|entry| match entry {
+                    ConnectionEntry::Item { index, depth } => Some((*index, *depth)),
+                    ConnectionEntry::Folder { .. } => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(order(&BTreeSet::new()), [(0, 0), (2, 0), (3, 1), (1, 2)]);
+        assert_eq!(order(&BTreeSet::from(["Shop".into()])), [(0, 0), (2, 0)]);
+        Ok(())
+    }
+
+    #[test]
+    fn nested_connection_folders_expand_and_collapse_hierarchically() {
+        use super::{ConnectionEntry, connection_tree};
+        use crate::config::connection::ConnectionConfig;
+
+        let mut a = ConnectionConfig::from_uri("a", ":memory:").expect("a");
+        a.folder = Some("Prod/EU/Billing".into());
+        let mut b = ConnectionConfig::from_uri("b", ":memory:").expect("b");
+        b.folder = Some("Prod/US".into());
+        let c = ConnectionConfig::from_uri("c", ":memory:").expect("c");
+
+        let configs = vec![a, b, c];
+        let expanded = connection_tree(&configs, &BTreeSet::new());
+        assert_eq!(expanded.len(), 7);
+        assert!(matches!(
+            &expanded[0],
+            ConnectionEntry::Item { index: 2, depth: 0 }
+        ));
+        assert!(matches!(
+            &expanded[1],
+            ConnectionEntry::Folder { full_path, depth: 0, .. } if full_path == "Prod"
+        ));
+        assert!(matches!(
+            &expanded[2],
+            ConnectionEntry::Folder { full_path, depth: 1, .. } if full_path == "Prod/EU"
+        ));
+        assert!(matches!(
+            &expanded[3],
+            ConnectionEntry::Folder { full_path, depth: 2, .. } if full_path == "Prod/EU/Billing"
+        ));
+        assert!(matches!(
+            &expanded[4],
+            ConnectionEntry::Item { index: 0, depth: 3 }
+        ));
+        assert!(matches!(
+            &expanded[5],
+            ConnectionEntry::Folder { full_path, depth: 1, .. } if full_path == "Prod/US"
+        ));
+        assert!(matches!(
+            &expanded[6],
+            ConnectionEntry::Item { index: 1, depth: 2 }
+        ));
+
+        let mut collapsed = BTreeSet::new();
+        collapsed.insert("Prod/EU".to_owned());
+        let partial = connection_tree(&configs, &collapsed);
+        assert!(
+            !partial
+                .iter()
+                .any(|e| matches!(e, ConnectionEntry::Item { index: 0, .. }))
+        );
+        assert!(
+            partial
+                .iter()
+                .any(|e| matches!(e, ConnectionEntry::Item { index: 1, .. }))
+        );
+
+        collapsed.insert("Prod".to_owned());
+        let hidden = connection_tree(&configs, &collapsed);
+        assert_eq!(hidden.len(), 2); // Only "Prod" header + root item "c"
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ConnectionEntry {
+    Folder {
+        full_path: String,
+        label: String,
+        depth: usize,
+        collapsed: bool,
+    },
+    Item {
+        index: usize,
+        depth: usize,
+    },
+}
+
+fn folder_segments(raw: Option<&str>) -> Vec<&str> {
+    raw.into_iter()
+        .flat_map(|s| s.split('/'))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// The connection that `config` is a profile of. A profile whose connection is missing, for
+/// example after a partial sync, is an ordinary connection.
+pub(super) fn profile_parent<'a>(
+    configs: &'a [ConnectionConfig],
+    config: &ConnectionConfig,
+) -> Option<&'a ConnectionConfig> {
+    let id = config.profile_of.as_deref()?;
+    configs
+        .iter()
+        .find(|c| c.id == id && c.id != config.id && c.profile_of.is_none())
+}
+
+fn connection_tree(
+    configs: &[ConnectionConfig],
+    collapsed_folders: &BTreeSet<String>,
+) -> Vec<ConnectionEntry> {
+    let mut entries = Vec::new();
+    let mut emitted_folders = BTreeSet::new();
+    let mut ordered_folders: Vec<Vec<String>> = Vec::new();
+
+    for config in configs {
+        if profile_parent(configs, config).is_some() {
+            continue;
+        }
+        let segs: Vec<String> = folder_segments(config.folder.as_deref())
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        if !ordered_folders.contains(&segs) {
+            ordered_folders.push(segs);
+        }
+    }
+    ordered_folders.sort();
+
+    for segs in ordered_folders {
+        let mut hidden = false;
+        let mut prefix = String::new();
+        for (depth, seg) in segs.iter().enumerate() {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(seg);
+            if hidden {
+                break;
+            }
+            let collapsed = collapsed_folders.contains(&prefix);
+            if emitted_folders.insert(prefix.clone()) {
+                entries.push(ConnectionEntry::Folder {
+                    full_path: prefix.clone(),
+                    label: seg.clone(),
+                    depth,
+                    collapsed,
+                });
+            }
+            if collapsed {
+                hidden = true;
+            }
+        }
+        if hidden {
+            continue;
+        }
+        let depth = segs.len();
+        for (index, config) in configs.iter().enumerate() {
+            let item_segs: Vec<&str> = folder_segments(config.folder.as_deref());
+            if profile_parent(configs, config).is_none()
+                && item_segs.len() == segs.len()
+                && item_segs
+                    .iter()
+                    .zip(segs.iter())
+                    .all(|(a, b)| *a == b.as_str())
+            {
+                entries.push(ConnectionEntry::Item { index, depth });
+                entries.extend(
+                    configs
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, profile)| {
+                            profile_parent(configs, profile).is_some_and(|p| p.id == config.id)
+                        })
+                        .map(|(index, _)| ConnectionEntry::Item {
+                            index,
+                            depth: depth + 1,
+                        }),
+                );
+            }
+        }
+    }
+    entries
 }

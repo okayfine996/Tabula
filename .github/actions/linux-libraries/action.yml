@@ -1,0 +1,9 @@
+name: Linux libraries
+description: Installs the libraries that Tabula needs to build and to run its UI tests on Ubuntu
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y fonts-dejavu-core libx11-dev libxkbcommon-dev libwayland-dev libx11-xcb-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-xkb-dev libxkbcommon-x11-dev libxi-dev libxcursor-dev libxrandr-dev libxinerama-dev libxfixes-dev libxrender-dev libxext-dev libxcomposite-dev libxdamage-dev libxss-dev libxtst-dev libgl1-mesa-dev libfontconfig1-dev libfreetype6-dev libasound2-dev libudev-dev libkrb5-dev libclang-dev

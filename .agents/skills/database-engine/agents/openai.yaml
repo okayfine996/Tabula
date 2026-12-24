@@ -1,0 +1,4 @@
+interface:
+  display_name: "Database Engine"
+  short_description: "Add or change a database engine within the engine architecture"
+  default_prompt: "Use the database-engine skill to add or change the requested database engine, following the engine architecture, its migration status and its verification checklist."

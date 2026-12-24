@@ -1,5 +1,6 @@
 //! Layout for the expanded value, image and page editor modes.
 use super::*;
+use crate::i18n::{tf, tr};
 
 fn strip(height: f32) -> Div {
     row().w_full().h(px(height)).px_4().gap_2().flex_shrink_0()
@@ -30,21 +31,22 @@ impl CellDetail {
                     .font_semibold()
                     .child(name),
             )
-            .child(div().text_xs().text_color(muted()).child(format!(
+            .child(div().text_xs().text_color(muted()).child(tf!(
                 "第 {} 行  ·  {}",
+                "Row {}  ·  {}",
                 self.pick.row + 1,
                 self.label
             )))
             .child(separator())
             .child(
-                icon_btn("detail-save", I::Download, "另存完整值")
+                icon_btn("detail-save", I::Download, tr("另存完整值"))
                     .disabled(self.implicit || self.mode == Mode::Edit)
                     .on_click(cx.listener(|s, _, _, cx| {
                         let _ = s.owner.update(cx, |s, cx| s.save_selected_cell(cx));
                     })),
             )
             .child(
-                icon_btn("detail-copy", I::Copy, "复制完整值")
+                icon_btn("detail-copy", I::Copy, tr("复制完整值"))
                     .disabled(self.implicit || self.mode == Mode::Edit)
                     .on_click(cx.listener(|s, _, _, cx| {
                         if let Some(value) = s.pick.values.values().get(s.pick.col) {
@@ -53,7 +55,7 @@ impl CellDetail {
                     })),
             )
             .child(
-                icon_btn("detail-close", I::X, "关闭").on_click(cx.listener(|s, _, w, cx| {
+                icon_btn("detail-close", I::X, tr("关闭")).on_click(cx.listener(|s, _, w, cx| {
                     if s.may_close(cx) {
                         s.dismiss(w, cx);
                     }
@@ -71,7 +73,7 @@ impl CellDetail {
                 bar.child(
                     chip("detail-picture")
                         .when(picture, |c| c.bg(selected()).text_color(accent()))
-                        .child("图片")
+                        .child(tr("图片"))
                         .on_click(cx.listener(|s, _, _, cx| {
                             if s.mode != Mode::Edit {
                                 s.mode = Mode::Picture;
@@ -83,7 +85,7 @@ impl CellDetail {
                 .child(
                     chip("detail-hex")
                         .when(!picture, |c| c.bg(selected()).text_color(accent()))
-                        .child("十六进制")
+                        .child(tr("十六进制"))
                         .on_click(cx.listener(|s, _, _, cx| {
                             if s.mode != Mode::Edit {
                                 s.mode = Mode::Value;
@@ -96,16 +98,18 @@ impl CellDetail {
             })
             .when(!picture && !editing, |bar| {
                 bar.child(
-                    div()
-                        .w(px(238.))
-                        .child(Input::new(&self.query).small().aria_label("查找完整内容")),
+                    div().w(px(238.)).child(
+                        Input::new(&self.query)
+                            .small()
+                            .aria_label(tr("查找完整内容")),
+                    ),
                 )
                 .child(
-                    icon_btn("detail-match-prev", I::ArrowUp, "上一个匹配 · ⇧↩")
+                    icon_btn("detail-match-prev", I::ArrowUp, tr("上一个匹配 · ⇧↩"))
                         .on_click(cx.listener(|s, _, w, cx| s.find(true, w, cx))),
                 )
                 .child(
-                    icon_btn("detail-match-next", I::ArrowDown, "下一个匹配 · ↩")
+                    icon_btn("detail-match-next", I::ArrowDown, tr("下一个匹配 · ↩"))
                         .on_click(cx.listener(|s, _, w, cx| s.find(false, w, cx))),
                 )
                 .child(div().flex_1())
@@ -115,9 +119,9 @@ impl CellDetail {
                             "detail-edit",
                             I::PencilLine,
                             if self.content().pages() > 1 {
-                                "编辑本页"
+                                tr("编辑本页")
                             } else {
-                                "编辑值"
+                                tr("编辑值")
                             },
                         )
                         .on_click(cx.listener(|s, _, w, cx| s.begin_edit(w, cx))),
@@ -126,15 +130,15 @@ impl CellDetail {
             })
             .when(editing, |bar| {
                 let hint = if self.binary {
-                    "每字节两位十六进制数，可用空格和换行分隔"
+                    tr("每字节两位十六进制数，可用空格和换行分隔")
                 } else if self
                     .target
                     .as_ref()
                     .is_some_and(|t| t.format == Format::Json)
                 {
-                    "暂存前将校验完整 JSON"
+                    tr("暂存前将校验完整 JSON")
                 } else {
-                    "保留换行和首尾空格。输入 NULL 将保留为文本"
+                    tr("保留换行和首尾空格。输入 NULL 将保留为文本")
                 };
                 bar.child(glyph(I::PencilLine, 14.).text_color(accent()))
                     .child(
@@ -145,14 +149,12 @@ impl CellDetail {
                             .text_xs()
                             .child(hint),
                     )
-                    .child(
-                        tool("detail-reset", I::RotateCcw, "还原本页").on_click(cx.listener(
-                            |s, _, w, cx| {
-                                s.load_page(s.page, None, w, cx);
-                                s.begin_edit(w, cx);
-                            },
-                        )),
-                    )
+                    .child(tool("detail-reset", I::RotateCcw, tr("还原本页")).on_click(
+                        cx.listener(|s, _, w, cx| {
+                            s.load_page(s.page, None, w, cx);
+                            s.begin_edit(w, cx);
+                        }),
+                    ))
             })
             .when(picture, |bar| {
                 bar.when_some(self.image.as_ref(), |bar, image| {
@@ -163,7 +165,7 @@ impl CellDetail {
                 })
                 .child(div().flex_1())
                 .child(
-                    tool("detail-fit", I::Maximize2, "适合窗口").on_click(cx.listener(
+                    tool("detail-fit", I::Maximize2, tr("适合窗口")).on_click(cx.listener(
                         |s, _, _, cx| {
                             s.zoom = None;
                             s.pan.set_offset(point(px(0.), px(0.)));
@@ -172,26 +174,24 @@ impl CellDetail {
                     )),
                 )
                 .child(
-                    icon_btn("detail-smaller", I::ZoomOut, "缩小")
+                    icon_btn("detail-smaller", I::ZoomOut, tr("缩小"))
                         .on_click(cx.listener(|s, _, w, cx| s.scale(0.8, w, cx))),
                 )
                 .child(
                     chip("detail-actual")
                         .justify_center()
                         .w(px(64.))
-                        .child(
-                            self.zoom.map_or_else(
-                                || "原尺寸".to_owned(),
-                                |v| format!("{:.0}%", v * 100.),
-                            ),
-                        )
+                        .child(self.zoom.map_or_else(
+                            || tr("原尺寸").to_owned(),
+                            |v| format!("{:.0}%", v * 100.),
+                        ))
                         .on_click(cx.listener(|s, _, _, cx| {
                             s.zoom = Some(1.);
                             cx.notify();
                         })),
                 )
                 .child(
-                    icon_btn("detail-larger", I::ZoomIn, "放大")
+                    icon_btn("detail-larger", I::ZoomIn, tr("放大"))
                         .on_click(cx.listener(|s, _, w, cx| s.scale(1.25, w, cx))),
                 )
             })
@@ -221,7 +221,7 @@ impl CellDetail {
                 .flex_1()
                 .justify_center()
                 .text_color(muted())
-                .child("正在读取图片…");
+                .child(tr("正在读取图片…"));
         };
         let zoom = self.zoom.unwrap_or_else(|| Self::fitted(picture, w));
         let width = picture.width as f32 * zoom;
@@ -261,20 +261,20 @@ impl CellDetail {
             if let Some(image) = &self.image
                 && matches!(image.label, "GIF" | "WebP" | "PNG")
             {
-                return "显示首帧，另存时保留完整文件".into();
+                return tr("显示首帧，另存时保留完整文件").into();
             }
-            return "使用滚动条或触控板平移图片".into();
+            return tr("使用滚动条或触控板平移图片").into();
         }
         if self.mode == Mode::Edit {
             return if self.content().pages() > 1 {
-                "仅替换本页，其他页内容保持不变"
+                tr("仅替换本页，其他页内容保持不变")
             } else {
-                "暂存后可在表格中撤销"
+                tr("暂存后可在表格中撤销")
             }
             .into();
         }
         if self.implicit {
-            return "写入时使用数据库默认值".into();
+            return tr("写入时使用数据库默认值").into();
         }
         let range = self.content().range(self.page);
         if let Some(found) = self
@@ -283,26 +283,36 @@ impl CellDetail {
             .filter(|r| r.start < range.end && r.end > range.start)
         {
             let suffix = if range.end < found.end || range.start > found.start {
-                "  ·  跨页"
+                tr("  ·  跨页")
             } else {
                 ""
             };
-            return format!("匹配第 {}–{} 字节{suffix}", found.start + 1, found.end);
+            return tf!(
+                "匹配第 {}–{} 字节{suffix}",
+                "Match at bytes {}–{}{suffix}",
+                found.start + 1,
+                found.end
+            );
         }
         if self.content().bytes().len() as u64 > MAX_SIZE {
-            return "内容超过 16 MiB，仅支持查看和另存".into();
+            return tr("内容超过 16 MiB，仅支持查看和另存").into();
         }
         if range.is_empty() {
             return if self.pick.values.values().get(self.pick.col) == Some(&DbValue::Null) {
-                "数据库空值"
+                tr("数据库空值")
             } else {
-                "空内容"
+                tr("空内容")
             }
             .into();
         }
-        format!(
+        tf!(
             "{}  ·  第 {}–{} 字节",
-            if self.binary { "十六进制" } else { "UTF-8" },
+            "{}  ·  bytes {}–{}",
+            if self.binary {
+                tr("十六进制")
+            } else {
+                "UTF-8"
+            },
             range.start + 1,
             range.end
         )
@@ -318,10 +328,10 @@ impl CellDetail {
                     div()
                         .flex_1()
                         .text_color(warning())
-                        .child("当前页尚未暂存，确定放弃修改？"),
+                        .child(tr("当前页尚未暂存，确定放弃修改？")),
                 )
                 .child(
-                    tool("detail-keep", I::PencilLine, "继续编辑").on_click(cx.listener(
+                    tool("detail-keep", I::PencilLine, tr("继续编辑")).on_click(cx.listener(
                         |s, _, _, cx| {
                             s.discard = false;
                             cx.notify();
@@ -331,7 +341,7 @@ impl CellDetail {
                 .child(
                     Button::new("detail-drop")
                         .danger()
-                        .label("放弃修改")
+                        .label(tr("放弃修改"))
                         .on_click(cx.listener(|s, _, w, cx| s.dismiss(w, cx))),
                 );
         }
@@ -353,12 +363,12 @@ impl CellDetail {
             )
             .when(self.mode == Mode::Value && pages > 1, |bar| {
                 bar.child(
-                    icon_btn("detail-first", I::ChevronsLeft, "第一页")
+                    icon_btn("detail-first", I::ChevronsLeft, tr("第一页"))
                         .disabled(page == 0)
                         .on_click(cx.listener(|s, _, w, cx| s.navigate(0, w, cx))),
                 )
                 .child(
-                    icon_btn("detail-back", I::ChevronLeft, "上一页")
+                    icon_btn("detail-back", I::ChevronLeft, tr("上一页"))
                         .disabled(page == 0)
                         .on_click(cx.listener(move |s, _, w, cx| {
                             s.navigate(page.saturating_sub(1), w, cx)
@@ -368,36 +378,38 @@ impl CellDetail {
                     div().w(px(65.)).child(
                         Input::new(&self.page_number)
                             .small()
-                            .aria_label("输入页码后按回车"),
+                            .aria_label(tr("输入页码后按回车")),
                     ),
                 )
                 .child(
                     div()
                         .text_color(muted())
                         .text_xs()
-                        .child(format!("/ {pages} 页")),
+                        .child(tf!("/ {pages} 页", "/ {pages} pages")),
                 )
                 .child(
-                    icon_btn("detail-next", I::ChevronRight, "下一页")
+                    icon_btn("detail-next", I::ChevronRight, tr("下一页"))
                         .disabled(page >= last)
                         .on_click(cx.listener(move |s, _, w, cx| s.navigate(page + 1, w, cx))),
                 )
                 .child(
-                    icon_btn("detail-last", I::ChevronsRight, "最后一页")
+                    icon_btn("detail-last", I::ChevronsRight, tr("最后一页"))
                         .disabled(page >= last)
                         .on_click(cx.listener(move |s, _, w, cx| s.navigate(last, w, cx))),
                 )
             })
             .when(self.mode == Mode::Edit, |bar| {
                 bar.child(
-                    tool("detail-cancel", I::X, "取消编辑").on_click(cx.listener(|s, _, w, cx| {
-                        if s.may_close(cx) {
-                            s.load_page(s.page, None, w, cx);
-                        }
-                    })),
+                    tool("detail-cancel", I::X, tr("取消编辑")).on_click(cx.listener(
+                        |s, _, w, cx| {
+                            if s.may_close(cx) {
+                                s.load_page(s.page, None, w, cx);
+                            }
+                        },
+                    )),
                 )
                 .child(
-                    action_btn("detail-apply", I::Check, "暂存修改")
+                    action_btn("detail-apply", I::Check, tr("暂存修改"))
                         .on_click(cx.listener(|s, _, w, cx| s.stage(w, cx))),
                 )
             })
@@ -424,9 +436,9 @@ impl Render for CellDetail {
                         .h(px(height - 184.))
                         .readonly(self.mode != Mode::Edit)
                         .aria_label(if self.binary {
-                            "十六进制字节"
+                            tr("十六进制字节")
                         } else {
-                            "UTF-8 内容"
+                            tr("UTF-8 内容")
                         }),
                 )
         };
