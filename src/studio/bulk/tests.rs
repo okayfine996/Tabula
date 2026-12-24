@@ -1,5 +1,5 @@
 use super::*;
-use crate::db::sqlite::SqliteDriver;
+use crate::{engine::sqlite::driver::SqliteDriver, studio::checks::named};
 fn sqlite() -> Result<Source> {
     Ok(Source {
         driver: Arc::new(SqliteDriver::open(":memory:")?),
@@ -15,7 +15,7 @@ fn destination(db: &Source) -> Destination {
     }
 }
 async fn sql(db: &Source, text: &str) -> Result<()> {
-    db.driver.execute_sql(text).await?;
+    db.driver.execute_sql(&named(&db.kind, text)).await?;
     Ok(())
 }
 
@@ -70,13 +70,14 @@ async fn exercise(a: &Source, b: &Source) -> Result<()> {
     );
     assert!(plan.warnings.is_empty());
     assert!(b.driver.list_tables(&b.namespace).await?.is_empty());
-    assert_eq!(plan.plans[0].table.name, "copy_z_customers");
+    let customers = listed_name(&b.kind, "copy_z_customers");
+    assert_eq!(plan.plans[0].table.name, customers);
     let mut readonly = dest.clone();
     readonly.read_only = true;
     assert!(opts.prepare(a, readonly, &c).await?.apply().await.is_err());
     plan.apply().await.context("initial copy")?;
     let order = b.schema("copy_a_orders").await?;
-    assert_eq!(order.foreign_keys[0].referenced_table, "copy_z_customers");
+    assert_eq!(order.foreign_keys[0].referenced_table, customers);
     assert_eq!(b.driver.count_rows("copy_a_orders", None).await?, 2);
     ensure!(plan.apply().await.is_err(), "reused create preview");
     opts.method = Method::Sync;
@@ -107,7 +108,7 @@ async fn exercise(a: &Source, b: &Source) -> Result<()> {
     );
     assert_eq!(
         b.driver
-            .count_rows("copy_z_customers", Some("id=3"))
+            .count_rows("copy_z_customers", Some(&named(&b.kind, "id=3")))
             .await?,
         0,
         "parent insert did not roll back"
@@ -116,7 +117,10 @@ async fn exercise(a: &Source, b: &Source) -> Result<()> {
     next.apply().await.context("apply incremental changes")?;
     assert!(opts.prepare(a, dest.clone(), &c).await?.empty());
     let names = b
-        .rows("SELECT name FROM copy_z_customers ORDER BY id")
+        .rows(&named(
+            &b.kind,
+            "SELECT name FROM copy_z_customers ORDER BY id",
+        ))
         .await?;
     assert_eq!(names.rows[0][0].display(), "小陈");
     assert_eq!(names.rows[1][0].display(), "O'Neil");
@@ -177,4 +181,26 @@ async fn live_multitable_copy_sync_and_conflict() -> Result<()> {
     let db = scratch("TABULA_TEST_STUDIO_URI").await?;
     let dest = scratch("TABULA_TEST_DESTINATION_URI").await?;
     exercise(&db, &dest).await
+}
+
+#[test]
+fn oracle_foreign_keys_leave_out_unsupported_rules() -> Result<()> {
+    for (update, delete, clause, dropped) in [
+        ("NO ACTION", "NO ACTION", "", false),
+        ("RESTRICT", "RESTRICT", "", false),
+        ("CASCADE", "CASCADE", " ON DELETE CASCADE", true),
+        ("SET NULL", "SET NULL", " ON DELETE SET NULL", true),
+    ] {
+        assert_eq!(
+            rules(update, delete, &Db::Oracle)?,
+            (clause.to_owned(), dropped)
+        );
+    }
+    assert_eq!(
+        rules("CASCADE", "", &Db::Mysql)?,
+        (" ON UPDATE CASCADE ON DELETE NO ACTION".to_owned(), false)
+    );
+    assert!(rules("SET DEFAULT", "", &Db::Oracle).is_err());
+    assert!(renamed(&"a".repeat(129), &Db::Oracle, &Db::Oracle, "", "").is_err());
+    Ok(())
 }

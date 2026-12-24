@@ -1,65 +1,67 @@
 //! The executable subset of a structure comparison. The migration report
 //! contains source DDL for manual review. Never split or execute that text.
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::LazyLock,
-};
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, ensure};
-use regex::Regex;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
     config::connection::DatabaseKind as Db,
     db::{
-        quote_identifier,
+        ddl, quote_identifier,
         schema::{TableColumn, TableSchema},
     },
+    engine::{ColumnTarget, TableName},
+    i18n::{tf, tr},
     studio::{
-        Source,
+        Source, carried_name,
         changes::Destination,
         check_cancel,
         dictionary::Dictionary,
+        model::same_type,
         relational,
-        transfer::{create_table_as, type_name},
+        transfer::{column_type, native_type, portable_table, type_name},
     },
 };
 
-/// Enumerate built-ins and numeric modifiers. Quoting arbitrary catalog types
-/// would allow user-defined types with side effects on the destination.
-fn field_type(c: &TableColumn, db: &Db, same_kind: bool) -> String {
-    static BUILTIN: LazyLock<Result<Regex, regex::Error>> = LazyLock::new(|| {
-        Regex::new(
-            r"^(?:(?:TINYINT|SMALLINT|MEDIUMINT|INT|INTEGER|BIGINT|BIT)(?:\([0-9]{1,3}\))?(?: UNSIGNED)?|(?:N?CHAR|CHARACTER(?: VARYING)?|N?VARCHAR|VARBINARY|BINARY)(?:\((?:[0-9]{1,5}|MAX)\))?|(?:NUMERIC|DECIMAL)(?:\([0-9]{1,4}(?:, ?[0-9]{1,4})?\))?|(?:TIME|DATETIME|DATETIME2|TIMESTAMP)(?:\([0-9]\))?(?: WITH(?:OUT)? TIME ZONE)?|REAL|DOUBLE(?: PRECISION)?|FLOAT|BOOL|BOOLEAN|BLOB|BYTEA|TEXT|LONGTEXT|MEDIUMTEXT|TINYTEXT|DATE|UUID|JSON|JSONB|XML)$",
-        )
-    });
-    if same_kind {
-        let native = c.data_type.trim().to_ascii_uppercase();
-        if BUILTIN
-            .as_ref()
-            .is_ok_and(|pattern| pattern.is_match(&native))
-        {
-            return native;
+/// The type an existing column must change to. A portable replacement would
+/// downgrade the column, so a type without a safe declaration stays as it is.
+fn changed_type(
+    field: &TableColumn,
+    existing: &TableColumn,
+    db: &Db,
+    same_kind: bool,
+) -> Option<String> {
+    let wanted = if same_kind {
+        if same_type(db, &existing.data_type, &field.data_type) {
+            return None;
         }
-    }
-    type_name(c, db)
+        native_type(field, db)?
+    } else {
+        type_name(field, db)
+    };
+    (!same_type(db, &existing.data_type, &wanted)).then_some(wanted)
 }
 
 fn valid(kind: &Db, name: &str) -> bool {
     if name.trim().is_empty() || name.chars().any(char::is_control) {
         return false;
     }
-    match kind {
-        Db::Postgres => name.len() <= 63,
-        Db::Mysql => name.chars().count() <= 64 && !name.ends_with(' '),
-        Db::SqlServer => name.encode_utf16().count() <= 128,
-        _ => true,
-    }
+    kind.rules().text.name_limit.allows(name) && !name.ends_with(' ')
 }
 
 enum Change {
     Table(Vec<String>),
     Field(String),
+    AlterField {
+        name: String,
+        data_type: String,
+        /// The type before the change, when this step changes it.
+        replaces: Option<String>,
+        /// The nullability that this step sets.
+        nullable: Option<bool>,
+    },
+    DropField(String),
     Index(String, Vec<String>),
 }
 
@@ -72,9 +74,25 @@ pub struct Step {
 impl Step {
     pub fn title(&self) -> String {
         match &self.change {
-            Change::Table(fields) => format!("新建表 {} · {} 个字段", self.table, fields.len()),
-            Change::Field(name) => format!("添加字段 {}.{}", self.table, name),
-            Change::Index(name, _) => format!("创建索引 {} · {}", name, self.table),
+            Change::Table(fields) => tf!(
+                "新建表 {} · {} 个字段",
+                "Create table {} · {} columns",
+                self.table,
+                fields.len()
+            ),
+            Change::Field(name) => tf!("添加字段 {}.{}", "Add column {}.{}", self.table, name),
+            Change::AlterField {
+                name, data_type, ..
+            } => tf!(
+                "修改字段 {}.{} → {data_type}",
+                "Modify column {}.{} → {data_type}",
+                self.table,
+                name
+            ),
+            Change::DropField(name) => tf!("删除字段 {}.{}", "Drop column {}.{}", self.table, name),
+            Change::Index(name, _) => {
+                tf!("创建索引 {} · {}", "Create index {} · {}", name, self.table)
+            }
         }
     }
     fn verified(&self, after: &TableSchema) -> bool {
@@ -84,6 +102,17 @@ impl Step {
                 .columns
                 .iter()
                 .any(|c| &c.name == name && c.nullable && !c.primary_key),
+            Change::AlterField {
+                name,
+                replaces,
+                nullable,
+                ..
+            } => after.columns.iter().any(|c| {
+                &c.name == name
+                    && nullable.is_none_or(|nullable| c.nullable == nullable)
+                    && replaces.as_ref().is_none_or(|old| &c.data_type != old)
+            }),
+            Change::DropField(name) => !after.columns.iter().any(|c| &c.name == name),
             Change::Index(name, columns) => after
                 .indexes
                 .iter()
@@ -98,6 +127,7 @@ pub struct Plan {
     before: BTreeMap<String, Option<TableSchema>>,
 }
 impl Plan {
+    #[cfg(test)]
     pub fn build(
         destination: Destination,
         source: &Dictionary,
@@ -105,14 +135,35 @@ impl Plan {
         pair: Option<(&str, &str)>,
         cancel: &CancellationToken,
     ) -> Result<Self> {
+        Self::build_with_options(destination, source, target, pair, false, false, cancel)
+    }
+
+    pub fn build_with_options(
+        destination: Destination,
+        source: &Dictionary,
+        target: &Dictionary,
+        pair: Option<(&str, &str)>,
+        allow_alter: bool,
+        allow_drop: bool,
+        cancel: &CancellationToken,
+    ) -> Result<Self> {
         let db = &destination.db;
         ensure!(
             relational(&db.kind)
                 && target.engine.as_ref() == Some(&db.kind)
                 && db.namespace == target.namespace,
-            "当前目标与比较时不一致"
+            tr("当前目标与比较时不一致")
         );
+        let rules = db.kind.design()?.rules();
+        let with_schema = matches!(db.kind.rules().text.table_name, TableName::WithSchema(_));
         let native = source.engine.as_ref() == Some(&db.kind);
+        let engine = source.engine.as_ref().unwrap_or(&db.kind);
+        let mut shared = BTreeMap::<String, usize>::new();
+        for object in &source.objects {
+            *shared
+                .entry(carried_name(engine, &db.kind, &object.name))
+                .or_default() += 1;
+        }
         let mut steps = vec![];
         let mut before = BTreeMap::new();
         let targets = target
@@ -128,14 +179,19 @@ impl Plan {
             {
                 continue;
             }
-            let name = pair.map_or(table.name.as_str(), |(_, to)| to);
+            let carried = carried_name(engine, &db.kind, &table.name);
+            let name = pair.map_or(carried.as_str(), |(_, to)| to);
+            // Two source schemas can hold tables that would share one name here.
+            if pair.is_none() && shared.get(&carried).is_some_and(|count| *count > 1) {
+                continue;
+            }
             if !valid(&db.kind, name)
                 || target.views.contains(name)
                 || target.missing.iter().any(|s| s == name)
             {
                 continue;
             }
-            if db.kind == Db::SqlServer
+            if with_schema
                 && (name.split('.').count() != 2 || name.split('.').any(|p| !valid(&db.kind, p)))
             {
                 continue;
@@ -162,16 +218,12 @@ impl Plan {
                     {
                         continue;
                     }
-                    let add = if db.kind == Db::SqlServer {
-                        "ADD"
-                    } else {
-                        "ADD COLUMN"
-                    };
+                    let add = rules.add_column;
                     let sql = format!(
                         "ALTER TABLE {} {add} {} {} NULL",
                         db.object(name),
                         quote_identifier(&db.kind, &field.name),
-                        field_type(field, &db.kind, native)
+                        column_type(field, &db.kind, native)
                     );
                     pending.insert(field.name.as_str(), steps.len());
                     steps.push(Step {
@@ -181,14 +233,82 @@ impl Plan {
                         depends: vec![],
                     });
                 }
+                if allow_alter && rules.alters_columns {
+                    let right_cols: BTreeMap<&str, &TableColumn> =
+                        right.columns.iter().map(|c| (c.name.as_str(), c)).collect();
+                    for field in &table.columns {
+                        if let Some(existing) = right_cols.get(field.name.as_str())
+                            && !existing.primary_key
+                            && !field.primary_key
+                            && valid(&db.kind, &field.name)
+                        {
+                            let target_type = changed_type(field, existing, &db.kind, native);
+                            let null_diff = existing.nullable != field.nullable;
+                            let changes = ddl::alter_column(
+                                &db.kind,
+                                right,
+                                &db.object(name),
+                                existing,
+                                target_type.as_deref(),
+                                null_diff.then_some(field.nullable),
+                            )
+                            .with_context(|| format!("{name}.{}", field.name))?;
+                            let last = changes.len().saturating_sub(1);
+                            let old_type = target_type.as_ref().map(|_| existing.data_type.clone());
+                            for (index, sql) in changes.into_iter().enumerate() {
+                                steps.push(Step {
+                                    table: name.into(),
+                                    change: Change::AlterField {
+                                        name: field.name.clone(),
+                                        data_type: target_type
+                                            .clone()
+                                            .unwrap_or_else(|| existing.data_type.clone()),
+                                        replaces: old_type.clone().filter(|_| index == 0),
+                                        nullable: (null_diff && index == last)
+                                            .then_some(field.nullable),
+                                    },
+                                    sql,
+                                    depends: vec![],
+                                });
+                            }
+                        }
+                    }
+                }
+                if allow_drop {
+                    let source_cols: BTreeSet<&str> =
+                        table.columns.iter().map(|c| c.name.as_str()).collect();
+                    for existing in &right.columns {
+                        if !source_cols.contains(existing.name.as_str())
+                            && !existing.primary_key
+                            && valid(&db.kind, &existing.name)
+                        {
+                            let sql = db
+                                .kind
+                                .design()?
+                                .drop_column(&ColumnTarget {
+                                    table: &db.object(name),
+                                    schema: right,
+                                    column: existing,
+                                })
+                                .join("\n")
+                                .trim_end_matches(';')
+                                .to_owned();
+                            steps.push(Step {
+                                table: name.into(),
+                                change: Change::DropField(existing.name.clone()),
+                                sql,
+                                depends: vec![],
+                            });
+                        }
+                    }
+                }
             } else {
                 if table.columns.is_empty()
                     || table.columns.iter().any(|c| !valid(&db.kind, &c.name))
                 {
                     continue;
                 }
-                let (_, sql) =
-                    create_table_as(db, name, table, |c| field_type(c, &db.kind, native))?;
+                let (_, sql) = portable_table(db, name, table, native)?;
                 pending.extend(table.columns.iter().map(|c| (c.name.as_str(), steps.len())));
                 let names = table.columns.iter().map(|c| c.name.clone()).collect();
                 steps.push(Step {
@@ -202,7 +322,9 @@ impl Plan {
                 // Index metadata for imported JSON is never marked simple.
                 if !index.simple
                     || index.unique
-                    || !index.index_type.eq_ignore_ascii_case("btree")
+                    || !["btree", "normal", "nonclustered"]
+                        .iter()
+                        .any(|kind| index.index_type.eq_ignore_ascii_case(kind))
                     || !valid(&db.kind, &index.name)
                     || index.columns.is_empty()
                     || index
@@ -227,16 +349,15 @@ impl Plan {
                     .collect::<Vec<_>>()
                     .join(", ");
                 let index_name = quote_identifier(&db.kind, &index.name);
-                let sql = if db.kind == Db::Sqlite {
-                    format!(
-                        "CREATE INDEX main.{index_name} ON {} ({columns})",
+                let sql = match rules.index_schema {
+                    Some(schema) => format!(
+                        "CREATE INDEX {schema}.{index_name} ON {} ({columns})",
                         quote_identifier(&db.kind, name)
-                    )
-                } else {
-                    format!(
+                    ),
+                    None => format!(
                         "CREATE INDEX {index_name} ON {} ({columns})",
                         db.object(name)
-                    )
+                    ),
                 };
                 steps.push(Step {
                     table: name.into(),
@@ -267,14 +388,17 @@ impl Plan {
         }
     }
     fn selection(&self, picked: &BTreeSet<usize>) -> Result<Vec<&Step>> {
-        ensure!(!picked.is_empty(), "请先选择要同步的变更");
+        ensure!(!picked.is_empty(), tr("请先选择要同步的变更"));
         picked
             .iter()
             .map(|i| {
-                let step = self.steps.get(*i).context("选择的变更不存在，请重新比较")?;
+                let step = self
+                    .steps
+                    .get(*i)
+                    .context(tr("选择的变更不存在，请重新比较"))?;
                 ensure!(
                     step.depends.iter().all(|x| picked.contains(x)),
-                    "缺少索引依赖的表或字段"
+                    tr("缺少索引依赖的表或字段")
                 );
                 Ok(step)
             })
@@ -305,19 +429,25 @@ impl Plan {
             let old = &self.before[name];
             ensure!(
                 !views.contains(name) && tables.contains(name) == old.is_some(),
-                "目标对象 {name} 已变化，请重新比较"
+                tf!(
+                    "目标对象 {name} 已变化，请重新比较",
+                    "Target object {name} changed. Compare again"
+                )
             );
             if let Some(expected) = old {
                 ensure!(
                     &db.schema(name).await? == expected,
-                    "目标表 {name} 的结构已变化，请重新比较"
+                    tf!(
+                        "目标表 {name} 的结构已变化，请重新比较",
+                        "The structure of target table {name} changed. Compare again"
+                    )
                 );
             }
         }
         db.driver.ensure_can_reopen()
     }
     pub async fn apply(&self, picked: &BTreeSet<usize>) -> Result<Vec<String>> {
-        ensure!(!self.destination.read_only, "目标连接为只读");
+        ensure!(!self.destination.read_only, tr("目标连接为只读"));
         let selected = self.selection(picked)?;
         let names = selected
             .iter()
@@ -325,14 +455,16 @@ impl Plan {
             .collect::<BTreeSet<_>>();
         let db = &self.destination.db;
         self.check(db, &names).await?;
-        if db.kind == Db::Mysql {
+        if !db.kind.info().transactional_ddl {
             for (i, step) in selected.iter().enumerate() {
                 db.driver
                     .execute_object_sql(&step.sql)
                     .await
                     .with_context(|| {
-                        format!(
+                        tf!(
                             "第 {} 步失败 · 已完成 {i} 步，可能已部分提交，请重新比较",
+                            "Step {} failed · {i} steps completed. Some changes may be committed, \
+                             so compare again",
                             i + 1
                         )
                     })?;
@@ -345,25 +477,36 @@ impl Plan {
                     .strip_prefix("IMPORT_ROW_INDEX=")
                     .and_then(|n| n.parse::<usize>().ok())
                 {
-                    anyhow::bail!("第 {} 步结构同步失败 · {}", i + 1, err.root_cause());
+                    anyhow::bail!(tf!(
+                        "第 {} 步结构同步失败 · {}",
+                        "Structure sync step {} failed · {}",
+                        i + 1,
+                        err.root_cause()
+                    ));
                 }
-                return Err(err.context("结构同步未完成，请重新比较"));
+                return Err(err.context(tr("结构同步未完成，请重新比较")));
             }
         }
         let mut after = BTreeMap::new();
         for &name in &names {
             after.insert(
                 name,
-                db.schema(name)
-                    .await
-                    .with_context(|| format!("已提交，但无法复核目标表 {name}"))?,
+                db.schema(name).await.with_context(|| {
+                    tf!(
+                        "已提交，但无法复核目标表 {name}",
+                        "Committed, but target table {name} could not be checked again"
+                    )
+                })?,
             );
         }
         for step in selected {
             ensure!(
                 step.verified(&after[step.table.as_str()]),
-                "已提交，但未通过复核 · {}，请重新比较",
-                step.title()
+                tf!(
+                    "已提交，但未通过复核 · {}，请重新比较",
+                    "Committed, but the check failed · {}. Compare again",
+                    step.title()
+                )
             );
         }
         Ok(names.into_iter().map(str::to_owned).collect())
@@ -373,10 +516,12 @@ impl Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::studio::compare::live;
+    use crate::{db::listed_name, studio::compare::live};
     fn sqlite() -> Result<Source> {
         Ok(Source {
-            driver: std::sync::Arc::new(crate::db::sqlite::SqliteDriver::open(":memory:")?),
+            driver: std::sync::Arc::new(crate::engine::sqlite::driver::SqliteDriver::open(
+                ":memory:",
+            )?),
             kind: Db::Sqlite,
             namespace: "main".into(),
         })
@@ -397,7 +542,7 @@ mod tests {
         )
         .await?;
         run("CREATE INDEX sync_note ON sync_existing (note, id)").await?;
-        if db.kind == Db::Mysql {
+        if db.kind.is_mysql_family() {
             run("CREATE INDEX sync_special ON sync_existing (note(5))").await?;
         } else {
             run("CREATE INDEX sync_special ON sync_existing (cost DESC) WHERE cost > 10").await?;
@@ -431,7 +576,7 @@ mod tests {
                 .list_tables(&db.namespace)
                 .await?
                 .iter()
-                .any(|s| s == "sync_new")
+                .any(|s| s.ends_with("sync_new"))
         );
         let mut pick = BTreeSet::new();
         let index = p
@@ -454,7 +599,12 @@ mod tests {
                 .contains("只读")
         );
         p.destination.read_only = false;
-        run("ALTER TABLE sync_existing ADD COLUMN extra INTEGER").await?;
+        run(if db.kind == Db::SqlServer {
+            "ALTER TABLE sync_existing ADD extra INTEGER"
+        } else {
+            "ALTER TABLE sync_existing ADD COLUMN extra INTEGER"
+        })
+        .await?;
         assert!(
             p.apply(&all)
                 .await
@@ -471,7 +621,8 @@ mod tests {
         );
         let right = live(&db, "target".into(), &token).await?;
         let p = Plan::build(target(&db), &left, &right, None, &token)?;
-        assert_eq!(p.apply(&all).await?, ["sync_existing", "sync_new"]);
+        let tables = ["sync_existing", "sync_new"].map(|name| listed_name(&db.kind, name));
+        assert_eq!(p.apply(&all).await?, tables);
         assert!(p.apply(&all).await.is_err());
         assert_eq!(
             db.rows("SELECT kept FROM sync_existing WHERE id=6 AND cost IS NULL AND note IS NULL")
@@ -495,6 +646,187 @@ mod tests {
     #[ignore = "Requires a disposable Docker relational database"]
     async fn live_selected_structure_synchronization() -> Result<()> {
         workflow(crate::studio::checks::scratch("TABULA_TEST_STUDIO_URI").await?).await
+    }
+    #[tokio::test]
+    #[ignore = "Requires a disposable Docker relational database"]
+    async fn live_column_changes_keep_defaults_and_comments() -> Result<()> {
+        let db = crate::studio::checks::scratch("TABULA_TEST_STUDIO_URI").await?;
+        let token = CancellationToken::new();
+        let comment = if db.kind.is_mysql_family() {
+            " COMMENT 'kept'"
+        } else {
+            ""
+        };
+        let create = |a: &str, b: &str, c: &str| {
+            format!(
+                "CREATE TABLE alter_me (id INTEGER NOT NULL PRIMARY KEY, a {a}{comment}, b \
+                 INTEGER {b}, c {c})"
+            )
+        };
+        let run = async |sql: String| db.driver.execute_object_sql(&sql).await;
+        run(create(
+            "VARCHAR(30) DEFAULT 'x' NOT NULL",
+            "DEFAULT 4 NOT NULL",
+            "VARCHAR(9)",
+        ))
+        .await?;
+        let wanted = live(&db, "wanted".into(), &token).await?;
+        run("DROP TABLE alter_me".into()).await?;
+        run(create(
+            "VARCHAR(10) DEFAULT 'x'",
+            "DEFAULT 4",
+            "VARCHAR(40)",
+        ))
+        .await?;
+        run("INSERT INTO alter_me (id, c) VALUES (1, 'short')".into()).await?;
+        let plan = |now: Dictionary| {
+            Plan::build_with_options(target(&db), &wanted, &now, None, true, true, &token)
+        };
+        let changes = plan(live(&db, "now".into(), &token).await?)?;
+        changes.apply(&(0..changes.steps.len()).collect()).await?;
+        let table = db.schema("alter_me").await?;
+        let [_, a, b, c] = table.columns.as_slice() else {
+            anyhow::bail!("unexpected columns")
+        };
+        assert!(a.data_type.contains("30") && !a.nullable, "{a:?}");
+        assert!(a.default_value.as_deref().is_some_and(|v| v.contains('x')));
+        assert!(comment.is_empty() || a.comment.as_deref() == Some("kept"));
+        assert!(!b.nullable && b.default_value.as_deref().is_some_and(|v| v.contains('4')));
+        assert!(c.data_type.contains('9') && c.nullable, "{c:?}");
+        let rest = plan(live(&db, "after".into(), &token).await?)?;
+        assert!(
+            rest.steps.is_empty(),
+            "{}",
+            rest.script(&(0..rest.steps.len()).collect())?
+        );
+        run("DROP TABLE alter_me".into()).await?;
+        Ok(())
+    }
+    #[test]
+    fn test_should_never_downgrade_types_of_existing_columns() {
+        let column = |data_type: &str| TableColumn {
+            name: "x".into(),
+            data_type: data_type.into(),
+            nullable: true,
+            default_value: None,
+            primary_key: false,
+            extra: String::new(),
+            comment: None,
+        };
+        for (kind, name) in [
+            (Db::Postgres, "mood"),
+            (Db::Postgres, "inet"),
+            (Db::Postgres, "integer[]"),
+            (Db::Mysql, "enum('a','B')"),
+            (Db::SqlServer, "hierarchyid"),
+            (Db::Oracle, "XMLTYPE"),
+        ] {
+            assert_eq!(
+                changed_type(&column(name), &column(name), &kind, true),
+                None,
+                "{name}"
+            );
+        }
+        let change =
+            |kind: Db, from: &str, to: &str| changed_type(&column(to), &column(from), &kind, true);
+        assert_eq!(change(Db::Postgres, "text", "mood"), None);
+        assert_eq!(
+            change(Db::Postgres, "text", "interval").as_deref(),
+            Some("interval")
+        );
+        assert_eq!(
+            change(Db::Mysql, "varchar(9)", "enum('a','B')").as_deref(),
+            Some("enum('a','B')")
+        );
+        for attack in [
+            "enum('a'); DROP TABLE x; --')",
+            r"enum('a\\'),'b')",
+            "inet[]; DROP",
+        ] {
+            assert_eq!(change(Db::Mysql, "text", attack), None, "{attack}");
+            assert_eq!(change(Db::Postgres, "text", attack), None, "{attack}");
+        }
+    }
+    #[tokio::test]
+    #[ignore = "Requires a disposable Docker relational database"]
+    async fn live_identical_tables_need_no_changes() -> Result<()> {
+        let db = crate::studio::checks::scratch("TABULA_TEST_STUDIO_URI").await?;
+        let token = CancellationToken::new();
+        let (setup, columns, cleanup) = match db.kind {
+            Db::Postgres => (
+                "CREATE TYPE mood AS ENUM ('ok', 'Bad')",
+                "a inet, b interval, c integer[], d mood, e money, f tstzrange, g varchar(20)[], \
+                 h bit varying(8), i jsonb, j timestamptz(3), k tsvector, l name",
+                "DROP TYPE mood",
+            ),
+            Db::Mysql | Db::MariaDb => (
+                "",
+                "a ENUM('x','Y'), b SET('p','Q'), c YEAR, d POINT, e BIGINT UNSIGNED, f LONGBLOB, \
+                 g DECIMAL(9,2) UNSIGNED, h BIT(4), i TINYINT(1), j DOUBLE, k TIMESTAMP(3) NULL, \
+                 l JSON",
+                "",
+            ),
+            Db::Oracle => (
+                "",
+                "a XMLTYPE, b INTERVAL DAY(3) TO SECOND(2), c INTERVAL YEAR TO MONTH, d RAW(8), e \
+                 NVARCHAR2(9), f TIMESTAMP(3) WITH TIME ZONE, g FLOAT, h NCLOB, i ROWID, j \
+                 NUMBER(5,-2), k CHAR(3 CHAR), l DATE",
+                "",
+            ),
+            Db::SqlServer => (
+                "CREATE TYPE mood FROM nvarchar(9) NOT NULL",
+                "a uniqueidentifier, b money, c datetimeoffset(3), d mood, e varbinary(20), f \
+                 nvarchar(max), g decimal(9,2), h bit, i xml, j time(2), k nchar(3), l \
+                 smalldatetime",
+                "DROP TYPE mood",
+            ),
+            _ => anyhow::bail!("unexpected test driver"),
+        };
+        let run = async |sql: &str| {
+            if sql.is_empty() {
+                return Ok(());
+            }
+            db.driver.execute_object_sql(sql).await.map(drop)
+        };
+        run(setup).await?;
+        run(&format!(
+            "CREATE TABLE same_types (id INTEGER NOT NULL PRIMARY KEY, {columns})"
+        ))
+        .await?;
+        let wanted = live(&db, "wanted".into(), &token).await?;
+        let plan = |now: Dictionary| {
+            Plan::build_with_options(target(&db), &wanted, &now, None, true, true, &token)
+        };
+        let same = plan(live(&db, "now".into(), &token).await?)?;
+        let same = same.steps.iter().map(|step| &step.sql).collect::<Vec<_>>();
+        assert!(same.is_empty(), "{same:?}");
+        // A new table keeps the types that have a safe declaration.
+        let name = wanted.objects[0].name.clone();
+        run(&format!("DROP TABLE {}", db.object(&name))).await?;
+        let rebuild = plan(live(&db, "now".into(), &token).await?)?;
+        let text = rebuild.script(&(0..rebuild.steps.len()).collect())?;
+        rebuild
+            .apply(&(0..rebuild.steps.len()).collect())
+            .await
+            .with_context(|| text.clone())?;
+        let after = db.schema(&name).await?;
+        let changed = wanted.objects[0]
+            .columns
+            .iter()
+            .zip(&after.columns)
+            .filter(|(old, new)| !same_type(&db.kind, &old.data_type, &new.data_type))
+            .map(|(old, _)| old.name.to_ascii_lowercase())
+            .collect::<Vec<_>>();
+        // Only types that need another object, or have no safe declaration, are replaced.
+        let replaced: &[&str] = match db.kind {
+            Db::Postgres => &["d", "l"],
+            Db::Oracle => &["i"],
+            Db::SqlServer => &["d"],
+            _ => &[],
+        };
+        assert_eq!(changed, replaced, "{text}");
+        run(&format!("DROP TABLE {}", db.object(&name))).await?;
+        run(cleanup).await
     }
     #[tokio::test]
     async fn sqlite_rolls_back_all_when_a_later_index_conflicts() -> Result<()> {

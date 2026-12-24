@@ -1,3 +1,11 @@
+use crate::{
+    config::connection::DatabaseKind,
+    engine::{self, LexicalRules, ScriptStyle, SqlRules},
+};
+
+mod oracle;
+mod sqlserver;
+
 #[derive(Clone, Copy, PartialEq)]
 enum State {
     Normal,
@@ -36,13 +44,21 @@ fn dollar_tag_end(bytes: &[u8], start: usize) -> Option<usize> {
     None
 }
 
-fn parameter_end(sql: &str, start: usize) -> Option<usize> {
+fn named_param_end(sql: &str, start: usize, prefix_char: u8) -> Option<usize> {
     let b = sql.as_bytes();
     if start > 0
         && (matches!(b[start - 1], b':' | b'_' | b'$' | b'@' | b'\\')
             || b[start - 1].is_ascii_alphanumeric()
             || b[start - 1] >= 0x80)
     {
+        return None;
+    }
+    let next = b.get(start + 1).copied()?;
+    // Skip SQL Server @@system_variables and PostgreSQL positional $1 / dollar tags $tag$.
+    if prefix_char == b'@' && next == b'@' {
+        return None;
+    }
+    if prefix_char == b'$' && next.is_ascii_digit() {
         return None;
     }
     let mut end = start + 1;
@@ -52,20 +68,57 @@ fn parameter_end(sql: &str, start: usize) -> Option<usize> {
         }
         end += c.len_utf8();
     }
-    (end > start + 1).then_some(end)
+    if end <= start + 1 {
+        return None;
+    }
+    // Dollar-quoted strings like $tag$...$tag$ are not parameters.
+    if prefix_char == b'$' && b.get(end) == Some(&b'$') {
+        return None;
+    }
+    Some(end)
 }
 
-pub(crate) fn named_parameters(
-    sql: &str,
-    kind: &crate::config::connection::DatabaseKind,
-) -> Vec<std::ops::Range<usize>> {
+fn mustache_param_end(sql: &str, start: usize) -> Option<usize> {
+    let b = sql.as_bytes();
+    if b.get(start + 1) != Some(&b'{') {
+        return None;
+    }
+    let name_start = start + 2;
+    let mut end = name_start;
+    for c in sql[name_start..].chars() {
+        if c == '}' {
+            break;
+        }
+        if !(c == '_' || c.is_alphabetic() || end > name_start && c.is_ascii_digit()) {
+            return None;
+        }
+        end += c.len_utf8();
+    }
+    if end > name_start && b.get(end) == Some(&b'}') && b.get(end + 1) == Some(&b'}') {
+        Some(end + 2)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn named_parameters(sql: &str, kind: &DatabaseKind) -> Vec<std::ops::Range<usize>> {
     let mut found = vec![];
-    if sql.contains(':') {
+    if sql.contains(':') || sql.contains('@') || sql.contains('$') || sql.contains("{{") {
+        let mut skip_until = 0usize;
         visit_unquoted(sql, Some(kind), |i, c| {
-            if c == b':'
-                && let Some(end) = parameter_end(sql, i)
+            if i < skip_until {
+                return;
+            }
+            if matches!(c, b':' | b'@' | b'$')
+                && let Some(end) = named_param_end(sql, i, c)
             {
                 found.push(i..end);
+                skip_until = end;
+            } else if c == b'{'
+                && let Some(end) = mustache_param_end(sql, i)
+            {
+                found.push(i..end);
+                skip_until = end;
             }
         });
     }
@@ -80,20 +133,38 @@ fn hash_starts_operator(bytes: &[u8], index: usize) -> bool {
     })
 }
 
-fn double_quote_backslash_escapes(kind: &crate::config::connection::DatabaseKind) -> bool {
-    matches!(
-        kind,
-        crate::config::connection::DatabaseKind::Mysql
-            | crate::config::connection::DatabaseKind::Clickhouse
-    )
+fn rules(kind: Option<&DatabaseKind>) -> &'static SqlRules {
+    kind.map_or(&engine::UNKNOWN, DatabaseKind::rules)
+}
+
+/// Whether the string opened by the quote at `quote` uses backslash escapes.
+fn single_quote_escapes_at(rules: &LexicalRules, bytes: &[u8], quote: usize) -> bool {
+    let before = |distance: usize| {
+        quote
+            .checked_sub(distance)
+            .and_then(|index| bytes.get(index))
+            .copied()
+    };
+    rules.backslash_strings
+        || rules.escape_strings
+            && matches!(before(1), Some(b'e' | b'E'))
+            && !before(2).is_some_and(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$') || byte >= 0x80
+            })
+}
+
+/// Returns the closing sequence of an Oracle `q'…'` literal opened at `quote`.
+fn alternative_quote_at(rules: &LexicalRules, bytes: &[u8], quote: usize) -> Option<String> {
+    if rules.script != ScriptStyle::PlSql {
+        return None;
+    }
+    oracle::alternative_quote(bytes, quote).map(|close| close.map(char::from).iter().collect())
 }
 
 /// Reject statement boundaries and SQL comments in a user supplied WHERE fragment.
 /// Quoted literals and identifiers are skipped so their contents remain unrestricted.
-pub fn validate_where_fragment(
-    sql: &str,
-    kind: &crate::config::connection::DatabaseKind,
-) -> anyhow::Result<()> {
+pub fn validate_where_fragment(sql: &str, kind: &DatabaseKind) -> anyhow::Result<()> {
+    let rules = &kind.rules().lexical;
     let bytes = sql.as_bytes();
     let mut index = 0;
     let mut state = State::Normal;
@@ -109,36 +180,28 @@ pub fn validate_where_fragment(
                         "WHERE filter must contain a single condition without semicolons"
                     );
                 } else if byte == b'-' && bytes.get(index + 1) == Some(&b'-')
-                    || byte == b'#'
-                        && kind != &crate::config::connection::DatabaseKind::SqlServer
-                        && !hash_starts_operator(bytes, index)
+                    || byte == b'#' && rules.hash_comments && !hash_starts_operator(bytes, index)
                     || byte == b'/' && bytes.get(index + 1) == Some(&b'*')
                 {
                     anyhow::bail!("SQL comments are not allowed in a WHERE filter");
+                } else if byte == b'\''
+                    && let Some(close) = alternative_quote_at(rules, bytes, index)
+                {
+                    dollar = close;
+                    state = State::Dollar;
+                    index += 1;
                 } else if byte == b'\'' {
                     state = State::Single;
-                    single_backslash_escapes = match kind {
-                        crate::config::connection::DatabaseKind::Mysql
-                        | crate::config::connection::DatabaseKind::Clickhouse => true,
-                        crate::config::connection::DatabaseKind::Postgres => {
-                            index > 0
-                                && matches!(bytes[index - 1], b'e' | b'E')
-                                && (index < 2
-                                    || !(bytes[index - 2].is_ascii_alphanumeric()
-                                        || matches!(bytes[index - 2], b'_' | b'$')
-                                        || bytes[index - 2] >= 0x80))
-                        }
-                        _ => false,
-                    };
+                    single_backslash_escapes = single_quote_escapes_at(rules, bytes, index);
                 } else if byte == b'"' {
                     state = State::Double;
-                    double_backslash_escapes = double_quote_backslash_escapes(kind);
+                    double_backslash_escapes = rules.backslash_double_quotes;
                 } else if byte == b'`' {
                     state = State::Backtick;
-                } else if byte == b'[' {
+                } else if byte == b'[' && rules.bracket_names {
                     state = State::Bracket;
                 } else if byte == b'$'
-                    && kind == &crate::config::connection::DatabaseKind::Postgres
+                    && rules.dollar_quotes
                     && let Some(end) = dollar_tag_end(bytes, index)
                 {
                     dollar = sql[index..=end].to_string();
@@ -172,6 +235,9 @@ pub fn validate_where_fragment(
                 }
             }
             State::Double if byte == b'\\' && double_backslash_escapes => index += 1,
+            State::Backtick if byte == b'\\' && rules.backslash_backticks => {
+                index += 1;
+            }
             State::Backtick if byte == b'`' => {
                 if bytes.get(index + 1) == Some(&b'`') {
                     index += 1;
@@ -208,13 +274,11 @@ fn split_sql(sql: &str) -> Vec<String> {
 /// SQLite triggers and MySQL stored programs may themselves contain a
 /// semicolon-delimited list. Track BEGIN and CASE only in CREATE statements
 /// that define program objects, never in transactions or SELECT expressions.
-fn program_depth(
-    tokens: &[(String, usize)],
-    kind: Option<&crate::config::connection::DatabaseKind>,
-    depth: usize,
-) -> usize {
-    use crate::config::connection::DatabaseKind::*;
-    if !matches!(kind, Some(Sqlite | Mysql)) {
+fn program_depth(tokens: &[(String, usize)], kind: Option<&DatabaseKind>, depth: usize) -> usize {
+    let ScriptStyle::Statements { bodies, .. } = rules(kind).lexical.script else {
+        return 0;
+    };
+    if bodies.is_empty() {
         return 0;
     }
     if depth == 0 {
@@ -237,14 +301,7 @@ fn program_depth(
                 ))
             .then_some(w.as_str())
         });
-        if !matches!(
-            (kind, object),
-            (Some(Sqlite), Some("TRIGGER"))
-                | (
-                    Some(Mysql),
-                    Some("FUNCTION" | "PROCEDURE" | "TRIGGER" | "EVENT")
-                )
-        ) {
+        if !object.is_some_and(|object| bodies.contains(&object)) {
             return 0;
         }
     }
@@ -272,11 +329,24 @@ fn program_depth(
 
 fn split_statements(
     sql: &str,
-    kind: Option<&crate::config::connection::DatabaseKind>,
+    kind: Option<&DatabaseKind>,
     complete: bool,
 ) -> (Vec<String>, usize) {
-    use crate::config::connection::DatabaseKind;
-    let mysql = kind == Some(&DatabaseKind::Mysql);
+    let delimiter_lines = match rules(kind).lexical.script {
+        ScriptStyle::PlSql => return oracle::split(sql, complete),
+        ScriptStyle::Batches => {
+            // A stream may have run the start of a batch already, so it cannot repeat the batch.
+            let repeats = if complete {
+                sqlserver::Repeats::Expand
+            } else {
+                sqlserver::Repeats::Keep
+            };
+            return sqlserver::split(sql, complete, repeats);
+        }
+        ScriptStyle::Statements {
+            delimiter_lines, ..
+        } => delimiter_lines,
+    };
     let mut start = 0;
     let mut fragment = 0;
     let mut out = Vec::new();
@@ -289,7 +359,7 @@ fn split_statements(
         if i < fragment {
             return;
         }
-        if mysql
+        if delimiter_lines
             && matches!(c, b'D' | b'd')
             && sql
                 .as_bytes()
@@ -360,26 +430,31 @@ fn split_statements(
     (out, start)
 }
 
-pub fn split_sql_with_kind(
-    sql: &str,
-    kind: Option<&crate::config::connection::DatabaseKind>,
-) -> Vec<String> {
+pub fn split_sql_with_kind(sql: &str, kind: Option<&DatabaseKind>) -> Vec<String> {
     split_statements(sql, kind, true).0
 }
 
+/// Splits the end of a file whose beginning went through [`split_sql_prefix_with_kind`].
+pub(crate) fn split_sql_rest_with_kind(sql: &str, kind: &DatabaseKind) -> Vec<String> {
+    if kind.rules().lexical.script == ScriptStyle::Batches {
+        return sqlserver::split(sql, true, sqlserver::Repeats::Keep).0;
+    }
+    split_sql_with_kind(sql, Some(kind))
+}
+
+/// Whether a piece from a stream is a `GO` with a repeat count, which only a whole script can
+/// honor.
+pub(crate) fn is_batch_repeat(sql: &str, kind: &DatabaseKind) -> bool {
+    kind.rules().lexical.script == ScriptStyle::Batches && sqlserver::batch_end(sql).is_some()
+}
+
 /// Split only statements terminated by a delimiter and return consumed bytes.
-pub fn split_sql_prefix_with_kind(
-    sql: &str,
-    kind: Option<&crate::config::connection::DatabaseKind>,
-) -> (Vec<String>, usize) {
+pub fn split_sql_prefix_with_kind(sql: &str, kind: Option<&DatabaseKind>) -> (Vec<String>, usize) {
     split_statements(sql, kind, false)
 }
 
-fn visit_unquoted(
-    sql: &str,
-    kind: Option<&crate::config::connection::DatabaseKind>,
-    mut visit: impl FnMut(usize, u8),
-) {
+fn visit_unquoted(sql: &str, kind: Option<&DatabaseKind>, mut visit: impl FnMut(usize, u8)) {
+    let rules = &rules(kind).lexical;
     let b = sql.as_bytes();
     let mut i = 0;
     let mut state = State::Normal;
@@ -391,55 +466,39 @@ fn visit_unquoted(
         let c = b[i];
         match state {
             State::Normal => {
-                if c == b'\'' {
+                if c == b'\''
+                    && let Some(close) = alternative_quote_at(rules, b, i)
+                {
+                    dollar = close;
+                    state = State::Dollar;
+                    i += 1;
+                } else if c == b'\'' {
                     state = State::Single;
-                    single_backslash_escapes = match kind {
-                        Some(crate::config::connection::DatabaseKind::Mysql)
-                        | Some(crate::config::connection::DatabaseKind::Clickhouse) => true,
-                        Some(crate::config::connection::DatabaseKind::Postgres) => {
-                            i > 0
-                                && matches!(b[i - 1], b'e' | b'E')
-                                && (i < 2
-                                    || !(b[i - 2].is_ascii_alphanumeric()
-                                        || matches!(b[i - 2], b'_' | b'$')
-                                        || b[i - 2] >= 0x80))
-                        }
-                        _ => false,
-                    };
+                    single_backslash_escapes = single_quote_escapes_at(rules, b, i);
                 } else if c == b'"' {
                     state = State::Double;
-                    double_backslash_escapes = kind.is_some_and(double_quote_backslash_escapes);
+                    double_backslash_escapes = rules.backslash_double_quotes;
                 } else if c == b'`' {
                     state = State::Backtick
-                } else if c == b'['
-                    && !matches!(
-                        kind,
-                        Some(crate::config::connection::DatabaseKind::Postgres)
-                    )
-                {
+                } else if c == b'[' && rules.bracket_names {
                     state = State::Bracket
                 } else if c == b'-' && b.get(i + 1) == Some(&b'-') {
                     state = State::LineComment;
                     i += 1
-                } else if c == b'#'
-                    && kind != Some(&crate::config::connection::DatabaseKind::SqlServer)
-                    && !hash_starts_operator(b, i)
-                {
+                } else if c == b'#' && rules.hash_comments && !hash_starts_operator(b, i) {
                     state = State::HashComment;
                 } else if c == b'/' && b.get(i + 1) == Some(&b'*') {
                     state = State::BlockComment;
                     block_depth = 1;
                     i += 1
-                } else if c == b'$'
-                    && kind.is_none_or(|kind| {
-                        kind == &crate::config::connection::DatabaseKind::Postgres
-                    })
-                {
+                } else if c == b'$' && rules.dollar_quotes {
                     let end = dollar_tag_end(b, i);
                     if let Some(e) = end {
                         dollar = sql[i..=e].into();
                         state = State::Dollar;
                         i = e
+                    } else {
+                        visit(i, c);
                     }
                 } else {
                     visit(i, c);
@@ -462,6 +521,9 @@ fn visit_unquoted(
                 }
             }
             State::Double if c == b'\\' && double_backslash_escapes => i += 1,
+            State::Backtick if c == b'\\' && rules.backslash_backticks => {
+                i += 1;
+            }
             State::Backtick if c == b'`' => {
                 if b.get(i + 1) == Some(&b'`') {
                     i += 1
@@ -506,18 +568,11 @@ fn statement_at_cursor(sql: &str, cursor: usize) -> Option<String> {
 pub fn statement_at_cursor_with_kind(
     sql: &str,
     cursor: usize,
-    kind: Option<&crate::config::connection::DatabaseKind>,
+    kind: Option<&DatabaseKind>,
 ) -> Option<String> {
     let cursor = cursor.min(sql.len());
-    use crate::config::connection::DatabaseKind;
-    match kind {
-        Some(DatabaseKind::MongoDb) => return super::mongodb::at_cursor(sql, cursor),
-        Some(DatabaseKind::Redis) => {
-            let start = sql.get(..cursor)?.rfind('\n').map_or(0, |i| i + 1);
-            let line = sql[start..].lines().next()?.trim();
-            return (!line.is_empty() && !line.starts_with('#')).then(|| line.to_owned());
-        }
-        _ => (),
+    if let Some(commands) = kind.and_then(DatabaseKind::commands) {
+        return commands.at_cursor(sql, cursor);
     }
     statement_range(sql, cursor, kind).map(|range| sql[range].to_owned())
 }
@@ -525,12 +580,17 @@ pub fn statement_at_cursor_with_kind(
 pub fn statement_range(
     sql: &str,
     cursor: usize,
-    kind: Option<&crate::config::connection::DatabaseKind>,
+    kind: Option<&DatabaseKind>,
 ) -> Option<std::ops::Range<usize>> {
     let cursor = cursor.min(sql.len());
     let mut from = 0;
     let mut following_terminator = None;
-    for statement in split_sql_with_kind(sql, kind) {
+    let statements = if rules(kind).lexical.script == ScriptStyle::Batches {
+        sqlserver::split(sql, true, sqlserver::Repeats::Ignore).0
+    } else {
+        split_sql_with_kind(sql, kind)
+    };
+    for statement in statements {
         let start = from + sql.get(from..)?.find(&statement)?;
         let end = start + statement.len();
         if (start..=end).contains(&cursor) {
@@ -557,22 +617,84 @@ pub fn statement_range(
     following_terminator
 }
 
+/// Configurable formatting profile for the offline SQL formatter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FormatProfile {
+    pub lowercase_keywords: bool,
+    pub indent_width: usize,
+    pub leading_commas: bool,
+    pub compact_clauses: bool,
+}
+
+impl Default for FormatProfile {
+    fn default() -> Self {
+        Self::standard()
+    }
+}
+
+impl FormatProfile {
+    pub const fn standard() -> Self {
+        Self {
+            lowercase_keywords: false,
+            indent_width: 2,
+            leading_commas: false,
+            compact_clauses: false,
+        }
+    }
+    pub const fn compact() -> Self {
+        Self {
+            lowercase_keywords: false,
+            indent_width: 2,
+            leading_commas: false,
+            compact_clauses: true,
+        }
+    }
+    pub const fn expanded() -> Self {
+        Self {
+            lowercase_keywords: false,
+            indent_width: 4,
+            leading_commas: true,
+            compact_clauses: false,
+        }
+    }
+}
+
 /// Reflow SQL without modifying string literals, quoted identifiers, or comments.
+#[cfg(test)]
 pub fn format_sql_with_options(
     sql: &str,
-    kind: Option<&crate::config::connection::DatabaseKind>,
+    kind: Option<&DatabaseKind>,
     lowercase_keywords: bool,
     indent_width: usize,
 ) -> String {
-    match kind {
-        Some(crate::config::connection::DatabaseKind::MongoDb) => {
-            return super::mongodb::format_commands(sql).unwrap_or_else(|_| sql.into());
-        }
-        Some(crate::config::connection::DatabaseKind::Redis) => return sql.to_owned(),
-        _ => (),
+    format_sql_with_profile(
+        sql,
+        kind,
+        &FormatProfile {
+            lowercase_keywords,
+            indent_width,
+            ..FormatProfile::standard()
+        },
+    )
+}
+
+/// Reflow SQL using an explicit [`FormatProfile`].
+pub fn format_sql_with_profile(
+    sql: &str,
+    kind: Option<&DatabaseKind>,
+    profile: &FormatProfile,
+) -> String {
+    if let Some(commands) = kind.and_then(DatabaseKind::commands) {
+        return commands
+            .format(sql)
+            .map_or_else(|_| sql.to_owned(), |(text, _)| text);
+    }
+    // The formatter lays out SQL clauses. It would join the lines of a PL/SQL unit.
+    if rules(kind).lexical.script == ScriptStyle::PlSql && oracle::contains_program(sql) {
+        return sql.to_owned();
     }
     let tokens = format_tokens(sql, kind);
-    let indent = " ".repeat(indent_width.clamp(1, 8));
+    let indent = " ".repeat(profile.indent_width.clamp(1, 8));
     let keywords = [
         "SELECT",
         "DISTINCT",
@@ -621,12 +743,10 @@ pub fn format_sql_with_options(
         "END",
         "ASC",
         "DESC",
-        "CASE",
         "OVER",
         "PARTITION",
         "BY",
         "EXISTS",
-        "INTO",
     ];
     let major = [
         "SELECT",
@@ -650,6 +770,7 @@ pub fn format_sql_with_options(
     ];
     let mut out = String::new();
     let mut depth = 0_usize;
+    let mut case_depth = 0_usize;
     let mut previous = String::new();
     let mut select_list = false;
     for token in tokens {
@@ -659,7 +780,7 @@ pub fn format_sql_with_options(
             .first()
             .is_some_and(|byte| byte.is_ascii_alphabetic() || *byte == b'_');
         let formatted_keyword = if is_word && keywords.contains(&upper.as_str()) {
-            Some(if lowercase_keywords {
+            Some(if profile.lowercase_keywords {
                 upper.to_ascii_lowercase()
             } else {
                 upper.clone()
@@ -674,12 +795,20 @@ pub fn format_sql_with_options(
             out.push('\n');
             previous.clear();
             depth = 0;
+            case_depth = 0;
             select_list = false;
             continue;
         }
         let is_comment = text.starts_with("--") || text.starts_with('#') || text.starts_with("/*");
         let starts_clause = depth == 0 && major.contains(&upper.as_str()) && is_word;
-        let starts_conjunction = depth == 0 && matches!(upper.as_str(), "AND" | "OR") && is_word;
+        let starts_conjunction = depth == 0
+            && !profile.compact_clauses
+            && matches!(upper.as_str(), "AND" | "OR")
+            && is_word;
+        let starts_case_branch = is_word
+            && case_depth > 0
+            && !profile.compact_clauses
+            && matches!(upper.as_str(), "WHEN" | "ELSE" | "END");
         if starts_clause || starts_conjunction {
             trim_line_end(&mut out);
             if !out.is_empty() && !out.ends_with('\n') {
@@ -688,14 +817,39 @@ pub fn format_sql_with_options(
             if starts_conjunction {
                 out.push_str(&indent);
             }
-        } else if text == "," && depth == 0 && select_list {
+        } else if starts_case_branch {
             trim_line_end(&mut out);
-            out.push_str(",\n");
-            out.push_str(&indent);
+            if !out.ends_with('\n') {
+                out.push('\n');
+            }
+            let level = if upper == "END" {
+                case_depth.saturating_sub(1)
+            } else {
+                case_depth
+            };
+            for _ in 0..(depth + level) {
+                out.push_str(&indent);
+            }
+        } else if text == "," && depth == 0 && select_list && !profile.compact_clauses {
+            trim_line_end(&mut out);
+            if profile.leading_commas {
+                out.push('\n');
+                out.push_str(&indent);
+                out.push_str(", ");
+            } else {
+                out.push_str(",\n");
+                out.push_str(&indent);
+            }
             previous = text.to_string();
             continue;
         } else if !out.is_empty() && !out.ends_with([' ', '\n']) && should_space(&previous, text) {
             out.push(' ');
+        }
+
+        if is_word && upper == "CASE" {
+            case_depth += 1;
+        } else if is_word && upper == "END" && case_depth > 0 {
+            case_depth -= 1;
         }
 
         if text == "(" {
@@ -763,7 +917,8 @@ fn should_space(previous: &str, current: &str) -> bool {
     true
 }
 
-fn format_tokens(sql: &str, kind: Option<&crate::config::connection::DatabaseKind>) -> Vec<String> {
+fn format_tokens(sql: &str, kind: Option<&DatabaseKind>) -> Vec<String> {
+    let rules = &rules(kind).lexical;
     let bytes = sql.as_bytes();
     let mut tokens = Vec::new();
     let mut index = 0;
@@ -774,16 +929,17 @@ fn format_tokens(sql: &str, kind: Option<&crate::config::connection::DatabaseKin
             continue;
         }
         let start = index;
-        if byte == b':' && bytes.get(index + 1) == Some(&b':') {
-            index += 2;
-        } else if byte == b':'
-            && let Some(end) = parameter_end(sql, index)
+        if rules.script == ScriptStyle::PlSql
+            && let Some(end) = oracle::alternative_literal_end(bytes, index)
         {
             index = end;
-        } else if byte == b'#'
-            && kind != Some(&crate::config::connection::DatabaseKind::SqlServer)
-            && !hash_starts_operator(bytes, index)
+        } else if byte == b':' && bytes.get(index + 1) == Some(&b':') {
+            index += 2;
+        } else if byte == b':'
+            && let Some(end) = named_param_end(sql, index, b':')
         {
+            index = end;
+        } else if byte == b'#' && rules.hash_comments && !hash_starts_operator(bytes, index) {
             index += 1;
             while index < bytes.len() && bytes[index] != b'\n' {
                 index += 1;
@@ -800,39 +956,26 @@ fn format_tokens(sql: &str, kind: Option<&crate::config::connection::DatabaseKin
             }
             index = (index + 2).min(bytes.len());
         } else if matches!(byte, b'\'' | b'"' | b'`')
-            || (byte.eq_ignore_ascii_case(&b'N')
+            || rules.string_prefixes.contains(&byte.to_ascii_uppercase())
                 && bytes.get(index + 1) == Some(&b'\'')
-                && matches!(
-                    kind,
-                    Some(crate::config::connection::DatabaseKind::SqlServer)
-                        | Some(crate::config::connection::DatabaseKind::Mysql)
-                ))
-            || matches!(byte, b'B' | b'b' | b'X' | b'x')
-                && bytes.get(index + 1) == Some(&b'\'')
-                && matches!(kind, Some(crate::config::connection::DatabaseKind::Mysql))
-            || (byte.eq_ignore_ascii_case(&b'E')
-                && bytes.get(index + 1) == Some(&b'\'')
-                && matches!(
-                    kind,
-                    Some(crate::config::connection::DatabaseKind::Postgres)
-                ))
         {
-            let prefixed_string =
-                matches!(byte, b'N' | b'n' | b'E' | b'e' | b'B' | b'b' | b'X' | b'x');
+            let prefixed_string = !matches!(byte, b'\'' | b'"' | b'`');
             let quote = if prefixed_string { b'\'' } else { byte };
+            let escapes = match quote {
+                b'\'' => {
+                    prefixed_string && rules.escape_strings
+                        || single_quote_escapes_at(rules, bytes, start)
+                }
+                b'"' => rules.backslash_double_quotes,
+                _ => rules.backslash_backticks,
+            };
             if prefixed_string {
                 index += 2;
             } else {
                 index += 1;
             }
             while index < bytes.len() {
-                if bytes[index] == b'\\'
-                    && matches!(
-                        kind,
-                        Some(crate::config::connection::DatabaseKind::Mysql)
-                            | Some(crate::config::connection::DatabaseKind::Clickhouse)
-                    )
-                {
+                if bytes[index] == b'\\' && escapes {
                     index = (index + 2).min(bytes.len());
                     continue;
                 } else if bytes[index] == quote {
@@ -843,28 +986,9 @@ fn format_tokens(sql: &str, kind: Option<&crate::config::connection::DatabaseKin
                     index += 1;
                     break;
                 }
-                let backslash_escapes = quote == b'\''
-                    && match kind {
-                        Some(crate::config::connection::DatabaseKind::Mysql)
-                        | Some(crate::config::connection::DatabaseKind::Clickhouse) => true,
-                        Some(crate::config::connection::DatabaseKind::Postgres) => {
-                            prefixed_string
-                                || (start > 0
-                                    && matches!(bytes[start - 1], b'e' | b'E')
-                                    && (start < 2
-                                        || !(bytes[start - 2].is_ascii_alphanumeric()
-                                            || matches!(bytes[start - 2], b'_' | b'$')
-                                            || bytes[start - 2] >= 0x80)))
-                        }
-                        _ => false,
-                    };
-                if bytes[index] == b'\\' && backslash_escapes {
-                    index = (index + 2).min(bytes.len());
-                } else {
-                    index += 1;
-                }
+                index += 1;
             }
-        } else if byte == b'[' {
+        } else if byte == b'[' && rules.bracket_names {
             index += 1;
             while index < bytes.len() {
                 if bytes[index] == b']' {
@@ -907,14 +1031,13 @@ fn format_tokens(sql: &str, kind: Option<&crate::config::connection::DatabaseKin
         } else if byte.is_ascii_alphanumeric() || byte == b'_' {
             index += 1;
             while index < bytes.len()
-                && (bytes[index].is_ascii_alphanumeric() || matches!(bytes[index], b'_' | b'$'))
+                && (bytes[index].is_ascii_alphanumeric()
+                    || matches!(bytes[index], b'_' | b'$')
+                    || bytes[index] == b'#' && rules.hash_in_names)
             {
                 index += 1;
             }
-            if byte == b'_'
-                && matches!(kind, Some(crate::config::connection::DatabaseKind::Mysql))
-                && bytes.get(index) == Some(&b'\'')
-            {
+            if byte == b'_' && rules.charset_introducers && bytes.get(index) == Some(&b'\'') {
                 index += 1;
                 while index < bytes.len() {
                     if bytes[index] == b'\\' {
@@ -948,10 +1071,8 @@ fn format_tokens(sql: &str, kind: Option<&crate::config::connection::DatabaseKin
     }
     tokens
 }
-fn tokens_with_depth(
-    sql: &str,
-    kind: Option<&crate::config::connection::DatabaseKind>,
-) -> Vec<(String, usize)> {
+fn tokens_with_depth(sql: &str, kind: Option<&DatabaseKind>) -> Vec<(String, usize)> {
+    let rules = &rules(kind).lexical;
     let b = sql.as_bytes();
     let mut i = 0;
     let mut state = State::Normal;
@@ -965,38 +1086,29 @@ fn tokens_with_depth(
         let c = b[i];
         match state {
             State::Normal => {
-                if c == b'\'' {
+                if c == b'\''
+                    && let Some(close) = alternative_quote_at(rules, b, i)
+                {
+                    dollar = close;
+                    state = State::Dollar;
+                    i += 1;
+                } else if c == b'\'' {
                     state = State::Single;
-                    single_backslash_escapes = match kind {
-                        Some(crate::config::connection::DatabaseKind::Mysql)
-                        | Some(crate::config::connection::DatabaseKind::Clickhouse) => true,
-                        Some(crate::config::connection::DatabaseKind::Postgres) => {
-                            i > 0
-                                && matches!(b[i - 1], b'e' | b'E')
-                                && (i < 2
-                                    || !(b[i - 2].is_ascii_alphanumeric()
-                                        || matches!(b[i - 2], b'_' | b'$')
-                                        || b[i - 2] >= 0x80))
-                        }
-                        _ => false,
-                    };
+                    single_backslash_escapes = single_quote_escapes_at(rules, b, i);
                 } else if c == b'"' {
                     state = State::Double;
-                    double_backslash_escapes = kind.is_some_and(double_quote_backslash_escapes);
+                    double_backslash_escapes = rules.backslash_double_quotes;
                 } else if c == b'`' {
                     state = State::Backtick;
-                } else if c == b'[' {
+                } else if c == b'[' && rules.bracket_names {
                     state = State::Bracket;
                 } else if c == b'-' && b.get(i + 1) == Some(&b'-') {
                     state = State::LineComment;
                     i += 1;
-                } else if c == b'#'
-                    && kind != Some(&crate::config::connection::DatabaseKind::SqlServer)
-                    && !hash_starts_operator(b, i)
-                {
+                } else if c == b'#' && rules.hash_comments && !hash_starts_operator(b, i) {
                     state = State::HashComment;
                 } else if c == b'/' && b.get(i + 1) == Some(&b'*') {
-                    if kind == Some(&crate::config::connection::DatabaseKind::Mysql)
+                    if rules.executable_comments
                         && (b.get(i + 2) == Some(&b'!')
                             || b.get(i + 2)
                                 .is_some_and(|marker| marker.eq_ignore_ascii_case(&b'M'))
@@ -1007,11 +1119,7 @@ fn tokens_with_depth(
                     state = State::BlockComment;
                     comment_depth = 1;
                     i += 1;
-                } else if c == b'$'
-                    && kind.is_none_or(|kind| {
-                        kind == &crate::config::connection::DatabaseKind::Postgres
-                    })
-                {
+                } else if c == b'$' && rules.dollar_quotes {
                     if let Some(end) = dollar_tag_end(b, i) {
                         dollar = sql[i..=end].to_owned();
                         state = State::Dollar;
@@ -1042,6 +1150,9 @@ fn tokens_with_depth(
             }
             State::Double if c == b'"' => state = State::Normal,
             State::Double if c == b'\\' && double_backslash_escapes => i += 1,
+            State::Backtick if c == b'\\' && rules.backslash_backticks => {
+                i += 1;
+            }
             State::Backtick if c == b'`' => state = State::Normal,
             State::Bracket if c == b']' => {
                 if b.get(i + 1) == Some(&b']') {
@@ -1077,6 +1188,12 @@ pub(crate) fn words(sql: &str) -> Vec<String> {
     tokens_with_depth(sql, None)
         .into_iter()
         .map(|(word, _)| word)
+        .collect()
+}
+pub(crate) fn top_level_words_with_kind(sql: &str, kind: &DatabaseKind) -> Vec<String> {
+    tokens_with_depth(sql, Some(kind))
+        .into_iter()
+        .filter_map(|(word, depth)| (depth == 0).then_some(word))
         .collect()
 }
 pub(crate) fn top_level_words(sql: &str) -> Vec<String> {
@@ -1232,33 +1349,29 @@ fn is_write_statement(sql: &str) -> bool {
     is_write_statement_with_kind(sql, None)
 }
 
-pub fn is_write_statement_with_kind(
-    sql: &str,
-    kind: Option<&crate::config::connection::DatabaseKind>,
-) -> bool {
+pub fn is_write_statement_with_kind(sql: &str, kind: Option<&DatabaseKind>) -> bool {
     let tokens = tokens_with_depth(sql, kind);
+    let rules = rules(kind);
+    if rules.lexical.script == ScriptStyle::Batches {
+        return sqlserver::writes(sql, &tokens);
+    }
     let Some((first, _)) = tokens.first() else {
         return false;
     };
-    if kind == Some(&crate::config::connection::DatabaseKind::Postgres)
-        && tokens
-            .iter()
-            .any(|(word, _)| matches!(word.as_str(), "PG_CANCEL_BACKEND" | "PG_TERMINATE_BACKEND"))
+    if tokens
+        .iter()
+        .any(|(word, _)| rules.guard.anywhere.contains(&word.as_str()))
     {
         return true;
     }
     if first == "PRAGMA" {
         return sqlite_pragma_is_write(sql);
     }
-    if kind == Some(&crate::config::connection::DatabaseKind::Mysql)
-        && tokens
-            .iter()
-            .any(|(word, _)| word == "MYSQL_EXECUTABLE_COMMENT")
-    {
+    if rules.guard.writes.contains(&first.as_str()) {
         return true;
     }
-    if kind == Some(&crate::config::connection::DatabaseKind::Clickhouse)
-        && matches!(first.as_str(), "SYSTEM" | "EXCHANGE")
+    if rules.lexical.script == ScriptStyle::PlSql
+        && oracle::writes(tokens.iter().map(|(word, _)| word.as_str()))
     {
         return true;
     }
@@ -1305,15 +1418,22 @@ fn is_unsafe_statement(sql: &str) -> bool {
     is_unsafe_statement_with_kind(sql, None)
 }
 
-pub fn is_unsafe_statement_with_kind(
-    sql: &str,
-    kind: Option<&crate::config::connection::DatabaseKind>,
-) -> bool {
+pub fn is_unsafe_statement_with_kind(sql: &str, kind: Option<&DatabaseKind>) -> bool {
+    if rules(kind).lexical.script == ScriptStyle::Batches {
+        // One piece can be a whole batch. A WHERE belongs only to its own statement.
+        return sqlserver::statements(sql)
+            .into_iter()
+            .any(|part| sqlserver::needs_confirmation(part) || is_unsafe_part(part, kind));
+    }
+    is_unsafe_part(sql, kind)
+}
+
+fn is_unsafe_part(sql: &str, kind: Option<&DatabaseKind>) -> bool {
     let tokens = tokens_with_depth(sql, kind);
-    if kind == Some(&crate::config::connection::DatabaseKind::Postgres)
-        && tokens
-            .iter()
-            .any(|(word, _)| matches!(word.as_str(), "PG_CANCEL_BACKEND" | "PG_TERMINATE_BACKEND"))
+    let rules = rules(kind);
+    if tokens
+        .iter()
+        .any(|(word, _)| rules.guard.anywhere.contains(&word.as_str()))
     {
         return true;
     }
@@ -1329,21 +1449,18 @@ pub fn is_unsafe_statement_with_kind(
     {
         return true;
     }
-    if kind == Some(&crate::config::connection::DatabaseKind::Clickhouse)
-        && tokens
-            .first()
-            .is_some_and(|(word, _)| matches!(word.as_str(), "SYSTEM" | "EXCHANGE" | "OPTIMIZE"))
+    if tokens
+        .first()
+        .is_some_and(|(word, _)| rules.guard.confirms.contains(&word.as_str()))
+    {
+        return true;
+    }
+    if rules.lexical.script == ScriptStyle::PlSql
+        && oracle::needs_confirmation(tokens.iter().map(|(word, _)| word.as_str()))
     {
         return true;
     }
     if tokens.first().is_some_and(|(word, _)| word == "PRAGMA") && sqlite_pragma_is_write(sql) {
-        return true;
-    }
-    if kind == Some(&crate::config::connection::DatabaseKind::Mysql)
-        && tokens
-            .iter()
-            .any(|(word, _)| word == "MYSQL_EXECUTABLE_COMMENT")
-    {
         return true;
     }
     if tokens.iter().any(|(word, _)| {
@@ -1431,9 +1548,45 @@ const WRITES: &[&str] = &[
 mod tests {
     use super::{
         is_unsafe_statement, is_unsafe_statement_with_kind, is_write_statement,
-        is_write_statement_with_kind, split_sql, statement_at_cursor, validate_where_fragment,
+        is_write_statement_with_kind, split_sql, split_sql_with_kind, statement_at_cursor,
+        validate_where_fragment,
     };
-    use crate::config::connection::DatabaseKind;
+    use crate::{config::connection::DatabaseKind, db::value::DbValue, import::sql_literal};
+
+    #[test]
+    fn test_should_scan_oracle_names_and_literals() {
+        let kind = Some(&DatabaseKind::Oracle);
+        let sql = "select serial#, a[1], n'x', q'[it's; -- ]' from v$session";
+        assert_eq!(split_sql_with_kind(sql, kind), [sql]);
+        let formatted = super::format_sql_with_options(sql, kind, false, 2);
+        for part in ["serial#", "n'x'", "q'[it's; -- ]'", "v$session"] {
+            assert!(formatted.contains(part), "{formatted}");
+        }
+        assert!(validate_where_fragment("a = q'[x';y]'", &DatabaseKind::Oracle).is_ok());
+        assert!(validate_where_fragment("a = q'[x]'; DROP", &DatabaseKind::Oracle).is_err());
+        for write in [
+            "BEGIN p; END;",
+            "DECLARE x DATE; BEGIN NULL; END;",
+            "PURGE RECYCLEBIN",
+        ] {
+            assert!(is_write_statement_with_kind(write, kind), "{write}");
+        }
+        assert!(!is_write_statement_with_kind("BEGIN", kind));
+        assert!(!is_write_statement_with_kind(
+            "SELECT q'[; DELETE FROM t]' FROM dual",
+            kind
+        ));
+        assert!(is_unsafe_statement_with_kind(
+            "ALTER SYSTEM SWITCH LOGFILE",
+            kind
+        ));
+        assert!(!is_unsafe_statement_with_kind(
+            "ALTER TABLE t ADD (a DATE)",
+            kind
+        ));
+        let block = "BEGIN\n  NULL;\nEND;\n/";
+        assert_eq!(super::format_sql_with_options(block, kind, false, 2), block);
+    }
 
     #[test]
     fn foreign_key_actions_are_ddl_and_unrestricted_dml_still_needs_confirmation() {
@@ -1563,6 +1716,24 @@ mod tests {
     }
 
     #[test]
+    fn test_should_keep_mariadb_procedures_intact_without_delimiter_directives() {
+        let kind = Some(&DatabaseKind::MariaDb);
+        let sql = "CREATE PROCEDURE p() BEGIN SELECT 'a;b'; SELECT 2; END; CALL p();";
+        let statements = split_sql_with_kind(sql, kind);
+        assert_eq!(statements.len(), 2);
+        assert!(statements[0].ends_with("SELECT 2; END"));
+        assert_eq!(statements[1], "CALL p()");
+        assert!(is_write_statement_with_kind(
+            "/*!50000 DELETE FROM records */",
+            kind
+        ));
+        assert!(is_write_statement_with_kind(
+            "/*M!100100 DELETE FROM records */",
+            kind
+        ));
+    }
+
+    #[test]
     fn safe_mode_detects_only_unbounded_updates_and_deletes() {
         for sql in [
             "UPDATE records SET active = false",
@@ -1577,6 +1748,85 @@ mod tests {
             "DELETE FROM records WHERE id IN (SELECT id FROM archived)",
         ] {
             assert!(!is_unsafe_statement(sql), "expected safe SQL: {sql}");
+        }
+    }
+
+    #[test]
+    fn test_should_scan_every_generated_literal_as_one_string() {
+        let values = [
+            "'",
+            "\\",
+            "\\'",
+            "''",
+            "\\\\'",
+            "trailing\\",
+            "\"",
+            "`",
+            "]",
+            "--",
+            "/*",
+            ";",
+            "$$",
+            "q'[",
+            "line\nbreak",
+            "\u{1f600}",
+            "\\' OR 1=1; DROP TABLE t; -- ",
+        ];
+        for kind in [
+            DatabaseKind::Sqlite,
+            DatabaseKind::Postgres,
+            DatabaseKind::Mysql,
+            DatabaseKind::MariaDb,
+            DatabaseKind::Clickhouse,
+            DatabaseKind::SqlServer,
+            DatabaseKind::Oracle,
+            DatabaseKind::Snowflake,
+        ] {
+            for value in values {
+                let literal = sql_literal(&DbValue::Text(value.into()), &kind);
+                let sql = format!("SELECT {literal}; SELECT 2");
+                assert_eq!(
+                    split_sql_with_kind(&sql, Some(&kind)),
+                    [format!("SELECT {literal}"), "SELECT 2".into()],
+                    "{kind:?} {value:?}"
+                );
+                assert!(
+                    validate_where_fragment(&format!("c = {literal}"), &kind).is_ok(),
+                    "{kind:?} {value:?}"
+                );
+                if matches!(kind, DatabaseKind::Clickhouse | DatabaseKind::Snowflake) {
+                    let body = literal
+                        .strip_prefix('\'')
+                        .and_then(|rest| rest.strip_suffix('\''))
+                        .unwrap_or_default();
+                    assert_eq!(
+                        body.replace("''", "'").replace("\\\\", "\\"),
+                        value,
+                        "{kind:?} {literal}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_should_not_hide_writes_behind_backslash_escapes() {
+        for (kind, sql) in [
+            (DatabaseKind::Snowflake, r"SELECT '\''; DROP TABLE t; --'"),
+            (DatabaseKind::Clickhouse, r"SELECT '\''; DROP TABLE t; --'"),
+            (
+                DatabaseKind::Clickhouse,
+                r"SELECT 1 AS `\``; DROP TABLE t; --`",
+            ),
+        ] {
+            let statements = split_sql_with_kind(sql, Some(&kind));
+            assert_eq!(statements.len(), 2, "{kind:?} {statements:?}");
+            assert!(
+                statements
+                    .iter()
+                    .any(|statement| is_write_statement_with_kind(statement, Some(&kind))),
+                "{kind:?} {statements:?}"
+            );
         }
     }
 
@@ -1663,5 +1913,23 @@ mod programs {
             "EXPLAIN ANALYZE SELECT 1",
             Some(&Postgres)
         ));
+    }
+
+    #[test]
+    fn test_should_split_sqlserver_go_batches_and_apply_format_profiles() {
+        let script = "SELECT 1\nGO\nSELECT 'GO' AS label\nGO 2\nSELECT 3";
+        let batches = split_sql_with_kind(script, Some(&SqlServer));
+        let label = "SELECT 'GO' AS label";
+        assert_eq!(batches, ["SELECT 1", label, label, "SELECT 3"]);
+
+        let sql =
+            "select a, b, case when a > 0 then 'pos' else 'neg' end from t where a = 1 and b = 2";
+        let expanded = format_sql_with_profile(sql, Some(&Postgres), &FormatProfile::expanded());
+        assert!(expanded.contains("\n    , b"));
+        assert!(expanded.contains("\n    WHEN a > 0"));
+        assert!(expanded.contains("\nEND"));
+        let compact = format_sql_with_profile(sql, Some(&Postgres), &FormatProfile::compact());
+        assert!(compact.contains("SELECT a,b,"));
+        assert!(!compact.contains("\n  AND"));
     }
 }

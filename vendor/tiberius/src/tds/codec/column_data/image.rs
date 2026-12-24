@@ -18,7 +18,7 @@ where
     src.read_u32_le().await?; // second fractions
 
     let len = src.read_u32_le().await? as usize;
-    let mut buf = Vec::with_capacity(len);
+    let mut buf = Vec::with_capacity(len.min(super::plp::MAX_RESERVE));
 
     for _ in 0..len {
         buf.push(src.read_u8().await?);

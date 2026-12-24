@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use super::*;
-use crate::config::settings::AppSettings;
+use crate::{config::settings::AppSettings, i18n::tr};
 
 #[derive(Debug)]
 pub(super) struct Fields {
@@ -35,6 +35,10 @@ pub(super) struct Fields {
     pub(super) filter: Entity<InputState>,
     pub(super) condition_value: Entity<InputState>,
     pub(super) grid_edit: Entity<InputState>,
+    pub(super) text_widths: Entity<InputState>,
+    pub(super) text_null: Entity<InputState>,
+    pub(super) text_skip: Entity<InputState>,
+    pub(super) profile_name: Entity<InputState>,
     pub(super) ddl_table: Entity<InputState>,
     pub(super) ddl_column: Entity<InputState>,
     pub(super) ddl_type: Entity<InputState>,
@@ -66,16 +70,16 @@ impl Fields {
             })
         };
         Self {
-            uri: input("粘贴数据库 URI", "", true),
+            uri: input(tr("粘贴数据库 URI"), "", true),
             connection_environment: input("Local / Development / Staging / Production", "", false),
-            connection_name: input("连接名称", "", false),
+            connection_name: input(tr("连接名称"), "", false),
             connection_host: input("localhost", "", false),
-            connection_port: input("默认", "", false),
-            connection_user: input("用户名", "", false),
+            connection_port: input(tr("默认"), "", false),
+            connection_user: input(tr("用户名"), "", false),
             connection_password: input("", "", true),
-            connection_schema: input("使用搜索路径", "", false),
-            connection_database: input("可选", "", false),
-            connection_path: input("选择文件或输入 :memory:", "", false),
+            connection_schema: input(tr("使用搜索路径"), "", false),
+            connection_database: input(tr("可选"), "", false),
+            connection_path: input(tr("选择文件或输入 :memory:"), "", false),
             connection_ssl_ca: input("", "", false),
             connection_ssl_cert: input("", "", false),
             connection_ssl_key: input("", "", false),
@@ -86,20 +90,24 @@ impl Fields {
             ai_endpoint: input("", &settings.ai_endpoint, false),
             ai_model: input("", &settings.ai_model, false),
             ai_api_key: input("", "", true),
-            object_filter: input("搜索数据库对象", "", false),
-            history_filter: input("搜索 SQL 历史", "", false),
-            snippet_name: input("片段名称", "", false),
-            find: input("查找", "", false),
-            replace: input("替换为", "", false),
-            filter: input("输入条件，按回车筛选", "", false),
-            condition_value: input("值", "", false),
+            object_filter: input(tr("搜索数据库对象"), "", false),
+            history_filter: input(tr("搜索 SQL 历史"), "", false),
+            snippet_name: input(tr("片段名称"), "", false),
+            find: input(tr("查找"), "", false),
+            replace: input(tr("替换为"), "", false),
+            filter: input(tr("输入条件，按回车筛选"), "", false),
+            condition_value: input(tr("值"), "", false),
             grid_edit: input("", "", false),
-            ddl_table: input("表名", "", false),
+            text_widths: input(tr("例如 4,8,12,*"), "", false),
+            text_null: input(tr("留空保留所有文本"), "", false),
+            text_skip: input("0", "", false),
+            profile_name: input(tr("预设名称"), "", false),
+            ddl_table: input(tr("表名"), "", false),
             ddl_column: input("", "", false),
-            ddl_type: input("例如 TEXT", "", false),
-            ddl_default: input("未指定", "", false),
+            ddl_type: input(tr("例如 TEXT"), "", false),
+            ddl_default: input(tr("未指定"), "", false),
             ddl_index: input("", "", false),
-            palette: input("搜索命令、连接、表或 SQL 片段", "", false),
+            palette: input(tr("搜索命令、连接、表或 SQL 片段"), "", false),
         }
     }
 }

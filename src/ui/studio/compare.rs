@@ -5,10 +5,13 @@ use dbtools::{
 };
 
 use super::{transfer::connection_label, *};
+use crate::i18n::{tf, tr};
 
 #[derive(Default)]
 pub(super) struct Compare {
     pub all: bool,
+    allow_alter: bool,
+    allow_drop: bool,
     snapshot: Option<Arc<Dictionary>>,
     pub report: Option<Report>,
     show_sql: bool,
@@ -38,7 +41,7 @@ impl Compare {
     pub fn source_label(&self, c: &ConnectionConfig) -> String {
         self.snapshot
             .as_ref()
-            .map(|d| format!("快照 · {}", d.label))
+            .map(|d| tf!("快照 · {}", "Snapshot · {}", d.label))
             .unwrap_or_else(|| connection_label(c))
     }
 }
@@ -51,7 +54,7 @@ impl Studio {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("选择数据字典 JSON".into()),
+            prompt: Some(tr("选择数据字典 JSON").into()),
         });
         let runtime = self.runtime.clone();
         cx.spawn(async move |this, cx| {
@@ -75,7 +78,13 @@ impl Studio {
                         s.error = None;
                         s.message = None;
                     }
-                    Err(e) => s.error = Some(format!("读取字典失败 · {e:#}")),
+                    Err(e) => {
+                        s.error = Some(tf!(
+                            "读取字典失败 · {e}",
+                            "Could not read the dictionary · {e}",
+                            e = error_text(&e)
+                        ))
+                    }
                     Ok(None) => {}
                 }
                 cx.notify()
@@ -95,9 +104,11 @@ impl Studio {
         let to = self.transfer.existing.clone();
         let view = self.views.contains(&from);
         let all = self.compare.all;
+        let allow_alter = self.compare.allow_alter;
+        let allow_drop = self.compare.allow_drop;
         self.compare.reset();
         self.run(
-            "正在比较对象",
+            tr("正在比较对象"),
             move |cancel| async move {
                 let external = snapshot.is_some();
                 let left = if let Some(s) = snapshot {
@@ -134,7 +145,15 @@ impl Studio {
                 };
                 let pair = (!all).then_some((from.as_str(), to.as_str()));
                 let report = diff::compare(&target.db, &left, &right, external, pair, &cancel)?;
-                let plan = diff::sync::Plan::build(target, &left, &right, pair, &cancel)?;
+                let plan = diff::sync::Plan::build_with_options(
+                    target,
+                    &left,
+                    &right,
+                    pair,
+                    allow_alter,
+                    allow_drop,
+                    &cancel,
+                )?;
                 Ok((report, Arc::new(plan)))
             },
             |s, (report, plan), _| {
@@ -163,22 +182,24 @@ impl Studio {
             && self.busy.is_none();
         let top = toolbar()
             .child(
-                switch("compare-all", "全部对象", d.all).on_click(cx.listener(|s, _, _, cx| {
-                    if s.busy.is_none() && s.compare.snapshot.is_none() {
-                        s.compare.all = !s.compare.all;
-                        s.compare.reset();
-                        cx.notify()
-                    }
-                })),
+                switch("compare-all", tr("全部对象"), d.all).on_click(cx.listener(
+                    |s, _, _, cx| {
+                        if s.busy.is_none() && s.compare.snapshot.is_none() {
+                            s.compare.all = !s.compare.all;
+                            s.compare.reset();
+                            cx.notify()
+                        }
+                    },
+                )),
             )
             .child(
-                tool("choose-snapshot", I::FileUp, "打开 JSON 快照")
+                tool("choose-snapshot", I::FileUp, tr("打开 JSON 快照"))
                     .disabled(self.busy.is_some())
                     .on_click(cx.listener(|s, _, _, cx| s.choose_snapshot(cx))),
             )
             .when(external, |r| {
                 r.child(
-                    tool("clear-snapshot", I::X, "移除快照")
+                    tool("clear-snapshot", I::X, tr("移除快照"))
                         .disabled(self.busy.is_some())
                         .on_click(cx.listener(|s, _, _, cx| {
                             s.compare.snapshot = None;
@@ -187,9 +208,31 @@ impl Studio {
                         })),
                 )
             })
+            .child(
+                switch("compare-alter", tr("含改列"), d.allow_alter).on_click(cx.listener(
+                    |s, _, _, cx| {
+                        if s.busy.is_none() {
+                            s.compare.allow_alter = !s.compare.allow_alter;
+                            s.compare.reset();
+                            cx.notify()
+                        }
+                    },
+                )),
+            )
+            .child(
+                switch("compare-drop", tr("含删列"), d.allow_drop).on_click(cx.listener(
+                    |s, _, _, cx| {
+                        if s.busy.is_none() {
+                            s.compare.allow_drop = !s.compare.allow_drop;
+                            s.compare.reset();
+                            cx.notify()
+                        }
+                    },
+                )),
+            )
             .child(div().flex_1())
             .child(
-                action_btn("run-comparison", I::TableColumnsSplit, "比较结构")
+                action_btn("run-comparison", I::TableColumnsSplit, tr("比较结构"))
                     .disabled(!ready)
                     .on_click(cx.listener(|s, _, _, cx| s.compare_structure(cx))),
             );
@@ -202,12 +245,12 @@ impl Studio {
             return root
                 .child(blank(
                     I::TableColumnsSplit,
-                    "核对结构差异",
-                    "比较两张表、两个连接，或将本地字典快照与目标库比较。",
+                    tr("核对结构差异"),
+                    tr("比较两张表、两个连接，或将本地字典快照与目标库比较。"),
                 ))
-                .child(footer().child(caption(
-                    "比较只读。可选择要新增的表、字段和索引，审核 SQL 后再同步。",
-                )));
+                .child(footer().child(caption(tr(
+                    "比较只读。可选择要新增的表、字段和索引，审核 SQL 后再同步。"
+                ))));
         };
         let any_sql = report.deltas.iter().any(|d| !d.sql.is_empty());
         let mut list = column();
@@ -221,7 +264,7 @@ impl Studio {
             );
         }
         if report.deltas.is_empty() && report.warnings.is_empty() {
-            list = list.child(section().child(heading(I::Check, "未发现结构差异")));
+            list = list.child(section().child(heading(I::Check, tr("未发现结构差异"))));
         }
         for delta in &report.deltas {
             if d.show_sql && delta.sql.is_empty() {
@@ -246,8 +289,9 @@ impl Studio {
             table_header()
                 .child(cell(
                     0.,
-                    format!(
+                    tf!(
                         "差异对象 {} · 一致 {} · 跳过 {}",
+                        "{} objects differ · {} match · {} skipped",
                         report.deltas.len(),
                         report.equal,
                         report.warnings.len()
@@ -255,7 +299,7 @@ impl Studio {
                 ))
                 .when(any_sql, |b| {
                     b.child(
-                        switch("diff-sql", "预览 SQL", d.show_sql).on_click(cx.listener(
+                        switch("diff-sql", tr("预览 SQL"), d.show_sql).on_click(cx.listener(
                             |s, _, _, cx| {
                                 s.compare.show_sql = !s.compare.show_sql;
                                 cx.notify()
@@ -269,15 +313,15 @@ impl Studio {
             footer()
                 .child(
                     caption(if compact {
-                        "请核对生成的 SQL"
+                        tr("请核对生成的 SQL")
                     } else {
-                        "完整迁移 SQL 请按报告复核"
+                        tr("完整迁移 SQL 请按报告复核")
                     })
                     .flex_1()
                     .truncate(),
                 )
                 .child(
-                    tool("save-delta", I::FileDown, "差异报告").on_click(cx.listener(
+                    tool("save-delta", I::FileDown, tr("差异报告")).on_click(cx.listener(
                         |s, _, _, cx| {
                             if let Some(r) = &s.compare.report {
                                 s.save_text("structure.txt", r.text(), cx)
@@ -286,7 +330,7 @@ impl Studio {
                     )),
                 )
                 .child(
-                    tool("save-migration", I::FileCode, "迁移 SQL")
+                    tool("save-migration", I::FileCode, tr("迁移 SQL"))
                         .disabled(!any_sql)
                         .on_click(cx.listener(|s, _, _, cx| {
                             if let Some(r) = &s.compare.report {
@@ -303,7 +347,7 @@ impl Studio {
                             .is_some_and(|t| Arc::ptr_eq(&t.db.driver, &self.active.driver)),
                     |b| {
                         b.child(
-                            tool("edit-migration", I::SquareTerminal, "打开 SQL").on_click(
+                            tool("edit-migration", I::SquareTerminal, tr("打开 SQL")).on_click(
                                 cx.listener(|s, _, w, cx| {
                                     if let Some(r) = &s.compare.report {
                                         s.to_editor(r.script(), false, w, cx)
@@ -320,7 +364,11 @@ impl Studio {
                             action_btn(
                                 "select-delta",
                                 I::ListChecks,
-                                format!("选择同步项 · {}", plan.steps.len()),
+                                tf!(
+                                    "选择同步项 · {}",
+                                    "Select items to sync · {}",
+                                    plan.steps.len()
+                                ),
                             )
                             .disabled(self.busy.is_some())
                             .on_click(cx.listener(|s, _, _, cx| {

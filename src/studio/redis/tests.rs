@@ -3,7 +3,7 @@ use std::time::Duration;
 use super::*;
 use crate::db::value::DbValue;
 
-fn suffix() -> String {
+pub(super) fn suffix() -> String {
     format!(
         "tabula:{}",
         std::time::SystemTime::now()
@@ -12,7 +12,7 @@ fn suffix() -> String {
             .as_nanos()
     )
 }
-async fn server() -> Result<Source> {
+pub(super) async fn server() -> Result<Source> {
     let db = crate::studio::checks::temporary().await?;
     ensure!(db.kind == crate::config::connection::DatabaseKind::Redis);
     Ok(db)
@@ -21,7 +21,7 @@ async fn server() -> Result<Source> {
 fn cli_rendering_and_hex_values() -> Result<()> {
     for text in ["", "中文\"'", "#hi", "sp ace", "a\\b", " x\n\t\0", "🎁"] {
         let command = format!("SET value {}", quoted(text.as_bytes()));
-        let parsed = crate::db::redis::parse_commands(&command)?;
+        let parsed = crate::engine::redis::driver::parse_commands(&command)?;
         assert_eq!(parsed[0][2], text);
     }
     assert_eq!(decode("0x 01 02 FF", true)?, [1, 2, 255]);
@@ -105,7 +105,7 @@ async fn live_redis_typed_edits_and_expiration() -> Result<()> {
         ] {
             let key = name(kind);
             let stamp = load(&db, key.clone(), 0, &token).await?.version;
-            let change = Change::prepare(&key, stamp, op, field, value, true)?;
+            let change = Change::prepare(&key, stamp, op, field, value, op.binary_input())?;
             let (_, next) = change.apply(&db, false).await?;
             assert_eq!(next, None, "{kind} must be deselected");
             assert!(load(&db, key, 0, &token).await.is_err());
@@ -314,7 +314,7 @@ async fn live_redis_private_session() -> Result<()> {
     run
 }
 
-fn topology_fixture(mode: &str) -> Result<url::Url> {
+pub(super) fn topology_fixture(mode: &str) -> Result<url::Url> {
     ensure!(
         std::env::var("TABULA_TEST_REDIS_TOPOLOGY")? == mode,
         "requires scripts/docker-tests.py --topologies"
@@ -380,6 +380,17 @@ async fn live_redis_cluster_topology() -> Result<()> {
         ensure!(pages <= 20);
     }
     assert_eq!(seen, expected);
+    let usage = diagnostics::large_keys(&db, &format!("{group}:*"), None, &token).await?;
+    assert!(usage.complete());
+    assert_eq!(usage.node_count(), 3);
+    assert_eq!(usage.sampled, names.len() as u64);
+    assert_eq!(usage.keys.len(), 100);
+    assert!(
+        usage
+            .keys
+            .iter()
+            .all(|item| item.kind == "string" && item.bytes > 0)
+    );
     for (i, key) in names.iter().enumerate().step_by(16) {
         let page = load(&db, key.clone(), 0, &token).await?;
         assert_eq!(page.rows.rows[0][2], DbValue::Text(format!("order-{i}")));
@@ -473,4 +484,215 @@ async fn live_redis_sentinel_topology() -> Result<()> {
         DbValue::Text("promoted".into())
     );
     Ok(())
+}
+
+#[test]
+fn test_should_bound_structured_key_arguments_and_reject_type_confusion() -> Result<()> {
+    for (op, arg, value) in [
+        (Op::GeoAdd, "NaN,34", "store"),
+        (Op::GeoAdd, "116.4,89", "store"),
+        (Op::BitSet, "268435456", "1"),
+        (Op::BitSet, "8", "10"),
+        (Op::JsonSet, "$.nested", "[]"),
+        (Op::JsonSet, "$", "{"),
+        (Op::StreamAck, "team", "3-2"),
+    ] {
+        assert!(Change::prepare("fresh", None, op, arg, value, false).is_err());
+    }
+    assert!(Change::prepare("bits", None, Op::BitSet, "0", "1", true).is_err());
+    assert_eq!(
+        Change::prepare("bits", None, Op::BitSet, "17", "1", false)?.preview(),
+        "SETBIT bits 17 1"
+    );
+    assert_eq!(
+        Change::prepare("shops", None, Op::GeoAdd, "121.5， 31.1", "华东 1", false)?.preview(),
+        r#"GEOADD shops 121.5 31.1 "华东 1""#
+    );
+    assert_eq!(
+        Change::prepare("profile", None, Op::JsonSet, "$", "{}", false)?.preview(),
+        "JSON.SET profile $ {} NX"
+    );
+    assert!(
+        Op::StreamAck
+            .arguments("s", "group", "abc", false, false)
+            .is_err()
+    );
+    assert!(Op::JsonDel.arguments("j", "$", "", false, false).is_err());
+    Ok(())
+}
+
+async fn change(db: &Source, key: &str, op: Op, arg: &str, value: &str) -> Result<()> {
+    let page = load(db, key.to_owned(), 0, &CancellationToken::new()).await?;
+    let plan = Change::prepare(key, page.version, op, arg, value, false)?;
+    ensure!(plan.apply(db, true).await.is_err());
+    plan.apply(db, false).await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires TABULA_TEST_STUDIO_URI for disposable Redis"]
+async fn test_should_edit_live_bitmaps_sketches_geo_and_groups() -> Result<()> {
+    let db = server().await?;
+    let token = CancellationToken::new();
+    let tag = suffix();
+    let name = |part: &str| format!("{tag}:{part}");
+    let [bits, hll, geo, stream] = ["bits", "hll", "geo", "stream"].map(name);
+    let run = async {
+        for (key, op, field, value) in [
+            (&bits, Op::BitSet, "4", "1"),
+            (&hll, Op::PfAdd, "", "visitor A"),
+            (&geo, Op::GeoAdd, "121.47,31.23", "上海"),
+            (&stream, Op::StreamAdd, "kind", "sale"),
+        ] {
+            let create = Change::prepare(key, None, op, field, value, false)?;
+            assert!(create.apply(&db, true).await.is_err());
+            create.apply(&db, false).await?;
+            ensure!(create.apply(&db, false).await.is_err());
+            change(&db, key, Op::Expire, "300", "").await?;
+        }
+        let Detail::Bits {
+            data, length, ones, ..
+        } = Inspect::Bits(0).read(&db, &bits, &token).await?
+        else {
+            bail!("missing bitmap")
+        };
+        assert_eq!((data, length, ones), (vec![8], 8, 1));
+        change(&db, &bits, Op::BitSet, "145", "1").await?;
+        let Detail::Bits {
+            start,
+            length,
+            ones,
+            data,
+        } = Inspect::Bits(145).read(&db, &bits, &token).await?
+        else {
+            bail!("no next bitmap page")
+        };
+        assert_eq!((start, length, ones, data), (128, 152, 2, vec![0, 0, 64]));
+        let before = load(&db, hll.clone(), 0, &token).await?;
+        let next = Change::prepare(&hll, before.version, Op::PfAdd, "", "visitor B", false)?;
+        assert!(matches!(
+            Inspect::Cardinality.read(&db, &hll, &token).await?,
+            Detail::Cardinality(1)
+        ));
+        next.apply(&db, false).await?;
+        change(&db, &hll, Op::PfAdd, "", "visitor A").await?;
+        assert!(matches!(
+            Inspect::Cardinality.read(&db, &hll, &token).await?,
+            Detail::Cardinality(2)
+        ));
+        change(&db, &geo, Op::GeoAdd, "116.4,39.9", "北京").await?;
+        let Detail::Geo { items, total, .. } =
+            Inspect::Locations(0).read(&db, &geo, &token).await?
+        else {
+            bail!("no locations")
+        };
+        assert_eq!((items.len(), total), (2, 2));
+        let Detail::Geo { items, .. } = (Inspect::Nearby {
+            center: "121.47,31.23".into(),
+            radius: "2".into(),
+        })
+        .read(&db, &geo, &token)
+        .await?
+        else {
+            bail!("no nearby")
+        };
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].member, "上海".as_bytes());
+        ensure!(items[0].distance.is_some_and(|km| km < 0.1));
+        change(&db, &stream, Op::GroupCreate, "sales", "0-0").await?;
+        change(&db, &stream, Op::ConsumerCreate, "sales", "worker").await?;
+        db.rows(&format!(
+            "XREADGROUP GROUP sales worker COUNT 1 STREAMS {stream} >"
+        ))
+        .await?;
+        let Detail::Groups(state) = Inspect::Groups(None).read(&db, &stream, &token).await? else {
+            bail!("no groups")
+        };
+        assert_eq!(state.consumers.len(), 1);
+        assert_eq!(state.pending.len(), 1);
+        assert_eq!(state.pending[0].consumer, "worker");
+        change(&db, &stream, Op::StreamAck, "sales", &state.pending[0].id).await?;
+        change(&db, &stream, Op::ConsumerDrop, "sales", "worker").await?;
+        change(&db, &stream, Op::GroupSetId, "sales", "$").await?;
+        change(&db, &stream, Op::GroupDrop, "sales", "").await?;
+        let Detail::Groups(state) = Inspect::Groups(None).read(&db, &stream, &token).await? else {
+            bail!("groups unavailable")
+        };
+        assert!(state.items.is_empty());
+        change(&db, &stream, Op::StreamAdd, "kind", "second").await?;
+        change(&db, &stream, Op::StreamTrim, "1", "").await?;
+        assert_eq!(load(&db, stream.clone(), 0, &token).await?.total, 1);
+        for key in [&bits, &hll, &geo, &stream] {
+            ensure!(
+                load(&db, key.clone(), 0, &token)
+                    .await?
+                    .version
+                    .unwrap()
+                    .ttl
+                    > 240_000
+            );
+        }
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    db.rows(&format!("DEL {bits} {hll} {geo} {stream}")).await?;
+    run
+}
+
+#[tokio::test]
+#[ignore = "requires disposable Redis with RedisJSON"]
+async fn test_should_edit_and_inspect_live_redis_json() -> Result<()> {
+    let db = server().await?;
+    let token = CancellationToken::new();
+    let key = format!("{}:json", suffix());
+    let run = async {
+        let create = Change::prepare(
+            &key,
+            None,
+            Op::JsonSet,
+            "$",
+            r#"{"profile":{"city":"香港"},"tags":["A"],"active":true}"#,
+            false,
+        )?;
+        create.apply(&db, false).await?;
+        let page = load(&db, key.clone(), 0, &token).await?;
+        assert_eq!(page.kind, "ReJSON-RL");
+        ensure!(matches!(&page.rows.rows[0][2],DbValue::Json(s) if s.contains("香港")));
+        let stale = Change::prepare(&key, page.version, Op::JsonSet, "$.active", "false", false)?;
+        change(&db, &key, Op::Expire, "120", "").await?;
+        assert!(stale.apply(&db, false).await.is_err());
+        change(&db, &key, Op::JsonSet, "$.profile.city", r#""苏州""#).await?;
+        change(&db, &key, Op::JsonAppend, "$.tags", r#""B""#).await?;
+        change(&db, &key, Op::JsonDel, "$.active", "").await?;
+        let rejected = change(&db, &key, Op::JsonAppend, "$.profile.city", "1").await;
+        ensure!(rejected.is_err(), "non-array append reported success");
+        let Detail::Json { pretty, .. } = Inspect::Json("$".into()).read(&db, &key, &token).await?
+        else {
+            bail!("missing JSON")
+        };
+        let actual: serde_json::Value = serde_json::from_str(&pretty)?;
+        assert_eq!(
+            actual,
+            serde_json::json!({"profile":{"city":"苏州"},"tags":["A","B"]})
+        );
+        let Detail::Json { edit, .. } = Inspect::Json("$.profile.city".into())
+            .read(&db, &key, &token)
+            .await?
+        else {
+            bail!("missing path")
+        };
+        assert_eq!(edit.as_deref(), Some(r#""苏州""#));
+        ensure!(
+            load(&db, key.clone(), 0, &token)
+                .await?
+                .version
+                .unwrap()
+                .ttl
+                > 90_000
+        );
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    db.rows(&format!("DEL {key}")).await?;
+    run
 }

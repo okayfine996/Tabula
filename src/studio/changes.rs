@@ -8,8 +8,8 @@ use anyhow::{Context, Result, ensure};
 
 use super::{Source, table_identifier};
 use crate::{
-    config::connection::DatabaseKind,
     db::{schema::TableSchema, value::DbValue},
+    i18n::{tf, tr},
     import,
 };
 
@@ -66,19 +66,22 @@ impl Plan {
 
     pub fn summary(&self) -> String {
         let prefix = if self.create.is_some() {
-            "新建表 · "
+            tr("新建表 · ")
         } else {
             ""
         };
-        let mut s = format!(
+        let mut s = tf!(
             "{prefix}新增 {} · 更新 {} · 删除 {}",
-            self.inserts, self.updates, self.deletes
+            "{prefix}{} inserted · {} updated · {} deleted",
+            self.inserts,
+            self.updates,
+            self.deletes
         );
         if self.unchanged > 0 {
-            s.push_str(&format!(" · 相同 {}", self.unchanged));
+            s.push_str(&tf!(" · 相同 {}", " · {} same", self.unchanged));
         }
         if self.retained > 0 {
-            s.push_str(&format!(" · 保留 {}", self.retained));
+            s.push_str(&tf!(" · 保留 {}", " · {} kept", self.retained));
         }
         s
     }
@@ -97,16 +100,18 @@ impl Plan {
 
     fn push(&mut self, verb: &str, sql: String) -> Result<()> {
         let kind = &self.target.db.kind;
+        let data = kind.data()?;
         let original = format!("{verb} {}", table_identifier(kind, &self.table.name));
+        let sql = data.undeclared(sql);
         let tail = sql
             .strip_prefix(&original)
-            .context("生成的语句与当前目标表不一致")?;
+            .context(tr("生成的语句与当前目标表不一致"))?;
         let object = self.target.db.object(&self.table.name);
-        let sql = format!("{verb} {object}{tail}");
+        let sql = data.declared(format!("{verb} {object}{tail}"));
         self.bytes += sql.len();
         ensure!(
             self.bytes <= 64 * 1024 * 1024,
-            "生成的 SQL 超过 64 MiB，请缩小范围或使用文件导出"
+            tr("生成的 SQL 超过 64 MiB，请缩小范围或使用文件导出")
         );
         self.statements.push(sql);
         Ok(())
@@ -154,10 +159,13 @@ impl Plan {
     }
 
     pub async fn apply(&self) -> Result<u64> {
-        ensure!(!self.is_empty(), "没有需要执行的变更");
-        ensure!(!self.target.read_only, "目标连接为只读");
+        ensure!(!self.is_empty(), tr("没有需要执行的变更"));
+        ensure!(!self.target.read_only, tr("目标连接为只读"));
         let db = &self.target.db;
-        ensure!(db.driver.supports_transactions(), "目标数据库不支持事务");
+        ensure!(
+            db.driver.supports_transactions(),
+            tr("目标数据库不支持事务")
+        );
         db.driver.ensure_can_reopen()?;
         if let Some(ddl) = &self.create {
             ensure!(
@@ -165,10 +173,10 @@ impl Plan {
                     .list_tables(&db.namespace)
                     .await?
                     .contains(&self.table.name),
-                "目标表已经存在，请重新预览"
+                tr("目标表已经存在，请重新预览")
             );
-            if db.kind == DatabaseKind::Mysql {
-                // MySQL DDL commits implicitly. Do not pretend that it rolls
+            if !db.kind.info().transactional_ddl {
+                // The DDL commits implicitly. Do not pretend that it rolls
                 // back with DML, or delete a table to compensate for a failure.
                 db.driver.execute_object_sql(ddl).await?;
                 db.driver
@@ -181,7 +189,7 @@ impl Plan {
                     .driver
                     .execute_transaction(&self.statements)
                     .await
-                    .context("MySQL 建表已生效，数据写入失败，请检查目标表");
+                    .context(tr("建表已生效，数据写入失败，请检查目标表"));
             }
             let mut statements = Vec::with_capacity(self.statements.len() + 1);
             statements.push(ddl.clone());
@@ -191,12 +199,12 @@ impl Plan {
         let tables = db.driver.list_tables(&db.namespace).await?;
         ensure!(
             tables.contains(&self.table.name),
-            "目标表已移除，请重新预览"
+            tr("目标表已移除，请重新预览")
         );
         let current = db.schema(&self.table.name).await?;
         ensure!(
             serde_json::to_vec(&current.columns)? == serde_json::to_vec(&self.table.columns)?,
-            "目标表字段或主键已改变，请重新比较"
+            tr("目标表字段或主键已改变，请重新比较")
         );
         db.driver
             .ensure_atomic_import_target(&self.table.name)

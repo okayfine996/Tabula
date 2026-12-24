@@ -4,7 +4,10 @@ use anyhow::{Context, Result, ensure};
 use tokio_util::sync::CancellationToken;
 
 use super::{Source, builder::Comparison, check_cancel, quote_identifier};
-use crate::{config::connection::DatabaseKind, db::schema::TableSchema};
+use crate::{
+    db::schema::TableSchema,
+    i18n::{tf, tr},
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -13,10 +16,43 @@ pub enum Mode {
     Values,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MatchMode {
+    #[default]
+    Contains,
+    Exact,
+    StartsWith,
+    EndsWith,
+    WholeWord,
+    Regex,
+}
+
+impl MatchMode {
+    pub const ALL: [Self; 6] = [
+        Self::Contains,
+        Self::Exact,
+        Self::StartsWith,
+        Self::EndsWith,
+        Self::WholeWord,
+        Self::Regex,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Contains => tr("包含"),
+            Self::Exact => tr("完全匹配"),
+            Self::StartsWith => tr("开头为"),
+            Self::EndsWith => tr("结尾为"),
+            Self::WholeWord => tr("全词匹配"),
+            Self::Regex => tr("正则"),
+        }
+    }
+}
+
 pub struct Request {
     pub mode: Mode,
+    pub match_mode: MatchMode,
+    pub case_sensitive: bool,
     pub needle: String,
-    pub exact: bool,
     pub objects: Vec<String>,
 }
 
@@ -36,21 +72,65 @@ pub struct Report {
     pub inspected: usize,
 }
 
+impl Report {
+    pub fn to_csv(&self) -> String {
+        let mut out = String::from("table,item,detail,matches\n");
+        let esc = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+        for hit in &self.hits {
+            out.push_str(&format!(
+                "{},{},{},{}\n",
+                esc(&hit.table),
+                esc(&hit.item),
+                esc(&hit.detail),
+                hit.matches
+            ));
+        }
+        out
+    }
+}
+
 impl Request {
+    fn compile_matcher(&self) -> Result<Option<regex::Regex>> {
+        match self.match_mode {
+            MatchMode::Regex => {
+                ensure!(self.needle.len() <= 256, tr("正则表达式最多 256 字节"));
+                let re = regex::RegexBuilder::new(&self.needle)
+                    .case_insensitive(!self.case_sensitive)
+                    .size_limit(1 << 20)
+                    .dfa_size_limit(1 << 20)
+                    .build()
+                    .context(tr("正则表达式无效"))?;
+                Ok(Some(re))
+            }
+            MatchMode::WholeWord => {
+                let pat = format!(r"\b{}\b", regex::escape(&self.needle));
+                let re = regex::RegexBuilder::new(&pat)
+                    .case_insensitive(!self.case_sensitive)
+                    .size_limit(1 << 20)
+                    .dfa_size_limit(1 << 20)
+                    .build()
+                    .context(tr("无法构造全词匹配规则"))?;
+                Ok(Some(re))
+            }
+            _ => Ok(None),
+        }
+    }
+
     pub async fn run(self, db: &Source, cancel: &CancellationToken) -> Result<Report> {
         ensure!(
             !self.needle.trim().is_empty() && !self.needle.contains('\0'),
-            "请输入搜索内容"
+            tr("请输入搜索内容")
         );
-        ensure!(!self.objects.is_empty(), "没有可搜索的表或视图");
+        ensure!(!self.objects.is_empty(), tr("没有可搜索的表或视图"));
+        let matcher = self.compile_matcher()?;
         let mut report = Report::default();
         for table in &self.objects {
             check_cancel(cancel)?;
             let entries = async {
                 let schema = db.schema(table).await?;
                 match self.mode {
-                    Mode::Names => Ok(self.names(db, &schema)),
-                    Mode::Definitions => Ok(self.definition(&schema)),
+                    Mode::Names => Ok(self.names(db, &schema, matcher.as_ref())),
+                    Mode::Definitions => Ok(self.definition(&schema, matcher.as_ref())),
                     Mode::Values => self.values(db, &schema, cancel).await,
                 }
             }
@@ -65,20 +145,29 @@ impl Request {
         Ok(report)
     }
 
-    fn matches(&self, haystack: &str) -> bool {
-        let needle = self.needle.to_lowercase();
-        if self.exact {
-            haystack.to_lowercase() == needle
+    fn matches(&self, haystack: &str, matcher: Option<&regex::Regex>) -> bool {
+        if let Some(re) = matcher {
+            return re.is_match(haystack);
+        }
+        let (h, n) = if self.case_sensitive {
+            (haystack.to_owned(), self.needle.clone())
         } else {
-            haystack.to_lowercase().contains(&needle)
+            (haystack.to_lowercase(), self.needle.to_lowercase())
+        };
+        match self.match_mode {
+            MatchMode::Contains => h.contains(&n),
+            MatchMode::Exact => h == n,
+            MatchMode::StartsWith => h.starts_with(&n),
+            MatchMode::EndsWith => h.ends_with(&n),
+            MatchMode::WholeWord | MatchMode::Regex => false,
         }
     }
 
-    fn names(&self, db: &Source, schema: &TableSchema) -> Vec<Hit> {
+    fn names(&self, db: &Source, schema: &TableSchema, matcher: Option<&regex::Regex>) -> Vec<Hit> {
         let mut result = vec![];
         let source = db.object(&schema.name);
         let mut push = |item: &str, detail: String| {
-            if self.matches(item) {
+            if self.matches(item, matcher) {
                 result.push(Hit {
                     table: schema.name.clone(),
                     item: item.to_owned(),
@@ -90,38 +179,48 @@ impl Request {
         };
         push(
             &schema.name,
-            format!("对象 · {} 个字段", schema.columns.len()),
+            tf!(
+                "对象 · {} 个字段",
+                "Object · {} columns",
+                schema.columns.len()
+            ),
         );
         for col in &schema.columns {
-            push(&col.name, format!("字段 · {}", col.data_type));
+            push(&col.name, tf!("字段 · {}", "Column · {}", col.data_type));
         }
         for index in &schema.indexes {
-            push(&index.name, format!("索引 · {}", index.columns.join(", ")));
+            push(
+                &index.name,
+                tf!("索引 · {}", "Index · {}", index.columns.join(", ")),
+            );
         }
         for key in &schema.foreign_keys {
             push(
                 &key.name,
-                format!(
+                tf!(
                     "外键 · {} → {}.{}",
-                    key.column, key.referenced_table, key.referenced_column
+                    "Foreign key · {} → {}.{}",
+                    key.column,
+                    key.referenced_table,
+                    key.referenced_column
                 ),
             );
         }
         result
     }
 
-    fn definition(&self, schema: &TableSchema) -> Vec<Hit> {
+    fn definition(&self, schema: &TableSchema, matcher: Option<&regex::Regex>) -> Vec<Hit> {
         let lines = schema
             .ddl
             .lines()
             .enumerate()
-            .filter(|(_, line)| self.matches(line.trim()))
+            .filter(|(_, line)| self.matches(line.trim(), matcher))
             .collect::<Vec<_>>();
         match lines.first() {
             None => vec![],
             Some((index, line)) => vec![Hit {
                 table: schema.name.clone(),
-                item: format!("第 {} 行", index + 1),
+                item: tf!("第 {} 行", "Row {}", index + 1),
                 detail: line.trim().chars().take(260).collect(),
                 sql: Some(schema.ddl.clone()),
                 matches: lines.len() as u64,
@@ -138,22 +237,24 @@ impl Request {
         let mut result = vec![];
         let kind = &db.kind;
         let source = db.object(&schema.name);
-        let op = if self.exact {
-            Comparison::Eq
-        } else {
-            Comparison::Contains
+        let filter = match self.match_mode {
+            MatchMode::Exact => Comparison::Eq.sql(kind, &self.needle, false)?,
+            MatchMode::StartsWith => Comparison::Starts.sql(kind, &self.needle, false)?,
+            MatchMode::EndsWith => {
+                let escaped = self
+                    .needle
+                    .replace('!', "!!")
+                    .replace('%', "!%")
+                    .replace('_', "!_");
+                format!(
+                    "LIKE {} ESCAPE '!'",
+                    super::text_literal(kind, &format!("%{escaped}"))
+                )
+            }
+            _ => Comparison::Contains.sql(kind, &self.needle, false)?,
         };
-        let filter = op.sql(kind, &self.needle, false)?;
-        let count = if *kind == DatabaseKind::SqlServer {
-            "COUNT_BIG"
-        } else {
-            "COUNT"
-        };
-        let target = match kind {
-            DatabaseKind::Mysql => "CHAR",
-            DatabaseKind::SqlServer => "NVARCHAR(MAX)",
-            _ => "TEXT",
-        };
+        let text = &kind.rules().text;
+        let (count, target) = (text.count, text.cast_text);
         let cols = schema
             .columns
             .iter()
@@ -182,10 +283,13 @@ impl Request {
             let counts = db
                 .rows(&format!("SELECT {projection}\nFROM {source}"))
                 .await?;
-            let counts = counts.rows.first().context("没有返回命中次数")?;
-            ensure!(chunk.len() == counts.len(), "命中计数与字段数量不一致");
+            let counts = counts.rows.first().context(tr("没有返回命中次数"))?;
+            ensure!(chunk.len() == counts.len(), tr("命中计数与字段数量不一致"));
             for ((value, col), predicate) in counts.iter().zip(chunk).zip(predicates) {
-                let n = value.display().parse::<u64>().context("无法解析命中次数")?;
+                let n = value
+                    .display()
+                    .parse::<u64>()
+                    .context(tr("无法解析命中次数"))?;
                 if n > 0 {
                     result.push(Hit {
                         table: schema.name.clone(),
@@ -217,8 +321,9 @@ mod tests {
             .await?;
         let q = Request {
             mode: Mode::Values,
+            match_mode: MatchMode::Contains,
+            case_sensitive: false,
             needle: "%_'!".into(),
-            exact: false,
             objects: vec!["missing".into(), "a.b".into()],
         };
         let r = q.run(&source, &CancellationToken::new()).await?;
@@ -227,6 +332,7 @@ mod tests {
         assert_eq!(r.hits.len(), 1);
         assert_eq!(r.hits[0].item, "n\"1");
         assert_eq!(r.hits[0].matches, 1);
+        assert!(r.to_csv().contains("table,item,detail,matches"));
         let data = source.rows(r.hits[0].sql.as_ref().unwrap()).await?;
         assert_eq!(data.rows.len(), 1);
         assert_eq!(data.rows[0][0].display(), "a%_'!");
@@ -238,13 +344,46 @@ mod tests {
         let cancel = CancellationToken::new();
         let req = |mode: Mode| Request {
             mode,
+            match_mode: MatchMode::Contains,
+            case_sensitive: false,
             needle: "CUSTOMER_id".into(),
-            exact: false,
             objects: vec!["orders".into()],
         };
         for mode in [Mode::Names, Mode::Definitions] {
             assert!(!req(mode).run(&db, &cancel).await?.hits.is_empty());
         }
+        let whole = Request {
+            mode: Mode::Names,
+            match_mode: MatchMode::WholeWord,
+            case_sensitive: true,
+            needle: "customer_id".into(),
+            objects: vec!["orders".into()],
+        };
+        assert_eq!(whole.run(&db, &cancel).await?.hits.len(), 1);
+        let starts = Request {
+            mode: Mode::Names,
+            match_mode: MatchMode::StartsWith,
+            case_sensitive: false,
+            needle: "cust".into(),
+            objects: vec!["orders".into()],
+        };
+        assert!(!starts.run(&db, &cancel).await?.hits.is_empty());
+        let ends = Request {
+            mode: Mode::Names,
+            match_mode: MatchMode::EndsWith,
+            case_sensitive: false,
+            needle: "_id".into(),
+            objects: vec!["orders".into()],
+        };
+        assert!(!ends.run(&db, &cancel).await?.hits.is_empty());
+        let regex_req = Request {
+            mode: Mode::Names,
+            match_mode: MatchMode::Regex,
+            case_sensitive: false,
+            needle: "^order.*|^cust".into(),
+            objects: vec!["orders".into()],
+        };
+        assert!(!regex_req.run(&db, &cancel).await?.hits.is_empty());
         cancel.cancel();
         assert!(req(Mode::Values).run(&db, &cancel).await.is_err());
         Ok(())

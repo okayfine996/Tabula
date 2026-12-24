@@ -1,5 +1,9 @@
 use super::*;
-use crate::local_file::write_atomic;
+use crate::{
+    engine::Conflicts,
+    i18n::{tf, tr},
+    local_file::write_atomic,
+};
 
 fn caption(text: impl Into<SharedString>) -> Div {
     div()
@@ -25,8 +29,8 @@ impl Workspace {
                 .await;
             let _ = this.update(cx, |s, cx| {
                 *s.notice.lock() = match saved {
-                    Ok(()) => "已导出错误报告".into(),
-                    Err(e) => format!("导出失败 · {e}"),
+                    Ok(()) => tr("已导出错误报告").into(),
+                    Err(e) => tf!("导出失败 · {e}", "Export failed · {e}"),
                 };
                 cx.notify();
             });
@@ -52,7 +56,11 @@ impl Workspace {
         cx.notify();
     }
 
-    pub(super) fn render_import_preview_dock(&self, cx: &mut Context<Self>) -> Option<Div> {
+    pub(super) fn render_import_preview_dock(
+        &self,
+        height: f32,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
         let preview = self.import_preview.as_ref()?;
         let kind = self.active.as_ref().map(|a| a.config.kind.clone())?;
         let fields = Rc::new(
@@ -65,6 +73,7 @@ impl Workspace {
                 .collect::<Vec<_>>(),
         );
         let current = self.import_conflict;
+        let conflicts = kind.engine().data().map(|data| data.rules().conflicts);
         let busy = self.is_importing;
         let conflict = row()
             .gap(px(2.))
@@ -75,9 +84,9 @@ impl Workspace {
             .when(busy, |r| r.opacity(0.55))
             .children(
                 [
-                    (import::ConflictStrategy::Abort, "中止"),
-                    (import::ConflictStrategy::Ignore, "跳过"),
-                    (import::ConflictStrategy::Replace, "覆盖"),
+                    (import::ConflictStrategy::Abort, tr("中止")),
+                    (import::ConflictStrategy::Ignore, tr("跳过")),
+                    (import::ConflictStrategy::Replace, tr("覆盖")),
                 ]
                 .into_iter()
                 .enumerate()
@@ -92,7 +101,10 @@ impl Workspace {
                         .on_click(cx.listener(move |s, _, _, cx| {
                             if !s.is_importing && s.import_conflict != strategy {
                                 s.import_conflict = strategy;
-                                *s.notice.lock() = format!("已选择冲突时{label}，请确认后导入");
+                                *s.notice.lock() = tf!(
+                                    "已选择冲突时{label}，请确认后导入",
+                                    "On conflict: {label}. Confirm before importing"
+                                );
                                 cx.notify();
                             }
                         }))
@@ -134,15 +146,18 @@ impl Workspace {
                                 .max_w(px(207.))
                                 .dropdown_caret(true)
                                 .disabled(busy)
-                                .label(mapping.clone().unwrap_or_else(|| "跳过".into()))
+                                .label(mapping.clone().unwrap_or_else(|| tr("跳过").into()))
                                 .dropdown_menu(move |mut m, _, _| {
                                     m = m
                                         .max_h(px(300.))
                                         .scrollable(true)
                                         .item(
-                                            item(&owner, "跳过", I::Minus, move |s, _, cx| {
-                                                s.import_mapping(ix, None, cx)
-                                            })
+                                            item(
+                                                &owner,
+                                                tr("跳过"),
+                                                I::Minus,
+                                                move |s, _, cx| s.import_mapping(ix, None, cx),
+                                            )
                                             .checked(mapping.is_none()),
                                         )
                                         .separator();
@@ -178,139 +193,139 @@ impl Workspace {
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
-        Some(
-            column()
-                .gap_3()
-                .child(
-                    row()
-                        .gap_2()
-                        .child(
-                            glyph(
-                                if preview.file.format == import::Format::Odbc {
-                                    I::Plug
-                                } else {
-                                    I::FileText
-                                },
-                                16.,
+        let body = column()
+            .gap_3()
+            .child(
+                row()
+                    .gap_2()
+                    .child(
+                        glyph(
+                            if preview.file.format == import::Format::Odbc {
+                                I::Plug
+                            } else {
+                                I::FileText
+                            },
+                            16.,
+                        )
+                        .text_color(muted()),
+                    )
+                    .child(div().max_w(px(245.)).truncate().font_medium().child(input))
+                    .child(glyph(I::ArrowRight, 15.).text_color(soft_icon()))
+                    .child(glyph(I::Table2, 16.).text_color(accent()))
+                    .child(
+                        div()
+                            .truncate()
+                            .flex_1()
+                            .font_medium()
+                            .child(preview.table.clone()),
+                    )
+                    .child(div().text_xs().text_color(muted()).child(tf!(
+                        "{row_count} 行 · 已映射 {mapped} / {} 列",
+                        "{row_count} rows · {mapped} / {} columns mapped",
+                        preview.mapping.len()
+                    ))),
+            )
+            .child(
+                row()
+                    .gap_2()
+                    .child(options.flex_1().min_w_0())
+                    .child(div().flex_shrink_0())
+                    .child(caption(if conflicts == Some(Conflicts::Merge) {
+                        tr("主键冲突时")
+                    } else {
+                        tr("冲突时")
+                    }))
+                    .child(conflict),
+            )
+            .child(
+                column()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(line())
+                    .overflow_hidden()
+                    .child(
+                        row()
+                            .h(px(32.))
+                            .px_3()
+                            .gap_2()
+                            .bg(panel())
+                            .child(caption(tr("来源列")).w(px(190.)))
+                            .child(caption(tr("目标字段")).w(px(215.)))
+                            .child(caption(tf!("第 {} 行", "Row {}", sample + 1)))
+                            .child(div().flex_1())
+                            .child(
+                                icon_btn("previous-sample", I::ChevronLeft, tr("上一条样本"))
+                                    .disabled(sample == 0)
+                                    .on_click(cx.listener(|s, _, _, cx| {
+                                        if let Some(p) = s.import_preview.as_mut() {
+                                            p.sample = p.sample.saturating_sub(1);
+                                            cx.notify()
+                                        }
+                                    })),
                             )
-                            .text_color(muted()),
-                        )
-                        .child(div().max_w(px(245.)).truncate().font_medium().child(input))
-                        .child(glyph(I::ArrowRight, 15.).text_color(soft_icon()))
-                        .child(glyph(I::Table2, 16.).text_color(accent()))
-                        .child(
-                            div()
-                                .truncate()
-                                .flex_1()
-                                .font_medium()
-                                .child(preview.table.clone()),
-                        )
-                        .child(div().text_xs().text_color(muted()).child(format!(
-                            "{row_count} 行 · 已映射 {mapped} / {} 列",
-                            preview.mapping.len()
-                        ))),
-                )
-                .child(
-                    row()
-                        .gap_2()
-                        .child(options)
-                        .child(div().flex_1())
-                        .child(caption(if kind == DatabaseKind::SqlServer {
-                            "主键冲突时"
-                        } else {
-                            "冲突时"
-                        }))
-                        .child(conflict),
-                )
-                .child(
-                    column()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(line())
-                        .overflow_hidden()
-                        .child(
-                            row()
-                                .h(px(32.))
-                                .px_3()
-                                .gap_2()
-                                .bg(panel())
-                                .child(caption("来源列").w(px(190.)))
-                                .child(caption("目标字段").w(px(215.)))
-                                .child(caption(format!("第 {} 行", sample + 1)))
-                                .child(div().flex_1())
-                                .child(
-                                    icon_btn("previous-sample", I::ChevronLeft, "上一条样本")
-                                        .disabled(sample == 0)
-                                        .on_click(cx.listener(|s, _, _, cx| {
-                                            if let Some(p) = s.import_preview.as_mut() {
-                                                p.sample = p.sample.saturating_sub(1);
-                                                cx.notify()
-                                            }
-                                        })),
-                                )
-                                .child(
-                                    icon_btn("next-sample", I::ChevronRight, "下一条样本")
-                                        .disabled(sample + 1 >= row_count)
-                                        .on_click(cx.listener(|s, _, _, cx| {
-                                            if let Some(p) = s.import_preview.as_mut() {
-                                                p.sample = (p.sample + 1).min(
-                                                    p.source_data.rows.len().saturating_sub(1),
-                                                );
-                                                cx.notify()
-                                            }
-                                        })),
-                                ),
-                        )
-                        .child(
-                            column()
-                                .max_h(px(269.))
-                                .overflow_y_scrollbar()
-                                .children(mappings),
-                        ),
-                )
-                .when(matches!(current, import::ConflictStrategy::Replace), |c| {
-                    c.child(div().text_xs().text_color(warning()).child(
-                        if kind == DatabaseKind::Mysql {
-                            "REPLACE 会删除冲突行再插入，未映射的字段会重置。请核对映射。"
-                        } else {
-                            "覆盖会更新相同主键的已映射字段，请先核对映射。"
-                        },
-                    ))
+                            .child(
+                                icon_btn("next-sample", I::ChevronRight, tr("下一条样本"))
+                                    .disabled(sample + 1 >= row_count)
+                                    .on_click(cx.listener(|s, _, _, cx| {
+                                        if let Some(p) = s.import_preview.as_mut() {
+                                            p.sample = (p.sample + 1)
+                                                .min(p.source_data.rows.len().saturating_sub(1));
+                                            cx.notify()
+                                        }
+                                    })),
+                            ),
+                    )
+                    .child(
+                        column()
+                            .max_h(px((height - 438.).clamp(112., 330.)))
+                            .overflow_y_scrollbar()
+                            .children(mappings),
+                    ),
+            )
+            .when(matches!(current, import::ConflictStrategy::Replace), |c| {
+                c.child(div().text_xs().text_color(warning()).child(
+                    if matches!(conflicts, Some(Conflicts::Verbs { .. })) {
+                        tr("REPLACE 会删除冲突行再插入，未映射的字段会重置。请核对映射。")
+                    } else {
+                        tr("覆盖会更新相同主键的已映射字段，请先核对映射。")
+                    },
+                ))
+            });
+        Some(exchange::with_actions(
+            height,
+            body,
+            row()
+                .gap_2()
+                .child(self.mapping_menu(cx))
+                .when(self.import_error_log.is_some(), |r| {
+                    r.child(
+                        tool("save-error-log", I::FileDown, tr("导出错误行"))
+                            .on_click(cx.listener(|s, _, _, cx| s.save_import_report(cx))),
+                    )
                 })
+                .child(div().flex_1())
                 .child(
-                    row()
-                        .gap_2()
-                        .child(self.mapping_menu(cx))
-                        .when(self.import_error_log.is_some(), |r| {
-                            r.child(
-                                tool("save-error-log", I::FileDown, "导出错误行")
-                                    .on_click(cx.listener(|s, _, _, cx| s.save_import_report(cx))),
-                            )
-                        })
-                        .child(div().flex_1())
-                        .child(
-                            Button::new("cancel-import")
-                                .small()
-                                .ghost()
-                                .label("取消")
-                                .disabled(busy)
-                                .on_click(cx.listener(|s, _, w, cx| s.dismiss_overlay(w, cx))),
-                        )
-                        .child(
-                            action_btn(
-                                "commit-import",
-                                I::Upload,
-                                if busy {
-                                    "正在导入…"
-                                } else {
-                                    "确认导入"
-                                },
-                            )
-                            .disabled(busy || mapped == 0 || row_count == 0)
-                            .on_click(cx.listener(|s, _, _, cx| s.commit_import(cx))),
-                        ),
+                    Button::new("cancel-import")
+                        .small()
+                        .ghost()
+                        .label(tr("取消"))
+                        .disabled(busy)
+                        .on_click(cx.listener(|s, _, w, cx| s.dismiss_overlay(w, cx))),
+                )
+                .child(
+                    action_btn(
+                        "commit-import",
+                        I::Upload,
+                        if busy {
+                            tr("正在导入…")
+                        } else {
+                            tr("确认导入")
+                        },
+                    )
+                    .disabled(busy || mapped == 0 || row_count == 0)
+                    .on_click(cx.listener(|s, _, _, cx| s.commit_import(cx))),
                 ),
-        )
+        ))
     }
 
     fn add_design_field(&mut self, w: &mut Window, cx: &mut Context<Self>) {
@@ -343,70 +358,13 @@ impl Workspace {
         let data_type = self.fields.ddl_type.clone();
         let new = self.ddl_new_table;
         let editing = self.ddl_field_edit.is_some();
-        let types: &'static [&'static str] = match self.active.as_ref().map(|a| &a.config.kind) {
-            Some(DatabaseKind::Mysql) => &[
-                "INT",
-                "BIGINT",
-                "TEXT",
-                "VARCHAR(255)",
-                "DATE",
-                "DATETIME",
-                "TIMESTAMP",
-                "DECIMAL(10,2)",
-                "BOOLEAN",
-                "JSON",
-                "BLOB",
-            ],
-            Some(DatabaseKind::Postgres) => &[
-                "INTEGER",
-                "BIGINT",
-                "TEXT",
-                "VARCHAR(255)",
-                "DATE",
-                "TIMESTAMP",
-                "TIMESTAMPTZ",
-                "NUMERIC(10,2)",
-                "BOOLEAN",
-                "JSONB",
-                "UUID",
-                "BYTEA",
-            ],
-            Some(DatabaseKind::SqlServer) => &[
-                "INT",
-                "BIGINT",
-                "NVARCHAR(255)",
-                "NVARCHAR(MAX)",
-                "DATE",
-                "DATETIME2",
-                "DECIMAL(10,2)",
-                "BIT",
-                "UNIQUEIDENTIFIER",
-                "VARBINARY(MAX)",
-            ],
-            Some(DatabaseKind::Clickhouse) => &[
-                "Int32",
-                "UInt64",
-                "Float64",
-                "String",
-                "Date",
-                "DateTime",
-                "Decimal(10,2)",
-                "Bool",
-                "UUID",
-            ],
-            _ => &[
-                "INTEGER",
-                "TEXT",
-                "REAL",
-                "BLOB",
-                "NUMERIC",
-                "DATE",
-                "DATETIME",
-                "DECIMAL(10,2)",
-                "BOOLEAN",
-            ],
-        };
-        let ty_picker = icon_btn("field-types", I::ChevronDown, "常用类型").dropdown_menu(
+        let design = self
+            .active
+            .as_ref()
+            .and_then(|a| a.config.kind.engine().design())
+            .map(|design| design.rules());
+        let types = design.map_or(&[][..], |rules| rules.types);
+        let ty_picker = icon_btn("field-types", I::ChevronDown, tr("常用类型")).dropdown_menu(
             move |mut m, _, _| {
                 m = m.max_h(px(260.)).scrollable(true);
                 for &ty in types {
@@ -423,16 +381,16 @@ impl Workspace {
             .h(px(31.))
             .icon(glyph(if editing { I::Check } else { I::Plus }, 14.))
             .label(if editing {
-                "暂存变更"
+                tr("暂存变更")
             } else {
-                "添加字段"
+                tr("添加字段")
             })
             .on_click(cx.listener(|s, _, w, cx| s.add_design_field(w, cx)));
         let kind = self
             .active
             .as_ref()
             .map(|a| a.config.kind.clone())
-            .unwrap_or(DatabaseKind::Sqlite);
+            .unwrap_or_default();
         let schema = if new {
             None
         } else {
@@ -458,8 +416,8 @@ impl Workspace {
                 let locked = changed || selected_field || self.ddl_draft.references_field(&name);
                 let edit_name = name.clone();
                 let flags = [
-                    col.primary_key.then_some("主键"),
-                    (!col.nullable).then_some("非空"),
+                    col.primary_key.then_some(tr("主键")),
+                    (!col.nullable).then_some(tr("非空")),
                 ]
                 .into_iter()
                 .flatten()
@@ -489,14 +447,14 @@ impl Workspace {
                             .text_xs()
                             .text_color(muted())
                             .child(if marked {
-                                "将删除此字段".into()
+                                tr("将删除此字段").into()
                             } else {
                                 flags
                             }),
                     )
                     .when(can_edit, |r| {
                         r.child(
-                            icon_btn(("edit-field", i), I::Pencil, "修改字段")
+                            icon_btn(("edit-field", i), I::Pencil, tr("修改字段"))
                                 .size(px(24.))
                                 .on_click(cx.listener(move |s, _, w, cx| {
                                     s.begin_field_edit(&edit_name, None, w, cx);
@@ -508,11 +466,11 @@ impl Workspace {
                             ("drop-field", i),
                             if marked { I::Undo2 } else { I::Trash },
                             if marked {
-                                "撤销删除"
+                                tr("撤销删除")
                             } else if locked {
-                                "请先移除相关变更或索引草稿"
+                                tr("请先移除相关变更或索引草稿")
                             } else {
-                                "标记删除字段"
+                                tr("标记删除字段")
                             },
                         )
                         .size(px(24.))
@@ -535,11 +493,11 @@ impl Workspace {
                     row()
                         .items_end()
                         .gap_2()
-                        .child(connections::field("字段名", &self.fields.ddl_column))
-                        .child(connections::field("数据类型", &self.fields.ddl_type))
+                        .child(connections::field(tr("字段名"), &self.fields.ddl_column))
+                        .child(connections::field(tr("数据类型"), &self.fields.ddl_type))
                         .child(ty_picker)
                         .child(connections::field(
-                            "默认值（可选）",
+                            tr("默认值（可选）"),
                             &self.fields.ddl_default,
                         ))
                         .child(add),
@@ -548,34 +506,53 @@ impl Workspace {
                     row()
                         .gap_2()
                         .children(
-                            ["非空", "主键", "唯一"]
+                            [tr("非空"), tr("主键"), tr("唯一")]
                                 .into_iter()
                                 .enumerate()
                                 .filter(|(i, _)| {
-                                    kind != DatabaseKind::Clickhouse
-                                        && (new || *i == 0 || kind != DatabaseKind::Sqlite)
+                                    design.is_some_and(|rules| {
+                                        rules.has_keys && (new || *i == 0 || rules.adds_keys)
+                                    })
                                 })
                                 .map(|(i, label)| {
                                     let checked = self.ddl_flags[i];
-                                    chip(("field-flags", i))
-                                        .when(checked, |b| b.text_color(accent()).bg(selected()))
-                                        .child(glyph(
-                                            if checked { I::SquareCheck } else { I::Square },
-                                            14.,
-                                        ))
-                                        .child(label)
-                                        .on_click(cx.listener(move |s, _, _, cx| {
+                                    check_chip(("field-flags", i), label, checked).on_click(
+                                        cx.listener(move |s, _, _, cx| {
                                             s.ddl_flags[i] = !s.ddl_flags[i];
                                             cx.notify();
-                                        }))
+                                        }),
+                                    )
                                 }),
+                        )
+                        .when(
+                            design.is_some_and(|rules| rules.identity.is_some()),
+                            |row| {
+                                row.child(
+                                    check_chip(
+                                        "field-auto-inc",
+                                        tr("自增"),
+                                        self.ddl_form.auto_increment,
+                                    )
+                                    .on_click(cx.listener(
+                                        |s, _, _, cx| {
+                                            s.ddl_form.auto_increment = !s.ddl_form.auto_increment;
+                                            cx.notify();
+                                        },
+                                    )),
+                                )
+                            },
+                        )
+                        .child(
+                            div()
+                                .w(px(190.))
+                                .child(Input::new(&self.ddl_form.col_comment).small()),
                         )
                         .child(div().flex_1())
                         .child(
                             div()
                                 .text_xs()
                                 .text_color(muted())
-                                .child("文本默认值使用单引号"),
+                                .child(tr("文本默认值使用单引号")),
                         ),
                 )
         };
@@ -597,9 +574,11 @@ impl Workspace {
                                 .px_3()
                                 .bg(panel())
                                 .gap_2()
-                                .child(caption("字段").w(px(158.)))
-                                .child(caption("类型").w(px(155.)))
-                                .child(caption("约束与变更")),
+                                .child(caption(tr("字段")).w(px(158.)))
+                                .child(caption(tr("类型")).w(px(155.)))
+                                .child(caption(tr("约束与变更")))
+                                .child(div().flex_1())
+                                .children(self.suggest_comments_button(&kind, schema.as_ref(), cx)),
                         )
                         .child(
                             column()
@@ -623,14 +602,15 @@ impl Workspace {
                                                 icon_btn(
                                                     ("remove-added", ix),
                                                     I::X,
-                                                    "移除字段草稿",
+                                                    tr("移除字段草稿"),
                                                 )
                                                 .size(px(24.))
                                                 .on_click(cx.listener(move |s, _, _, cx| {
                                                     let name = &s.ddl_draft.columns[ix].0;
                                                     if s.ddl_draft.references_field(name) {
                                                         *s.notice.lock() =
-                                                            "请先移除使用该字段的索引草稿".into();
+                                                            tr("请先移除使用该字段的索引草稿")
+                                                                .into();
                                                     } else {
                                                         s.ddl_draft.columns.remove(ix);
                                                         s.sync_index_picker();
@@ -644,24 +624,36 @@ impl Workspace {
                                     |(ix, change)| {
                                         let desc = match change {
                                             DdlColumnChange::Rename { old_name, new_name } => {
-                                                format!("重命名 {old_name} → {new_name}")
+                                                tf!(
+                                                    "重命名 {old_name} → {new_name}",
+                                                    "Rename {old_name} → {new_name}"
+                                                )
                                             }
                                             DdlColumnChange::Type { name, data_type } => {
-                                                format!("{name} 类型改为 {data_type}")
+                                                tf!(
+                                                    "{name} 类型改为 {data_type}",
+                                                    "Change type of {name} to {data_type}"
+                                                )
                                             }
                                             DdlColumnChange::Nullable { name, nullable } => {
                                                 format!(
                                                     "{name} {}",
                                                     if *nullable {
-                                                        "允许空值"
+                                                        tr("允许空值")
                                                     } else {
-                                                        "禁止空值"
+                                                        tr("禁止空值")
                                                     }
                                                 )
                                             }
-                                            DdlColumnChange::Default { name, value } => format!(
+                                            DdlColumnChange::Default { name, value } => tf!(
                                                 "{name} 默认值 · {}",
-                                                value.as_deref().unwrap_or("移除")
+                                                "Default of {name} · {}",
+                                                value.as_deref().unwrap_or(tr("移除"))
+                                            ),
+                                            DdlColumnChange::Comment { name, text } => tf!(
+                                                "{name} 注释 · {}",
+                                                "Comment of {name} · {}",
+                                                if text.is_empty() { tr("清除") } else { text }
                                             ),
                                         };
                                         row()
@@ -671,25 +663,27 @@ impl Workspace {
                                             .text_color(info())
                                             .child(div().flex_1().truncate().child(desc))
                                             .child(
-                                                icon_btn(("remove-change", ix), I::X, "移除变更")
-                                                    .size(px(24.))
-                                                    .on_click(cx.listener(move |s, _, _, cx| {
-                                                        if let DdlColumnChange::Rename {
-                                                            new_name,
-                                                            ..
-                                                        } = &s.ddl_draft.changes[ix]
-                                                            && s.ddl_draft
-                                                                .references_field(new_name)
-                                                        {
-                                                            *s.notice.lock() =
-                                                                "请先移除使用该字段的索引草稿"
-                                                                    .into();
-                                                        } else {
-                                                            s.ddl_draft.changes.remove(ix);
-                                                            s.sync_index_picker();
-                                                        }
-                                                        cx.notify();
-                                                    })),
+                                                icon_btn(
+                                                    ("remove-change", ix),
+                                                    I::X,
+                                                    tr("移除变更"),
+                                                )
+                                                .size(px(24.))
+                                                .on_click(cx.listener(move |s, _, _, cx| {
+                                                    if let DdlColumnChange::Rename {
+                                                        new_name, ..
+                                                    } = &s.ddl_draft.changes[ix]
+                                                        && s.ddl_draft.references_field(new_name)
+                                                    {
+                                                        *s.notice.lock() =
+                                                            tr("请先移除使用该字段的索引草稿")
+                                                                .into();
+                                                    } else {
+                                                        s.ddl_draft.changes.remove(ix);
+                                                        s.sync_index_picker();
+                                                    }
+                                                    cx.notify();
+                                                })),
                                             )
                                     },
                                 ))
@@ -708,7 +702,7 @@ impl Workspace {
                         .text_size(px(13.))
                         .text_color(muted())
                         .child(glyph(I::Columns3, 15.))
-                        .child("输入字段名并选择类型，然后点击添加字段"),
+                        .child(tr("输入字段名并选择类型，然后点击添加字段")),
                 )
             })
     }
@@ -742,15 +736,15 @@ impl Workspace {
                             .text_color(muted())
                             .child(index.columns.join(", ")),
                     )
-                    .when(index.unique, |r| r.child(caption("唯一")))
+                    .when(index.unique, |r| r.child(caption(tr("唯一"))))
                     .child(
                         icon_btn(
                             ("drop-index", ix),
                             if marked { I::Undo2 } else { I::Trash },
                             if marked {
-                                "撤销删除"
+                                tr("撤销删除")
                             } else {
-                                "标记删除索引"
+                                tr("标记删除索引")
                             },
                         )
                         .disabled(
@@ -766,7 +760,8 @@ impl Workspace {
         if self
             .active
             .as_ref()
-            .is_some_and(|a| a.config.kind == DatabaseKind::Clickhouse)
+            .and_then(|a| a.config.kind.engine().design())
+            .is_some_and(|design| !design.rules().has_keys)
         {
             return column()
                 .gap_2()
@@ -775,7 +770,7 @@ impl Workspace {
                         .p_3()
                         .bg(panel())
                         .rounded_md()
-                        .child("请在 SQL 编辑器中定义 ClickHouse 数据跳数索引。"),
+                        .child(tr("请在 SQL 编辑器中定义 ClickHouse 数据跳数索引。")),
                 )
                 .children(existing);
         }
@@ -788,13 +783,13 @@ impl Workspace {
                 row()
                     .gap_3()
                     .items_end()
-                    .child(connections::field("索引名", &self.fields.ddl_index))
+                    .child(connections::field(tr("索引名"), &self.fields.ddl_index))
                     .child(
                         chip("unique-index")
                             .h(px(32.))
                             .when(unique, |c| c.bg(selected()).text_color(accent()))
                             .child(glyph(if unique { I::SquareCheck } else { I::Square }, 15.))
-                            .child("唯一索引")
+                            .child(tr("唯一索引"))
                             .on_click(cx.listener(|s, _, _, cx| {
                                 s.ddl_index_unique = !s.ddl_index_unique;
                                 cx.notify();
@@ -806,14 +801,14 @@ impl Workspace {
                             .h(px(32.))
                             .disabled(!ready)
                             .icon(glyph(I::Plus, 14.))
-                            .label("添加索引")
+                            .label(tr("添加索引"))
                             .on_click(cx.listener(|s, _, w, cx| {
                                 match s.add_ddl_index(cx) {
                                     Ok(()) => {
                                         s.fields
                                             .ddl_index
                                             .update(cx, |v, cx| v.set_value("", w, cx));
-                                        *s.notice.lock() = "已添加索引草稿".into();
+                                        *s.notice.lock() = tr("已添加索引草稿").into();
                                     }
                                     Err(error) => {
                                         *s.notice.lock() = error.to_string();
@@ -827,14 +822,14 @@ impl Workspace {
                 column()
                     .gap_2()
                     .child(
-                        row().gap_2().child(caption("索引字段")).child(
+                        row().gap_2().child(caption(tr("索引字段"))).child(
                             div()
                                 .text_xs()
                                 .text_color(muted())
                                 .child(if fields.is_empty() {
-                                    "请先在字段页添加字段"
+                                    tr("请先在字段页添加字段")
                                 } else {
-                                    "按选择顺序创建索引，再次点击可移除"
+                                    tr("按选择顺序创建索引，再次点击可移除")
                                 }),
                         ),
                     )
@@ -887,19 +882,279 @@ impl Workspace {
                                 .child(glyph(I::Plus, 14.))
                                 .child(div().w(px(195.)).truncate().child(name.clone()))
                                 .child(div().truncate().flex_1().child(columns.join(", ")))
-                                .when(*unique, |r| r.child("唯一"))
+                                .when(*unique, |r| r.child(tr("唯一")))
                                 .child(
-                                    icon_btn(("remove-index", ix), I::X, "移除索引草稿").on_click(
-                                        cx.listener(move |s, _, _, cx| {
+                                    icon_btn(("remove-index", ix), I::X, tr("移除索引草稿"))
+                                        .on_click(cx.listener(move |s, _, _, cx| {
                                             s.ddl_draft.indexes.remove(ix);
                                             s.overlay_feedback = None;
                                             cx.notify();
-                                        }),
-                                    ),
+                                        })),
                                 )
                         },
                     ))
                     .children(existing),
+            )
+    }
+
+    fn design_foreign_keys(&self, cx: &mut Context<Self>) -> Div {
+        let on_update = ddl::FK_ACTIONS[self.ddl_form.fk_on_update % ddl::FK_ACTIONS.len()];
+        let on_delete = ddl::FK_ACTIONS[self.ddl_form.fk_on_delete % ddl::FK_ACTIONS.len()];
+        let existing = if self.ddl_new_table {
+            Vec::new()
+        } else {
+            self.schema
+                .lock()
+                .as_ref()
+                .map(|s| s.foreign_keys.clone())
+                .unwrap_or_default()
+        };
+        let mut body = column()
+            .gap_3()
+            .child(
+                row()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(Input::new(&self.ddl_form.fk_name).small()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(Input::new(&self.ddl_form.fk_col).small()),
+                    ),
+            )
+            .child(
+                row()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(Input::new(&self.ddl_form.fk_ref_table).small()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(Input::new(&self.ddl_form.fk_ref_col).small()),
+                    ),
+            )
+            .child(
+                row()
+                    .gap_2()
+                    .child(
+                        chip("fk-on-update")
+                            .border_1()
+                            .border_color(line())
+                            .child(format!("ON UPDATE: {on_update}"))
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                s.ddl_form.fk_on_update =
+                                    (s.ddl_form.fk_on_update + 1) % ddl::FK_ACTIONS.len();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        chip("fk-on-delete")
+                            .border_1()
+                            .border_color(line())
+                            .child(format!("ON DELETE: {on_delete}"))
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                s.ddl_form.fk_on_delete =
+                                    (s.ddl_form.fk_on_delete + 1) % ddl::FK_ACTIONS.len();
+                                cx.notify();
+                            })),
+                    )
+                    .child(div().flex_1())
+                    .child(action_btn("add-ddl-fk", I::Plus, tr("添加外键")).on_click(
+                        cx.listener(|s, _, _, cx| {
+                            if let Err(err) = s.add_ddl_foreign_key(cx) {
+                                s.overlay_feedback = Some(err.to_string());
+                            }
+                            cx.notify();
+                        }),
+                    )),
+            );
+        if !existing.is_empty() {
+            body = body.child(
+                column()
+                    .border_1()
+                    .border_color(line())
+                    .rounded_md()
+                    .children(existing.into_iter().enumerate().map(|(ix, fk)| {
+                        let drop_name = fk.name.clone();
+                        let dropped = self.ddl_draft.drop_foreign_keys.contains(&drop_name);
+                        row()
+                            .px_3()
+                            .h(px(32.))
+                            .gap_2()
+                            .border_b_1()
+                            .border_color(hairline())
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .truncate()
+                                    .text_color(if dropped { danger() } else { ink() })
+                                    .child(format!(
+                                        "{} ({}) → {} ({})",
+                                        fk.name,
+                                        fk.column,
+                                        fk.referenced_table,
+                                        fk.referenced_column
+                                    )),
+                            )
+                            .child(
+                                tool(
+                                    ("drop-fk", ix),
+                                    if dropped { I::Undo2 } else { I::Trash },
+                                    if dropped { tr("撤销") } else { tr("删除") },
+                                )
+                                .on_click(cx.listener(
+                                    move |s, _, _, cx| {
+                                        if let Some(pos) = s
+                                            .ddl_draft
+                                            .drop_foreign_keys
+                                            .iter()
+                                            .position(|n| n == &drop_name)
+                                        {
+                                            s.ddl_draft.drop_foreign_keys.remove(pos);
+                                        } else {
+                                            s.ddl_draft.drop_foreign_keys.push(drop_name.clone());
+                                        }
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                    })),
+            );
+        }
+        if !self.ddl_draft.foreign_keys.is_empty() {
+            body =
+                body.child(
+                    column()
+                        .gap_1()
+                        .children(self.ddl_draft.foreign_keys.iter().enumerate().map(
+                            |(ix, fk)| {
+                                row()
+                                    .px_3()
+                                    .h(px(30.))
+                                    .gap_2()
+                                    .bg(selected())
+                                    .rounded_md()
+                                    .child(div().flex_1().truncate().text_color(accent()).child(
+                                        tf!(
+                                            "新增 {} ({}) → {} ({})",
+                                            "Add {} ({}) → {} ({})",
+                                            fk.name,
+                                            fk.columns.join(", "),
+                                            fk.referenced_table,
+                                            fk.referenced_columns.join(", ")
+                                        ),
+                                    ))
+                                    .child(
+                                        icon_btn(("rm-draft-fk", ix), I::X, tr("移除")).on_click(
+                                            cx.listener(move |s, _, _, cx| {
+                                                if ix < s.ddl_draft.foreign_keys.len() {
+                                                    s.ddl_draft.foreign_keys.remove(ix);
+                                                    cx.notify();
+                                                }
+                                            }),
+                                        ),
+                                    )
+                            },
+                        )),
+                );
+        }
+        body
+    }
+
+    fn design_checks(&self, cx: &mut Context<Self>) -> Div {
+        let mut body = column().gap_3().child(
+            row()
+                .gap_2()
+                .child(
+                    div()
+                        .w(px(210.))
+                        .child(Input::new(&self.ddl_form.check_name).small()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .child(Input::new(&self.ddl_form.check_expr).small()),
+                )
+                .child(
+                    action_btn("add-ddl-check", I::Plus, tr("添加约束")).on_click(cx.listener(
+                        |s, _, _, cx| {
+                            if let Err(err) = s.add_ddl_check(cx) {
+                                s.overlay_feedback = Some(err.to_string());
+                            }
+                            cx.notify();
+                        },
+                    )),
+                ),
+        );
+        if !self.ddl_draft.checks.is_empty() {
+            body = body.child(column().gap_1().children(
+                self.ddl_draft.checks.iter().enumerate().map(|(ix, check)| {
+                    row()
+                        .px_3()
+                        .h(px(30.))
+                        .gap_2()
+                        .bg(selected())
+                        .rounded_md()
+                        .child(
+                            div()
+                                .flex_1()
+                                .truncate()
+                                .text_color(accent())
+                                .child(format!("{} · CHECK ({})", check.name, check.expression)),
+                        )
+                        .child(icon_btn(("rm-draft-check", ix), I::X, tr("移除")).on_click(
+                            cx.listener(move |s, _, _, cx| {
+                                if ix < s.ddl_draft.checks.len() {
+                                    s.ddl_draft.checks.remove(ix);
+                                    cx.notify();
+                                }
+                            }),
+                        ))
+                }),
+            ));
+        } else {
+            body = body.child(div().text_xs().text_color(muted()).child(tr(
+                "添加 CHECK 约束表达式，例如 amount >= 0 或 status IN ('open', 'closed')。",
+            )));
+        }
+        body
+    }
+
+    fn design_options(&self, _cx: &mut Context<Self>) -> Div {
+        column()
+            .gap_3()
+            .child(connections::field(
+                tr("表注释"),
+                &self.ddl_form.table_comment,
+            ))
+            .child(
+                row()
+                    .gap_3()
+                    .child(connections::field(
+                        tr("存储引擎（MySQL / ClickHouse）"),
+                        &self.ddl_form.table_engine,
+                    ))
+                    .child(connections::field(
+                        tr("字符集（MySQL）"),
+                        &self.ddl_form.table_charset,
+                    ))
+                    .child(connections::field(
+                        tr("排序规则（MySQL）"),
+                        &self.ddl_form.table_collation,
+                    )),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(muted())
+                    .child(tr("切换至「SQL 预览」时将自动应用以上表选项。PostgreSQL \
+                               / Oracle 注释通过 COMMENT ON TABLE 生成。")),
             )
     }
 
@@ -932,11 +1187,11 @@ impl Workspace {
             .items_end()
             .child(
                 div().w(px(307.)).child(
-                    column().gap_1().child(caption("表名")).child(
+                    column().gap_1().child(caption(tr("表名"))).child(
                         Input::new(&self.fields.ddl_table)
                             .readonly(!creating)
                             .h(px(32.))
-                            .aria_label("表名"),
+                            .aria_label(tr("表名")),
                     ),
                 ),
             )
@@ -951,22 +1206,34 @@ impl Workspace {
                     .child(glyph(I::Database, 15.))
                     .child(div().truncate().child(db)),
             );
+        let has_keys = self
+            .active
+            .as_ref()
+            .and_then(|a| a.config.kind.engine().design())
+            .is_some_and(|design| design.rules().has_keys);
         let tabs = row()
             .h(px(36.))
             .border_b_1()
             .border_color(line())
-            .gap_2()
+            .gap_1()
             .children(
                 [
-                    (I::Columns3, "字段"),
-                    (I::ListOrdered, "索引"),
-                    (I::FileCode, "SQL 预览"),
+                    (I::Columns3, tr("字段")),
+                    (I::ListOrdered, tr("索引")),
+                    (I::Link2, tr("外键")),
+                    (I::ShieldCheck, tr("检查约束")),
+                    (I::SlidersHorizontal, tr("表选项")),
+                    (I::FileCode, tr("SQL 预览")),
                 ]
                 .into_iter()
                 .enumerate()
+                .filter(|(ix, _)| *ix != 2 || has_keys)
                 .map(|(ix, (icon, title))| {
                     results::result_switch(("design", ix), section == ix, icon, title).on_click(
                         cx.listener(move |s, _, _, cx| {
+                            if ix == 5 {
+                                s.sync_ddl_options(cx);
+                            }
                             s.ddl_section = ix;
                             cx.notify();
                         }),
@@ -976,6 +1243,9 @@ impl Workspace {
         let content = match section {
             0 => self.design_fields(list_height, cx),
             1 => self.design_indexes(cx),
+            2 => self.design_foreign_keys(cx),
+            3 => self.design_checks(cx),
+            4 => self.design_options(cx),
             _ => column()
                 .gap_2()
                 .when_some(self.overlay_feedback.clone(), |c, message| {
@@ -985,7 +1255,10 @@ impl Workspace {
                             .bg(faint_danger())
                             .p_2()
                             .text_color(danger())
-                            .child(format!("上次执行未完成 · {message}")),
+                            .child(tf!(
+                                "上次执行未完成 · {message}",
+                                "The last run did not finish · {message}"
+                            )),
                     )
                 })
                 .child(
@@ -995,15 +1268,14 @@ impl Workspace {
                         .text_color(subtext())
                         .child(glyph(I::Database, 14.).text_color(accent()))
                         .child(
-                            if self.active.as_ref().is_some_and(|a| {
-                                matches!(
-                                    a.config.kind,
-                                    DatabaseKind::Sqlite | DatabaseKind::Postgres
-                                )
-                            }) {
-                                "本次变更将在同一事务中执行。"
+                            if self
+                                .active
+                                .as_ref()
+                                .is_some_and(|a| a.config.kind.info().transactional_ddl)
+                            {
+                                tr("本次变更将在同一事务中执行。")
                             } else {
-                                "多条语句可能只执行一部分，请先备份并核对顺序。"
+                                tr("多条语句可能只执行一部分，请先备份并核对顺序。")
                             },
                         ),
                 )
@@ -1016,7 +1288,7 @@ impl Workspace {
                             .font_family(mono_font())
                             .child(preview.clone().unwrap_or_else(|| {
                                 preview_error.unwrap_or_else(|| {
-                                    "请填写表名并至少添加一个字段或变更。".into()
+                                    tr("请填写表名并至少添加一个字段或变更。").into()
                                 })
                             })),
                     ),
@@ -1030,7 +1302,7 @@ impl Workspace {
                                 .text_color(danger())
                                 .gap_2()
                                 .child(glyph(I::TriangleAlert, 15.))
-                                .child("包含删除操作，请确认目标和备份。"),
+                                .child(tr("包含删除操作，请确认目标和备份。")),
                         )
                     },
                 ),
@@ -1041,7 +1313,7 @@ impl Workspace {
             .border_color(hairline())
             .pt_3()
             .when_some(preview, |r, sql| {
-                r.child(tool("copy-design", I::Copy, "复制 SQL").on_click(
+                r.child(tool("copy-design", I::Copy, tr("复制 SQL")).on_click(
                     cx.listener(move |_, _, _, cx| cx.write_to_clipboard(sql.clone().into())),
                 ))
             })
@@ -1050,28 +1322,29 @@ impl Workspace {
                 Button::new("cancel-design")
                     .ghost()
                     .small()
-                    .label("取消")
+                    .label(tr("取消"))
                     .on_click(cx.listener(|s, _, w, cx| s.dismiss_overlay(w, cx))),
             )
-            .when(section != 2, |r| {
+            .when(section != 5, |r| {
                 r.child(
-                    action_btn("preview-design", I::FileCode, "查看 SQL")
+                    action_btn("preview-design", I::FileCode, tr("查看 SQL"))
                         .disabled(!can_apply)
                         .on_click(cx.listener(|s, _, _, cx| {
-                            s.ddl_section = 2;
+                            s.sync_ddl_options(cx);
+                            s.ddl_section = 5;
                             cx.notify();
                         })),
                 )
             })
-            .when(section == 2, |r| {
+            .when(section == 5, |r| {
                 r.child(
                     action_btn(
                         "apply-design",
                         I::Check,
                         if creating {
-                            "创建表"
+                            tr("创建表")
                         } else {
-                            "应用变更"
+                            tr("应用变更")
                         },
                     )
                     .disabled(!can_apply || self.is_running)
@@ -1163,10 +1436,10 @@ impl Workspace {
             self.load_structure(cx);
         }
         let verb = match change {
-            TableChange::Create => "已创建表",
-            TableChange::Alter => "已更新表结构",
-            TableChange::Drop => "已删除表",
-            TableChange::Truncate => "已清空表",
+            TableChange::Create => tr("已创建表"),
+            TableChange::Alter => tr("已更新表结构"),
+            TableChange::Drop => tr("已删除表"),
+            TableChange::Truncate => tr("已清空表"),
         };
         *self.notice.lock() = format!("{verb} · {name}");
         cx.notify();

@@ -7,7 +7,7 @@ use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 
 use super::{Sample, check_cancel, number, short_value};
-use crate::db::value::DbValue;
+use crate::{db::value::DbValue, i18n::tr};
 
 #[derive(Serialize)]
 pub struct Summary {
@@ -22,16 +22,83 @@ pub struct ColumnStats {
     pub nulls: usize,
     pub empty: usize,
     pub distinct: usize,
+    pub duplicates: usize,
     pub top: Vec<(String, usize)>,
     pub numeric: Option<Numeric>,
+    pub text: Option<TextStats>,
+}
+#[derive(Serialize)]
+pub struct TextStats {
+    pub min_len: usize,
+    pub max_len: usize,
+    pub avg_len: f64,
+    pub whitespace_only: usize,
 }
 #[derive(Serialize)]
 pub struct Numeric {
     pub min: f64,
     pub max: f64,
+    pub sum: f64,
     pub mean: f64,
     pub median: f64,
+    pub q1: f64,
+    pub q3: f64,
+    pub variance: f64,
+    pub stddev: f64,
     pub histogram: Vec<(f64, f64, usize)>,
+}
+
+impl Summary {
+    pub fn to_csv(&self) -> String {
+        let mut out = String::from(
+            "column,rows,nulls,empty,distinct,duplicates,min,q1,median,q3,max,mean,stddev,sum,\
+             min_len,avg_len,max_len,whitespace_only\n",
+        );
+        let fmt_opt = |v: Option<f64>| v.map(|n| format!("{n:.6}")).unwrap_or_default();
+        for c in &self.columns {
+            let escaped_name = format!("\"{}\"", c.name.replace('"', "\"\""));
+            let (min, q1, med, q3, max, mean, sd, sum) = match &c.numeric {
+                Some(n) => (
+                    Some(n.min),
+                    Some(n.q1),
+                    Some(n.median),
+                    Some(n.q3),
+                    Some(n.max),
+                    Some(n.mean),
+                    Some(n.stddev),
+                    Some(n.sum),
+                ),
+                None => (None, None, None, None, None, None, None, None),
+            };
+            let (min_l, avg_l, max_l, ws) = match &c.text {
+                Some(t) => (
+                    t.min_len.to_string(),
+                    format!("{:.2}", t.avg_len),
+                    t.max_len.to_string(),
+                    t.whitespace_only.to_string(),
+                ),
+                None => (String::new(), String::new(), String::new(), String::new()),
+            };
+            out.push_str(&format!(
+                "{escaped_name},{},{},{},{},{},{},{},{},{},{},{},{},{},{min_l},{avg_l},{max_l},\
+                 {ws}\n",
+                self.rows,
+                c.nulls,
+                c.empty,
+                c.distinct,
+                c.duplicates,
+                fmt_opt(min),
+                fmt_opt(q1),
+                fmt_opt(med),
+                fmt_opt(q3),
+                fmt_opt(max),
+                fmt_opt(mean),
+                fmt_opt(sd),
+                fmt_opt(sum),
+            ));
+        }
+        out
+    }
 }
 
 #[derive(Debug, Eq, PartialEq, Hash)]
@@ -58,20 +125,43 @@ fn key(v: &DbValue) -> Option<Key<'_>> {
 }
 
 impl Numeric {
+    fn percentile(sorted: &[f64], p: f64) -> f64 {
+        let n = sorted.len();
+        if n == 1 {
+            return sorted[0];
+        }
+        let idx = (p * (n - 1) as f64).clamp(0.0, (n - 1) as f64);
+        let lo = idx.floor() as usize;
+        let hi = idx.ceil() as usize;
+        let frac = idx - lo as f64;
+        sorted[lo] * (1.0 - frac) + sorted[hi] * frac
+    }
     fn calculate(mut values: Vec<f64>) -> Self {
         values.sort_unstable_by(f64::total_cmp);
         let n = values.len();
         let min = values[0];
         let max = values[n - 1];
         let median = values[(n - 1) / 2].midpoint(values[n / 2]);
+        let q1 = Self::percentile(&values, 0.25);
+        let q3 = Self::percentile(&values, 0.75);
         let mut mean = 0.;
+        let mut sum = 0.;
+        let mut m2 = 0.;
         let mut counts = [0usize; 10];
         // Scale extremes before subtraction so even ±f64::MAX can be binned.
         let scale = min.abs().max(max.abs()).max(1.);
         let width = max / scale - min / scale;
         for (i, value) in values.iter().enumerate() {
             let k = (i + 1) as f64;
-            mean = mean * ((k - 1.) / k) + *value / k;
+            let delta = *value - mean;
+            if delta.is_finite() {
+                mean += delta / k;
+                let delta2 = *value - mean;
+                m2 += delta * delta2;
+            } else {
+                mean = mean * ((k - 1.) / k) + *value / k;
+            }
+            sum += *value;
             let slot = if width == 0. {
                 0
             } else {
@@ -79,6 +169,12 @@ impl Numeric {
             };
             counts[slot] += 1;
         }
+        let variance = if n > 1 && m2.is_finite() {
+            (m2 / n as f64).max(0.0)
+        } else {
+            0.0
+        };
+        let stddev = variance.sqrt();
         let histogram = if min == max {
             vec![(min, max, n)]
         } else {
@@ -95,15 +191,20 @@ impl Numeric {
         Self {
             min,
             max,
+            sum: if sum.is_finite() { sum } else { 0.0 },
             mean,
             median,
+            q1,
+            q3,
+            variance,
+            stddev,
             histogram,
         }
     }
 }
 
 pub fn summarize(sample: &Sample, cancel: &CancellationToken) -> Result<Summary> {
-    ensure!(!sample.set.columns.is_empty(), "没有可以分析的字段");
+    ensure!(!sample.set.columns.is_empty(), tr("没有可以分析的字段"));
     let mut cols = Vec::with_capacity(sample.set.columns.len());
     for (index, c) in sample.set.columns.iter().enumerate() {
         check_cancel(cancel)?;
@@ -111,14 +212,28 @@ pub fn summarize(sample: &Sample, cancel: &CancellationToken) -> Result<Summary>
         let mut nulls = 0;
         let mut empty = 0;
         let mut values = Vec::new();
+        let mut text_count = 0usize;
+        let mut text_min = usize::MAX;
+        let mut text_max = 0usize;
+        let mut text_total = 0usize;
+        let mut whitespace_only = 0usize;
         for (row_index, row) in sample.rows().iter().enumerate() {
             let v = row.get(index).unwrap_or(&DbValue::Null);
             let Some(key) = key(v) else {
                 nulls += 1;
                 continue;
             };
-            if matches!(v,DbValue::Text(s) if s.is_empty()) {
-                empty += 1
+            if let DbValue::Text(s) = v {
+                let len = s.chars().count();
+                text_count += 1;
+                text_min = text_min.min(len);
+                text_max = text_max.max(len);
+                text_total = text_total.saturating_add(len);
+                if s.is_empty() {
+                    empty += 1;
+                } else if s.trim().is_empty() {
+                    whitespace_only += 1;
+                }
             }
             if let Some(n) = number(v) {
                 values.push(n)
@@ -126,6 +241,7 @@ pub fn summarize(sample: &Sample, cancel: &CancellationToken) -> Result<Summary>
             frequencies.entry(key).or_insert((row_index, 0usize)).1 += 1;
         }
         let distinct = frequencies.len();
+        let duplicates = sample.len.saturating_sub(nulls).saturating_sub(distinct);
         let mut top: Vec<_> = frequencies.into_values().collect();
         top.sort_unstable_by_key(|(i, count)| (std::cmp::Reverse(*count), *i));
         let top = top
@@ -135,13 +251,21 @@ pub fn summarize(sample: &Sample, cancel: &CancellationToken) -> Result<Summary>
             .collect();
         let numeric = (!values.is_empty() && values.len() == sample.len - nulls)
             .then(|| Numeric::calculate(values));
+        let text = (text_count > 0).then(|| TextStats {
+            min_len: text_min,
+            max_len: text_max,
+            avg_len: text_total as f64 / text_count as f64,
+            whitespace_only,
+        });
         cols.push(ColumnStats {
             name: c.name.clone(),
             nulls,
             empty,
             distinct,
+            duplicates,
             top,
             numeric,
+            text,
         });
     }
     check_cancel(cancel)?;
@@ -178,6 +302,11 @@ mod tests {
         let n = summary.columns[1].numeric.as_ref().unwrap();
         assert_eq!((n.min, n.median, n.max), (-8., 4., 10.));
         assert!((n.mean - 2.).abs() < 0.00001);
+        assert!((n.sum - 6.).abs() < 0.00001);
+        assert!(n.stddev > 0. && n.variance > 0.);
+        assert!(n.q1 <= n.median && n.median <= n.q3);
+        assert_eq!(t.duplicates, 1);
+        assert!(summary.to_csv().contains("column,rows,nulls"));
         assert_eq!(n.histogram.iter().map(|h| h.2).sum::<usize>(), 3);
         token.cancel();
         assert!(summarize(&sample, &token).is_err());

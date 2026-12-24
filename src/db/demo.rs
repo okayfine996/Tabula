@@ -2,7 +2,8 @@
 //! saved connection. In particular, a restored editor buffer is never executed.
 use anyhow::Result;
 
-use super::{DatabaseDriver, sqlite::SqliteDriver};
+use super::DatabaseDriver;
+use crate::engine::sqlite::driver::SqliteDriver;
 
 pub const STARTER_SQL: &str = "-- 最近的订单与客户信息
 SELECT o.id AS order_id, c.name AS customer, c.city,

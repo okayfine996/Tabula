@@ -2,7 +2,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
     config::connection::DatabaseKind,
-    db::schema::{TableColumn, TableSchema},
+    db::{
+        quote_identifier,
+        schema::{TableColumn, TableSchema},
+    },
+    engine::{ColumnDifference, DesignRules, DropIndex, SqlRules, TableDesign},
+    i18n::{tf, tr},
 };
 
 #[derive(Debug, Clone)]
@@ -23,14 +28,35 @@ pub fn compare_table_schemas(
 ) -> SchemaDiff {
     let mut changes = Vec::new();
     let mut statements = Vec::new();
+    let Some(design) = kind.engine().design() else {
+        return finish(
+            source_schema,
+            target_schema,
+            &source.name,
+            changes,
+            statements,
+        );
+    };
+    let rules = design.rules();
+    let index_method = |method: &str| {
+        rules
+            .index_methods
+            .iter()
+            .find(|(name, _)| *name == method)
+            .map(|(_, clause)| *clause)
+    };
     let table_sql = qualified_table(kind, target_schema, &source.name);
 
     let Some(target) = target else {
-        changes.push(format!("目标缺少表 {}", source.name));
+        changes.push(tf!(
+            "目标缺少表 {}",
+            "The target lacks table {}",
+            source.name
+        ));
         if let Some(ddl) = create_table_for_schema(kind, source, source_schema, target_schema) {
             statements.push(ddl);
         } else {
-            changes.push("无法自动转换建表语句，请手动核对".into());
+            changes.push(tr("无法自动转换建表语句，请手动核对").into());
         }
         return finish(
             source_schema,
@@ -55,20 +81,27 @@ pub fn compare_table_schemas(
     for column in &source.columns {
         match target_columns.get(column.name.as_str()) {
             None => {
-                changes.push(format!("目标缺少字段 {}", column.name));
+                changes.push(tf!(
+                    "目标缺少字段 {}",
+                    "The target lacks column {}",
+                    column.name
+                ));
                 statements.push(format!(
-                    "ALTER TABLE {table_sql} ADD COLUMN {};",
-                    column_definition(kind, column, false)
+                    "ALTER TABLE {table_sql} {} {};",
+                    rules.add_column,
+                    column_definition(kind.rules(), rules, column)
                 ));
                 if column.primary_key {
-                    changes.push(format!(
+                    changes.push(tf!(
                         "字段 {} 属于源表主键，请手动核对主键变化",
+                        "Column {} is part of the source primary key. Check the primary key \
+                         change manually",
                         column.name
                     ));
                 }
             }
             Some(target_column) => compare_column(
-                kind,
+                design,
                 &table_sql,
                 column,
                 target_column,
@@ -79,8 +112,10 @@ pub fn compare_table_schemas(
     }
     for column in &target.columns {
         if !source_columns.contains_key(column.name.as_str()) {
-            changes.push(format!(
+            changes.push(tf!(
                 "保留目标表独有的字段 {}，不会生成删除语句",
+                "Column {}, which exists only in the target, is kept. No drop statement is \
+                 generated",
                 column.name
             ));
         }
@@ -99,12 +134,18 @@ pub fn compare_table_schemas(
     for index in &source.indexes {
         match target_indexes.get(index.name.as_str()) {
             None => {
-                changes.push(format!("目标缺少索引 {}", index.name));
+                changes.push(tf!(
+                    "目标缺少索引 {}",
+                    "The target lacks index {}",
+                    index.name
+                ));
                 let normalized_method = index.index_type.to_ascii_lowercase();
-                let Some(method) = index_method(kind, &normalized_method) else {
-                    changes.push(format!(
+                let Some(method) = index_method(&normalized_method) else {
+                    changes.push(tf!(
                         "索引 {} 使用的 {} 类型需要手动建索引",
-                        index.name, index.index_type
+                        "Index {} uses type {} and must be created manually",
+                        index.name,
+                        index.index_type
                     ));
                     continue;
                 };
@@ -117,8 +158,9 @@ pub fn compare_table_schemas(
                         .index_type
                         .eq_ignore_ascii_case(&target_index.index_type) =>
             {
-                changes.push(format!(
+                changes.push(tf!(
                     "索引 {} 不同（源表 {} {}，目标表 {} {}）",
+                    "Index {} differs (source {} {}, target {} {})",
                     index.name,
                     if index.unique { "UNIQUE" } else { "INDEX" },
                     index.columns.join(", "),
@@ -129,25 +171,24 @@ pub fn compare_table_schemas(
                     },
                     target_index.columns.join(", ")
                 ));
-                let method = index_method(kind, &index.index_type.to_ascii_lowercase());
+                let method = index_method(&index.index_type.to_ascii_lowercase());
                 if let Some(method) = method {
                     let index_name = quote_identifier(kind, &index.name);
-                    let drop = match kind {
-                        DatabaseKind::Mysql => {
-                            format!("DROP INDEX {index_name} ON {table_sql};")
-                        }
-                        _ => format!(
-                            "DROP INDEX {}.{};",
-                            quote_identifier(kind, target_schema),
-                            index_name
+                    let drop = match rules.drop_index {
+                        DropIndex::OnTable => format!("DROP INDEX {index_name} ON {table_sql};"),
+                        DropIndex::ByName => format!(
+                            "DROP INDEX {}.{index_name};",
+                            quote_identifier(kind, target_schema)
                         ),
                     };
                     statements.push(drop);
                     statements.push(create_index_sql(kind, &table_sql, index, method));
                 } else {
-                    changes.push(format!(
+                    changes.push(tf!(
                         "索引 {} 使用的 {} 类型需要手动替换",
-                        index.name, index.index_type
+                        "Index {} uses type {} and must be replaced manually",
+                        index.name,
+                        index.index_type
                     ));
                 }
             }
@@ -156,8 +197,10 @@ pub fn compare_table_schemas(
     }
     for index in &target.indexes {
         if !source_indexes.contains_key(index.name.as_str()) {
-            changes.push(format!(
+            changes.push(tf!(
                 "保留目标表独有的索引 {}，不会生成删除语句",
+                "Index {}, which exists only in the target, is kept. No drop statement is \
+                 generated",
                 index.name
             ));
         }
@@ -176,9 +219,14 @@ pub fn compare_table_schemas(
     for key in &source.foreign_keys {
         match target_foreign_keys.get(key.name.as_str()) {
             None => {
-                changes.push(format!(
+                changes.push(tf!(
                     "目标缺少外键 {}（{} → {}.{}），已生成 ADD CONSTRAINT 语句",
-                    key.name, key.column, key.referenced_table, key.referenced_column
+                    "The target lacks foreign key {} ({} → {}.{}). An ADD CONSTRAINT statement \
+                     was generated",
+                    key.name,
+                    key.column,
+                    key.referenced_table,
+                    key.referenced_column
                 ));
                 if let (Some(on_update), Some(on_delete)) = (
                     referential_action(&key.on_update),
@@ -205,7 +253,11 @@ pub fn compare_table_schemas(
                         quote_identifier(kind, &key.referenced_column),
                     ));
                 } else {
-                    changes.push(format!("外键 {} 的引用操作需要手动核对", key.name));
+                    changes.push(tf!(
+                        "外键 {} 的引用操作需要手动核对",
+                        "Check the referential actions of foreign key {} manually",
+                        key.name
+                    ));
                 }
             }
             Some(target_key)
@@ -216,15 +268,17 @@ pub fn compare_table_schemas(
                     || key.on_update != target_key.on_update
                     || key.on_delete != target_key.on_delete =>
             {
-                changes.push(format!("外键 {} 不同", key.name));
+                changes.push(tf!("外键 {} 不同", "Foreign key {} differs", key.name));
             }
             Some(_) => {}
         }
     }
     for key in &target.foreign_keys {
         if !source_foreign_keys.contains_key(key.name.as_str()) {
-            changes.push(format!(
+            changes.push(tf!(
                 "保留目标表独有的外键 {}，不会生成删除语句",
+                "Foreign key {}, which exists only in the target, is kept. No drop statement is \
+                 generated",
                 key.name
             ));
         }
@@ -243,11 +297,11 @@ pub fn compare_table_schemas(
         .map(|column| column.name.as_str())
         .collect::<BTreeSet<_>>();
     if source_primary != target_primary {
-        changes.push("主键不同，请手动核对约束变化".into());
+        changes.push(tr("主键不同，请手动核对约束变化").into());
     }
 
     if changes.is_empty() {
-        changes.push("表结构一致".into());
+        changes.push(tr("表结构一致").into());
     }
     finish(
         source_schema,
@@ -259,27 +313,30 @@ pub fn compare_table_schemas(
 }
 
 fn compare_column(
-    kind: &DatabaseKind,
+    design: &dyn TableDesign,
     table_sql: &str,
     source: &TableColumn,
     target: &TableColumn,
     changes: &mut Vec<String>,
     statements: &mut Vec<String>,
 ) {
-    let column_sql = quote_identifier(kind, &source.name);
     let type_changed = !source.data_type.eq_ignore_ascii_case(&target.data_type);
     let nullability_changed = source.nullable != target.nullable;
     let default_changed = source.default_value != target.default_value;
     let attributes_changed = source.extra != target.extra || source.comment != target.comment;
     if type_changed {
-        changes.push(format!(
+        changes.push(tf!(
             "字段 {} 的类型不同（{} → {}）",
-            source.name, target.data_type, source.data_type
+            "Column {} has a different type ({} → {})",
+            source.name,
+            target.data_type,
+            source.data_type
         ));
     }
     if nullability_changed {
-        changes.push(format!(
+        changes.push(tf!(
             "字段 {} 的空值约束不同（源表 {}，目标表 {}）",
+            "Column {} has a different null constraint (source {}, target {})",
             source.name,
             if source.nullable {
                 "nullable"
@@ -294,68 +351,57 @@ fn compare_column(
         ));
     }
     if default_changed {
-        changes.push(format!(
+        changes.push(tf!(
             "字段 {} 的默认值不同（源表 {}，目标表 {}）",
+            "Column {} has a different default (source {}, target {})",
             source.name,
             source.default_value.as_deref().unwrap_or("none"),
             target.default_value.as_deref().unwrap_or("none")
         ));
     }
-    if *kind == DatabaseKind::Mysql
-        && (type_changed || nullability_changed || default_changed || attributes_changed)
-    {
-        statements.push(format!(
-            "ALTER TABLE {table_sql} MODIFY COLUMN {};",
-            column_definition(kind, source, false)
+    if type_changed || nullability_changed || default_changed || attributes_changed {
+        statements.extend(design.copy_column(
+            table_sql,
+            source,
+            ColumnDifference {
+                data_type: type_changed,
+                nullable: nullability_changed,
+                default: default_changed,
+            },
         ));
-    } else if *kind == DatabaseKind::Postgres {
-        if type_changed {
-            statements.push(format!(
-                "ALTER TABLE {table_sql} ALTER COLUMN {column_sql} TYPE {};",
-                source.data_type
-            ));
-        }
-        if nullability_changed {
-            statements.push(format!(
-                "ALTER TABLE {table_sql} ALTER COLUMN {column_sql} {};",
-                if source.nullable {
-                    "DROP NOT NULL"
-                } else {
-                    "SET NOT NULL"
-                }
-            ));
-        }
-        if default_changed {
-            statements.push(match &source.default_value {
-                Some(default) => format!(
-                    "ALTER TABLE {table_sql} ALTER COLUMN {column_sql} SET DEFAULT {default};"
-                ),
-                None => format!("ALTER TABLE {table_sql} ALTER COLUMN {column_sql} DROP DEFAULT;"),
-            });
-        }
     }
     if source.primary_key != target.primary_key {
-        changes.push(format!(
+        changes.push(tf!(
             "字段 {} 的主键设置不同，请手动核对约束",
+            "Column {} has a different primary key setting. Check the constraint manually",
             source.name
         ));
     }
     if source.extra != target.extra {
-        changes.push(format!("字段 {} 的附加属性不同", source.name));
+        changes.push(tf!(
+            "字段 {} 的附加属性不同",
+            "Column {} has different extra attributes",
+            source.name
+        ));
     }
     if source.comment != target.comment {
-        changes.push(format!("字段 {} 的注释不同", source.name));
+        changes.push(tf!(
+            "字段 {} 的注释不同",
+            "Column {} has a different comment",
+            source.name
+        ));
     }
 }
 
-fn column_definition(
-    kind: &DatabaseKind,
+/// Writes a column with the attributes that the catalog reports.
+pub(crate) fn column_definition(
+    sql: &SqlRules,
+    design: &DesignRules,
     column: &TableColumn,
-    include_primary_key: bool,
 ) -> String {
     let mut definition = format!(
-        "{} {}{}{}{}",
-        quote_identifier(kind, &column.name),
+        "{} {}{}{}",
+        sql.quote(&column.name),
         column.data_type,
         if column.nullable { "" } else { " NOT NULL" },
         column
@@ -363,19 +409,14 @@ fn column_definition(
             .as_deref()
             .map(|value| format!(" DEFAULT {value}"))
             .unwrap_or_default(),
-        if include_primary_key && column.primary_key {
-            " PRIMARY KEY"
-        } else {
-            ""
-        }
     );
-    if *kind == DatabaseKind::Mysql {
+    if design.inline_comments {
         if !column.extra.is_empty() && !column.extra.eq_ignore_ascii_case("DEFAULT_GENERATED") {
             definition.push(' ');
             definition.push_str(&column.extra);
         }
-        let comment = column.comment.as_deref().unwrap_or("").replace('\'', "''");
-        definition.push_str(&format!(" COMMENT '{comment}'"));
+        let comment = column.comment.as_deref().unwrap_or_default();
+        definition.push_str(&format!(" COMMENT {}", sql.string(comment)));
     }
     definition
 }
@@ -421,13 +462,6 @@ fn qualified_table(kind: &DatabaseKind, schema: &str, table: &str) -> String {
     )
 }
 
-fn quote_identifier(kind: &DatabaseKind, identifier: &str) -> String {
-    match kind {
-        DatabaseKind::Mysql => format!("`{}`", identifier.replace('`', "``")),
-        _ => format!("\"{}\"", identifier.replace('"', "\"\"")),
-    }
-}
-
 fn referential_action(action: &str) -> Option<&'static str> {
     match action.trim().to_ascii_uppercase().as_str() {
         "NO ACTION" => Some("NO ACTION"),
@@ -436,31 +470,6 @@ fn referential_action(action: &str) -> Option<&'static str> {
         "SET NULL" => Some("SET NULL"),
         "SET DEFAULT" => Some("SET DEFAULT"),
         _ => None,
-    }
-}
-
-fn index_method(kind: &DatabaseKind, method: &str) -> Option<&'static str> {
-    match kind {
-        DatabaseKind::Mysql => match method {
-            "btree" => Some(""),
-            "hash" => Some(" USING HASH"),
-            _ => None,
-        },
-        DatabaseKind::Postgres => match method {
-            "btree" => Some(""),
-            "hash" => Some(" USING hash"),
-            "gin" => Some(" USING gin"),
-            "gist" => Some(" USING gist"),
-            "brin" => Some(" USING brin"),
-            "spgist" => Some(" USING spgist"),
-            _ => None,
-        },
-        DatabaseKind::Sqlite
-        | DatabaseKind::Clickhouse
-        | DatabaseKind::Redis
-        | DatabaseKind::SqlServer
-        | DatabaseKind::Odbc
-        | DatabaseKind::MongoDb => None,
     }
 }
 

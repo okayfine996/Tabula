@@ -1,7 +1,10 @@
 //! A focused, two-sided graph. Edges start and end at their actual columns.
 //! The center can change without opening tabs or running a new schema query.
 use super::*;
-use crate::db::erd::ErDiagram;
+use crate::{
+    db::erd::ErDiagram,
+    i18n::{tf, tr},
+};
 
 const TITLE: f32 = 37.;
 const FIELD: f32 = 26.;
@@ -186,7 +189,7 @@ impl Workspace {
                 .child(glyph(I::Network, 26.).text_color(muted()))
                 .child(div().text_sm().text_color(subtext()).child(status))
                 .child(
-                    tool("refresh-diagram", I::RefreshCw, "重新生成")
+                    tool("refresh-diagram", I::RefreshCw, tr("重新生成"))
                         .on_click(cx.listener(|s, _, _, cx| s.generate_er_diagram(cx))),
                 );
         };
@@ -195,7 +198,7 @@ impl Workspace {
                 .p_5()
                 .text_sm()
                 .text_color(muted())
-                .child("没有可绘制的数据表");
+                .child(tr("没有可绘制的数据表"));
         };
         let focus = map.nodes[0].table.name.clone();
         let owner = cx.entity();
@@ -232,11 +235,12 @@ impl Workspace {
             .border_color(line())
             .text_size(px(12.))
             .text_color(muted())
-            .child("中心表")
+            .child(tr("中心表"))
             .child(picker)
             .when(width > 650., |r| {
-                r.child(separator()).child(format!(
+                r.child(separator()).child(tf!(
                     "共 {} 张表 · 当前 {} 条外键关系",
+                    "{} tables · {} foreign keys shown",
                     diagram.tables.len(),
                     map.edges.len()
                 ))
@@ -244,9 +248,9 @@ impl Workspace {
             .child(div().flex_1())
             .when(width > 595., |r| {
                 r.child(dot(info()))
-                    .child("引用此表")
+                    .child(tr("引用此表"))
                     .child(dot(accent()).ml_2())
-                    .child("此表引用")
+                    .child(tr("此表引用"))
             });
         let graph = div()
             .relative()
@@ -304,7 +308,7 @@ impl Workspace {
                                     })),
                             )
                             .child(
-                                icon_btn(("browse-graph", i), I::ArrowUpRight, "打开表数据")
+                                icon_btn(("browse-graph", i), I::ArrowUpRight, tr("打开表数据"))
                                     .on_click(cx.listener(move |s, _, w, cx| {
                                         s.open_sidebar_table(&target, w, cx)
                                     })),
@@ -353,14 +357,14 @@ impl Workspace {
                     .text_xs()
                     .text_color(muted())
                     .child(glyph(I::KeyRound, 13.).text_color(warning()))
-                    .child("主键")
+                    .child(tr("主键"))
                     .child(glyph(I::Link2, 13.).text_color(info()))
-                    .child("外键")
+                    .child(tr("外键"))
                     .child(separator())
                     .child(
                         div()
                             .truncate()
-                            .child("点击表名切换中心，箭头指向被引用的字段"),
+                            .child(tr("点击表名切换中心，箭头指向被引用的字段")),
                     ),
             )
     }

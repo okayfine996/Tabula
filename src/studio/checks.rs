@@ -4,12 +4,21 @@ use std::collections::BTreeSet;
 
 use DatabaseKind as Db;
 
-use super::{access::Action, monitor::Topic, *};
+use super::{
+    access::{
+        Action, Principal,
+        matrix::{Grant, Matrix, Scope},
+    },
+    monitor::Topic,
+    *,
+};
 use crate::{
     config::connection::ConnectionConfig,
-    db::{
-        clickhouse::ClickHouseDriver, mongodb::MongoDriver, network::NetworkDriver,
-        redis::RedisDriver, sql_splitter, sqlserver::SqlServerDriver,
+    db::{PageQueryRequest, quote_identifier, sql_splitter},
+    engine::{
+        clickhouse::driver::ClickHouseDriver, mongodb::driver::MongoDriver, network::NetworkDriver,
+        oracle::driver::OracleDriver, redis::driver::RedisDriver,
+        sqlserver::driver::SqlServerDriver,
     },
 };
 
@@ -25,11 +34,14 @@ async fn connect_test(uri: &str) -> Result<Source> {
         .map(|s| percent_encoding::percent_decode_str(s).decode_utf8_lossy());
     let pass = pass.as_deref();
     let driver: Arc<dyn DatabaseDriver> = match config.kind {
-        Db::Postgres | Db::Mysql => Arc::new(NetworkDriver::connect(&config, pass, None).await?),
-        Db::SqlServer => Arc::new(SqlServerDriver::connect(&config, pass, None).await?),
-        Db::Redis => Arc::new(RedisDriver::connect(&config, pass, None).await?),
+        Db::Postgres | Db::Mysql | Db::MariaDb => {
+            Arc::new(NetworkDriver::connect(&config, pass, None).await?)
+        }
+        Db::SqlServer => Arc::new(SqlServerDriver::connect(&config, pass, None, None).await?),
+        Db::Redis => Arc::new(RedisDriver::connect(&config, pass, None, None).await?),
         Db::Clickhouse => Arc::new(ClickHouseDriver::connect(&config, pass, None).await?),
-        Db::MongoDb => Arc::new(MongoDriver::connect(&config, pass, None).await?),
+        Db::Oracle => Arc::new(OracleDriver::connect(&config, pass, None, None, None).await?),
+        Db::MongoDb => Arc::new(MongoDriver::connect(&config, pass, None, None).await?),
         _ => anyhow::bail!("Unsupported test source"),
     };
     let namespace = if config.kind == Db::Postgres {
@@ -45,7 +57,7 @@ async fn connect_test(uri: &str) -> Result<Source> {
 }
 
 async fn check_metrics(db: &Source) -> Result<()> {
-    for &topic in Topic::available(&db.kind) {
+    for topic in Topic::available(&db.kind) {
         if topic == Topic::Commands {
             continue;
         }
@@ -85,7 +97,10 @@ async fn sqlite_monitor_observes_catalog_and_index_metadata() -> Result<()> {
 async fn live_admin_metrics_and_directory() -> Result<()> {
     let db = temporary().await?;
     check_metrics(&db).await?;
-    if matches!(db.kind, Db::Mysql | Db::Postgres | Db::Clickhouse) {
+    if matches!(
+        db.kind,
+        Db::Mysql | Db::MariaDb | Db::Postgres | Db::Clickhouse
+    ) {
         let directory = access::list(&db).await?;
         let first = directory
             .entries
@@ -94,6 +109,294 @@ async fn live_admin_metrics_and_directory() -> Result<()> {
             .or_else(|| directory.entries.first())
             .context("no accounts returned")?;
         first.grants(&db).await?;
+    }
+    Ok(())
+}
+/// A result that is too large is refused. The session, its temporary tables and an open
+/// transaction can still be used.
+#[tokio::test]
+#[ignore = "requires an empty disposable server from scripts/docker-tests.py"]
+async fn live_large_results() -> Result<()> {
+    let db = temporary().await?;
+    let run = async |sql: &str| db.driver.execute_sql(sql).await;
+    let digits = "(SELECT 0 AS d UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION \
+                  ALL SELECT 4 UNION ALL SELECT 5 UNION ALL SELECT 6 UNION ALL SELECT 7 UNION ALL \
+                  SELECT 8 UNION ALL SELECT 9)";
+    let rows = |tables: usize| {
+        let from = (0..tables).map(|i| format!("{digits} t{i}"));
+        from.collect::<Vec<_>>().join(" CROSS JOIN ")
+    };
+    // Ten million rows: reading all of them would take far longer than the time allowed below.
+    let huge = match db.kind {
+        Db::Clickhouse => "SELECT number FROM system.numbers".to_owned(),
+        _ => format!("SELECT t0.d FROM {}", rows(7)),
+    };
+    let refuse = async |sql: &str| {
+        let Err(error) = run(sql).await else {
+            anyhow::bail!("the result was not refused");
+        };
+        anyhow::ensure!(
+            error.downcast_ref::<crate::db::ResultTooLarge>().is_some(),
+            "{error:#}"
+        );
+        Ok(())
+    };
+    let started = std::time::Instant::now();
+    refuse(&huge).await?;
+    assert!(started.elapsed().as_secs() < 30, "{:?}", started.elapsed());
+    assert_eq!(run("SELECT 7").await?[0].rows[0][0].display(), "7");
+    if db.kind != Db::Clickhouse {
+        run("CREATE TABLE large_kept (v INT)").await?;
+        run("BEGIN").await?;
+        run("INSERT INTO large_kept VALUES (1)").await?;
+        refuse(&format!("SELECT t0.d FROM {}", rows(6))).await?;
+        assert!(db.driver.editor_transaction().is_open());
+        run("INSERT INTO large_kept VALUES (2)").await?;
+        run("COMMIT").await?;
+        let kept = run("SELECT COUNT(*) FROM large_kept").await?;
+        assert_eq!(kept[0].rows[0][0].display(), "2");
+        run("DROP TABLE large_kept").await?;
+    }
+    Ok(())
+}
+
+/// Initial SQL runs on every pooled connection, literals survive any server mode, and a statement
+/// that runs too long is cancelled without harming the connection.
+#[tokio::test]
+#[ignore = "requires an empty disposable server from scripts/docker-tests.py"]
+async fn live_connection_options() -> Result<()> {
+    let uri = std::env::var("TABULA_TEST_STUDIO_URI")?;
+    let mut config = ConnectionConfig::from_uri("test", &uri)?;
+    let url = url::Url::parse(&uri)?;
+    let (init, probe, slow) = match config.kind {
+        Db::Postgres => (
+            "SET application_name='tabula_init'; SET work_mem='5MB'",
+            "SELECT current_setting('application_name') || current_setting('work_mem')",
+            "SELECT pg_sleep(20)",
+        ),
+        Db::Mysql | Db::MariaDb => (
+            "SET SESSION sql_mode='NO_BACKSLASH_ESCAPES,ANSI_QUOTES'; SET @tabula='tabula_init5MB'",
+            "SELECT @tabula",
+            "SELECT SLEEP(20)",
+        ),
+        _ => anyhow::bail!("no session options to check"),
+    };
+    config.init_sql = Some(init.into());
+    let driver: Arc<dyn DatabaseDriver> =
+        Arc::new(NetworkDriver::connect(&config, url.password(), None).await?);
+    let text = async |sql: &str| {
+        let sets = driver.execute_sql(sql).await?;
+        let value = sets.first().and_then(|s| s.rows.first()?.first().cloned());
+        Ok::<_, anyhow::Error>(value.context("no value")?.display())
+    };
+    assert_eq!(text(probe).await?, "tabula_init5MB");
+    let awkward = r"a\b\'c";
+    let literal = crate::db::string_literal(&config.kind, awkward);
+    assert_eq!(text(&format!("SELECT {literal}")).await?, awkward);
+    if config.kind.is_mysql_family() {
+        assert_eq!(text("SELECT 1 || 0").await?, "1");
+        assert_eq!(
+            text("SELECT @@sql_mode").await?.replace(',', ""),
+            "ANSI_QUOTES"
+        );
+    }
+    crate::db::keep_alive(&driver, std::time::Duration::from_millis(20));
+    let weak = Arc::downgrade(&driver);
+    let limited = crate::db::DriverWithTransport::new(driver, None, None)
+        .with_query_timeout(Some(std::time::Duration::from_secs(1)));
+    let started = std::time::Instant::now();
+    let error = limited.execute_sql(slow).await;
+    // MySQL reports an interrupted SLEEP as a normal result.
+    if let Err(error) = &error {
+        assert!(error.to_string().contains("1 秒，已取消"), "{error:#}");
+    } else {
+        assert!(config.kind.is_mysql_family());
+    }
+    assert!(started.elapsed().as_secs() < 6);
+    limited.execute_sql("SELECT 1").await?;
+    drop(limited);
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(
+        weak.upgrade().is_none(),
+        "the keep-alive task holds the driver"
+    );
+    Ok(())
+}
+
+/// The table that Tabula proposes for a file has to be accepted and hold every value of the file.
+#[tokio::test]
+#[ignore = "requires an empty disposable server from scripts/docker-tests.py"]
+async fn live_new_table_from_a_file() -> Result<()> {
+    use crate::{db::value::DbValue, import};
+
+    let db = scratch("TABULA_TEST_STUDIO_URI").await?;
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("visits.csv");
+    tokio::fs::write(
+        &file,
+        "id,city,score,active,note\n1,\"杭州, 西湖\",4.5,true,it's\n2,南京,-2,false,\n",
+    )
+    .await?;
+    let options = import::FileOptions {
+        empty_null: true,
+        ..Default::default()
+    };
+    let (data, _) = import::load_file(&file, options)?;
+    db.driver
+        .execute_sql(&import::infer_table(&db.kind, &data)?.sql("qa_visits"))
+        .await?;
+    let schema = db.schema("qa_visits").await?;
+    let mapping = import::default_mapping(&db.kind, &data.columns, &schema);
+    let rows = import::apply_mapping(&data, &mapping)?;
+    for statement in import::build_insert_statements(
+        &db.kind,
+        "qa_visits",
+        &rows.columns,
+        &rows.rows,
+        &schema,
+        import::ConflictStrategy::Abort,
+    )? {
+        db.driver.execute_sql(&statement).await?;
+    }
+    let query = "SELECT id,city,score,note FROM qa_visits ORDER BY id";
+    let set = db.rows(&named(&db.kind, query)).await?;
+    assert_eq!(set.rows.len(), 2);
+    assert_eq!(set.rows[0][1].display(), "杭州, 西湖");
+    assert_eq!(set.rows[0][3].display(), "it's");
+    assert_eq!(set.rows[1][2].display().parse::<f64>()?, -2.);
+    assert_eq!(set.rows[1][3], DbValue::Null);
+    db.driver
+        .execute_sql(&named(&db.kind, "DROP TABLE qa_visits"))
+        .await?;
+    Ok(())
+}
+
+/// Turns on the collectors that are off by default and checks what the monitor reads from them.
+#[tokio::test]
+#[ignore = "changes settings of a disposable server from scripts/docker-tests.py"]
+async fn live_monitor_reads_statements_and_replication() -> Result<()> {
+    let db = if std::env::var("TABULA_TEST_STUDIO_URI")?.starts_with("mongodb:") {
+        temporary().await?
+    } else {
+        scratch("TABULA_TEST_STUDIO_URI").await?
+    };
+    let run = async |sql: &str| db.driver.execute_object_sql(sql).await;
+    let has = |report: &monitor::Report, text: &str| {
+        report
+            .rows
+            .iter()
+            .any(|r| r.iter().any(|v| v.contains(text)))
+    };
+    match db.kind {
+        Db::Postgres => {
+            let missing = monitor::read(&db, Topic::Statements).await?;
+            assert!(missing.rows.is_empty() && missing.note.is_some());
+            run(
+                "CREATE SCHEMA \"qa stats\"; CREATE EXTENSION pg_stat_statements SCHEMA \"qa \
+                 stats\"",
+            )
+            .await?;
+            run("SELECT 41 AS tabula_probe").await?;
+            assert!(has(
+                &monitor::read(&db, Topic::Statements).await?,
+                "tabula_probe"
+            ));
+            run("DROP EXTENSION pg_stat_statements; DROP SCHEMA \"qa stats\"").await?;
+        }
+        Db::Mysql | Db::MariaDb => {
+            assert!(has(
+                &monitor::read(&db, Topic::Engine).await?,
+                "TRANSACTIONS"
+            ));
+            let statements = monitor::read(&db, Topic::Statements).await?;
+            // MariaDB leaves performance_schema off by default.
+            assert_eq!(statements.note.is_some(), db.kind == Db::MariaDb);
+            assert_eq!(statements.rows.is_empty(), db.kind == Db::MariaDb);
+            assert!(monitor::read(&db, Topic::Replication).await?.note.is_some());
+            assert!(monitor::read(&db, Topic::SlowLog).await?.note.is_some());
+            // MariaDB also has a value per session.
+            let session = if db.kind == Db::MariaDb {
+                "SET SESSION slow_query_log=1; "
+            } else {
+                ""
+            };
+            run(&format!(
+                "SET GLOBAL log_output='TABLE'; SET GLOBAL slow_query_log=1; {session}SET SESSION \
+                 long_query_time=0; SELECT 41 AS tabula_probe; SET SESSION long_query_time=10"
+            ))
+            .await?;
+            assert!(has(
+                &monitor::read(&db, Topic::SlowLog).await?,
+                "tabula_probe"
+            ));
+            let (set, reset) = if db.kind == Db::MariaDb {
+                (
+                    "CHANGE MASTER TO MASTER_HOST='198.51.100.7', MASTER_USER='nobody'",
+                    "RESET SLAVE ALL",
+                )
+            } else {
+                (
+                    "CHANGE REPLICATION SOURCE TO SOURCE_HOST='198.51.100.7', SOURCE_USER='nobody'",
+                    "RESET REPLICA ALL",
+                )
+            };
+            run(set).await?;
+            let status = monitor::read(&db, Topic::Replication).await?;
+            assert!(has(&status, "198.51.100.7") && has(&status, "IO_Running"));
+            run(reset).await?;
+        }
+        Db::Clickhouse => {
+            run("SELECT 41 AS tabula_probe").await?;
+            run("SYSTEM FLUSH LOGS").await?;
+            assert!(has(
+                &monitor::read(&db, Topic::Statements).await?,
+                "tabula_probe"
+            ));
+        }
+        Db::Oracle => {
+            run("CREATE TABLE monitored (id NUMBER)").await?;
+            run("SELECT COUNT(*) AS tabula_probe FROM monitored").await?;
+            let sql = "SELECT SQL_TEXT FROM V$SQLAREA WHERE SQL_TEXT LIKE '%tabula_probe%'";
+            ensure!(
+                !db.rows(sql).await?.rows.is_empty(),
+                "no statement statistics"
+            );
+            assert!(!monitor::read(&db, Topic::Statements).await?.rows.is_empty());
+            run("DROP TABLE monitored PURGE").await?;
+        }
+        Db::SqlServer => {
+            run("CREATE TABLE monitored (id INT PRIMARY KEY)").await?;
+            run("SELECT COUNT(*) AS tabula_probe FROM monitored").await?;
+            assert!(has(
+                &monitor::read(&db, Topic::Statements).await?,
+                "tabula_probe"
+            ));
+            assert!(has(
+                &monitor::read(&db, Topic::Indexes).await?,
+                "dbo.monitored"
+            ));
+            run("DROP TABLE monitored").await?;
+        }
+        Db::MongoDb => {
+            assert!(monitor::read(&db, Topic::Statements).await?.note.is_some());
+            run(r#"{"profile":2}"#).await?;
+            run(r#"{"find":"tabula_probe"}"#).await?;
+            run(r#"{"profile":0}"#).await?;
+            assert!(has(
+                &monitor::read(&db, Topic::Statements).await?,
+                "tabula_probe"
+            ));
+            run(r#"{"drop":"system.profile"}"#).await?;
+            let sessions = monitor::read(&db, Topic::Sessions).await?;
+            assert_eq!(sessions.fields.first().map(String::as_str), Some("opid"));
+            let replication = monitor::read(&db, Topic::Replication).await?;
+            if std::env::var("TABULA_TEST_REPLICA_SET").is_ok() {
+                assert!(has(&replication, "PRIMARY"));
+            } else {
+                assert!(replication.note.is_some());
+            }
+        }
+        _ => anyhow::bail!("no collectors to check"),
     }
     Ok(())
 }
@@ -114,7 +417,10 @@ async fn live_admin_disposable_role_and_table() -> Result<()> {
         "use a local scratch container"
     );
     let db = temporary().await?;
-    if !matches!(db.kind, Db::Postgres | Db::Mysql | Db::Clickhouse) {
+    if !matches!(
+        db.kind,
+        Db::Postgres | Db::Mysql | Db::MariaDb | Db::Clickhouse
+    ) {
         return Ok(());
     }
     ensure!(
@@ -127,7 +433,7 @@ async fn live_admin_disposable_role_and_table() -> Result<()> {
     let mut draft = object::Draft::new(object::Kind::Table, String::new());
     draft.name = table.into();
     db.driver.execute_sql(&draft.sql(&db)?).await?;
-    let create = access::sql(&db, Action::CreateRole, None, "", &rights, role)?;
+    let create = access::sql_with_options(&db, Action::CreateRole, None, "", &rights, role, false)?;
     db.driver
         .execute_sql(&create)
         .await
@@ -138,8 +444,11 @@ async fn live_admin_disposable_role_and_table() -> Result<()> {
         .iter()
         .find(|u| u.name == role)
         .context("test role not found. Confirm permissions to view system catalogs")?;
+    if db.kind == Db::Postgres {
+        owner_holds_the_default_privileges(&db, &directory.entries, table).await?;
+    }
     for action in [Action::Grant, Action::Revoke, Action::Drop] {
-        let sql = access::sql(&db, action, Some(person), table, &rights, "")?;
+        let sql = access::sql_with_options(&db, action, Some(person), table, &rights, "", false)?;
         assert!(sql_splitter::is_write_statement_with_kind(
             &sql,
             Some(&db.kind)
@@ -157,6 +466,40 @@ async fn live_admin_disposable_role_and_table() -> Result<()> {
         }
     }
     db.driver.execute_sql("DROP TABLE role_test").await?;
+    Ok(())
+}
+
+/// PostgreSQL stores no privileges for an object until the first grant.
+async fn owner_holds_the_default_privileges(
+    db: &Source,
+    users: &[Principal],
+    table: &str,
+) -> Result<()> {
+    let owner = db.driver.execute_sql("SELECT current_user::text").await?;
+    let Some(DbValue::Text(owner)) = owner
+        .first()
+        .and_then(|set| set.rows.first())
+        .and_then(|row| row.first())
+    else {
+        anyhow::bail!("the server named no user");
+    };
+    let owner = users
+        .iter()
+        .find(|user| user.name == *owner)
+        .context("owner")?;
+    let token = CancellationToken::new();
+    for (scope, right) in [(Scope::Tables, "DELETE"), (Scope::Database, "CONNECT")] {
+        let matrix = Matrix::load(db, owner.clone(), scope.clone(), &token).await?;
+        let object = matrix
+            .objects
+            .iter()
+            .find(|object| scope == Scope::Database || object.name == table)
+            .context("object")?;
+        ensure!(
+            object.privilege(right) == Grant::Allowed,
+            "the owner has no {right} in {scope:?}"
+        );
+    }
     Ok(())
 }
 
@@ -188,13 +531,14 @@ async fn session_actions_and_grants_are_not_read_only() -> Result<()> {
         detail: String::new(),
     };
     let mut rights = BTreeSet::from(["SELECT".into()]);
-    let sql = access::sql(
+    let sql = access::sql_with_options(
         &source,
         Action::Grant,
         Some(&account),
         "item\"s",
         &rights,
         "",
+        false,
     )?;
     assert!(sql.contains("TO \"name\"\"x\""));
     assert!(sql_splitter::is_unsafe_statement_with_kind(
@@ -202,7 +546,18 @@ async fn session_actions_and_grants_are_not_read_only() -> Result<()> {
         Some(&source.kind)
     ));
     rights.insert("UNLISTED".into());
-    assert!(access::sql(&source, Action::Grant, Some(&account), "items", &rights, "").is_err());
+    assert!(
+        access::sql_with_options(
+            &source,
+            Action::Grant,
+            Some(&account),
+            "items",
+            &rights,
+            "",
+            false
+        )
+        .is_err()
+    );
     Ok(())
 }
 
@@ -212,9 +567,14 @@ pub(crate) async fn scratch(key: &str) -> Result<Source> {
     ensure!(
         matches!(
             url.scheme(),
-            "postgres" | "postgresql" | "mysql" | "mariadb" | "sqlserver"
+            "postgres" | "postgresql" | "mysql" | "mariadb" | "sqlserver" | "oracle" | "clickhouse"
         ) && url.host_str() == Some("127.0.0.1")
-            && url.path() == "/tabula_sandbox"
+            && url.path()
+                == if url.scheme() == "oracle" {
+                    "/FREEPDB1"
+                } else {
+                    "/tabula_sandbox"
+                }
             && url.port().is_some(),
         "this test only uses local disposable containers"
     );
@@ -258,18 +618,30 @@ async fn live_cross_engine_transfer_and_sync() -> Result<()> {
             "0x0001ff",
             "N'珊瑚；O''Neil'",
         ),
+        Db::Oracle => (
+            "BLOB",
+            "VARCHAR(90)",
+            "HEXTORAW('0001ff')",
+            "'珊瑚；O''Neil'",
+        ),
         _ => ("BLOB", "VARCHAR(90)", "X'0001ff'", "'珊瑚；O''Neil'"),
     };
     from.driver
-        .execute_sql(&format!(
-            "CREATE TABLE tabula_from (shard INT NOT NULL,id BIGINT NOT NULL, title {text}, \
-             amount DECIMAL(23,5), payload {binary}, PRIMARY KEY(shard,id))"
+        .execute_sql(&named(
+            &from.kind,
+            &format!(
+                "CREATE TABLE tabula_from (shard INT NOT NULL,id BIGINT NOT NULL, title {text}, \
+                 amount DECIMAL(23,5), payload {binary}, PRIMARY KEY(shard,id))"
+            ),
         ))
         .await?;
     from.driver
-        .execute_sql(&format!(
-            "INSERT INTO tabula_from VALUES \
-             (2,1,{quoted},1234567890123.00501,{bytes}),(2,2,NULL,NULL,NULL),(3,1,'C',0,NULL)"
+        .execute_sql(&named(
+            &from.kind,
+            &format!(
+                "INSERT INTO tabula_from VALUES \
+                 (2,1,{quoted},1234567890123.00501,{bytes}),(2,2,NULL,NULL,NULL),(3,1,'C',0,NULL)"
+            ),
         ))
         .await?;
     let mut request = Request {
@@ -290,7 +662,10 @@ async fn live_cross_engine_transfer_and_sync() -> Result<()> {
     );
     plan.apply().await.context("write cross-engine copy")?;
     let copy = to
-        .rows("SELECT title,amount,payload FROM tabula_dest ORDER BY shard,id")
+        .rows(&named(
+            &to.kind,
+            "SELECT title,amount,payload FROM tabula_dest ORDER BY shard,id",
+        ))
         .await?;
     assert_eq!(copy.rows.len(), 3);
     assert_eq!(copy.rows[0][0].display(), "珊瑚；O'Neil");
@@ -310,13 +685,22 @@ async fn live_cross_engine_transfer_and_sync() -> Result<()> {
         check.sql(5)
     );
     to.driver
-        .execute_sql("DELETE FROM tabula_dest WHERE shard=2 AND id=1")
+        .execute_sql(&named(
+            &to.kind,
+            "DELETE FROM tabula_dest WHERE shard=2 AND id=1",
+        ))
         .await?;
     to.driver
-        .execute_sql("UPDATE tabula_dest SET title='other' WHERE shard=3 AND id=1")
+        .execute_sql(&named(
+            &to.kind,
+            "UPDATE tabula_dest SET title='other' WHERE shard=3 AND id=1",
+        ))
         .await?;
     to.driver
-        .execute_sql("INSERT INTO tabula_dest (shard,id,title) VALUES (5,1,'keep')")
+        .execute_sql(&named(
+            &to.kind,
+            "INSERT INTO tabula_dest (shard,id,title) VALUES (5,1,'keep')",
+        ))
         .await?;
     let changes = request.prepare(&from, dest(&to), &cancel).await?;
     assert_eq!(
@@ -329,7 +713,10 @@ async fn live_cross_engine_transfer_and_sync() -> Result<()> {
         (1, 1, 1, 1)
     );
     to.driver
-        .execute_sql("UPDATE tabula_dest SET title='changed' WHERE shard=3 AND id=1")
+        .execute_sql(&named(
+            &to.kind,
+            "UPDATE tabula_dest SET title='changed' WHERE shard=3 AND id=1",
+        ))
         .await?;
     ensure!(
         changes.apply().await.is_err(),
@@ -337,7 +724,7 @@ async fn live_cross_engine_transfer_and_sync() -> Result<()> {
     );
     ensure!(
         to.driver
-            .count_rows("tabula_dest", Some("shard=2 AND id=1"))
+            .count_rows("tabula_dest", Some(&named(&to.kind, "shard=2 AND id=1")),)
             .await?
             == 0,
         "stale preview did not roll back the earlier insert"
@@ -351,8 +738,12 @@ async fn live_cross_engine_transfer_and_sync() -> Result<()> {
     changes.apply().await?;
     ensure!(request.prepare(&from, dest(&to), &cancel).await?.is_empty());
     assert_eq!(to.driver.count_rows("tabula_dest", None).await?, 3);
-    to.driver.execute_sql("DROP TABLE tabula_dest").await?;
-    from.driver.execute_sql("DROP TABLE tabula_from").await?;
+    to.driver
+        .execute_sql(&named(&to.kind, "DROP TABLE tabula_dest"))
+        .await?;
+    from.driver
+        .execute_sql(&named(&from.kind, "DROP TABLE tabula_from"))
+        .await?;
     Ok(())
 }
 
@@ -372,8 +763,12 @@ async fn live_file_exchange_and_masking() -> Result<()> {
         "VARCHAR(100)"
     };
     db.driver
-        .execute_sql(&format!(
-            "CREATE TABLE qa_file (id INTEGER NOT NULL PRIMARY KEY, name {t} NOT NULL, email {t})"
+        .execute_sql(&named(
+            &db.kind,
+            &format!(
+                "CREATE TABLE qa_file (id INTEGER NOT NULL PRIMARY KEY, name {t} NOT NULL, email \
+                 {t})"
+            ),
         ))
         .await?;
     let csv = dir.path().join("people.tsv");
@@ -403,12 +798,16 @@ async fn live_file_exchange_and_masking() -> Result<()> {
     db.driver.ensure_atomic_import_target("qa_file").await?;
     db.driver.execute_transaction(&sql).await?;
     let set = db
-        .rows("SELECT id,name,email FROM qa_file ORDER BY id")
+        .rows(&named(
+            &db.kind,
+            "SELECT id,name,email FROM qa_file ORDER BY id",
+        ))
         .await?;
     assert_eq!(set.rows[0][1].display(), "林溪");
     assert_eq!(set.rows[1][2], DbValue::Null);
     for format in [
         StreamFormat::Parquet,
+        StreamFormat::Html,
         StreamFormat::Xml,
         StreamFormat::Ndjson,
     ] {
@@ -426,6 +825,9 @@ async fn live_file_exchange_and_masking() -> Result<()> {
             .position(|c| c == "name")
             .context("field missing")?;
         assert_eq!(r.rows[0][col].display(), "林溪");
+        if format == StreamFormat::Html {
+            assert_eq!(r.rows[1][2], DbValue::Null);
+        }
         assert_eq!(r.rows.len(), 2);
     }
     let token = CancellationToken::new();
@@ -440,13 +842,19 @@ async fn live_file_exchange_and_masking() -> Result<()> {
     .await?;
     mask.apply().await?;
     let rows = db
-        .rows("SELECT name,email FROM qa_masked ORDER BY id")
+        .rows(&named(
+            &db.kind,
+            "SELECT name,email FROM qa_masked ORDER BY id",
+        ))
         .await?;
     assert_ne!(rows.rows[0][0].display(), "林溪");
     assert_eq!(rows.rows[0][0], rows.rows[1][0]);
     assert_eq!(rows.rows[1][1], DbValue::Null);
     assert_eq!(
-        db.rows("SELECT name FROM qa_file WHERE id=1").await?.rows[0][0].display(),
+        db.rows(&named(&db.kind, "SELECT name FROM qa_file WHERE id=1"))
+            .await?
+            .rows[0][0]
+            .display(),
         "林溪"
     );
     let gen_plan = synthesis::generate(
@@ -460,14 +868,136 @@ async fn live_file_exchange_and_masking() -> Result<()> {
     .await?;
     gen_plan.apply().await?;
     assert_eq!(db.driver.count_rows("qa_file", None).await?, 8);
-    db.driver.execute_sql("DROP TABLE qa_masked").await?;
-    db.driver.execute_sql("DROP TABLE qa_file").await?;
+    db.driver
+        .execute_sql(&named(&db.kind, "DROP TABLE qa_masked"))
+        .await?;
+    let fixed = dir.path().join("people.fwf");
+    let html = dir.path().join("report.html");
+    tokio::fs::write(&fixed, "id  name  email\n9901关文    \n").await?;
+    tokio::fs::write(
+        &html,
+        "<table><tr><th>name<th>id<th>email<tr><td>O&#39;Brien<td>9902<td>qa@example.org</table>",
+    )
+    .await?;
+    for (path, options) in [
+        (
+            &fixed,
+            import::FileOptions {
+                fixed_widths: Some("4,6,*".parse()?),
+                empty_null: true,
+                ..Default::default()
+            },
+        ),
+        (&html, import::FileOptions::default()),
+    ] {
+        let (data, _) = import::load_file(path, options)?;
+        let mapping = import::default_mapping(&db.kind, &data.columns, &schema);
+        let mapped = import::apply_mapping(&data, &mapping)?;
+        let sql = import::build_insert_statements(
+            &db.kind,
+            "qa_file",
+            &mapped.columns,
+            &mapped.rows,
+            &schema,
+            ConflictStrategy::Abort,
+        )?;
+        db.driver.execute_transaction(&sql).await?;
+    }
+    let result = db
+        .rows(&named(
+            &db.kind,
+            "SELECT name,email FROM qa_file WHERE id IN (9901,9902) ORDER BY id",
+        ))
+        .await?;
+    assert_eq!(result.rows.len(), 2);
+    assert_eq!(
+        result.rows[0],
+        [DbValue::Text("关文".into()), DbValue::Null]
+    );
+    assert_eq!(result.rows[1][0].display(), "O'Brien");
+    db.driver
+        .execute_sql(&named(&db.kind, "DROP TABLE qa_file"))
+        .await?;
+    Ok(())
+}
+
+/// Adapts test SQL written with upper case keywords and lower case names. Oracle folds unquoted
+/// names to upper case, so each name is quoted, and two common types have another spelling. Its
+/// foreign keys restrict deletes without a clause that says so. SQL Server reads other characters
+/// only from national types and literals.
+pub(crate) fn named(kind: &Db, sql: &str) -> String {
+    if *kind == Db::SqlServer {
+        let text = regex::Regex::new(r"N?'[^']*'|\b(?:VARCHAR|TEXT)\b").expect("test pattern");
+        return text
+            .replace_all(
+                &sql.replace("ADD COLUMN", "ADD")
+                    .replace(" ON DELETE RESTRICT", ""),
+                |found: &regex::Captures| match &found[0] {
+                    "VARCHAR" => "NVARCHAR".to_owned(),
+                    "TEXT" => "NVARCHAR(MAX)".to_owned(),
+                    text if text.starts_with('\'') && !text.is_ascii() => format!("N{text}"),
+                    other => other.to_owned(),
+                },
+            )
+            .into_owned();
+    }
+    if *kind != Db::Oracle {
+        return sql.to_owned();
+    }
+    let token =
+        regex::Regex::new(r#"'[^']*'|"[^"]*"|[A-Za-z_][A-Za-z0-9_]*"#).expect("test pattern");
+    token
+        .replace_all(
+            &sql.replace("ADD COLUMN", "ADD")
+                .replace(" ON DELETE RESTRICT", ""),
+            |found: &regex::Captures| match &found[0] {
+                "BIGINT" => "NUMBER(19)".to_owned(),
+                "TEXT" => "CLOB".to_owned(),
+                name if name.starts_with(|c: char| c.is_ascii_lowercase()) => format!("\"{name}\""),
+                other => other.to_owned(),
+            },
+        )
+        .into_owned()
+}
+
+/// The connection may still hold the statement that it prepared for the old columns.
+async fn empty_page_follows_the_table(db: &Source) -> Result<()> {
+    let table = db.object("no_rows");
+    let quote = |name| quote_identifier(&db.kind, name);
+    let (id, note) = (quote("id"), quote("note"));
+    let add = db.kind.design()?.rules().add_column;
+    db.driver
+        .execute_sql(&format!("CREATE TABLE {table}({id} INT PRIMARY KEY)"))
+        .await?;
+    let page = PageQueryRequest {
+        table: "no_rows".into(),
+        schema: Some(db.namespace.clone()),
+        limit: 2,
+        offset: 0,
+        order_by: Vec::new(),
+        where_clause: None,
+    };
+    for (change, expected) in [
+        (format!("{add} {note} VARCHAR(20)"), vec!["id", "note"]),
+        (format!("DROP COLUMN {note}"), vec!["id"]),
+    ] {
+        db.driver.query_page(page.clone()).await?;
+        db.driver
+            .execute_sql(&format!("ALTER TABLE {table} {change}"))
+            .await?;
+        let changed = db.driver.query_page(page.clone()).await?;
+        let names = changed.columns.iter().map(|column| column.name.as_str());
+        assert_eq!(names.collect::<Vec<_>>(), expected);
+    }
+    db.driver
+        .execute_sql(&format!("DROP TABLE {table}"))
+        .await?;
     Ok(())
 }
 
 async fn concurrent_grid_writes(db: Source, other: Arc<dyn DatabaseDriver>) -> Result<()> {
     use crate::{
-        db::{PageQueryRequest, StaleRow},
+        db::StaleRow,
         import::{build_delete_row_statement, build_update_row_statement},
     };
     let kind = &db.kind;
@@ -478,8 +1008,10 @@ async fn concurrent_grid_writes(db: Source, other: Arc<dyn DatabaseDriver>) -> R
             "decode('00fe','hex')",
             "JSON",
         ),
-        Db::Mysql => ("BLOB", "X'00ff'", "X'00fe'", "JSON"),
+        Db::Mysql | Db::MariaDb => ("BLOB", "X'00ff'", "X'00fe'", "JSON"),
         Db::Sqlite => ("BLOB", "X'00ff'", "X'00fe'", "TEXT"),
+        Db::Oracle => ("BLOB", "HEXTORAW('00ff')", "HEXTORAW('00fe')", "JSON"),
+        Db::SqlServer => ("VARBINARY(MAX)", "0x00ff", "0x00fe", "NVARCHAR(MAX)"),
         _ => anyhow::bail!("unexpected test driver"),
     };
     let name = "grid_lock_items";
@@ -492,7 +1024,7 @@ async fn concurrent_grid_writes(db: Source, other: Arc<dyn DatabaseDriver>) -> R
         ('east',2,'Second',NULL,{bytes},19.2000,'{{"test": false}}');
     "#
     );
-    db.driver.execute_sql(&sql).await?;
+    db.driver.execute_sql(&named(kind, &sql)).await?;
     let schema = db.schema(name).await?;
     let page = PageQueryRequest {
         table: name.into(),
@@ -528,7 +1060,10 @@ async fn concurrent_grid_writes(db: Source, other: Arc<dyn DatabaseDriver>) -> R
         ),
     ] {
         other
-            .execute_sql(&format!("UPDATE {name} SET {edit} WHERE id=2"))
+            .execute_sql(&named(
+                &db.kind,
+                &format!("UPDATE {name} SET {edit} WHERE id=2"),
+            ))
             .await?;
         let error = db
             .driver
@@ -555,7 +1090,10 @@ async fn concurrent_grid_writes(db: Source, other: Arc<dyn DatabaseDriver>) -> R
         );
         assert_ne!(refreshed.rows[1], original.rows[1]);
         other
-            .execute_sql(&format!("UPDATE {name} SET {revert} WHERE id=2"))
+            .execute_sql(&named(
+                &db.kind,
+                &format!("UPDATE {name} SET {revert} WHERE id=2"),
+            ))
             .await?;
     }
     assert_eq!(db.driver.execute_transaction(&batch).await?, 2);
@@ -563,7 +1101,9 @@ async fn concurrent_grid_writes(db: Source, other: Arc<dyn DatabaseDriver>) -> R
     assert_eq!(&*refreshed.rows, &[a, b]);
     let last = build_delete_row_statement(kind, name, &cols, &refreshed.rows[1], &schema)?;
     assert_eq!(db.driver.execute_transaction(&[last]).await?, 1);
-    db.driver.execute_sql("DROP TABLE grid_lock_items").await?;
+    db.driver
+        .execute_sql(&named(&db.kind, "DROP TABLE grid_lock_items"))
+        .await?;
     Ok(())
 }
 
@@ -572,8 +1112,8 @@ async fn sqlite_stale_grid_writes_are_atomic_across_connections() -> Result<()> 
     let home = tempfile::tempdir()?;
     let path = home.path().join("shared.sqlite");
     let file = path.to_str().unwrap();
-    let driver = Arc::new(crate::db::sqlite::SqliteDriver::open(file)?);
-    let other = Arc::new(crate::db::sqlite::SqliteDriver::open(file)?);
+    let driver = Arc::new(crate::engine::sqlite::driver::SqliteDriver::open(file)?);
+    let other = Arc::new(crate::engine::sqlite::driver::SqliteDriver::open(file)?);
     concurrent_grid_writes(
         Source {
             driver,
@@ -589,5 +1129,29 @@ async fn sqlite_stale_grid_writes_are_atomic_across_connections() -> Result<()> 
 #[ignore = "isolated PostgreSQL, MySQL or MariaDB container only"]
 async fn live_stale_grid_writes_are_atomic_across_connections() -> Result<()> {
     let db = scratch("TABULA_TEST_STUDIO_URI").await?;
+    empty_page_follows_the_table(&db).await?;
     concurrent_grid_writes(db, temporary().await?.driver).await
+}
+
+/// The profiler reports the stages of the chosen query, on the same session.
+#[tokio::test]
+#[ignore = "requires MySQL or MariaDB started by scripts/docker-tests.py"]
+async fn live_mysql_statement_profile() -> Result<()> {
+    let db = temporary().await?;
+    let sql = crate::db::explain::profile_sql(&db.kind, "SELECT SLEEP(0.2) AS waited")?;
+    let sets = db.driver.execute_sql(&sql).await?;
+    let stages = sets
+        .iter()
+        .find(|set| set.columns.iter().any(|c| c.name == "Duration"))
+        .context("no profile")?;
+    let slowest = stages
+        .rows
+        .iter()
+        .filter_map(|row| row.get(1)?.display().parse::<f64>().ok())
+        .fold(0., f64::max);
+    ensure!((0.19..2.).contains(&slowest), "{slowest}");
+    for refused in ["DELETE FROM t", "SELECT 1; SELECT 2", ""] {
+        ensure!(crate::db::explain::profile_sql(&db.kind, refused).is_err());
+    }
+    Ok(())
 }

@@ -1,7 +1,10 @@
 use super::*;
-use crate::local_file::write_atomic;
+use crate::{
+    i18n::{tf, tr},
+    studio::graphics::render_graphic,
+};
 
-fn next_name(book: &Collection, base: &str) -> String {
+pub(super) fn next_name(book: &Collection, base: &str) -> String {
     let mut name = base.to_owned();
     let mut i = 1;
     while book.documents.iter().any(|d| d.name == name) {
@@ -16,12 +19,22 @@ impl Studio {
             return;
         }
         let cfg = self.active.config.clone();
-        let cached = self.model.cache.borrow().get(&self.model.scope).cloned();
+        if self.model.slot.is_none() {
+            match self.model.cache.reserve(&self.model.scope) {
+                Ok(slot) => self.model.slot = Some(slot),
+                Err(error) => {
+                    self.error = Some(error.to_string());
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+        let cached = self.model.slot.as_ref().and_then(|slot| slot.draft.clone());
         let db = self.source();
         let scan = !self.objects.is_empty() && self.objects.len() <= 60;
         let focus = self.table.clone();
         self.run(
-            "读取模型工作区",
+            tr("读取模型工作区"),
             move |cancel| async move {
                 let book = Library::scoped("models.json", &cfg)?.load::<Collection>()?;
                 for doc in &book.data.documents {
@@ -29,15 +42,26 @@ impl Studio {
                 }
                 let dirty = cached.is_some();
                 let mut warning = None;
-                let doc = if let Some(d) = cached.or_else(|| book.data.documents.first().cloned()) {
+                let doc = if let Some(draft) = cached {
+                    let (doc, changed) = draft.restore(&book);
+                    if changed {
+                        warning =
+                            Some(tr("原模型已在另一窗口保存，恢复的草稿会另存为副本。").to_owned());
+                    }
+                    doc
+                } else if let Some(d) = book.data.documents.first().cloned() {
                     d
                 } else {
-                    let name = format!("{} 模型", cfg.name);
+                    let name = tf!("{} 模型", "{} model", cfg.name);
                     if scan {
                         match Document::reverse(&db, name.clone(), &cancel).await {
                             Ok(doc) => doc,
                             Err(e) => {
-                                warning = Some(format!("未读取库结构 · {e:#}"));
+                                warning = Some(tf!(
+                                    "未读取库结构 · {e}",
+                                    "Database structure not read · {e}",
+                                    e = error_text(&e)
+                                ));
                                 Document::blank(name, db.kind)
                             }
                         }
@@ -55,11 +79,14 @@ impl Studio {
                     .unwrap_or_default();
                 s.model.book = Some(book);
                 s.model.initialized = true;
+                if let Some(slot) = &mut s.model.slot {
+                    slot.draft = None;
+                }
                 s.model.open(doc, dirty);
                 s.model.select(index);
                 s.error = warning;
                 if dirty {
-                    s.message = Some("已恢复本次会话的模型草稿".into())
+                    s.message = Some(tr("已恢复本次会话的模型草稿").into())
                 }
             },
             cx,
@@ -69,7 +96,7 @@ impl Studio {
         let db = self.source();
         let initial = self.model.doc.table_names();
         self.run(
-            "加载数据表",
+            tr("加载数据表"),
             move |_| async move { db.driver.list_tables(&db.namespace).await },
             move |s, names, cx| {
                 s.picker.set(names, initial, 600);
@@ -81,15 +108,18 @@ impl Studio {
     pub(super) fn read_subset(&mut self, merge: bool, cx: &mut Context<Self>) {
         let db = self.source();
         let Some(book) = &self.model.book else { return };
-        let name = next_name(&book.data, &format!("{} 模型", self.active.config.name));
+        let name = next_name(
+            &book.data,
+            &tf!("{} 模型", "{} model", self.active.config.name),
+        );
         let selected = self.picker.selection();
         self.run(
-            "读入所选表",
+            tr("读入所选表"),
             move |cancel| async move {
                 let doc = Document::reverse_selected(&db, name, selected, &cancel).await?;
                 anyhow::ensure!(
                     !doc.entities.is_empty(),
-                    "未读取到表，请检查表是否存在以及当前账号的权限"
+                    tr("未读取到表，请检查表是否存在以及当前账号的权限")
                 );
                 Ok(doc)
             },
@@ -106,9 +136,12 @@ impl Studio {
                     s.model.replace(doc, true)
                 }
                 s.message = Some(if missing > 0 {
-                    format!("已加载 {count} 张表，另有 {missing} 张表未能读取")
+                    tf!(
+                        "已加载 {count} 张表，另有 {missing} 张表未能读取",
+                        "{count} tables loaded. {missing} more could not be read"
+                    )
                 } else {
-                    format!("已加载 {count} 张表")
+                    tf!("已加载 {count} 张表", "{count} tables loaded")
                 });
             },
             cx,
@@ -126,7 +159,7 @@ impl Studio {
         self.error = None;
         match action {
             Action::New => {
-                let name = next_name(&book.data, "新模型");
+                let name = next_name(&book.data, tr("新模型"));
                 self.model
                     .replace(Document::blank(name, self.kind().clone()), true)
             }
@@ -139,16 +172,19 @@ impl Studio {
             Action::Reverse | Action::Refresh if self.objects.len() > 600 => self.pick_tables(cx),
             Action::Reverse | Action::Refresh => {
                 let db = self.source();
-                let name = next_name(&book.data, &format!("{} 模型", self.active.config.name));
+                let name = next_name(
+                    &book.data,
+                    &tf!("{} 模型", "{} model", self.active.config.name),
+                );
                 self.run(
-                    "读取表、主键和关联",
+                    tr("读取表、主键和关联"),
                     move |cancel| async move { Document::reverse(&db, name, &cancel).await },
                     move |s, doc, cx| {
                         if action == Action::Refresh {
                             if s.revise(|d| d.refresh(doc), cx) {
                                 s.model.select(s.model.current);
                                 s.message =
-                                    Some("已合并同名表和新增表，保留本地独有的表及布局".into());
+                                    Some(tr("已合并同名表和新增表，保留本地独有的表及布局").into());
                             }
                         } else {
                             s.model.replace(doc, true)
@@ -159,6 +195,10 @@ impl Studio {
             }
             Action::Import => self.pick_model(cx),
             Action::SaveCopy => self.save_model(true, cx),
+            Action::AllPdf => {
+                let doc = self.model.doc.clone();
+                self.save_file("diagrams.pdf", move || doc.print_diagrams(), cx);
+            }
             Action::Json => match serde_json::to_string_pretty(&self.model.doc) {
                 Ok(file) => self.save_text("model.json", file, cx),
                 Err(e) => self.error = Some(e.to_string()),
@@ -182,18 +222,18 @@ impl Studio {
         let Some(book) = &self.model.book else { return };
         let name = self.model.title.read(cx).value().trim().to_owned();
         if name.is_empty() {
-            self.error = Some("在模型设置中填写名称".into());
+            self.error = Some(tr("在模型设置中填写名称").into());
             cx.notify();
             return;
         }
         let name = if copy {
-            next_name(&book.data, &format!("{name} 副本"))
+            next_name(&book.data, &tf!("{name} 副本", "{name} copy"))
         } else {
             name
         };
         if name != self.model.doc.name {
             if book.data.documents.iter().any(|d| d.name == name) {
-                self.error = Some("同名模型已经存在，请更换名称或打开该模型".into());
+                self.error = Some(tr("同名模型已经存在，请更换名称或打开该模型").into());
                 cx.notify();
                 return;
             }
@@ -219,7 +259,7 @@ impl Studio {
         }
         self.writing = true;
         self.run(
-            "写入本地模型",
+            tr("写入本地模型"),
             move |_| async move {
                 for d in &book.data.documents {
                     d.validate()?
@@ -231,9 +271,13 @@ impl Studio {
                 s.model.dirty = remove;
                 s.model.compare = None;
                 s.message = Some(if remove {
-                    "已移除本地模型，仍可将草稿另存为新模型".into()
+                    tr("已移除本地模型，仍可将草稿另存为新模型").into()
                 } else {
-                    format!("已保存到本机 · {}", s.model.doc.name)
+                    tf!(
+                        "已保存到本机 · {}",
+                        "Saved on this computer · {}",
+                        s.model.doc.name
+                    )
                 });
             },
             cx,
@@ -244,7 +288,7 @@ impl Studio {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("打开 SQL 文件、模型或数据字典 JSON".into()),
+            prompt: Some(tr("打开 SQL 文件、模型或数据字典 JSON").into()),
         });
         let db = self.kind().clone();
         let runtime = self.runtime.clone();
@@ -271,48 +315,39 @@ impl Studio {
                         }
                         let n = d.warnings.len();
                         s.model.replace(d, true);
-                        s.message = Some(format!(
-                            "已导入本地模型 · {n} 条提示，可在 SQL 与比较中查看"
+                        s.message = Some(tf!(
+                            "已导入本地模型 · {n} 条提示，可在 SQL 与比较中查看",
+                            "Imported as a local model · {n} notices, shown in SQL and comparison"
                         ))
                     }
                     Ok(None) => {}
-                    Err(e) => s.error = Some(format!("无法读取模型 · {e:#}")),
+                    Err(e) => {
+                        s.error = Some(tf!(
+                            "无法读取模型 · {e}",
+                            "Cannot read the model · {e}",
+                            e = error_text(&e)
+                        ))
+                    }
                 }
                 cx.notify()
             });
         })
         .detach();
     }
-    fn save_drawing(&self, kind: FileKind, cx: &mut Context<Self>) {
+    fn save_drawing(&mut self, kind: FileKind, cx: &mut Context<Self>) {
         let name = format!("diagram.{}", kind.extension());
-        let prompt = cx.prompt_for_new_path(std::path::Path::new("."), Some(&name));
         let doc = self.model.doc.clone();
-        let runtime = self.runtime.clone();
-        cx.spawn(async move |this, cx| {
-            let result = async {
-                let Some(path) = prompt.await?? else {
-                    return Ok(None);
-                };
-                let label = path.display().to_string();
-                runtime
-                    .run_blocking(move || {
-                        let raw = model::render_graphic(kind, doc.drawing().svg())?;
-                        write_atomic(&path, &raw)
-                    })
-                    .await?;
-                Ok::<_, anyhow::Error>(Some(label))
-            }
-            .await;
-            let _ = this.update(cx, |s, cx| {
-                match result {
-                    Ok(Some(label)) => s.message = Some(format!("已导出关系图 · {label}")),
-                    Err(e) => s.error = Some(format!("导出失败 · {e:#}")),
-                    _ => {}
-                }
-                cx.notify()
-            });
-        })
-        .detach()
+        let sheet = self.model.sheet;
+        self.save_file(
+            &name,
+            move || {
+                let page = sheet
+                    .map(|i| doc.pages.get(i).context(tr("图页不存在")))
+                    .transpose()?;
+                render_graphic(kind, doc.diagram(page).svg())
+            },
+            cx,
+        );
     }
     pub(super) fn make_script(&mut self) {
         let m = &mut self.model;
@@ -325,12 +360,13 @@ impl Studio {
                 m.output = Some(script);
                 self.error = None
             }
-            Err(e) => self.error = Some(format!("{e:#}")),
+            Err(e) => self.error = Some(error_text(&e)),
         }
     }
     fn diff_model(&mut self, cx: &mut Context<Self>) {
         let db = self.source();
         let m = &mut self.model;
+        let allow_drop = m.allow_drop_sync;
         let other = m
             .compare
             .and_then(|i| m.book.as_ref()?.data.documents.get(i).cloned());
@@ -338,7 +374,7 @@ impl Studio {
         m.output = None;
         m.script_target = db.kind.clone();
         self.run(
-            "正在比较模型",
+            tr("正在比较模型"),
             move |token| async move {
                 let to = match other {
                     Some(d) => d,
@@ -350,20 +386,20 @@ impl Studio {
                             names.retain(|v| wanted.contains(v));
                         }
                         let mut to =
-                            Document::reverse_selected(&db, "当前数据库".into(), names, &token)
+                            Document::reverse_selected(&db, tr("当前数据库").into(), names, &token)
                                 .await?;
                         if subset {
                             to.warnings
-                                .push("当前库超过 600 张表，仅比较与模型同名的表。".into());
+                                .push(tr("当前库超过 600 张表，仅比较与模型同名的表。").into());
                         }
                         to
                     }
                 };
-                doc.difference(&db, &to)
+                doc.difference(&db, &to, allow_drop)
             },
             |s, script, _| {
                 s.model.output = Some(script);
-                s.model.details = true;
+                s.model.details = false;
             },
             cx,
         )
@@ -375,7 +411,7 @@ impl Studio {
         cx: &mut Context<Self>,
     ) -> Div {
         let m = &self.model;
-        let mut names = vec!["当前数据库".into()];
+        let mut names = vec![tr("当前数据库").into()];
         if let Some(b) = &m.book {
             names.extend(b.data.documents.iter().map(|d| d.name.clone()))
         }
@@ -384,11 +420,8 @@ impl Studio {
             .child(choice(
                 "model-engine",
                 if compact { 104. } else { 135. },
-                engine_name(&m.script_target),
-                engine_list()
-                    .iter()
-                    .map(|v| engine_name(v).into())
-                    .collect(),
+                m.script_target.info().name,
+                engine_list().iter().map(|v| v.info().name.into()).collect(),
                 cx,
                 |s, i, _, _| {
                     s.model.script_target = engine_list()[i].clone();
@@ -396,7 +429,7 @@ impl Studio {
                 },
             ))
             .child(
-                tool("model-create-sql", I::FileCode, "建表脚本").on_click(cx.listener(
+                tool("model-create-sql", I::FileCode, tr("建表脚本")).on_click(cx.listener(
                     |s, _, _, cx| {
                         s.make_script();
                         cx.notify()
@@ -416,8 +449,16 @@ impl Studio {
                 },
             ))
             .child(
-                tool("model-diff", I::ArrowLeftRight, "比较差异")
+                tool("model-diff", I::ArrowLeftRight, tr("双向同步"))
                     .on_click(cx.listener(|s, _, _, cx| s.diff_model(cx))),
+            )
+            .child(
+                switch("model-allow-drop", tr("允许删除"), m.allow_drop_sync).on_click(
+                    cx.listener(|s, _, _, cx| {
+                        s.model.allow_drop_sync = !s.model.allow_drop_sync;
+                        cx.notify();
+                    }),
+                ),
             )
             .child(div().flex_1())
             .when_some(m.output.as_ref(), |row, v| {
@@ -427,9 +468,9 @@ impl Studio {
                             "model-detail",
                             I::List,
                             if m.details && m.output.is_some() {
-                                "查看 SQL"
+                                tr("查看 SQL")
                             } else {
-                                "查看提示"
+                                tr("查看提示")
                             },
                         )
                         .on_click(cx.listener(|s, _, _, cx| {
@@ -453,9 +494,11 @@ impl Studio {
                 ))
                 .child(
                     footer()
-                        .child(caption("仅生成新增表和可空字段，其他差异请手动核对。").truncate())
+                        .child(
+                            caption(tr("仅生成新增表和可空字段，其他差异请手动核对。")).truncate(),
+                        )
                         .child(div().flex_1())
-                        .child(tool("model-report", I::FileDown, "保存报告").on_click(
+                        .child(tool("model-report", I::FileDown, tr("保存报告")).on_click(
                             cx.listener(move |s, _, _, cx| {
                                 s.save_text("comparison.txt", output.warnings.join("\n"), cx)
                             }),
@@ -466,16 +509,17 @@ impl Studio {
         if output.sql.is_empty() {
             return out.child(blank(
                 I::FileCode,
-                "没有需要执行的 SQL",
-                "可切换目标并比较，或重新生成建表脚本。",
+                tr("没有需要执行的 SQL"),
+                tr("可切换目标并比较，或重新生成建表脚本。"),
             ));
         }
         let same = &m.script_target == self.kind();
         let warning = output.warnings.len();
         out = out.child(self.sql_preview(&output.sql, w, cx));
         if warning > 0 {
-            out = out.child(table_header().child(caption(format!(
-                "{warning} 条提示 · 请先核对类型、约束和默认值"
+            out = out.child(table_header().child(caption(tf!(
+                "{warning} 条提示 · 请先核对类型、约束和默认值",
+                "{warning} notices · check types, constraints and defaults first"
             ))))
         }
         if same {
@@ -483,10 +527,10 @@ impl Studio {
         } else {
             out.child(
                 footer()
-                    .child(caption("目标方言与当前连接不同"))
+                    .child(caption(tr("目标方言与当前连接不同")))
                     .child(div().flex_1())
                     .child(
-                        tool("save-conversion", I::Download, "保存 SQL").on_click(cx.listener(
+                        tool("save-conversion", I::Download, tr("保存 SQL")).on_click(cx.listener(
                             move |s, _, _, cx| s.save_text("converted.sql", output.sql.clone(), cx),
                         )),
                     ),

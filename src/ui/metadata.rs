@@ -1,12 +1,16 @@
 //! Load or compare table definitions and resolve diagram relationships.
 use super::*;
+use crate::{
+    engine::CatalogScope,
+    i18n::{tf, tr},
+};
 
 impl Workspace {
     pub(super) fn load_structure(&mut self, cx: &mut Context<Self>) {
-        *self.notice.lock() = "正在读取表结构…".into();
+        *self.notice.lock() = tr("正在读取表结构…").into();
         let (Some(active), Some(table)) = (self.active.clone(), self.selected_table.lock().clone())
         else {
-            *self.notice.lock() = "请选择要查看结构的表".into();
+            *self.notice.lock() = tr("请选择要查看结构的表").into();
             return;
         };
         *self.schema_diffs.lock() = None;
@@ -33,13 +37,19 @@ impl Workspace {
                     }
                     completion_provider.cache_schema(&value);
                     *schema.lock() = Some(value);
-                    *notice.lock() = format!("已读取 {table_label} 的表结构")
+                    *notice.lock() = tf!(
+                        "已读取 {table_label} 的表结构",
+                        "Structure of {table_label} loaded"
+                    )
                 }
                 Ok(Err(e)) | Err(e) => {
                     if latest_revision.load(Ordering::Relaxed) != request_revision {
                         return;
                     }
-                    *notice.lock() = format!("获取表结构失败 · {e}")
+                    *notice.lock() = tf!(
+                        "获取表结构失败 · {e}",
+                        "Could not get the table structure · {e}"
+                    )
                 }
             };
             let _ = this.update(cx, |_, cx| cx.notify());
@@ -50,35 +60,31 @@ impl Workspace {
     pub(super) fn compare_table_across_schemas(&mut self, cx: &mut Context<Self>) {
         let (Some(active), Some(table)) = (self.active.clone(), self.selected_table.lock().clone())
         else {
-            *self.notice.lock() = "结构对比前请先选择表".into();
+            *self.notice.lock() = tr("结构对比前请先选择表").into();
             cx.notify();
             return;
         };
         if self.selected_table_is_view {
-            *self.notice.lock() = "视图暂不支持结构对比".into();
+            *self.notice.lock() = tr("视图暂不支持结构对比").into();
             cx.notify();
             return;
         }
-        if !matches!(
-            active.config.kind,
-            DatabaseKind::Postgres | DatabaseKind::Mysql
-        ) {
-            *self.notice.lock() = "结构对比支持 PostgreSQL Schema 和 MySQL 数据库".into();
+        let Some(scope) = active.config.kind.compares() else {
+            *self.notice.lock() = tr("结构对比支持 PostgreSQL Schema 和 MySQL 数据库").into();
             cx.notify();
             return;
-        }
+        };
         let kind = active.config.kind.clone();
         let source_schema = active.config.catalog_namespace().to_owned();
-        let targets = if kind == DatabaseKind::Postgres {
-            self.schemas.iter()
-        } else {
-            self.databases.iter()
+        let targets = match scope {
+            CatalogScope::Schemas => self.schemas.iter(),
+            CatalogScope::Databases => self.databases.iter(),
         }
         .filter(|schema| schema.as_str() != source_schema)
         .cloned()
         .collect::<Vec<_>>();
         if targets.is_empty() {
-            *self.notice.lock() = "当前连接没有其他可比较的数据库或 Schema".into();
+            *self.notice.lock() = tr("当前连接没有其他可比较的数据库或 Schema").into();
             cx.notify();
             return;
         }
@@ -94,8 +100,8 @@ impl Workspace {
         let runtime = self.runtime.clone();
         let queried_table = table.clone();
         let kind_for_diff = kind.clone();
-        let scope_label = if kind == DatabaseKind::Mysql {
-            "数据库"
+        let scope_label = if scope == CatalogScope::Databases {
+            tr("数据库")
         } else {
             " Schema "
         };
@@ -137,24 +143,32 @@ impl Workspace {
                 Ok(Ok(diffs)) => {
                     let count = diffs.len();
                     *diff_result.lock() = Some(diffs);
-                    *notice.lock() =
-                        format!("已对比 {count} 个{completion_scope}中的 {completion_table}");
+                    *notice.lock() = tf!(
+                        "已对比 {count} 个{completion_scope}中的 {completion_table}",
+                        "Compared {completion_table} in {count} {completion_scope}"
+                    );
                 }
                 Ok(Err(error)) | Err(error) => {
                     *diff_result.lock() = None;
-                    *notice.lock() = format!("结构对比失败 · {error}");
+                    *notice.lock() = tf!(
+                        "结构对比失败 · {error}",
+                        "Structure comparison failed · {error}"
+                    );
                 }
             }
             let _ = this.update(cx, |_, cx| cx.notify());
         })
         .detach();
-        *self.notice.lock() = format!("正在对比不同{scope_label}中的 {table}…");
+        *self.notice.lock() = tf!(
+            "正在对比不同{scope_label}中的 {table}…",
+            "Comparing {table} across {scope_label}…"
+        );
         cx.notify();
     }
 
     pub(super) fn generate_er_diagram(&mut self, cx: &mut Context<Self>) {
         let Some(active) = self.active.clone() else {
-            *self.notice.lock() = "生成关系图前请先连接数据库".into();
+            *self.notice.lock() = tr("生成关系图前请先连接数据库").into();
             cx.notify();
             return;
         };
@@ -190,18 +204,23 @@ impl Workspace {
                     let table_count = diagram.tables.len();
                     let relation_count = diagram.relationships.len();
                     *diagram_state.lock() = Some(diagram);
-                    *notice.lock() =
-                        format!("关系图 · {table_count} 张表，{relation_count} 条关系");
+                    *notice.lock() = tf!(
+                        "关系图 · {table_count} 张表，{relation_count} 条关系",
+                        "Diagram · {table_count} tables, {relation_count} relationships"
+                    );
                 }
                 Ok(Err(error)) | Err(error) => {
                     *diagram_state.lock() = None;
-                    *notice.lock() = format!("生成关系图失败 · {error}");
+                    *notice.lock() = tf!(
+                        "生成关系图失败 · {error}",
+                        "Could not create the diagram · {error}"
+                    );
                 }
             }
             let _ = this.update(cx, |_, cx| cx.notify());
         })
         .detach();
-        *self.notice.lock() = "正在读取表结构并生成关系图…".into();
+        *self.notice.lock() = tr("正在读取表结构并生成关系图…").into();
         cx.notify();
     }
 }

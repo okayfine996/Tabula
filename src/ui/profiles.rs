@@ -3,24 +3,94 @@ use secrecy::ExposeSecret;
 use zeroize::Zeroizing;
 
 use super::*;
-use crate::config::{connection::ConnectionInput, credentials, ssh::SshAuth};
+use crate::{
+    config::{connection::ConnectionInput, credentials, ssh::SshAuth},
+    engine::FormKind,
+    i18n::{tf, tr},
+};
 
 impl Workspace {
     pub(super) fn duplicate_connection(&mut self, index: usize, cx: &mut Context<Self>) {
         let Some(mut duplicate) = self.configs.get(index).cloned() else {
             return;
         };
-        let original_id = duplicate.id.clone();
+        duplicate.name = format!("{} Copy", duplicate.name);
+        self.copy_connection(
+            index,
+            duplicate,
+            cx,
+            |workspace, copy, password_copied, _| {
+                let name = &copy.name;
+                *workspace.notice.lock() = if password_copied {
+                    tf!(
+                        "已复制连接和系统凭据 · {name}",
+                        "Connection and system credentials duplicated · {name}"
+                    )
+                } else {
+                    tf!("已复制连接 · {name}", "Connection duplicated · {name}")
+                };
+            },
+        );
+    }
+
+    /// Adds another set of settings to a connection, with the current ones as a start, and opens
+    /// it for editing.
+    pub(super) fn add_connection_profile(
+        &mut self,
+        index: usize,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(source) = self.configs.get(index) else {
+            return;
+        };
+        let parent = sidebar::profile_parent(&self.configs, source).unwrap_or(source);
+        let mut profile = source.clone();
+        profile.profile_of = Some(parent.id.clone());
+        profile.name = profile_name(&self.configs, parent);
+        let handle = window.window_handle();
+        self.copy_connection(index, profile, cx, move |_, copy, _, cx| {
+            let workspace = cx.entity();
+            // The form needs the window, which the entity update does not have.
+            cx.defer(move |cx| {
+                let _ = handle.update(cx, |_, window, cx| {
+                    workspace.update(cx, |s, cx| s.edit_connection(&copy, window, cx));
+                });
+            });
+        });
+    }
+
+    pub(super) fn detach_connection_profile(&mut self, index: usize, cx: &mut Context<Self>) {
+        let mut updated = self.configs.clone();
+        let Some(config) = updated.get_mut(index) else {
+            return;
+        };
+        config.folder =
+            sidebar::profile_parent(&self.configs, config).and_then(|parent| parent.folder.clone());
+        config.profile_of = None;
+        self.persist_reordered_connections(updated, cx);
+    }
+
+    /// Saves `copy` under a new id together with the stored credentials of the connection at
+    /// `index`.
+    fn copy_connection(
+        &mut self,
+        index: usize,
+        mut copy: ConnectionConfig,
+        cx: &mut Context<Self>,
+        done: impl FnOnce(&mut Self, ConnectionConfig, bool, &mut Context<Self>) + 'static,
+    ) {
+        let Some(original_id) = self.configs.get(index).map(|c| c.id.clone()) else {
+            return;
+        };
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        duplicate.id = format!("{}-copy-{stamp}", original_id);
-        duplicate.name = format!("{} Copy", duplicate.name);
-        duplicate.is_demo = false;
+        copy.id = format!("{original_id}-copy-{stamp}");
+        copy.is_demo = false;
         let mut updated = self.configs.clone();
-        updated.push(duplicate.clone());
-        let duplicate_name = duplicate.name.clone();
+        updated.push(copy.clone());
         let runtime = self.runtime.clone();
         let notice = self.notice.clone();
         let revision = self
@@ -29,32 +99,30 @@ impl Workspace {
             + 1;
         let latest_revision = self.connection_persist_revision.clone();
         cx.spawn(async move |this, cx| {
+            let saved = copy.clone();
             let result = runtime
                 .run_blocking(move || -> anyhow::Result<(Vec<ConnectionConfig>, bool)> {
                     let _credential_guard = keyring::credential_write_lock();
-                    let (changes, password_copied) =
-                        credentials::for_copy(&original_id, &duplicate)?;
+                    let (changes, password_copied) = credentials::for_copy(&original_id, &saved)?;
                     persist_profiles(&updated, &changes, revision, &latest_revision)?;
                     Ok((updated, password_copied))
                 })
                 .await;
-            match result {
-                Ok((updated, password_copied)) => {
-                    let _ = this.update(cx, |workspace, cx| {
+            let _ = this.update(cx, |workspace, cx| {
+                match result {
+                    Ok((updated, password_copied)) => {
                         workspace.configs = updated;
-                        *notice.lock() = if password_copied {
-                            format!("已复制连接和系统凭据 · {duplicate_name}")
-                        } else {
-                            format!("已复制连接 · {duplicate_name}")
-                        };
-                        cx.notify();
-                    });
+                        done(workspace, copy, password_copied, cx);
+                    }
+                    Err(error) => {
+                        *notice.lock() = tf!(
+                            "复制连接失败 · {error}",
+                            "Could not duplicate the connection · {error}"
+                        );
+                    }
                 }
-                Err(error) => {
-                    *notice.lock() = format!("复制连接失败 · {error}");
-                    let _ = this.update(cx, |_, cx| cx.notify());
-                }
-            }
+                cx.notify();
+            });
         })
         .detach();
         cx.notify();
@@ -83,6 +151,13 @@ impl Workspace {
         else {
             return;
         };
+        // Profiles stay below their connection, wherever that one is.
+        if [source_index, target_index]
+            .iter()
+            .any(|&i| sidebar::profile_parent(&self.configs, &self.configs[i]).is_some())
+        {
+            return;
+        }
         let mut updated = self.configs.clone();
         let mut moving = updated.remove(source_index);
         let insert_index = if source_index < target_index {
@@ -111,7 +186,9 @@ impl Workspace {
             return;
         };
         let normalized_folder = (folder != "Ungrouped").then(|| folder.to_string());
-        if self.configs[source_index].folder == normalized_folder {
+        if self.configs[source_index].folder == normalized_folder
+            || sidebar::profile_parent(&self.configs, &self.configs[source_index]).is_some()
+        {
             return;
         }
         let mut updated = self.configs.clone();
@@ -132,7 +209,7 @@ impl Workspace {
             .cloned()
             .collect::<Vec<_>>();
         self.configs = updated;
-        self.persist_connection_configs(saved, "无法保存连接顺序", "已保存连接顺序", cx);
+        self.persist_connection_configs(saved, tr("无法保存连接顺序"), tr("已保存连接顺序"), cx);
         cx.notify();
     }
 
@@ -141,19 +218,19 @@ impl Workspace {
             return;
         }
         if self.grid_locked() {
-            *self.notice.lock() = "切换只读前请完成当前操作并处理表格修改".into();
+            *self.notice.lock() = tr("切换只读前请完成当前操作并处理表格修改").into();
             cx.notify();
             return;
         }
         let Some(active) = &mut self.active else {
-            *self.notice.lock() = "请先连接数据库".into();
+            *self.notice.lock() = tr("请先连接数据库").into();
             return;
         };
         if active.config.read_only == enabled {
             return;
         }
-        let reopen = active.config.kind == DatabaseKind::Odbc
-            || active.config.kind == DatabaseKind::Sqlite
+        let reopen = active.config.kind.info().form == FormKind::Dsn
+            || active.config.kind.info().form == FormKind::File
                 && !active.config.is_demo
                 && active
                     .config
@@ -181,13 +258,13 @@ impl Workspace {
             .collect();
         self.persist_connection_configs(
             saved,
-            "无法保存只读设置",
+            tr("无法保存只读设置"),
             if reopen {
                 ""
             } else if enabled {
-                "当前连接已切换为只读"
+                tr("当前连接已切换为只读")
             } else {
-                "当前连接已允许读写"
+                tr("当前连接已允许读写")
             },
             cx,
         );
@@ -199,12 +276,12 @@ impl Workspace {
 
     pub(super) fn set_active_safe_mode(&mut self, enabled: bool, cx: &mut Context<Self>) {
         if self.is_running || self.is_importing || self.export_cancel.is_some() {
-            *self.notice.lock() = "操作完成后才能切换安全模式".into();
+            *self.notice.lock() = tr("操作完成后才能切换安全模式").into();
             cx.notify();
             return;
         }
         let Some(active) = &mut self.active else {
-            *self.notice.lock() = "请先连接数据库".into();
+            *self.notice.lock() = tr("请先连接数据库").into();
             return;
         };
         active.config.safe_mode = enabled;
@@ -222,11 +299,11 @@ impl Workspace {
             .collect();
         self.persist_connection_configs(
             saved,
-            "无法保存安全模式设置",
+            tr("无法保存安全模式设置"),
             if enabled {
-                "已开启安全模式，高风险操作需要确认"
+                tr("已开启安全模式，高风险操作需要确认")
             } else {
-                "已关闭安全模式，高风险 SQL 将直接执行"
+                tr("已关闭安全模式，高风险 SQL 将直接执行")
             },
             cx,
         );
@@ -278,10 +355,16 @@ impl Workspace {
                                     }
                                     cx.notify();
                                 });
-                                format!("{failure_context} · {error}。已恢复保存的连接配置")
+                                tf!(
+                                    "{failure_context} · {error}。已恢复保存的连接配置",
+                                    "{failure_context} · {error}. The saved connection settings \
+                                     were restored"
+                                )
                             }
-                            Err(reload_error) => format!(
-                                "{failure_context} · {error}。重新加载配置失败 · {reload_error}"
+                            Err(reload_error) => tf!(
+                                "{failure_context} · {error}。重新加载配置失败 · {reload_error}",
+                                "{failure_context} · {error}. Could not reload the settings · \
+                                 {reload_error}"
                             ),
                         }
                     } else {
@@ -304,23 +387,20 @@ impl Workspace {
         self.overlay_feedback = None;
         self.connection_page = connections::ConnectionPage::General;
         self.ssh_form = connections::SshForm::new(config.ssh_tunnel.as_ref(), window, cx);
+        self.tunnel_form = connections::TunnelForm::new(Some(config), window, cx);
         self.form_uri_mode = false;
         self.form_revision += 1;
         self.form_test = None;
         self.editing_connection_id = Some(config.id.clone());
-        self.connection_form_kind = match config.kind {
-            DatabaseKind::Sqlite => 0,
-            DatabaseKind::Postgres => 1,
-            DatabaseKind::Mysql => 2,
-            DatabaseKind::Clickhouse => 3,
-            DatabaseKind::Redis => 4,
-            DatabaseKind::SqlServer => 5,
-            DatabaseKind::MongoDb => 6,
-            DatabaseKind::Odbc => 7,
-        };
-        self.redis_form = (config.kind == DatabaseKind::Redis)
+        self.connection_form_kind = config.kind.clone();
+        let form = config.kind.info().form;
+        self.redis_form = (form == FormKind::Redis)
             .then(|| connections::RedisForm::new(config.uri_options.as_deref(), window, cx));
-        if config.kind == DatabaseKind::Odbc {
+        self.oracle_form =
+            (form == FormKind::Oracle).then(|| connections::OracleForm::new(Some(config)));
+        self.snowflake_form = (form == FormKind::Snowflake)
+            .then(|| connections::SnowflakeForm::new(config.uri_options.as_deref(), window, cx));
+        if form == FormKind::Dsn {
             self.list_odbc_sources(cx);
         }
         self.connection_form_read_only = config.read_only;
@@ -333,16 +413,12 @@ impl Workspace {
             })
         };
         self.connection_ssl_mode = match config.ssl_mode.to_ascii_lowercase().as_str() {
-            _ if config.kind == DatabaseKind::MongoDb
+            _ if form == FormKind::Mongo
                 && mongo_tls("tls").is_some_and(|v| v.eq_ignore_ascii_case("false")) =>
             {
                 4
             }
-            "require" | "required"
-                if !matches!(config.kind, DatabaseKind::Mysql | DatabaseKind::Postgres) =>
-            {
-                3
-            }
+            "require" | "required" if !config.kind.info().negotiates_tls => 3,
             "require" | "required" => 1,
             "verify-ca" | "verify_ca" => 2,
             "verify-full" | "verify_identity" | "verify-identity" => 3,
@@ -369,7 +445,7 @@ impl Workspace {
         );
         set(
             &self.fields.connection_host,
-            if config.kind == DatabaseKind::Odbc {
+            if form == FormKind::Dsn {
                 config.schema.clone().unwrap_or_default()
             } else {
                 config.host.clone().unwrap_or_default()
@@ -385,7 +461,12 @@ impl Workspace {
         );
         set(
             &self.fields.connection_database,
-            config.database.clone().unwrap_or_default(),
+            self.oracle_form
+                .as_ref()
+                .and_then(connections::OracleForm::sid)
+                .or(config.database.as_deref())
+                .unwrap_or_default()
+                .to_owned(),
         );
         set(
             &self.fields.connection_path,
@@ -429,7 +510,7 @@ impl Workspace {
             .as_ref()
             .is_some_and(|id| !self.configs.iter().any(|item| &item.id == id))
         {
-            *self.notice.lock() = "保存前该连接已被移除".into();
+            *self.notice.lock() = tr("保存前该连接已被移除").into();
             cx.notify();
             return;
         }
@@ -439,7 +520,7 @@ impl Workspace {
             ssh_secret,
         } = input;
         config.read_only = requested_read_only;
-        config.prompt_password = self.prompt_password && config.kind != DatabaseKind::Sqlite;
+        config.prompt_password = self.prompt_password && config.kind.info().has_login();
         let old = editing_connection_id
             .as_deref()
             .and_then(|id| self.configs.iter().find(|item| item.id == id));
@@ -453,10 +534,18 @@ impl Workspace {
             && (ssh_secret.is_some() || old.is_none_or(|old| old.ssh_tunnel != config.ssh_tunnel))
         {
             self.overlay_feedback =
-                Some("请填写 SSH 密码，跳板机或认证方式变更后需重新输入".into());
+                Some(tr("请填写 SSH 密码，跳板机或认证方式变更后需重新输入").into());
             cx.notify();
             return;
         }
+        let (tunnel_secret, proxy_password) = match self.tunnel_form.apply_to(&mut config, cx) {
+            Ok(secrets) => secrets,
+            Err(error) => {
+                self.overlay_feedback = Some(error.to_string());
+                cx.notify();
+                return;
+            }
+        };
         let transient = config.prompt_password.then(|| {
             Zeroizing::new(
                 password
@@ -468,6 +557,7 @@ impl Workspace {
         self.form_test = None;
         self.form_revision = self.form_revision.wrapping_add(1);
         self.clear_connection_secrets(window, cx);
+        self.tunnel_form.clear_secrets(window, cx);
         self.connection_form_open = false;
         if let Some(existing) = editing_connection_id
             .as_deref()
@@ -476,6 +566,7 @@ impl Workspace {
             config.id = existing.id.clone();
             config.environment = existing.environment.clone();
             config.folder = existing.folder.clone();
+            config.profile_of = existing.profile_of.clone();
             config.safe_mode = existing.safe_mode;
             config.is_demo = existing.is_demo;
         } else {
@@ -509,7 +600,13 @@ impl Workspace {
             updated.push(config.clone());
         }
         let old = self.configs.iter().find(|item| item.id == config.id);
-        let changes = credentials::for_edit(old, &config, password, ssh_secret);
+        let mut changes = credentials::for_edit(old, &config, password, ssh_secret);
+        changes.extend(credentials::for_transport_edit(
+            old,
+            &config,
+            tunnel_secret,
+            proxy_password,
+        ));
         let revision = self
             .connection_persist_revision
             .fetch_add(1, Ordering::Relaxed)
@@ -532,9 +629,9 @@ impl Workspace {
                         workspace.configs = updated;
                         workspace.editing_connection_id = None;
                         *notice.lock() = if is_editing {
-                            "已更新连接，重新连接后生效".into()
+                            tr("已更新连接，重新连接后生效").into()
                         } else {
-                            "连接已保存".into()
+                            tr("连接已保存").into()
                         };
                         if connect_on_save
                             && let Some(config) =
@@ -546,12 +643,27 @@ impl Workspace {
                     });
                 }
                 Err(error) => {
-                    *notice.lock() = format!("保存连接失败 · {error}");
+                    *notice.lock() = tf!(
+                        "保存连接失败 · {error}",
+                        "Could not save the connection · {error}"
+                    );
                     let _ = this.update(cx, |_, cx| cx.notify());
                 }
             }
         })
         .detach();
+    }
+}
+
+/// The first free name of the form `Shop · 2`.
+fn profile_name(configs: &[ConnectionConfig], parent: &ConnectionConfig) -> String {
+    let mut number = 2_u32;
+    loop {
+        let name = format!("{} · {number}", parent.name);
+        if !configs.iter().any(|config| config.name == name) {
+            return name;
+        }
+        number += 1;
     }
 }
 
@@ -569,7 +681,7 @@ fn persist_profiles(
     credentials::commit_locked(changes, || {
         anyhow::ensure!(
             connection::save_connections_if_current_locked(&saved, revision, latest_revision)?,
-            "连接列表已更改，请重试"
+            tr("连接列表已更改，请重试")
         );
         Ok(())
     })?;
