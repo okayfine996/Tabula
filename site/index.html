@@ -1,0 +1,209 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; script-src 'self'; font-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'">
+  <title>Tabula, a desktop client for open-source databases</title>
+  <meta name="description" content="Edit data, read the generated SQL, then commit. A free, native desktop client for PostgreSQL, MySQL, MariaDB, SQLite, ClickHouse, MongoDB and Redis on macOS, Windows and Linux.">
+  <meta name="theme-color" content="#00584f">
+  <link rel="canonical" href="https://okayfine996.github.io/Tabula/">
+  <link rel="alternate" hreflang="en" href="https://okayfine996.github.io/Tabula/">
+  <link rel="alternate" hreflang="zh-CN" href="https://okayfine996.github.io/Tabula/zh/">
+  <link rel="alternate" hreflang="x-default" href="https://okayfine996.github.io/Tabula/">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Tabula, a desktop client for open-source databases">
+  <meta property="og:description" content="Edit data, read the generated SQL, then commit. A free, native desktop client for PostgreSQL, MySQL, MariaDB, SQLite, ClickHouse, MongoDB and Redis on macOS, Windows and Linux.">
+  <meta property="og:url" content="https://okayfine996.github.io/Tabula/">
+  <meta property="og:image" content="https://okayfine996.github.io/Tabula/assets/social-en.png">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="icon" href="assets/icon.svg" type="image/svg+xml">
+  <link rel="preload" href="assets/archivo.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="assets/site.css">
+  <script src="assets/site.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="hero">
+    <nav class="wrap bar">
+      <a class="brand" href="./"><svg viewBox="0 0 28 28" aria-hidden="true"><path fill="#fff" d="M2 3h24l-3.25 5.500H2z"/><path fill="#5fe0cf" d="M10.500 10h6.100v15l-6.100-3.500zM17.800 10h4.950L17.800 15z"/></svg>Tabula</a>
+      <a class="wide" href="#databases">Databases</a>
+      <a class="wide" href="#tools">Tools</a>
+      <a href="#download">Download</a>
+      <a href="zh/" lang="zh-CN" hreflang="zh-CN">中文</a>
+    </nav>
+    <div class="wrap">
+      <h1>See every change before your database does</h1>
+      <div class="pitch">
+        <p>Tabula is a free, open-source desktop client for PostgreSQL, MySQL, SQLite, ClickHouse, MongoDB and Redis. It runs natively on macOS, Windows and Linux.</p>
+        <div class="actions">
+          <a class="button solid" href="#download">Get Tabula</a>
+          <a class="button line" href="https://github.com/okayfine996/Tabula">View the source</a>
+        </div>
+      </div>
+      <div class="demo" data-first="199" data-empty="Change an amount or a status. The SQL shows up here, and nothing is written until you commit." data-none="No changes" data-staged-one="1 row staged" data-staged-many="{n} rows staged" data-written-one="1 row committed" data-written-many="{n} rows committed" data-discarded="Changes discarded" data-invalid="Enter a number with up to two decimals">
+        <div class="demo-head"><strong>orders</strong><span>Change an amount or a status</span></div>
+        <div class="demo-body">
+          <table class="grid" aria-label="Sample orders that you can edit">
+            <thead><tr><th scope="col">id</th><th class="key" scope="col">customer_id</th><th class="key" scope="col">product_id</th><th scope="col">amount</th><th scope="col">status</th></tr></thead>
+            <tbody>
+            <tr>
+              <td data-key="id">10001</td>
+              <td class="key" data-key="customer_id">3</td>
+              <td class="key" data-key="product_id">12</td>
+              <td class="cell"><input name="amount" value="429" inputmode="decimal" autocomplete="off" maxlength="11" aria-label="Amount of order 10001" disabled></td>
+              <td class="cell"><select name="status" autocomplete="off" aria-label="Status of order 10001" disabled><option>pending</option><option>paid</option><option selected>shipped</option><option>completed</option><option>refunded</option></select></td>
+            </tr>
+            <tr>
+              <td data-key="id">10002</td>
+              <td class="key" data-key="customer_id">11</td>
+              <td class="key" data-key="product_id">3</td>
+              <td class="cell"><input name="amount" value="229" inputmode="decimal" autocomplete="off" maxlength="11" aria-label="Amount of order 10002" disabled></td>
+              <td class="cell"><select name="status" autocomplete="off" aria-label="Status of order 10002" disabled><option>pending</option><option selected>paid</option><option>shipped</option><option>completed</option><option>refunded</option></select></td>
+            </tr>
+            <tr>
+              <td data-key="id">10003</td>
+              <td class="key" data-key="customer_id">6</td>
+              <td class="key" data-key="product_id">11</td>
+              <td class="cell"><input name="amount" value="219" inputmode="decimal" autocomplete="off" maxlength="11" aria-label="Amount of order 10003" disabled></td>
+              <td class="cell"><select name="status" autocomplete="off" aria-label="Status of order 10003" disabled><option>pending</option><option>paid</option><option>shipped</option><option selected>completed</option><option>refunded</option></select></td>
+            </tr>
+            <tr>
+              <td data-key="id">10004</td>
+              <td class="key" data-key="customer_id">1</td>
+              <td class="key" data-key="product_id">2</td>
+              <td class="cell"><input name="amount" value="128.5" inputmode="decimal" autocomplete="off" maxlength="11" aria-label="Amount of order 10004" disabled></td>
+              <td class="cell"><select name="status" autocomplete="off" aria-label="Status of order 10004" disabled><option>pending</option><option selected>paid</option><option>shipped</option><option>completed</option><option>refunded</option></select></td>
+            </tr>
+            <tr>
+              <td data-key="id">10005</td>
+              <td class="key" data-key="customer_id">9</td>
+              <td class="key" data-key="product_id">10</td>
+              <td class="cell"><input name="amount" value="78" inputmode="decimal" autocomplete="off" maxlength="11" aria-label="Amount of order 10005" disabled></td>
+              <td class="cell"><select name="status" autocomplete="off" aria-label="Status of order 10005" disabled><option>pending</option><option>paid</option><option selected>shipped</option><option>completed</option><option>refunded</option></select></td>
+            </tr>
+            <tr>
+              <td data-key="id">10006</td>
+              <td class="key" data-key="customer_id">4</td>
+              <td class="key" data-key="product_id">1</td>
+              <td class="cell"><input name="amount" value="169" inputmode="decimal" autocomplete="off" maxlength="11" aria-label="Amount of order 10006" disabled></td>
+              <td class="cell"><select name="status" autocomplete="off" aria-label="Status of order 10006" disabled><option>pending</option><option>paid</option><option>shipped</option><option>completed</option><option selected>refunded</option></select></td>
+            </tr>
+            <tr>
+              <td data-key="id">10007</td>
+              <td class="key" data-key="customer_id">12</td>
+              <td class="key" data-key="product_id">9</td>
+              <td class="cell"><input name="amount" value="1299" inputmode="decimal" autocomplete="off" maxlength="11" aria-label="Amount of order 10007" disabled></td>
+              <td class="cell"><select name="status" autocomplete="off" aria-label="Status of order 10007" disabled><option>pending</option><option>paid</option><option>shipped</option><option selected>completed</option><option>refunded</option></select></td>
+            </tr>
+            </tbody>
+          </table>
+          <div class="review">
+            <pre class="empty" tabindex="0" aria-label="SQL">Change an amount or a status. The SQL shows up here, and nothing is written until you commit.</pre>
+            <p>The old values are part of the condition. If someone else changed the row in the meantime, the whole batch is rolled back.</p>
+          </div>
+        </div>
+        <div class="commit">
+          <output>No changes</output>
+          <button type="button" disabled>Discard</button>
+          <button type="button" class="write" disabled>Commit</button>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="section after-demo" id="databases">
+      <div class="wrap">
+        <h2>Made for the databases people actually run</h2>
+        <p class="lead">Each one gets tools that fit it. Redis has keys and streams, MongoDB has documents and pipelines, and neither is forced into a table.</p>
+        <dl class="databases">
+          <div><dt>PostgreSQL</dt><dd>Data editing, table design, explain plans, roles and row-level security, and a debugger for functions. Signs in with LDAP, PAM or Kerberos.</dd></div>
+          <div><dt>MySQL and MariaDB</dt><dd>Data editing in transactions, table and object design, users and permissions, and monitoring. TiDB connects as MySQL.</dd></div>
+          <div><dt>SQLite</dt><dd>Files and in-memory databases, with the same grid, designer, import and export as a server.</dd></div>
+          <div><dt>ClickHouse</dt><dd>Queries over HTTP or HTTPS, object browsing, and server monitoring.</dd></div>
+          <div><dt>MongoDB</dt><dd>Documents as a tree, table or JSON, an aggregation builder, indexes, validation rules, GridFS files and backup.</dd></div>
+          <div><dt>Redis</dt><dd>Every key type, streams with consumer groups, live channels, slow log and big keys. Works with Cluster, Sentinel and Valkey.</dd></div>
+        </dl>
+        <p class="also">Tabula also connects to Oracle, SQL Server, Snowflake and any ODBC source. New features reach the open-source databases first, and Snowflake has been tested only against a mock server.</p>
+      </div>
+    </section>
+
+    <section class="section screens">
+      <div class="wrap">
+        <div class="screen">
+          <div><h2>Write SQL with your schema at hand</h2><p>Completion knows your tables and columns. Run one statement, a selection or the whole script, read the explain plan, and keep a transaction open while you check the result.</p></div>
+          <img src="assets/shots/query-en.webp" width="1920" height="1200" alt="Tabula with a SQL query above and its fifty result rows below" loading="lazy">
+        </div>
+        <div class="screen">
+          <div><h2>See how the tables connect</h2><p>The diagram is drawn from the foreign keys in the live database. Click a table to put it in the center, or open the designer and review the DDL before it runs.</p></div>
+          <img src="assets/shots/diagram-en.webp" width="1920" height="1200" alt="Diagram of the orders table with lines to payments, shipments, customers and products" loading="lazy">
+        </div>
+        <div class="screen">
+          <div><h2>Turn a table into an answer</h2><p>Group and sum a column into a chart, then collect charts on a dashboard that filters them together and refreshes from the database.</p></div>
+          <img src="assets/shots/chart-en.webp" width="1920" height="1251" alt="Column chart of the order amount for each status" loading="lazy">
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="tools">
+      <div class="wrap">
+        <h2>The rest of the work, in the same window</h2>
+        <div class="tools">
+          <div><h3>Query and design</h3><ul><li>Visual query builder</li><li>SQL assistant</li><li>SQL refactoring</li><li>Object designer</li><li>Model designer</li></ul></div>
+          <div><h3>Move data</h3><ul><li>Transfer and sync</li><li>Structure comparison</li><li>Import and export</li><li>Test data and masking</li><li>Backup and restore</li></ul></div>
+          <div><h3>Understand it</h3><ul><li>Data profiling</li><li>Charts and dashboards</li><li>Data dictionary</li><li>Search in all tables</li></ul></div>
+          <div><h3>Run the server</h3><ul><li>Server monitor</li><li>Users and permissions</li><li>Maintenance</li><li>Scheduled jobs</li><li>Command line</li></ul></div>
+        </div>
+        <p class="lead">Which tools appear depends on the database.</p>
+      </div>
+    </section>
+
+    <section class="section privacy" id="privacy">
+      <div class="wrap">
+        <div>
+          <h2>Your data stays between you and your database</h2>
+          <p class="lead"><a href="https://github.com/okayfine996/Tabula/blob/master/docs/user-guide.md#privacy">Read the privacy section</a></p>
+        </div>
+        <ul class="facts">
+          <li><strong>No account and no telemetry.</strong> Tabula has no server of its own.</li>
+          <li><strong>Passwords go into the system credential store.</strong> That is Keychain, Credential Manager or Secret Service, never a settings file.</li>
+          <li><strong>The assistant uses the AI service you choose.</strong> It can be a model on your own computer, and you can check what is sent.</li>
+          <li><strong>Crash reports stay on your computer.</strong> They leave out SQL, data, host names and passwords, and nothing is uploaded.</li>
+        </ul>
+      </div>
+    </section>
+
+    <section class="section" id="download">
+      <div class="wrap">
+        <h2>Get Tabula</h2>
+        <p class="lead">Free under the MIT or Apache 2.0 license, whichever you prefer.</p>
+        <p class="notice">Version 0.1.0 is being prepared. Its packages will appear on the <a href="https://github.com/okayfine996/Tabula/releases">releases page</a>. Until then, build Tabula from source.</p>
+        <table class="packages">
+          <tbody>
+            <tr><th scope="row">macOS</th><td>.dmg for Apple silicon and Intel</td><td>macOS 11 or later</td></tr>
+            <tr><th scope="row">Windows</th><td>Installer or .msi</td><td>x64 and ARM64. The .msi is for x64 only</td></tr>
+            <tr><th scope="row">Linux</th><td>.deb or AppImage for x64 and ARM64</td><td>Ubuntu 22.04, Debian 12 or later, or another system with glibc 2.35 and a Vulkan driver</td></tr>
+          </tbody>
+        </table>
+        <div class="source">
+          <div><h3>Build from source</h3><p>You need <a href="https://rustup.rs">Rust</a>, which picks the right version by itself. Linux also needs <a href="https://github.com/okayfine996/Tabula/blob/master/CONTRIBUTING.md">a few system libraries</a>.</p></div>
+          <pre tabindex="0"><code>git clone https://github.com/okayfine996/Tabula.git
+cd Tabula
+cargo run --release --locked</code></pre>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="wrap">
+      <p>Tabula is open source under MIT or Apache 2.0.</p>
+      <a href="https://github.com/okayfine996/Tabula/blob/master/docs/user-guide.md">User guide</a>
+      <a href="https://github.com/okayfine996/Tabula/issues/new/choose">Report an issue</a>
+      <a href="https://github.com/okayfine996/Tabula/security/policy">Security</a>
+      <a href="https://github.com/okayfine996/Tabula">GitHub</a>
+    </div>
+  </footer>
+</body>
+</html>

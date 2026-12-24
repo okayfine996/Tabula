@@ -11,4 +11,4 @@ nin = "nin"
 SELEC = "SELEC"
 
 [files]
-extend-exclude = ["CHANGELOG.md", "vendor/", "vendors/"]
+extend-exclude = ["CHANGELOG.md", "vendor/", "vendors/", "site/assets/archivo-OFL.txt"]

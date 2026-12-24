@@ -1,0 +1,209 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; script-src 'self'; font-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'">
+  <title>Tabula：开源数据库的桌面客户端</title>
+  <meta name="description" content="先改数据，再看生成的 SQL，确认后才提交。免费的原生桌面客户端，支持 PostgreSQL、MySQL、MariaDB、SQLite、ClickHouse、MongoDB 和 Redis，适用于 macOS、Windows 和 Linux。">
+  <meta name="theme-color" content="#00584f">
+  <link rel="canonical" href="https://okayfine996.github.io/Tabula/zh/">
+  <link rel="alternate" hreflang="en" href="https://okayfine996.github.io/Tabula/">
+  <link rel="alternate" hreflang="zh-CN" href="https://okayfine996.github.io/Tabula/zh/">
+  <link rel="alternate" hreflang="x-default" href="https://okayfine996.github.io/Tabula/">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Tabula：开源数据库的桌面客户端">
+  <meta property="og:description" content="先改数据，再看生成的 SQL，确认后才提交。免费的原生桌面客户端，支持 PostgreSQL、MySQL、MariaDB、SQLite、ClickHouse、MongoDB 和 Redis，适用于 macOS、Windows 和 Linux。">
+  <meta property="og:url" content="https://okayfine996.github.io/Tabula/zh/">
+  <meta property="og:image" content="https://okayfine996.github.io/Tabula/assets/social-zh.png">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="icon" href="../assets/icon.svg" type="image/svg+xml">
+  <link rel="preload" href="../assets/archivo.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="../assets/site.css">
+  <script src="../assets/site.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#main">跳到正文</a>
+  <header class="hero">
+    <nav class="wrap bar">
+      <a class="brand" href="./"><svg viewBox="0 0 28 28" aria-hidden="true"><path fill="#fff" d="M2 3h24l-3.25 5.500H2z"/><path fill="#5fe0cf" d="M10.500 10h6.100v15l-6.100-3.500zM17.800 10h4.950L17.800 15z"/></svg>Tabula</a>
+      <a class="wide" href="#databases">数据库</a>
+      <a class="wide" href="#tools">工具</a>
+      <a href="#download">下载</a>
+      <a href="../" lang="en" hreflang="en">English</a>
+    </nav>
+    <div class="wrap">
+      <h1>每一处修改，先过目，再写进数据库</h1>
+      <div class="pitch">
+        <p>Tabula 是免费开源的桌面客户端，支持 PostgreSQL、MySQL、SQLite、ClickHouse、MongoDB 和 Redis，在 macOS、Windows 和 Linux 上原生运行。</p>
+        <div class="actions">
+          <a class="button solid" href="#download">获取 Tabula</a>
+          <a class="button line" href="https://github.com/okayfine996/Tabula">查看源码</a>
+        </div>
+      </div>
+      <div class="demo" data-first="199" data-empty="改一个金额或状态，SQL 会出现在这里。提交之前，什么都不会写入。" data-none="没有修改" data-staged-one="已暂存 1 行修改" data-staged-many="已暂存 {n} 行修改" data-written-one="已提交 1 行" data-written-many="已提交 {n} 行" data-discarded="已放弃修改" data-invalid="请输入数字，最多两位小数">
+        <div class="demo-head"><strong>orders</strong><span>试着改一个金额或状态</span></div>
+        <div class="demo-body">
+          <table class="grid" aria-label="可以编辑的示例订单">
+            <thead><tr><th scope="col">id</th><th class="key" scope="col">customer_id</th><th class="key" scope="col">product_id</th><th scope="col">amount</th><th scope="col">status</th></tr></thead>
+            <tbody>
+            <tr>
+              <td data-key="id">10001</td>
+              <td class="key" data-key="customer_id">3</td>
+              <td class="key" data-key="product_id">12</td>
+              <td class="cell"><input name="amount" value="429" inputmode="decimal" autocomplete="off" maxlength="11" aria-label="订单金额 10001" disabled></td>
+              <td class="cell"><select name="status" autocomplete="off" aria-label="订单状态 10001" disabled><option>待付款</option><option>已付款</option><option selected>已发货</option><option>已完成</option><option>已退款</option></select></td>
+            </tr>
+            <tr>
+              <td data-key="id">10002</td>
+              <td class="key" data-key="customer_id">11</td>
+              <td class="key" data-key="product_id">3</td>
+              <td class="cell"><input name="amount" value="229" inputmode="decimal" autocomplete="off" maxlength="11" aria-label="订单金额 10002" disabled></td>
+              <td class="cell"><select name="status" autocomplete="off" aria-label="订单状态 10002" disabled><option>待付款</option><option selected>已付款</option><option>已发货</option><option>已完成</option><option>已退款</option></select></td>
+            </tr>
+            <tr>
+              <td data-key="id">10003</td>
+              <td class="key" data-key="customer_id">6</td>
+              <td class="key" data-key="product_id">11</td>
+              <td class="cell"><input name="amount" value="219" inputmode="decimal" autocomplete="off" maxlength="11" aria-label="订单金额 10003" disabled></td>
+              <td class="cell"><select name="status" autocomplete="off" aria-label="订单状态 10003" disabled><option>待付款</option><option>已付款</option><option>已发货</option><option selected>已完成</option><option>已退款</option></select></td>
+            </tr>
+            <tr>
+              <td data-key="id">10004</td>
+              <td class="key" data-key="customer_id">1</td>
+              <td class="key" data-key="product_id">2</td>
+              <td class="cell"><input name="amount" value="128.5" inputmode="decimal" autocomplete="off" maxlength="11" aria-label="订单金额 10004" disabled></td>
+              <td class="cell"><select name="status" autocomplete="off" aria-label="订单状态 10004" disabled><option>待付款</option><option selected>已付款</option><option>已发货</option><option>已完成</option><option>已退款</option></select></td>
+            </tr>
+            <tr>
+              <td data-key="id">10005</td>
+              <td class="key" data-key="customer_id">9</td>
+              <td class="key" data-key="product_id">10</td>
+              <td class="cell"><input name="amount" value="78" inputmode="decimal" autocomplete="off" maxlength="11" aria-label="订单金额 10005" disabled></td>
+              <td class="cell"><select name="status" autocomplete="off" aria-label="订单状态 10005" disabled><option>待付款</option><option>已付款</option><option selected>已发货</option><option>已完成</option><option>已退款</option></select></td>
+            </tr>
+            <tr>
+              <td data-key="id">10006</td>
+              <td class="key" data-key="customer_id">4</td>
+              <td class="key" data-key="product_id">1</td>
+              <td class="cell"><input name="amount" value="169" inputmode="decimal" autocomplete="off" maxlength="11" aria-label="订单金额 10006" disabled></td>
+              <td class="cell"><select name="status" autocomplete="off" aria-label="订单状态 10006" disabled><option>待付款</option><option>已付款</option><option>已发货</option><option>已完成</option><option selected>已退款</option></select></td>
+            </tr>
+            <tr>
+              <td data-key="id">10007</td>
+              <td class="key" data-key="customer_id">12</td>
+              <td class="key" data-key="product_id">9</td>
+              <td class="cell"><input name="amount" value="1299" inputmode="decimal" autocomplete="off" maxlength="11" aria-label="订单金额 10007" disabled></td>
+              <td class="cell"><select name="status" autocomplete="off" aria-label="订单状态 10007" disabled><option>待付款</option><option>已付款</option><option>已发货</option><option selected>已完成</option><option>已退款</option></select></td>
+            </tr>
+            </tbody>
+          </table>
+          <div class="review">
+            <pre class="empty" tabindex="0" aria-label="SQL">改一个金额或状态，SQL 会出现在这里。提交之前，什么都不会写入。</pre>
+            <p>条件里带着修改前的值。如果期间有人改过这一行，整批修改都会回滚。</p>
+          </div>
+        </div>
+        <div class="commit">
+          <output>没有修改</output>
+          <button type="button" disabled>放弃修改</button>
+          <button type="button" class="write" disabled>提交</button>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="section after-demo" id="databases">
+      <div class="wrap">
+        <h2>为大家真正在用的数据库而做</h2>
+        <p class="lead">每种数据库都有适合它的工具。Redis 看键和流，MongoDB 看文档和聚合管道，不会都硬塞进一张表格。</p>
+        <dl class="databases">
+          <div><dt>PostgreSQL</dt><dd>编辑数据、设计表、执行计划、角色与行级安全策略，还能调试函数。支持 LDAP、PAM 和 Kerberos 登录。</dd></div>
+          <div><dt>MySQL 和 MariaDB</dt><dd>在事务里编辑数据，设计表和对象，管理用户与权限，监控服务器。TiDB 可以按 MySQL 连接。</dd></div>
+          <div><dt>SQLite</dt><dd>本地文件和内存数据库，表格、设计器、导入导出与连接服务器时一样。</dd></div>
+          <div><dt>ClickHouse</dt><dd>通过 HTTP 或 HTTPS 查询，浏览对象，监控服务器。</dd></div>
+          <div><dt>MongoDB</dt><dd>用树、表格或 JSON 查看文档，搭建聚合管道，管理索引、校验规则、GridFS 文件和备份。</dd></div>
+          <div><dt>Redis</dt><dd>覆盖各种键类型、流和消费组、实时频道、慢日志和大键。支持 Cluster、Sentinel 和 Valkey。</dd></div>
+        </dl>
+        <p class="also">Tabula 也能连接 Oracle、SQL Server、Snowflake 和任何 ODBC 数据源。新功能优先支持开源数据库，其中 Snowflake 只用模拟服务器测试过。</p>
+      </div>
+    </section>
+
+    <section class="section screens">
+      <div class="wrap">
+        <div class="screen">
+          <div><h2>写 SQL 时，表结构就在手边</h2><p>补全认识你的表和字段。可以执行一条语句、一段选区或整个脚本，查看执行计划，也可以先开着事务核对结果。</p></div>
+          <img src="../assets/shots/query-zh.webp" width="1920" height="1200" alt="Tabula 界面，上方是 SQL 查询，下方是五十行结果" loading="lazy">
+        </div>
+        <div class="screen">
+          <div><h2>看清表和表的关系</h2><p>关系图根据数据库里的外键绘制。点一下表名就能把它放到中心，也可以打开设计器修改，执行前先核对 DDL。</p></div>
+          <img src="../assets/shots/diagram-zh.webp" width="1920" height="1200" alt="orders 表的关系图，连线指向 payments、shipments、customers 和 products" loading="lazy">
+        </div>
+        <div class="screen">
+          <div><h2>把一张表变成答案</h2><p>把字段分组求和，做成图表，再放进看板。看板里的图表可以联动筛选，并从数据库刷新。</p></div>
+          <img src="../assets/shots/chart-zh.webp" width="1920" height="1251" alt="按状态统计订单金额的柱状图" loading="lazy">
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="tools">
+      <div class="wrap">
+        <h2>其余的工作，也在同一个窗口里</h2>
+        <div class="tools">
+          <div><h3>查询与设计</h3><ul><li>可视化查询</li><li>SQL 助手</li><li>SQL 重构</li><li>对象设计</li><li>模型设计</li></ul></div>
+          <div><h3>搬运数据</h3><ul><li>传输与同步</li><li>结构比较</li><li>导入与导出</li><li>测试数据与脱敏</li><li>备份与恢复</li></ul></div>
+          <div><h3>理解数据</h3><ul><li>数据剖析</li><li>图表与看板</li><li>数据字典</li><li>全库搜索</li></ul></div>
+          <div><h3>管理服务器</h3><ul><li>服务器监控</li><li>用户与权限</li><li>维护</li><li>定时任务</li><li>命令行</li></ul></div>
+        </div>
+        <p class="lead">实际显示哪些工具，取决于所连接的数据库。</p>
+      </div>
+    </section>
+
+    <section class="section privacy" id="privacy">
+      <div class="wrap">
+        <div>
+          <h2>数据只在你和数据库之间</h2>
+          <p class="lead"><a href="https://github.com/okayfine996/Tabula/blob/master/docs/user-guide.zh-CN.md#%E9%9A%90%E7%A7%81">阅读隐私说明</a></p>
+        </div>
+        <ul class="facts">
+          <li><strong>没有账号，也没有遥测。</strong>Tabula 没有自己的服务器。</li>
+          <li><strong>密码存进系统凭据库。</strong>也就是钥匙串、凭据管理器或 Secret Service，不会写进配置文件。</li>
+          <li><strong>SQL 助手使用你选择的 AI 服务。</strong>可以是自己电脑上的模型，发送前能核对内容。</li>
+          <li><strong>崩溃报告只留在本机。</strong>不含 SQL、数据、主机名和密码，也不会上传。</li>
+        </ul>
+      </div>
+    </section>
+
+    <section class="section" id="download">
+      <div class="wrap">
+        <h2>获取 Tabula</h2>
+        <p class="lead">免费使用，采用 MIT 或 Apache 2.0 许可，任选其一。</p>
+        <p class="notice">0.1.0 版正在准备，安装包会发布在 <a href="https://github.com/okayfine996/Tabula/releases">Releases 页面</a>。在此之前，可以从源码构建。</p>
+        <table class="packages">
+          <tbody>
+            <tr><th scope="row">macOS</th><td>.dmg，支持 Apple 芯片和 Intel</td><td>macOS 11 及以上</td></tr>
+            <tr><th scope="row">Windows</th><td>安装程序或 .msi</td><td>支持 x64 和 ARM64，其中 .msi 仅限 x64</td></tr>
+            <tr><th scope="row">Linux</th><td>.deb 或 AppImage，支持 x64 和 ARM64</td><td>Ubuntu 22.04、Debian 12 及以上，或其他带 glibc 2.35 和 Vulkan 驱动的系统</td></tr>
+          </tbody>
+        </table>
+        <div class="source">
+          <div><h3>从源码构建</h3><p>需要安装 <a href="https://rustup.rs">Rust</a>，它会自动选用正确的版本。Linux 还需要<a href="https://github.com/okayfine996/Tabula/blob/master/CONTRIBUTING.md">几个系统库</a>。</p></div>
+          <pre tabindex="0"><code>git clone https://github.com/okayfine996/Tabula.git
+cd Tabula
+cargo run --release --locked</code></pre>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="wrap">
+      <p>Tabula 是开源软件，采用 MIT 或 Apache 2.0 许可。</p>
+      <a href="https://github.com/okayfine996/Tabula/blob/master/docs/user-guide.zh-CN.md">使用指南</a>
+      <a href="https://github.com/okayfine996/Tabula/issues/new/choose">反馈问题</a>
+      <a href="https://github.com/okayfine996/Tabula/security/policy">安全</a>
+      <a href="https://github.com/okayfine996/Tabula">GitHub</a>
+    </div>
+  </footer>
+</body>
+</html>
