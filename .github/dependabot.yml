@@ -11,5 +11,12 @@ updates:
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5
+    ignore:
+      # svg2pdf shares its types with these, and its latest version (0.13) needs resvg 0.45 and
+      # pdf-writer 0.12. Update all three together.
+      - dependency-name: "resvg"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      - dependency-name: "pdf-writer"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
     commit-message:
       prefix: "chore(deps)"
