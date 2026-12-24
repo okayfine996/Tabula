@@ -20,7 +20,7 @@ def crates():
     """The packages that the program is built from, without those only used by tests."""
     metadata = json.loads(subprocess.run(
         ["cargo", "metadata", "--locked", "--format-version", "1"],
-        check=True, capture_output=True, text=True).stdout)
+        check=True, capture_output=True, encoding="utf-8").stdout)
     nodes = {node["id"]: node for node in metadata["resolve"]["nodes"]}
     packages = {package["id"]: package for package in metadata["packages"]}
     root = metadata["resolve"]["root"]

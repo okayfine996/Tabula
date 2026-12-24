@@ -7,47 +7,74 @@ on:
   pull_request:
     branches:
       - master
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
-  build-rust:
-    strategy:
-      matrix:
-        platform: [macos-15, ubuntu-22.04, windows-2022]
-      fail-fast: false
-    runs-on: ${{ matrix.platform }}
+  checks:
+    name: Static checks
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-          submodules: recursive
+      - name: Check agent instructions sync
+        run: make check-agent-sync
+      - name: Check that the manifests have the same version
+        run: make check-version
+      - name: Install Rust (pinned in rust-toolchain.toml)
+        run: rustup show active-toolchain
+      - name: Install nightly rustfmt for the repository import grouping
+        run: rustup toolchain install nightly --profile minimal --component rustfmt --no-self-update
+      - name: Check code format
+        run: cargo +nightly fmt --all -- --check
+      - name: Install typos
+        uses: taiki-e/install-action@typos
+      - name: Check spelling
+        run: typos
+      - name: Install actionlint
+        shell: bash
+        run: |
+          version="1.7.12"
+          digest="8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
+          archive="$(mktemp)"
+          trap 'rm -f "$archive"' EXIT
+          curl -fsSL "https://github.com/rhysd/actionlint/releases/download/v${version}/actionlint_${version}_linux_amd64.tar.gz" -o "$archive"
+          echo "${digest}  ${archive}" | sha256sum --check
+          tar -xzf "$archive" -C /usr/local/bin actionlint
+      - name: Lint GitHub workflows
+        run: actionlint .github/workflows/*.yml
+      - name: Check dependencies (advisories, licenses, bans, sources)
+        uses: EmbarkStudios/cargo-deny-action@v2
+
+  build-rust:
+    name: Build & test (${{ matrix.platform }})
+    strategy:
+      matrix:
+        platform: [ubuntu-22.04, macos-15, windows-2022]
+      fail-fast: false
+    runs-on: ${{ matrix.platform }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
       - name: Install Linux libraries
         if: runner.os == 'Linux'
         uses: ./.github/actions/linux-libraries
       - name: Install Rust (pinned in rust-toolchain.toml)
         run: rustup show active-toolchain
-      - name: Install nightly rustfmt for the repository import grouping
-        run: rustup toolchain install nightly --profile minimal --component rustfmt --no-self-update
       - name: Install nextest
         uses: taiki-e/install-action@nextest
       - uses: Swatinem/rust-cache@v2
-      - name: Check agent instructions sync
-        if: runner.os == 'macOS'
-        run: make check-agent-sync
-      - name: Check that the manifests have the same version
-        if: runner.os == 'macOS'
-        run: make check-version
-      - name: Check code format
-        if: runner.os == 'macOS'
-        run: cargo +nightly fmt --all -- --check
-      - name: Check the package for errors
-        run: cargo check --workspace --all-targets --all-features
+        with:
+          cache-on-failure: true
       - name: Lint rust sources
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
       - name: Execute rust tests
-        run: cargo nextest run --workspace --all-features --no-fail-fast
-      - name: Check dependencies (advisories, licenses, bans, sources)
-        if: runner.os == 'Linux'
-        uses: EmbarkStudios/cargo-deny-action@v2
+        run: cargo nextest run --locked --workspace --all-features --no-fail-fast
+      - name: Smoke-test third-party license generation
+        run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} -I scripts/third-party-licenses.py target/licenses/THIRD-PARTY-LICENSES.txt
