@@ -104,9 +104,11 @@ impl App {
         Ok(result)
     }
 
+    /// Waits until the control accepts a click. Some are disabled while the app loads data.
     fn click(&self, id: &'static str, cx: &mut TestAppContext) -> anyhow::Result<()> {
         self.wait(id, cx, |window, _| {
-            window.try_find(id).is_some_and(|e| e.visible())
+            let element = window.try_find(id);
+            element.is_some_and(|e| e.visible() && e.disabled() != Some(true))
         })?;
         self.act(cx, |window, cx| window.click(id, cx))
     }

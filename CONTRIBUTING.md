@@ -51,6 +51,10 @@ The interface is available in Chinese and English. Sources are written in Chines
 - Text that is saved, compared or sent to a server stays in Chinese. Translate it where it is shown.
 - English is often longer, so check changed pages in both languages.
 
+### Website
+
+The website in `site/` is plain HTML, CSS and JavaScript without a build step. Preview it with `make site`. Change the English page (`site/index.html`) and the Chinese page (`site/zh/index.html`) together. A push to `master` that touches `site/` publishes it to GitHub Pages.
+
 ## Commit Messages & Pull Requests
 
 - Use [Conventional Commits](https://www.conventionalcommits.org/) (for example: `feat(sql): add statement splitter support for ...`, `fix(grid): preserve selection on sort`, `docs: clarify ODBC setup`).

@@ -14,7 +14,7 @@ categories = ["database", "gui", "development-tools"]
 anyhow = "1"
 aes-gcm = "0.11"
 argon2 = "0.6"
-base64 = "0.22"
+base64 = "0.23"
 async-trait = "0.1"
 async-channel = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "net", "fs", "io-util"] }
@@ -27,7 +27,7 @@ serde = { version = "1", features = ["derive", "rc"] }
 sha2 = "0.10"
 serde_json = { version = "1", features = ["arbitrary_precision", "preserve_order"] }
 chrono = { version = "0.4", features = ["serde"] }
-toml = "0.8"
+toml = "1.2"
 csv = "1"
 crc = "3"
 calamine = { version = "0.40", features = ["dates"] }

@@ -64,6 +64,7 @@ depends = [
 ]
 
 [macos]
+minimum-system-version = "11.0"
 # Merged into the generated Info.plist.
 info-plist-path = "packaging/macos-info.plist"
 # The packager turns on the hardened runtime, which forbids what this file allows.
