@@ -810,7 +810,7 @@ pub async fn mask(
             new != name && !db.driver.list_tables(&db.namespace).await?.contains(&new),
             tr("请使用尚未存在的新表名")
         );
-        let (table, ddl) = portable_table(&db, &new, &schema)?;
+        let (table, ddl) = portable_table(&db, &new, &schema, true)?;
         (table, Some(ddl))
     } else {
         ensure!(

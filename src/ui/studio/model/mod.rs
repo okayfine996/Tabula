@@ -335,7 +335,7 @@ impl Studio {
                 true
             }
             Err(e) => {
-                self.error = Some(format!("{e:#}"));
+                self.error = Some(error_text(&e));
                 false
             }
         };

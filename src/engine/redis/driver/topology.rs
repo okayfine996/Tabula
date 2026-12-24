@@ -12,8 +12,21 @@ use tokio::{sync::Mutex, time::timeout};
 
 use crate::{
     config::redis::{Mode, Options},
+    engine::refusal::or_refused,
     i18n::tr,
 };
+
+/// Connects to one node. A tunnel is a local address that accepts connections, so it is never
+/// reported as refused.
+async fn connect(client: &Client) -> Result<ConnectionManager> {
+    let connecting = ConnectionManager::new(client.clone());
+    match client.get_connection_info().addr() {
+        ConnectionAddr::Tcp(host, port) | ConnectionAddr::TcpTls { host, port, .. } => {
+            or_refused(host, *port, connecting).await
+        }
+        _ => Ok(connecting.await?),
+    }
+}
 
 const CONNECT: Duration = Duration::from_secs(5);
 
@@ -313,7 +326,7 @@ impl Topology {
         let mut connection = if let Some(node) = found {
             node.connection.clone()
         } else {
-            timeout(CONNECT, ConnectionManager::new(client.clone()))
+            timeout(CONNECT, connect(&client))
                 .await
                 .context(tr("连接 Redis 主节点超时"))??
         };

@@ -74,7 +74,6 @@ ignore = [
   # They are listed one by one, so that a new advisory still fails the check.
   # Dependencies of gpui-component, gpui-kit and gpui-shell.
   { id = "RUSTSEC-2025-0141", reason = "bincode, through syntect: unmaintained, no safe upgrade" },
-  { id = "RUSTSEC-2024-0384", reason = "instant: unmaintained, no safe upgrade" },
   { id = "RUSTSEC-2024-0436", reason = "paste: unmaintained, no safe upgrade" },
   { id = "RUSTSEC-2024-0449", reason = "unsafe-libyaml, through quickjs-jit-runtime: unmaintained, no safe upgrade" },
   # Fonts: dependencies of gpui, resvg and svg2pdf.
@@ -84,9 +83,7 @@ ignore = [
   { id = "RUSTSEC-2026-0370", reason = "zvariant: unmaintained, no safe upgrade" },
   { id = "RUSTSEC-2026-0371", reason = "zbus_names: unmaintained, no safe upgrade" },
   { id = "RUSTSEC-2026-0372", reason = "zvariant_derive: unmaintained, no safe upgrade" },
-  # Tabula no longer uses it, but the HTTP client of gpui does.
-  { id = "RUSTSEC-2025-0134", reason = "rustls-pemfile: unmaintained, no safe upgrade" },
-  # Used by Tabula, and required by sqlx, tiberius, gpui, parquet and the spreadsheet readers.
+  # Used by Tabula, and required by sqlx, tiberius, parquet and the spreadsheet readers.
   { id = "RUSTSEC-2026-0543", reason = "chrono: unmaintained, no safe upgrade" },
   #"RUSTSEC-0000-0000",
   #{ id = "RUSTSEC-0000-0000", reason = "you can specify a reason the advisory is ignored" },

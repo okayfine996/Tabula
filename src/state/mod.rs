@@ -7,11 +7,13 @@ use std::{
 };
 
 use anyhow::{Context, Result};
+use chrono::{Local, NaiveDateTime};
 use parking_lot::Mutex;
 use rusqlite::{Connection, params};
 
 use crate::{
     ai::contains_credential,
+    config::dirs::project_dirs,
     i18n::{tf, tr},
     local_file::ensure_folder,
     runtime::AppRuntime,
@@ -56,6 +58,7 @@ static HISTORY_DATABASE_INIT_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 pub struct AppState {
     pub raw_log: Arc<Mutex<Vec<RawLogEntry>>>,
     pub raw_log_revision: Arc<AtomicU64>,
+    history_revision: Arc<AtomicU64>,
     database: PathBuf,
 }
 #[derive(Debug, Clone)]
@@ -118,6 +121,19 @@ pub struct SqlSnippet {
     pub sql: String,
     pub updated_at: String,
 }
+/// SQLite stores the time in UTC.
+fn local_time(utc: &str) -> String {
+    const FORMAT: &str = "%Y-%m-%d %H:%M:%S";
+    NaiveDateTime::parse_from_str(utc, FORMAT).map_or_else(
+        |_| utc.to_owned(),
+        |time| {
+            time.and_utc()
+                .with_timezone(&Local)
+                .format(FORMAT)
+                .to_string()
+        },
+    )
+}
 fn history_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryEntry> {
     Ok(HistoryEntry {
         id: row.get(0)?,
@@ -126,19 +142,20 @@ fn history_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryEntry> {
         elapsed_ms: row.get::<_, i64>(3)? as u64,
         rows: row.get::<_, i64>(4)? as u64,
         status: row.get(5)?,
-        created_at: row.get(6)?,
+        created_at: local_time(&row.get::<_, String>(6)?),
         favorite: row.get::<_, i64>(7)? != 0,
         database: row.get(8)?,
     })
 }
 impl Default for AppState {
     fn default() -> Self {
-        let path = directories::ProjectDirs::from("dev", "Tabula", "Tabula")
+        let path = project_dirs()
             .map(|p| p.data_dir().join("history.sqlite"))
             .unwrap_or_else(|| PathBuf::from("history.sqlite"));
         Self {
             raw_log: Arc::new(Mutex::new(Vec::new())),
             raw_log_revision: Arc::new(AtomicU64::new(0)),
+            history_revision: Arc::new(AtomicU64::new(0)),
             database: path,
         }
     }
@@ -233,9 +250,15 @@ impl AppState {
                         database
                     ],
                 )?;
+                state.history_revision.fetch_add(1, Ordering::Relaxed);
                 Ok(())
             })
             .await
+    }
+
+    /// Changes with every recorded query.
+    pub(crate) fn history_revision(&self) -> u64 {
+        self.history_revision.load(Ordering::Relaxed)
     }
     pub fn recent_raw_log(&self, limit: usize) -> Vec<RawLogEntry> {
         self.raw_log
@@ -289,7 +312,7 @@ impl AppState {
                 Ok(SqlSnippet {
                     name: row.get(0)?,
                     sql: row.get(1)?,
-                    updated_at: row.get(2)?,
+                    updated_at: local_time(&row.get::<_, String>(2)?),
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?)
@@ -322,6 +345,7 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use anyhow::Result;
+    use chrono::{Local, NaiveDateTime};
 
     use super::{AppState, QueryOutcome, SENSITIVE};
     use crate::runtime::AppRuntime;
@@ -368,6 +392,10 @@ mod tests {
         assert_eq!(stored[1].sql, SENSITIVE);
         assert_eq!(stored[1].status, "error");
         assert_eq!(stored[1].database, "sample");
+        assert_eq!(state.history_revision(), 2);
+        let shown = NaiveDateTime::parse_from_str(&stored[0].created_at, "%Y-%m-%d %H:%M:%S")?;
+        let age = Local::now().naive_local() - shown;
+        assert!((-1..60).contains(&age.num_seconds()), "{age}");
         Ok(())
     }
 

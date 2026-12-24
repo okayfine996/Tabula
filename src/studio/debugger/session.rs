@@ -3,7 +3,10 @@ use async_channel::{Receiver, Sender};
 use tokio_util::sync::CancellationToken;
 
 use super::*;
-use crate::i18n::{tf, tr};
+use crate::{
+    error_text::error_text,
+    i18n::{tf, tr},
+};
 
 pub struct Control {
     commands: Sender<Command>,
@@ -52,7 +55,7 @@ pub fn launch(
         };
         let event = match result {
             Ok(e) => e,
-            Err(e) => Event::Failed(format!("{e:#}")),
+            Err(e) => Event::Failed(error_text(&e)),
         };
         let _ = output.send(event).await;
     })
@@ -129,8 +132,9 @@ async fn should_pause(target: &mut impl Debuggee, condition: &str, stop: &mut St
         Ok(value) => value.as_deref() == Some("true"),
         Err(error) => {
             stop.note = Some(tf!(
-                "断点条件无法计算 · {error:#}",
-                "The breakpoint condition cannot be evaluated · {error:#}"
+                "断点条件无法计算 · {error}",
+                "The breakpoint condition cannot be evaluated · {error}",
+                error = error_text(&error)
             ));
             true
         }
@@ -190,7 +194,7 @@ pub(super) async fn interact(
             let value = target.evaluate(expression, &stop.variables).await;
             stop.watches.push(Watch {
                 expression: expression.clone(),
-                value: value.map_err(|error| format!("{error:#}")),
+                value: value.map_err(|error| error_text(&error)),
             });
         }
         let variables = stop.variables.clone();
@@ -212,7 +216,7 @@ pub(super) async fn interact(
                 if enabled != existing.contains(&line) {
                     // Engines differ in which lines they accept.
                     if let Err(error) = target.breakpoint(func, line, enabled).await {
-                        note = Some(format!("{error:#}"));
+                        note = Some(error_text(&error));
                     }
                 }
                 if !enabled && let Some(list) = conditions.get_mut(&func) {
@@ -266,7 +270,7 @@ pub(super) async fn interact(
                         .assign(selected, variable, &value)
                         .await
                         .err()
-                        .map(|error| format!("{error:#}")),
+                        .map(|error| error_text(&error)),
                 };
             }
             Command::StepOut => {

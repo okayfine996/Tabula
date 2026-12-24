@@ -146,8 +146,9 @@ impl Workspace {
                     Ok(None) => return,
                     Err(error) => {
                         *s.notice.lock() = tf!(
-                            "无法载入单元格文件 · {error:#}",
-                            "Cannot load the cell file · {error:#}"
+                            "无法载入单元格文件 · {error}",
+                            "Cannot load the cell file · {error}",
+                            error = error_text(&error)
                         )
                     }
                     Ok(Some((value, name))) => {

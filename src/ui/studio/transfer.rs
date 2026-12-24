@@ -285,7 +285,12 @@ impl Studio {
         self.run(
             tr("正在读取目标库"),
             move |cancel| async move {
-                let db = open_source(&config, password, logger).await?;
+                let db = match open_source(&config, password, logger).await {
+                    Err(e) if !config.prompt_password && e.is::<::keyring::Error>() => {
+                        return Ok(None);
+                    }
+                    opened => opened?,
+                };
                 dbtools::check_cancel(&cancel)?;
                 let tables = db.driver.list_tables(&db.namespace).await?;
                 let target = Destination {
@@ -306,9 +311,17 @@ impl Studio {
                     None
                 };
                 dbtools::check_cancel(&cancel)?;
-                Ok((src.kind, target, tables, pair))
+                Ok(Some((src.kind, target, tables, pair)))
             },
-            |s, (kind, target, tables, pair), _| {
+            |s, found, _| {
+                let Some((kind, target, tables, pair)) = found else {
+                    // The copy in this form asks for a password. The saved connection is unchanged.
+                    if let Some(config) = &mut s.transfer.config {
+                        config.prompt_password = true;
+                    }
+                    s.error = Some(tr("无法读取系统密钥库，请手动输入本次连接的密码。").to_owned());
+                    return;
+                };
                 s.transfer.use_target(&kind, target, tables);
                 if let Some((left, right)) = pair {
                     s.assign_mapping(left, right);

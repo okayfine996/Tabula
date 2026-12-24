@@ -4,6 +4,12 @@ use super::{preferences::colors::Family, *};
 use crate::i18n::{tf, tr};
 
 const GUTTER: f32 = 46.;
+
+/// The width of the row numbers. Results with more than 99,999 rows need more than the usual space.
+fn gutter(rows: usize) -> f32 {
+    let digits = rows.max(1).ilog10() + 1;
+    (digits as f32 * 6.7 + 12.).max(GUTTER)
+}
 const HEADER: f32 = 34.;
 
 // Result sets may have repeated aliases (e.g. SELECT a.id, b.id). Only
@@ -108,7 +114,7 @@ fn column_widths(
     viewport: f32,
 ) -> BTreeMap<String, f32> {
     let mut widths = BTreeMap::new();
-    let mut natural_width = GUTTER;
+    let mut natural_width = gutter(result.rows.len());
     let mut stretch = 0;
     for (index, col) in result.columns.iter().enumerate() {
         if hidden.contains(&col.name) {
@@ -577,7 +583,7 @@ impl Workspace {
         let pin_name = name.clone();
         let reset_name = name.clone();
         let focused = self.input.as_ref() == Some(&tab.state);
-        let grid = focused && self.grid_query;
+        let grid = focused && self.grid_query && self.grid_kind().row_filter().is_some();
         let icon = if frozen {
             I::Pin
         } else if grid {
@@ -973,7 +979,8 @@ impl Workspace {
             h_offset,
             viewport_width,
         );
-        let grid_content_width = GUTTER
+        let gutter = gutter(result.rows.len());
+        let grid_content_width = gutter
             + result
                 .columns
                 .iter()
@@ -982,7 +989,7 @@ impl Workspace {
         let cell_formatters = self.plugin_formatters.lock().clone();
         let mut scrolling = Vec::new();
         let mut pinned = Vec::new();
-        let mut frozen_width = GUTTER;
+        let mut frozen_width = gutter;
         let mut rendered_columns = Vec::new();
         for (index, col) in result.columns.iter().enumerate() {
             let Some(&width) = widths.get(&col.name) else {
@@ -1029,7 +1036,7 @@ impl Workspace {
                     .top_0()
                     .left(px(h_offset))
                     .h(px(HEADER))
-                    .w(px(GUTTER))
+                    .w(px(gutter))
                     .justify_center()
                     .bg(panel())
                     .border_r_1()
@@ -1135,7 +1142,7 @@ impl Workspace {
         let tab_id = tab.state.entity_id();
         let row_entity = entity.clone();
         let row_focus_handle = grid_focus_handle.clone();
-        let rows = uniform_list("result-row-list", count, move |visible_range, _, _| {
+        let mut rows = uniform_list("result-row-list", count, move |visible_range, _, _| {
             visible_range
                 .map(|row_index| {
                     let (
@@ -1258,6 +1265,7 @@ impl Workspace {
                         let allow_edit = grid_query && !read_only && !row_is_deleted;
                         let cell = row()
                             .id(format!("cell-{selected_index}-{absolute_row}-{col_index}"))
+                            .test_support()
                             .w(px(column_width))
                             .h(px(grid_row_height as f32))
                             .flex_shrink_0()
@@ -1323,6 +1331,9 @@ impl Workspace {
                                             }
                                             s.pick_cell(&selection, event.modifiers.shift, cx);
                                             if event.click_count >= 2 {
+                                                // The grid takes focus on mouse down by default,
+                                                // which would leave the new editor without it.
+                                                window.prevent_default();
                                                 if allow_edit {
                                                     s.begin_cell_edit(
                                                         absolute_row,
@@ -1382,7 +1393,7 @@ impl Workspace {
                         .child(div().w(px(frozen_width + leading)).flex_shrink_0())
                         .children(scrollable_cells)
                         .child(div().w(px(trailing)).flex_shrink_0());
-                    let mut left = h_offset + GUTTER;
+                    let mut left = h_offset + gutter;
                     for (width, cell) in frozen_cells {
                         row = row.child(cell.absolute().top_0().left(px(left)));
                         left += width;
@@ -1404,7 +1415,7 @@ impl Workspace {
                             .top_0()
                             .left(px(h_offset))
                             .h(px(grid_row_height as f32))
-                            .w(px(GUTTER))
+                            .w(px(gutter))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -1444,11 +1455,14 @@ impl Workspace {
         .min_h_0()
         .with_sizing_behavior(ListSizingBehavior::Infer)
         .track_scroll(&view.vertical);
+        // Without this, each of the two scroll areas also follows the other direction of the wheel.
+        rows.style().restrict_scroll_to_axis = Some(true);
         let scroll = column()
             .id("result-grid-scroll")
             .size_full()
             .track_focus(&grid_focus_handle)
             .overflow_x_scroll()
+            .restrict_scroll_to_axis()
             .track_scroll(&view.horizontal)
             .on_scroll(cx.listener(|_, event: &ScrollEvent, _, cx| {
                 if f32::from(event.delta.pixel_delta(px(1.)).x).abs() > f32::EPSILON {
@@ -1554,7 +1568,7 @@ impl Workspace {
                 });
                 let m = Self::copy_menu(m, &entity);
                 m.separator()
-                    .when(grid_query, |m| {
+                    .when(grid_query && entity.read(cx).grid_kind().is_sql(), |m| {
                         m.item(item(
                             &entity,
                             tr("按此值筛选"),
@@ -1768,11 +1782,12 @@ impl Workspace {
 
     pub(super) fn reveal_grid_column(&self, result: &QueryResultSet, order: &[usize], ci: usize) {
         let viewport = f32::from(self.grid_horizontal_scroll.bounds().size.width);
-        if viewport <= GUTTER || self.frozen_columns.contains(&result.columns[ci].name) {
+        let gutter = gutter(result.rows.len());
+        if viewport <= gutter || self.frozen_columns.contains(&result.columns[ci].name) {
             return;
         }
         let widths = column_widths(result, &self.column_widths, &self.hidden_columns, viewport);
-        let mut pinned = GUTTER;
+        let mut pinned = gutter;
         let mut start = 0.;
         for &index in order {
             if index == ci {

@@ -256,7 +256,7 @@ impl Studio {
                 d.pending = Some(m);
                 self.error = None
             }
-            Err(e) => self.error = Some(format!("{e:#}")),
+            Err(e) => self.error = Some(error_text(&e)),
         }
         cx.notify()
     }
@@ -453,7 +453,6 @@ impl Studio {
         let next = d.offset + len;
         let prev = d.previous.last().copied().unwrap_or(0);
         table_header()
-            .w(rems(10.))
             .px_2()
             .gap_1()
             .child(
@@ -757,7 +756,7 @@ impl Studio {
                             }) {
                                 Ok(text) => s.to_editor(text, false, w, cx),
                                 Err(e) => {
-                                    s.error = Some(format!("{e:#}"));
+                                    s.error = Some(error_text(&e));
                                     cx.notify()
                                 }
                             }
@@ -785,7 +784,7 @@ impl Studio {
                             match docs::shell_query(&d.name, &value(&d.filter, cx)) {
                                 Ok(text) => s.to_editor(text, false, w, cx),
                                 Err(e) => {
-                                    s.error = Some(format!("{e:#}"));
+                                    s.error = Some(error_text(&e));
                                     cx.notify();
                                 }
                             }

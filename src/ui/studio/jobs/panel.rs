@@ -96,7 +96,7 @@ impl Studio {
                                 s.message = Some(tr("副本尚未保存").into());
                                 s.error = None;
                             }
-                            Err(e) => s.error = Some(format!("{e:#}")),
+                            Err(e) => s.error = Some(error_text(&e)),
                         }
                         cx.notify()
                     })),

@@ -147,7 +147,8 @@ impl Report {
             return report;
         }
         let mut report = Self::from_set(set, started);
-        if topic == Topic::Summary {
+        if topic == Topic::Summary && report.fields.len() == 2 {
+            report.fields = vec![tr("指标").into(), tr("值").into()];
             for metric in report.rows.iter_mut().filter_map(|row| row.first_mut()) {
                 *metric = tr(metric).to_owned();
             }

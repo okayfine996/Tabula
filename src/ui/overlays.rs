@@ -1,5 +1,7 @@
 use super::*;
-use crate::i18n::{tf, tr};
+use crate::i18n::{reads_as_failure, tf, tr};
+
+type MakeAction = fn() -> Box<dyn Action>;
 
 #[derive(Clone)]
 enum Command {
@@ -21,6 +23,7 @@ enum Command {
     Theme,
     SystemTheme,
     Preferences,
+    Help(MakeAction),
     Tool(studio::Page),
     ReadOnly,
     Safe,
@@ -414,6 +417,47 @@ impl Workspace {
             Command::Preferences,
             "preferences settings",
         );
+        let help: [(I, &str, MakeAction, &str); 5] = [
+            (
+                I::Info,
+                tr("关于 Tabula"),
+                || Box::new(ShowAbout),
+                "about version license",
+            ),
+            (
+                I::RefreshCw,
+                tr("检查更新"),
+                || Box::new(CheckForUpdates),
+                "check update version",
+            ),
+            (
+                I::BookOpen,
+                tr("使用指南"),
+                || Box::new(OpenGuide),
+                "help guide manual documentation",
+            ),
+            (
+                I::MessageCircleWarning,
+                tr("反馈问题"),
+                || Box::new(ReportIssue),
+                "report issue bug feedback",
+            ),
+            (
+                I::FolderOpen,
+                tr("打开日志文件夹"),
+                || Box::new(OpenLogs),
+                "open log folder crash report",
+            ),
+        ];
+        for (icon, name, action, keywords) in help {
+            add(
+                icon,
+                name.into(),
+                tr("帮助").into(),
+                Command::Help(action),
+                keywords,
+            );
+        }
         let views = self.object_views.lock();
         for name in self.objects.lock().iter() {
             add(
@@ -484,6 +528,7 @@ impl Workspace {
             Command::Theme => self.toggle_theme(cx),
             Command::SystemTheme => self.use_system_theme(cx),
             Command::Preferences => self.preferences(0, w, cx),
+            Command::Help(action) => w.dispatch_action(action(), cx),
             Command::ReadOnly => self.set_active_read_only(
                 !self.active.as_ref().is_some_and(|a| a.config.read_only),
                 cx,
@@ -572,6 +617,7 @@ impl Workspace {
                     .text_color(muted())
                     .text_size(px(12.))
                     .bg(panel())
+                    .rounded_b(px(FRAME_RADIUS - 1.))
                     .gap_2()
                     .child(if self.palette_connections {
                         tr("切换连接")
@@ -850,10 +896,15 @@ impl Workspace {
                     .child(
                         div()
                             .bg(panel())
+                            .rounded_b(px(FRAME_RADIUS - 1.))
                             .py_2()
                             .px_5()
                             .text_xs()
-                            .text_color(muted())
+                            .text_color(if reads_as_failure(&self.notice.lock()) {
+                                danger()
+                            } else {
+                                muted()
+                            })
                             .child(
                                 div()
                                     .max_h(px(40.))
@@ -876,7 +927,7 @@ impl Workspace {
             }))
             .child(
                 div()
-                    .rounded(px(13.))
+                    .rounded(px(FRAME_RADIUS))
                     .max_h(px(h - 42.))
                     .shadow_xl()
                     .overflow_hidden()

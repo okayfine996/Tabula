@@ -406,8 +406,9 @@ impl Workspace {
                         export_cancelled_notice(tr("导出 Excel"), &error)
                     } else {
                         tf!(
-                            "导出 Excel 失败 · {error:#}",
-                            "Could not export to Excel · {error:#}"
+                            "导出 Excel 失败 · {error}",
+                            "Could not export to Excel · {error}",
+                            error = error_text(&error)
                         )
                     }
                 }
@@ -473,8 +474,9 @@ impl Workspace {
                         Ok(false) => state.start_restore_sql_file(path, false, cx),
                         Err(error) => {
                             *notice.lock() = tf!(
-                                "检查 SQL 文件失败 · {error:#}",
-                                "Could not check the SQL file · {error:#}"
+                                "检查 SQL 文件失败 · {error}",
+                                "Could not check the SQL file · {error}",
+                                error = error_text(&error)
                             );
                         }
                     }
@@ -559,7 +561,7 @@ impl Workspace {
             let final_count = *progress_receiver.borrow();
             let status = match result {
                 Ok(Ok(count)) => tf!("已执行 {count} 条 SQL 语句 · {filename}", "Ran {count} SQL statements · {filename}"),
-                Ok(Err(error)) => tf!("执行中止，已完成 {final_count} 条语句 · {error:#}", "Stopped after {final_count} statements · {error:#}"),
+                Ok(Err(error)) => tf!("执行中止，已完成 {final_count} 条语句 · {error}", "Stopped after {final_count} statements · {error}", error = error_text(&error)),
                 Err(error) => tf!("SQL 文件执行失败 · {error}", "Could not run the SQL file · {error}"),
             };
             let _ = this.update(cx, |state, cx| {
@@ -644,8 +646,9 @@ impl Workspace {
                         export_cancelled_notice(tr("数据库导出"), &error)
                     } else {
                         tf!(
-                            "导出 SQL 备份失败 · {error:#}",
-                            "Could not export the SQL backup · {error:#}"
+                            "导出 SQL 备份失败 · {error}",
+                            "Could not export the SQL backup · {error}",
+                            error = error_text(&error)
                         )
                     }
                 }

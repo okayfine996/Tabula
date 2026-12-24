@@ -267,7 +267,11 @@ impl Workspace {
                     });
                 }
                 Err(error) => {
-                    *notice.lock() = tf!("连接失败 · {error:#}", "Connection failed · {error:#}");
+                    *notice.lock() = tf!(
+                        "连接失败 · {error}",
+                        "Connection failed · {error}",
+                        error = error_text(&error)
+                    );
                     let _ = this.update(cx, |s, cx| {
                         if !temporary && error.is::<::keyring::Error>() && !s.has_overlay() {
                             s.prompt_login(retry, true, false, cx);

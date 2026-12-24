@@ -156,11 +156,8 @@ impl Debug for PgDatabaseError {
 
 impl Display for PgDatabaseError {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        f.write_str(self.message())?;
-        if let Some(line) = self.line() {
-            write!(f, " at line {line}")?;
-        }
-        Ok(())
+        // Tabula: `line` is a line of the PostgreSQL source code, not of the user's SQL.
+        f.write_str(self.message())
     }
 }
 

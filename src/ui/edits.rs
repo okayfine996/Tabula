@@ -759,7 +759,7 @@ impl Workspace {
                     });
                 }
                 Ok(Err(error)) | Err(error) => {
-                    let raw_error = format!("{error:#}");
+                    let raw_error = error_text(&error);
                     let failed_index = import::error_row_index(&raw_error, count);
                     let error_detail = match failed_index {
                         Some(i) => tf!(

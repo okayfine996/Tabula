@@ -172,7 +172,7 @@ impl Studio {
                 matrix.pending = Some(pending);
                 w.focus(&self.focus, cx);
             }
-            Err(error) => self.error = Some(format!("{error:#}")),
+            Err(error) => self.error = Some(error_text(&error)),
         }
         cx.notify();
     }

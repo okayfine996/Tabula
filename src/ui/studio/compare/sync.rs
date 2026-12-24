@@ -56,7 +56,7 @@ impl Studio {
                         ));
                     }
                     Err(err) => {
-                        s.error = Some(format!("{err:#}"));
+                        s.error = Some(error_text(&err));
                         if active {
                             let _ = s.owner.update(cx, |ws, cx| ws.reload_catalog(false, cx));
                         }

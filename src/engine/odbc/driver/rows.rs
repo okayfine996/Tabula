@@ -1,11 +1,12 @@
 use super::*;
-use crate::i18n::{tf, tr};
+use crate::{
+    db::ensure_result_fits,
+    i18n::{tf, tr},
+};
 
 // Interactive ODBC reads must fit into the same in-memory import pipeline
 // as files. Exceeding a bound fails the whole read, never a partial import.
-const MAX_CELLS: usize = 8_000_000;
 const MAX_BYTES: usize = 256 * 1024 * 1024;
-const MAX_ROWS: usize = 250_000;
 
 fn convert(ty: &DataType, text: String) -> DbValue {
     match ty {
@@ -145,10 +146,7 @@ impl Session {
             let Some(mut row) = cursor.next_row()? else {
                 break;
             };
-            ensure!(
-                rows.len() < MAX_ROWS && (rows.len() + 1) * columns.len() <= MAX_CELLS,
-                tr("结果超过 25 万行或 800 万单元格，请分批查询")
-            );
+            ensure_result_fits(rows.len(), columns.len())?;
             let mut out = Vec::with_capacity(columns.len());
             for (index, ty) in types.iter().enumerate() {
                 let i = index as u16 + 1;

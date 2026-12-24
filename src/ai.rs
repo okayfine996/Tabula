@@ -49,6 +49,29 @@ pub fn host_label(base: &str) -> Result<String> {
     Ok(url.origin().ascii_serialization())
 }
 
+const CONNECT_LIMIT: Duration = Duration::from_secs(10);
+const REMOTE_REPLY_LIMIT: Duration = Duration::from_secs(90);
+/// A local server first loads the model from disk, and it gives up if the client leaves.
+const LOCAL_REPLY_LIMIT: Duration = Duration::from_secs(600);
+
+fn request_error(error: reqwest::Error, base_url: &str) -> anyhow::Error {
+    let host = host_label(base_url).unwrap_or_default();
+    let summary = if error.is_connect() {
+        tf!(
+            "无法连接 {host}，请确认 AI 服务正在运行",
+            "Cannot reach {host}. Check that the AI service is running."
+        )
+    } else if error.is_timeout() {
+        tf!(
+            "{host} 没有在规定时间内回复，请重试或换用较小的模型",
+            "{host} did not reply in time. Try again, or use a smaller model."
+        )
+    } else {
+        tr("请求 AI 服务失败").to_owned()
+    };
+    anyhow::Error::new(error.without_url()).context(summary)
+}
+
 pub async fn complete(
     base_url: &str,
     model: &str,
@@ -78,7 +101,12 @@ pub async fn complete(
         bail!(tr("发送内容超过 64,000 个字符，请减少表结构或关闭对话历史"));
     }
     let mut builder = reqwest::Client::builder()
-        .timeout(Duration::from_secs(90))
+        .connect_timeout(CONNECT_LIMIT)
+        .timeout(if local {
+            LOCAL_REPLY_LIMIT
+        } else {
+            REMOTE_REPLY_LIMIT
+        })
         .redirect(reqwest::redirect::Policy::none());
     if local {
         builder = builder.no_proxy();
@@ -101,8 +129,7 @@ pub async fn complete(
     let mut response = request
         .send()
         .await
-        .map_err(|e| e.without_url())
-        .context(tr("请求 AI 服务失败"))?;
+        .map_err(|e| request_error(e, base_url))?;
     let status = response.status();
     if response
         .content_length()
@@ -299,6 +326,27 @@ pub fn contains_credential(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn test_should_say_that_the_local_service_is_not_running() -> Result<()> {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+        let ask = [Message {
+            role: "user",
+            content: "hi".into(),
+        }];
+        let base = format!("http://{closed}/v1");
+        let reply = complete(&base, "model", None, "system", &ask).await;
+        let error = reply.err().context("nothing listens on the port")?;
+        assert_eq!(
+            error.to_string(),
+            tf!(
+                "无法连接 {base}，请确认 AI 服务正在运行",
+                "Cannot reach {base}. Check that the AI service is running.",
+                base = base.trim_end_matches("/v1")
+            )
+        );
+        Ok(())
+    }
 
     #[test]
     fn endpoint_scope_is_stable_and_separate_by_address() -> Result<()> {

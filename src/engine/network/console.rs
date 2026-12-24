@@ -1,14 +1,18 @@
 //! The editor keeps transactions, temporary tables, USE and SET LOCAL on one
 //! physical session. Object browsing must use the configured namespace just
 //! like managed edits and metadata, regardless of what the editor has run.
+use futures_util::{TryStreamExt, stream::BoxStream};
 use sqlx::{
-    AssertSqlSafe, Connection, MySql, Postgres, SqlSafeStr, Statement, ValueRef,
-    pool::PoolConnection,
+    AssertSqlSafe, Connection, Executor, MySql, Postgres, SqlSafeStr, SqlStr, Statement, ValueRef,
+    database::HasStatementCache, pool::PoolConnection,
 };
 use tokio::runtime::Handle;
 
 use super::*;
-use crate::i18n::{tf, tr};
+use crate::{
+    db::{ResultTooLarge, ensure_result_fits},
+    i18n::{tf, tr},
+};
 
 pub(super) enum Target {
     Editor,
@@ -126,14 +130,26 @@ impl NetworkDriver {
                 }
             }
             *pending = true;
-            let result = console.execute(&statement).await;
-            *pending = false;
+            // Stopping a statement can abort the transaction of the user.
+            let drain = matches!(target, Target::Editor) && context.transaction.lock().is_open();
+            let result = console.execute(&statement, drain).await;
+            let too_large = result
+                .as_ref()
+                .is_err_and(|error| error.downcast_ref::<ResultTooLarge>().is_some());
+            if too_large && !drain {
+                if let Err(error) = self.cancel_running_query().await {
+                    // The next statement reads the rest of this result first.
+                    tracing::warn!(%error, "cannot stop a statement with a large result");
+                }
+            } else {
+                *pending = false;
+            }
             active.store(0, Ordering::SeqCst);
             if matches!(target, Target::Editor) {
                 // SQL tokenization may be expensive for very large scripts.
                 // The UI reads the transaction state every frame.
                 let mut state = *context.transaction.lock();
-                state.observe(kind, &statement, result.is_ok());
+                state.observe(kind, &statement, result.is_ok() || too_large);
                 *context.transaction.lock() = state;
             }
             self.log_query(
@@ -166,7 +182,10 @@ impl Console {
         Ok(())
     }
 
-    async fn execute(&mut self, sql: &str) -> Result<QueryResultSet> {
+    /// Runs one statement. A result that is too large ends with [`ResultTooLarge`]. With `drain`
+    /// the rest of it is read and dropped first, which keeps the session ready for the next
+    /// statement. Without it the caller has to stop the statement on the server.
+    async fn execute(&mut self, sql: &str, drain: bool) -> Result<QueryResultSet> {
         // This boundary executes complete SQL from the local editor or
         // a dialect-specific generator. Never concatenate a bind value here.
         let command = AssertSqlSafe(sql).into_sql_str();
@@ -174,8 +193,7 @@ impl Console {
             Self::Postgres(conn, _) if returns_rows(sql, false) => {
                 // The text protocol gives every PostgreSQL type a lossless
                 // server representation, including arrays, enums and NUMERIC.
-                let rows = (&mut **conn)
-                    .fetch_all(command.clone())
+                let rows = collect_rows((&mut **conn).fetch(command.clone()), drain)
                     .await
                     .context(tr("PostgreSQL 查询失败"))?;
                 let columns = if let Some(row) = rows.first() {
@@ -186,18 +204,7 @@ impl Console {
                         })
                         .collect()
                 } else {
-                    (&mut **conn)
-                        .prepare(command)
-                        .await
-                        .map(|d| {
-                            d.columns()
-                                .iter()
-                                .map(|c| Column {
-                                    name: c.name().to_owned(),
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default()
+                    empty_columns(&mut **conn, command).await
                 };
                 let values = rows
                     .iter()
@@ -214,23 +221,11 @@ impl Console {
                 });
             }
             Self::Mysql(conn, _) if returns_rows(sql, true) => {
-                let rows = sqlx::query(command.clone())
-                    .fetch_all(&mut **conn)
+                let rows = collect_rows(sqlx::query(command.clone()).fetch(&mut **conn), drain)
                     .await
                     .context(tr("MySQL 查询失败"))?;
                 let fallback = if rows.is_empty() {
-                    (&mut **conn)
-                        .prepare(command)
-                        .await
-                        .map(|d| {
-                            d.columns()
-                                .iter()
-                                .map(|c| Column {
-                                    name: c.name().to_owned(),
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default()
+                    empty_columns(&mut **conn, command).await
                 } else {
                     Vec::new()
                 };
@@ -255,6 +250,47 @@ impl Console {
             affected_rows,
         })
     }
+}
+
+/// Collects the rows of a result up to the limit.
+async fn collect_rows<R: Row>(
+    mut stream: BoxStream<'_, sqlx::Result<R>>,
+    drain: bool,
+) -> Result<Vec<R>> {
+    let mut rows = Vec::new();
+    while let Some(row) = stream.try_next().await? {
+        if let Err(error) = ensure_result_fits(rows.len(), row.len()) {
+            drop(rows);
+            while drain && stream.try_next().await?.is_some() {}
+            return Err(error.into());
+        }
+        rows.push(row);
+    }
+    Ok(rows)
+}
+
+/// The columns of a query that returned no rows.
+///
+/// A connection keeps the statements it prepared, with the columns of that time. The table may have
+/// changed since, so the statement is prepared again.
+async fn empty_columns<C>(conn: &mut C, command: SqlStr) -> Vec<Column>
+where
+    C: Connection,
+    C::Database: HasStatementCache,
+    for<'c> &'c mut C: Executor<'c, Database = C::Database>,
+{
+    if conn.clear_cached_statements().await.is_err() {
+        return Vec::new();
+    }
+    let Ok(statement) = conn.prepare(command).await else {
+        return Vec::new();
+    };
+    let columns = statement.columns().iter();
+    columns
+        .map(|column| Column {
+            name: column.name().to_owned(),
+        })
+        .collect()
 }
 
 fn pg_value(row: &sqlx::postgres::PgRow, index: usize) -> Result<DbValue> {

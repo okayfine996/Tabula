@@ -7,11 +7,10 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use directories::ProjectDirs;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
-use super::connection::DatabaseKind;
+use super::{connection::DatabaseKind, dirs::project_dirs};
 use crate::{
     db::schema::TableSchema,
     export::CsvOptions,
@@ -140,7 +139,7 @@ pub(crate) struct Library {
 }
 
 fn path() -> Result<PathBuf> {
-    Ok(ProjectDirs::from("dev", "Tabula", "Tabula")
+    Ok(project_dirs()
         .context(tr("找不到配置目录"))?
         .config_dir()
         .join("file-profiles.toml"))

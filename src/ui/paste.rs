@@ -276,7 +276,13 @@ impl Workspace {
                 );
             }
             Ok(_) => *self.notice.lock() = tr("内容未改变").into(),
-            Err(error) => *self.notice.lock() = tf!("未粘贴 · {error:#}", "Not pasted · {error:#}"),
+            Err(error) => {
+                *self.notice.lock() = tf!(
+                    "未粘贴 · {error}",
+                    "Not pasted · {error}",
+                    error = error_text(&error)
+                )
+            }
         }
         cx.notify();
     }

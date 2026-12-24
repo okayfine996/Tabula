@@ -133,7 +133,7 @@ impl Studio {
             SecretString::from(value(&form.password, cx)),
         );
         match proposal {
-            Err(e) => self.error = Some(format!("{e:#}")),
+            Err(e) => self.error = Some(error_text(&e)),
             Ok(change) => {
                 if change.task == Task::Create
                     && self

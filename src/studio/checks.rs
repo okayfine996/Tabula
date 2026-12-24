@@ -4,10 +4,17 @@ use std::collections::BTreeSet;
 
 use DatabaseKind as Db;
 
-use super::{access::Action, monitor::Topic, *};
+use super::{
+    access::{
+        Action, Principal,
+        matrix::{Grant, Matrix, Scope},
+    },
+    monitor::Topic,
+    *,
+};
 use crate::{
     config::connection::ConnectionConfig,
-    db::sql_splitter,
+    db::{PageQueryRequest, quote_identifier, sql_splitter},
     engine::{
         clickhouse::driver::ClickHouseDriver, mongodb::driver::MongoDriver, network::NetworkDriver,
         oracle::driver::OracleDriver, redis::driver::RedisDriver,
@@ -105,6 +112,54 @@ async fn live_admin_metrics_and_directory() -> Result<()> {
     }
     Ok(())
 }
+/// A result that is too large is refused. The session, its temporary tables and an open
+/// transaction can still be used.
+#[tokio::test]
+#[ignore = "requires an empty disposable server from scripts/docker-tests.py"]
+async fn live_large_results() -> Result<()> {
+    let db = temporary().await?;
+    let run = async |sql: &str| db.driver.execute_sql(sql).await;
+    let digits = "(SELECT 0 AS d UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION \
+                  ALL SELECT 4 UNION ALL SELECT 5 UNION ALL SELECT 6 UNION ALL SELECT 7 UNION ALL \
+                  SELECT 8 UNION ALL SELECT 9)";
+    let rows = |tables: usize| {
+        let from = (0..tables).map(|i| format!("{digits} t{i}"));
+        from.collect::<Vec<_>>().join(" CROSS JOIN ")
+    };
+    // Ten million rows: reading all of them would take far longer than the time allowed below.
+    let huge = match db.kind {
+        Db::Clickhouse => "SELECT number FROM system.numbers".to_owned(),
+        _ => format!("SELECT t0.d FROM {}", rows(7)),
+    };
+    let refuse = async |sql: &str| {
+        let Err(error) = run(sql).await else {
+            anyhow::bail!("the result was not refused");
+        };
+        anyhow::ensure!(
+            error.downcast_ref::<crate::db::ResultTooLarge>().is_some(),
+            "{error:#}"
+        );
+        Ok(())
+    };
+    let started = std::time::Instant::now();
+    refuse(&huge).await?;
+    assert!(started.elapsed().as_secs() < 30, "{:?}", started.elapsed());
+    assert_eq!(run("SELECT 7").await?[0].rows[0][0].display(), "7");
+    if db.kind != Db::Clickhouse {
+        run("CREATE TABLE large_kept (v INT)").await?;
+        run("BEGIN").await?;
+        run("INSERT INTO large_kept VALUES (1)").await?;
+        refuse(&format!("SELECT t0.d FROM {}", rows(6))).await?;
+        assert!(db.driver.editor_transaction().is_open());
+        run("INSERT INTO large_kept VALUES (2)").await?;
+        run("COMMIT").await?;
+        let kept = run("SELECT COUNT(*) FROM large_kept").await?;
+        assert_eq!(kept[0].rows[0][0].display(), "2");
+        run("DROP TABLE large_kept").await?;
+    }
+    Ok(())
+}
+
 /// Initial SQL runs on every pooled connection, literals survive any server mode, and a statement
 /// that runs too long is cancelled without harming the connection.
 #[tokio::test]
@@ -389,6 +444,9 @@ async fn live_admin_disposable_role_and_table() -> Result<()> {
         .iter()
         .find(|u| u.name == role)
         .context("test role not found. Confirm permissions to view system catalogs")?;
+    if db.kind == Db::Postgres {
+        owner_holds_the_default_privileges(&db, &directory.entries, table).await?;
+    }
     for action in [Action::Grant, Action::Revoke, Action::Drop] {
         let sql = access::sql_with_options(&db, action, Some(person), table, &rights, "", false)?;
         assert!(sql_splitter::is_write_statement_with_kind(
@@ -408,6 +466,40 @@ async fn live_admin_disposable_role_and_table() -> Result<()> {
         }
     }
     db.driver.execute_sql("DROP TABLE role_test").await?;
+    Ok(())
+}
+
+/// PostgreSQL stores no privileges for an object until the first grant.
+async fn owner_holds_the_default_privileges(
+    db: &Source,
+    users: &[Principal],
+    table: &str,
+) -> Result<()> {
+    let owner = db.driver.execute_sql("SELECT current_user::text").await?;
+    let Some(DbValue::Text(owner)) = owner
+        .first()
+        .and_then(|set| set.rows.first())
+        .and_then(|row| row.first())
+    else {
+        anyhow::bail!("the server named no user");
+    };
+    let owner = users
+        .iter()
+        .find(|user| user.name == *owner)
+        .context("owner")?;
+    let token = CancellationToken::new();
+    for (scope, right) in [(Scope::Tables, "DELETE"), (Scope::Database, "CONNECT")] {
+        let matrix = Matrix::load(db, owner.clone(), scope.clone(), &token).await?;
+        let object = matrix
+            .objects
+            .iter()
+            .find(|object| scope == Scope::Database || object.name == table)
+            .context("object")?;
+        ensure!(
+            object.privilege(right) == Grant::Allowed,
+            "the owner has no {right} in {scope:?}"
+        );
+    }
     Ok(())
 }
 
@@ -868,9 +960,44 @@ pub(crate) fn named(kind: &Db, sql: &str) -> String {
         .into_owned()
 }
 
+/// The connection may still hold the statement that it prepared for the old columns.
+async fn empty_page_follows_the_table(db: &Source) -> Result<()> {
+    let table = db.object("no_rows");
+    let quote = |name| quote_identifier(&db.kind, name);
+    let (id, note) = (quote("id"), quote("note"));
+    let add = db.kind.design()?.rules().add_column;
+    db.driver
+        .execute_sql(&format!("CREATE TABLE {table}({id} INT PRIMARY KEY)"))
+        .await?;
+    let page = PageQueryRequest {
+        table: "no_rows".into(),
+        schema: Some(db.namespace.clone()),
+        limit: 2,
+        offset: 0,
+        order_by: Vec::new(),
+        where_clause: None,
+    };
+    for (change, expected) in [
+        (format!("{add} {note} VARCHAR(20)"), vec!["id", "note"]),
+        (format!("DROP COLUMN {note}"), vec!["id"]),
+    ] {
+        db.driver.query_page(page.clone()).await?;
+        db.driver
+            .execute_sql(&format!("ALTER TABLE {table} {change}"))
+            .await?;
+        let changed = db.driver.query_page(page.clone()).await?;
+        let names = changed.columns.iter().map(|column| column.name.as_str());
+        assert_eq!(names.collect::<Vec<_>>(), expected);
+    }
+    db.driver
+        .execute_sql(&format!("DROP TABLE {table}"))
+        .await?;
+    Ok(())
+}
+
 async fn concurrent_grid_writes(db: Source, other: Arc<dyn DatabaseDriver>) -> Result<()> {
     use crate::{
-        db::{PageQueryRequest, StaleRow},
+        db::StaleRow,
         import::{build_delete_row_statement, build_update_row_statement},
     };
     let kind = &db.kind;
@@ -1002,6 +1129,7 @@ async fn sqlite_stale_grid_writes_are_atomic_across_connections() -> Result<()> 
 #[ignore = "isolated PostgreSQL, MySQL or MariaDB container only"]
 async fn live_stale_grid_writes_are_atomic_across_connections() -> Result<()> {
     let db = scratch("TABULA_TEST_STUDIO_URI").await?;
+    empty_page_follows_the_table(&db).await?;
     concurrent_grid_writes(db, temporary().await?.driver).await
 }
 

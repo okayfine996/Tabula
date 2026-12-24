@@ -154,8 +154,9 @@ impl Workspace {
                         "{count} comments staged. Check them before you run"
                     ),
                     Err(error) => tf!(
-                        "补充注释失败 · {error:#}",
-                        "Could not add comments · {error:#}"
+                        "补充注释失败 · {error}",
+                        "Could not add comments · {error}",
+                        error = error_text(&error)
                     ),
                 };
                 cx.notify();

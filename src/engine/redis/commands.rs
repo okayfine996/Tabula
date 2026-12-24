@@ -2,6 +2,7 @@
 use anyhow::{Result, bail};
 
 use crate::{
+    db::PageQueryRequest,
     engine::{
         CommandLanguage, Statement,
         redis::driver::{
@@ -14,11 +15,19 @@ use crate::{
 pub(super) struct Commands;
 
 impl CommandLanguage for Commands {
-    fn browse(&self, table: &str, _limit: u32) -> String {
+    fn row_filter(&self) -> Option<&'static str> {
+        None
+    }
+
+    fn browse(&self, request: &PageQueryRequest) -> String {
         format!(
             "TYPE \"{}\"",
-            table.replace('\\', "\\\\").replace('"', "\\\"")
+            request.table.replace('\\', "\\\\").replace('"', "\\\"")
         )
+    }
+
+    fn count(&self, _table: &str, _filter: Option<&str>) -> Option<String> {
+        None
     }
 
     fn parse(&self, script: &str) -> Result<Vec<Statement>> {

@@ -27,8 +27,8 @@ use tokio_util::sync::CancellationToken;
 use super::values;
 use crate::{
     db::{
-        Column, QueryResultSet, Transaction, batch_step, ensure_staged_row_was_affected,
-        quote_identifier,
+        Column, QueryResultSet, Transaction, batch_step, ensure_result_fits,
+        ensure_staged_row_was_affected, quote_identifier,
         sql_splitter::{self, top_level_words},
         value::DbValue,
     },
@@ -36,8 +36,6 @@ use crate::{
     state::RawQueryLogger,
 };
 
-const MAX_ROWS: usize = 250_000;
-const MAX_CELLS: usize = 8_000_000;
 const MAX_OUTPUT_LINES: usize = 10_000;
 const CANCEL_GRACE: Duration = Duration::from_secs(5);
 const KIND: crate::config::connection::DatabaseKind =
@@ -565,10 +563,7 @@ fn execute(connection: &Connection, sql: &str, guard: &Guard) -> Result<QueryRes
     for row in &mut cursor {
         guard.check()?;
         let mut row = row?;
-        ensure!(
-            rows.len() < MAX_ROWS && (rows.len() + 1) * columns.len() <= MAX_CELLS,
-            tr("结果超过 25 万行或 800 万单元格，请分批查询")
-        );
+        ensure_result_fits(rows.len(), columns.len())?;
         rows.push(
             metadata
                 .iter()

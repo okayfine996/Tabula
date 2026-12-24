@@ -128,7 +128,7 @@ impl Studio {
                         message
                     }
                     Err(error) => {
-                        s.error = Some(format!("{error:#}"));
+                        s.error = Some(error_text(&error));
                         tf!(
                             "传输已停止，请核对 {target}",
                             "The transfer stopped. Check {target}"
@@ -169,7 +169,7 @@ impl Studio {
                 ws.reload_catalog(false, cx);
                 if ws.grid_query && ws.selected_table.lock().as_deref() == Some(name) {
                     ws.grid_total_rows = None;
-                    ws.change_page(0, cx);
+                    ws.reload_page(cx);
                 }
                 *ws.notice.lock() = notice;
                 cx.notify()
@@ -235,9 +235,9 @@ impl Studio {
             section().child(heading(I::ListChecks, plan.summary()))
         };
         if plan.create.is_some() {
-            stats = stats.child(caption(tr("新表包含可移植的字段类型、主键和非空约束。\
-                                            默认值、自增属性、外键、\
-                                            索引和触发器不会复制。")));
+            stats = stats
+                .child(caption(tr("新表包含字段类型、主键和非空约束。默认值、\
+                                   自增属性、外键、索引和触发器不会复制。")));
             if !plan.target.db.kind.info().transactional_ddl {
                 stats = stats.child(
                     caption(tr(

@@ -1,3 +1,5 @@
+//! A plugin runs only after the user loads it, so its tab is not kept either.
+//!
 //! A tool tab is scoped to its live connection and can contain sensitive
 //! in-memory state. Exclude it from persisted layouts without losing the
 //! relative sizes or active tabs of the surrounding SQL and data panels.
@@ -6,6 +8,7 @@ use std::mem;
 use gpui_kit::component::dock::DockState;
 
 use super::*;
+use crate::ui::plugins::PLUGIN_PANEL;
 
 pub(in crate::ui) fn persistent(mut area: DockAreaState) -> DockAreaState {
     if !retain(&mut area.center) {
@@ -33,7 +36,9 @@ pub(in crate::ui) fn persistent(mut area: DockAreaState) -> DockAreaState {
 }
 
 fn retain(panel: &mut PanelState) -> bool {
-    if panel.panel_name == PANEL_NAME {
+    let name = panel.panel_name.as_str();
+    // Earlier versions saved the tabs of plugins under the prefix of the script runtime.
+    if [PANEL_NAME, PLUGIN_PANEL].contains(&name) || name.starts_with("shell:") {
         return false;
     }
     if panel.children.is_empty() {
@@ -80,8 +85,8 @@ fn retain(panel: &mut PanelState) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        DockAreaState, DockPlacement, DockState, PANEL_NAME, PanelInfo, PanelState, persistent, px,
-        retain,
+        DockAreaState, DockPlacement, DockState, PANEL_NAME, PLUGIN_PANEL, PanelInfo, PanelState,
+        persistent, px, retain,
     };
 
     fn tabs(panels: &[&str], active: usize) -> PanelState {
@@ -98,7 +103,7 @@ mod tests {
             ..Default::default()
         };
         state.right_dock = Some(DockState::new(
-            tabs(&[PANEL_NAME], 0),
+            tabs(&[PANEL_NAME, PLUGIN_PANEL, "shell:tabula/old"], 0),
             DockPlacement::Right,
             px(320.),
             true,

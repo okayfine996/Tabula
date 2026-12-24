@@ -7,12 +7,14 @@ use std::{
 };
 
 use anyhow::{Context, Result};
+use chrono::Utc;
 use parking_lot::Mutex;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
 use super::{
+    dirs::project_dirs,
     http_tunnel::HttpTunnelConfig,
     proxy::ProxyConfig,
     ssh::{SshTunnelConfig, is_ssh_option},
@@ -429,7 +431,7 @@ pub(crate) fn driver_options(url: &url::Url) -> Result<Option<String>> {
 }
 
 pub fn config_path() -> Result<PathBuf> {
-    Ok(directories::ProjectDirs::from("dev", "Tabula", "Tabula")
+    Ok(project_dirs()
         .context("no config directory")?
         .config_dir()
         .join("connections.toml"))
@@ -464,7 +466,7 @@ pub(crate) fn merge_synced_connections(
         }
         changed = updated != existing;
         if changed {
-            save_connections_to(&config_path()?, &updated)?;
+            replace_connections(&config_path()?, &updated)?;
         }
         merged = updated;
     }
@@ -494,10 +496,25 @@ pub(crate) fn save_connections_if_current_locked(
         if latest_revision.load(Ordering::Relaxed) != revision {
             return Ok(false);
         }
-        save_connections_to(&config_path()?, items)?;
+        replace_connections(&config_path()?, items)?;
     }
     publish_connections(items);
     Ok(true)
+}
+/// Saves the connections of the app. A file that this version cannot read, such as one from a
+/// newer version, is copied first, because the app started without its connections.
+fn replace_connections(path: &Path, items: &[ConnectionConfig]) -> Result<()> {
+    if load_connections_from(path).is_err() {
+        let copy = path.with_file_name(format!(
+            "connections.unreadable-{}.toml",
+            Utc::now().format("%Y%m%d-%H%M%S%3f")
+        ));
+        let contents = read_text(path, MAX_PROFILE_FILE)
+            .context(tr("无法备份原来的连接文件，因此没有保存"))?;
+        write_limited(&copy, contents.as_bytes(), MAX_PROFILE_FILE)
+            .context(tr("无法备份原来的连接文件，因此没有保存"))?;
+    }
+    save_connections_to(path, items)
 }
 pub fn save_connections_to(path: &std::path::Path, items: &[ConnectionConfig]) -> Result<()> {
     for item in items {
@@ -633,6 +650,41 @@ pub fn load_connections_from(path: &std::path::Path) -> Result<Vec<ConnectionCon
 #[cfg(test)]
 mod tests {
     use super::{ConnectionConfig, DatabaseKind};
+
+    #[test]
+    fn test_should_keep_a_connections_file_that_it_cannot_read() -> anyhow::Result<()> {
+        let folder = tempfile::tempdir()?;
+        let path = folder.path().join("connections.toml");
+        let copies = || -> anyhow::Result<Vec<std::path::PathBuf>> {
+            let mut copies = Vec::new();
+            for entry in folder.path().read_dir()? {
+                let file = entry?.path();
+                if file != path {
+                    copies.push(file);
+                }
+            }
+            Ok(copies)
+        };
+        let config = ConnectionConfig::from_uri("local", "postgres://user@localhost/shop")?;
+        super::replace_connections(&path, std::slice::from_ref(&config))?;
+        super::replace_connections(&path, std::slice::from_ref(&config))?;
+        assert!(copies()?.is_empty());
+
+        // A newer version may know a database that this one does not.
+        let newer = crate::local_file::read_text(&path, super::MAX_PROFILE_FILE)?
+            .replace("Postgres", "FutureDb");
+        crate::local_file::write_atomic(&path, newer.as_bytes())?;
+        assert!(super::load_connections_from(&path).is_err());
+        super::replace_connections(&path, &[config])?;
+        assert_eq!(super::load_connections_from(&path)?.len(), 1);
+        let copies = copies()?;
+        assert_eq!(copies.len(), 1);
+        assert_eq!(
+            crate::local_file::read_text(&copies[0], super::MAX_PROFILE_FILE)?,
+            newer
+        );
+        Ok(())
+    }
 
     #[test]
     fn metadata_uses_the_engine_namespace() {

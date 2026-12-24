@@ -31,14 +31,19 @@ impl Family {
 
     pub(in crate::ui) fn declared(ty: &str) -> Option<Self> {
         let lower = ty.trim().to_ascii_lowercase();
-        Some(match lower.split(['(', ' ']).next()? {
+        // ClickHouse wraps the type, for example `LowCardinality(Nullable(UInt64))`.
+        let name = lower
+            .split(['(', ')', ' '])
+            .find(|part| !matches!(*part, "nullable" | "lowcardinality"))?;
+        Some(match name {
             "decimal" | "numeric" | "number" | "money" | "double" | "float" | "float4"
-            | "float8" | "real" => Self::Decimal,
+            | "float8" | "real" | "float32" | "float64" => Self::Decimal,
             "bigint" | "int8" | "int4" | "int2" | "integer" | "int" | "smallint" | "tinyint"
-            | "mediumint" => Self::Integer,
+            | "mediumint" | "int16" | "int32" | "int64" | "int128" | "int256" | "uint8"
+            | "uint16" | "uint32" | "uint64" | "uint128" | "uint256" => Self::Integer,
             "boolean" | "bool" => Self::Boolean,
             "timestamp" | "timestamptz" | "datetime" | "datetime2" | "smalldatetime" | "date"
-            | "time" | "timetz" => Self::Date,
+            | "time" | "timetz" | "date32" | "datetime64" => Self::Date,
             "json" | "jsonb" => Self::Json,
             _ => return None,
         })
@@ -237,6 +242,10 @@ mod tests {
             Family::of(&digits, Family::declared("timestamp with time zone")),
             Family::Date
         );
+        let wrapped = Family::declared("LowCardinality(Nullable(UInt64))");
+        assert_eq!(wrapped, Some(Family::Integer));
+        assert_eq!(Family::declared("Nullable(String)"), None);
+        assert_eq!(Family::declared("DateTime64(3)"), Some(Family::Date));
     }
 
     fn luminance(rgb: u32) -> f64 {

@@ -94,8 +94,9 @@ impl Workspace {
                     }
                     Ok(Err(error)) | Err(error) => {
                         *state.notice.lock() = tf!(
-                            "导入预览失败 · {error:#}",
-                            "Could not preview the import · {error:#}"
+                            "导入预览失败 · {error}",
+                            "Could not preview the import · {error}",
+                            error = error_text(&error)
                         );
                     }
                 }
@@ -211,7 +212,7 @@ impl Workspace {
                     });
                 }
                 Ok(Err(error)) | Err(error) => {
-                    let error_detail = format!("{error:#}");
+                    let error_detail = error_text(&error);
                     let rollback_failed = error.chain().any(|cause| {
                         cause
                             .to_string()

@@ -204,8 +204,9 @@ impl Workspace {
                     }
                     Err(e) => {
                         *s.notice.lock() = tf!(
-                            "整批已回滚，已保留草稿 · {e:#}",
-                            "The whole batch was rolled back and the draft was kept · {e:#}"
+                            "整批已回滚，已保留草稿 · {e}",
+                            "The whole batch was rolled back and the draft was kept · {e}",
+                            e = error_text(&e)
                         )
                     }
                 }

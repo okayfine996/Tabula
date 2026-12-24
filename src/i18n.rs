@@ -36,6 +36,20 @@ impl Locale {
         }
     }
 
+    /// The language of the system, for a user who has not chosen one.
+    pub fn of_system() -> Self {
+        Self::from_tag(sys_locale::get_locale().as_deref())
+    }
+
+    fn from_tag(tag: Option<&str>) -> Self {
+        let language = tag.and_then(|tag| tag.split(['-', '_']).next());
+        if language.is_some_and(|language| language.eq_ignore_ascii_case("zh")) {
+            Self::ZhCn
+        } else {
+            Self::EnUs
+        }
+    }
+
     const fn as_u8(self) -> u8 {
         match self {
             Self::ZhCn => 0,
@@ -141,6 +155,7 @@ pub fn set_current(locale: Locale) {
 }
 
 /// Looks up a native menu title for `key`, falling back to `key` when unknown.
+#[cfg(any(test, target_os = "macos"))]
 pub fn menu(locale: Locale, key: &'static str) -> &'static str {
     match locale {
         Locale::ZhCn => match key {
@@ -157,6 +172,12 @@ pub fn menu(locale: Locale, key: &'static str) -> &'static str {
             "menu.hide_others" => "隐藏其他",
             "menu.show_all" => "全部显示",
             "menu.quit" => "退出 Tabula",
+            "menu.about" => "关于 Tabula",
+            "menu.check_updates" => "检查更新…",
+            "menu.help" => "帮助",
+            "menu.guide" => "使用指南",
+            "menu.report_issue" => "反馈问题…",
+            "menu.open_logs" => "打开日志文件夹",
             "menu.new_connection" => "新建连接…",
             "menu.new_query" => "新建查询",
             "menu.open_script" => "打开 SQL 脚本…",
@@ -199,6 +220,12 @@ pub fn menu(locale: Locale, key: &'static str) -> &'static str {
             "menu.hide_others" => "Hide Others",
             "menu.show_all" => "Show All",
             "menu.quit" => "Quit Tabula",
+            "menu.about" => "About Tabula",
+            "menu.check_updates" => "Check for Updates…",
+            "menu.help" => "Help",
+            "menu.guide" => "User Guide",
+            "menu.report_issue" => "Report an Issue…",
+            "menu.open_logs" => "Open Log Folder",
             "menu.new_connection" => "New Connection…",
             "menu.new_query" => "New Query",
             "menu.open_script" => "Open SQL Script…",
@@ -332,6 +359,16 @@ mod tests {
         }
         assert!(missing.is_empty(), "{missing:#?}");
         Ok(())
+    }
+
+    #[test]
+    fn test_should_follow_the_language_of_the_system() {
+        for tag in ["zh-Hans-CN", "zh_TW.UTF-8", "ZH"] {
+            assert_eq!(Locale::from_tag(Some(tag)), Locale::ZhCn, "{tag}");
+        }
+        for tag in [Some("en-GB"), Some("de"), Some("C"), Some(""), None] {
+            assert_eq!(Locale::from_tag(tag), Locale::EnUs, "{tag:?}");
+        }
     }
 
     #[test]

@@ -516,37 +516,31 @@ impl Workspace {
                                 })
                                 .map(|(i, label)| {
                                     let checked = self.ddl_flags[i];
-                                    chip(("field-flags", i))
-                                        .when(checked, |b| b.text_color(accent()).bg(selected()))
-                                        .child(glyph(
-                                            if checked { I::SquareCheck } else { I::Square },
-                                            14.,
-                                        ))
-                                        .child(label)
-                                        .on_click(cx.listener(move |s, _, _, cx| {
+                                    check_chip(("field-flags", i), label, checked).on_click(
+                                        cx.listener(move |s, _, _, cx| {
                                             s.ddl_flags[i] = !s.ddl_flags[i];
                                             cx.notify();
-                                        }))
+                                        }),
+                                    )
                                 }),
                         )
-                        .child(
-                            chip("field-auto-inc")
-                                .when(self.ddl_form.auto_increment, |b| {
-                                    b.text_color(accent()).bg(selected())
-                                })
-                                .child(glyph(
-                                    if self.ddl_form.auto_increment {
-                                        I::SquareCheck
-                                    } else {
-                                        I::Square
-                                    },
-                                    14.,
-                                ))
-                                .child(tr("自增"))
-                                .on_click(cx.listener(|s, _, _, cx| {
-                                    s.ddl_form.auto_increment = !s.ddl_form.auto_increment;
-                                    cx.notify();
-                                })),
+                        .when(
+                            design.is_some_and(|rules| rules.identity.is_some()),
+                            |row| {
+                                row.child(
+                                    check_chip(
+                                        "field-auto-inc",
+                                        tr("自增"),
+                                        self.ddl_form.auto_increment,
+                                    )
+                                    .on_click(cx.listener(
+                                        |s, _, _, cx| {
+                                            s.ddl_form.auto_increment = !s.ddl_form.auto_increment;
+                                            cx.notify();
+                                        },
+                                    )),
+                                )
+                            },
                         )
                         .child(
                             div()
@@ -1212,6 +1206,11 @@ impl Workspace {
                     .child(glyph(I::Database, 15.))
                     .child(div().truncate().child(db)),
             );
+        let has_keys = self
+            .active
+            .as_ref()
+            .and_then(|a| a.config.kind.engine().design())
+            .is_some_and(|design| design.rules().has_keys);
         let tabs = row()
             .h(px(36.))
             .border_b_1()
@@ -1228,6 +1227,7 @@ impl Workspace {
                 ]
                 .into_iter()
                 .enumerate()
+                .filter(|(ix, _)| *ix != 2 || has_keys)
                 .map(|(ix, (icon, title))| {
                     results::result_switch(("design", ix), section == ix, icon, title).on_click(
                         cx.listener(move |s, _, _, cx| {

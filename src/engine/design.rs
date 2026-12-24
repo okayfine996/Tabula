@@ -26,7 +26,7 @@ pub struct DesignRules {
     pub drop_index: DropIndex,
     /// `CREATE INDEX` names this schema before the index and none before the table.
     pub index_schema: Option<&'static str>,
-    /// Whether the designer offers indexes, primary keys and unique columns.
+    /// Whether the designer offers indexes, primary keys, foreign keys and unique columns.
     pub has_keys: bool,
     /// Whether a new column of an existing table can be a key.
     pub adds_keys: bool,

@@ -26,6 +26,9 @@ pub fn refresh(cx: &App) {
     let label = |key| crate::i18n::menu(locale, key);
     cx.set_menus([
         Menu::new("Tabula").items([
+            Item::action(label("menu.about"), ui::ShowAbout),
+            Item::action(label("menu.check_updates"), ui::CheckForUpdates),
+            Item::separator(),
             Item::action(label("menu.settings"), ui::OpenPreferences),
             Item::separator(),
             Item::os_submenu(label("menu.services"), SystemMenuType::Services),
@@ -91,6 +94,12 @@ pub fn refresh(cx: &App) {
         Menu::new(label("menu.window")).items([
             Item::action(label("menu.minimize"), Minimize),
             Item::action(label("menu.zoom"), Zoom),
+        ]),
+        Menu::new(label("menu.help")).items([
+            Item::action(label("menu.guide"), ui::OpenGuide),
+            Item::action(label("menu.report_issue"), ui::ReportIssue),
+            Item::separator(),
+            Item::action(label("menu.open_logs"), ui::OpenLogs),
         ]),
     ]);
 }

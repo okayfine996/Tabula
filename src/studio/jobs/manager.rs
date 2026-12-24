@@ -14,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::*;
 use crate::{
+    error_text::error_text,
     i18n::{tf, tr},
     local_file::{FileLease, publish},
     runtime::AppRuntime,
@@ -230,7 +231,7 @@ impl Worker {
     }
     async fn run(self) {
         if let Err(e) = self.repeat().await {
-            self.update(|s| s.error = Some(format!("{e:#}")));
+            self.update(|s| s.error = Some(error_text(&e)));
         }
     }
     async fn repeat(&self) -> Result<()> {
@@ -307,7 +308,7 @@ impl Worker {
             let ok = result.is_ok();
             let note = match result {
                 Ok(v) => v,
-                Err(e) => format!("{e:#}").chars().take(1500).collect(),
+                Err(e) => error_text(&e).chars().take(1500).collect(),
             };
             run.events.push(Event {
                 step: index,
@@ -363,7 +364,11 @@ impl Worker {
         self.update(|s| s.progress = tr("正在发送邮件").into());
         Some(match self.mail(notify, run).await {
             Ok(note) => note,
-            Err(error) => tf!("邮件未发送 · {error:#}", "Email not sent · {error:#}"),
+            Err(error) => tf!(
+                "邮件未发送 · {error}",
+                "Email not sent · {error}",
+                error = error_text(&error)
+            ),
         })
     }
 

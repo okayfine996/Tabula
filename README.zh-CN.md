@@ -10,9 +10,9 @@ Tabula 是用 Rust 和 GPUI Kit 构建的原生数据库客户端。左侧浏览
 
 ![Tabula 深色工作区，SQL 编辑器和查询结果](docs/screenshots/workspace.png)
 
-## 在 macOS 上打开
+## 安装
 
-在 Apple Silicon Mac 上，打开 `dist/Tabula_0.1.0_aarch64.dmg`，将 Tabula 拖到「应用程序」。也可在构建后直接打开 `dist/Tabula.app`。本机构建使用 ad hoc 签名，未使用 Developer ID，也未公证。从其他设备下载时，macOS 可能阻止打开。
+从 [Releases](https://github.com/okayfine996/Tabula/releases) 下载 macOS、Windows 或 Linux 安装包。[使用指南](docs/user-guide.zh-CN.md)说明了安装、上手、已知限制、隐私和常见问题。如果还没有你所用系统的发布包，请[自行构建](#构建和验证)。
 
 ## 用示例库开始
 
@@ -110,7 +110,7 @@ SQLite 直接读取连接的自动提交状态。PostgreSQL 和 MySQL 系列根�
 
 连接配置、布局、SQL 草稿和历史记录保存在应用数据目录。SQL 与结果导出文件可能包含敏感数据。请避免在 SQL 里直接输入密钥。记住的密码使用系统凭据库，也可选择每次连接时输入密码。SQLite 文件的只读连接以只读方式打开。其他数据源的客户端只读检查和危险操作确认不能替代数据库权限。
 
-连接同步、AI 助手、插件均需主动使用。加密连接包可能包含凭据，请保管好口令。使用 AI 功能前请确认服务端点和发送的内容。仅加载可信插件，插件可能读取结果数据。
+连接同步、AI 助手、插件和启动时检查更新均需主动开启。Tabula 没有遥测，见[隐私说明](docs/user-guide.zh-CN.md#隐私)。加密连接包可能包含凭据，请保管好口令。使用 AI 功能前请确认服务端点和发送的内容。仅加载可信插件，插件可能读取结果数据。
 
 ## 构建和验证
 
@@ -127,7 +127,7 @@ cargo build --locked --release
 
 ```sh
 cargo install cargo-packager --version 0.11.8 --locked
-CI=true cargo packager --release --config Packager.toml --formats app,dmg
+make package FORMATS=app,dmg
 codesign --verify --deep --strict dist/Tabula.app
 hdiutil verify dist/Tabula_*.dmg
 ```

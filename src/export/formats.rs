@@ -155,12 +155,11 @@ td.n{{text-align:right}}td.empty{{color:#70898e;font-style:italic}}
     }
     pub(super) fn report(
         self,
-        file: &mut impl Write,
+        out: &mut impl Write,
         result: &QueryResultSet,
         cancel: Option<&CancellationToken>,
         progress: Option<&AtomicU64>,
     ) -> Result<()> {
-        let mut out = std::io::BufWriter::new(file);
         for row in result.rows.iter() {
             match self {
                 Self::Xml => {
@@ -219,9 +218,8 @@ td.n{{text-align:right}}td.empty{{color:#70898e;font-style:italic}}
                 }
                 _ => unreachable!(),
             }
-            export_checkpoint(cancel, progress)?
+            export_checkpoint(cancel, progress)?;
         }
-        out.flush()?;
         Ok(())
     }
     pub(super) fn footer(self) -> &'static [u8] {

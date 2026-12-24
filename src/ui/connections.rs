@@ -491,7 +491,7 @@ impl Workspace {
                 ),
                 Ok(Some(Err(_))) => tr("连接超时，请检查主机和端口（5 秒）").to_owned(),
                 Ok(Some(Ok(Err(e)))) | Err(e) => {
-                    let text = format!("{e:#}");
+                    let text = error_text(&e);
                     if crate::ai::contains_credential(&text) {
                         tr("连接失败 · 检查连接参数和认证信息").to_owned()
                     } else {
@@ -675,6 +675,8 @@ impl Workspace {
             .children(engine::ALL.iter().map(|engine| {
                 let name = engine.info().name;
                 chip(format!("engine-{name}"))
+                    .test_support()
+                    .aria_label(name)
                     .h(px(if h < 645. { 30. } else { 35. }))
                     .gap_2()
                     .when(!uri && kind == engine, |b| {
@@ -841,22 +843,7 @@ impl Workspace {
                 .child(field(tr("环境标签"), &self.fields.connection_environment))
                 .when(!sqlite || uri, |r| {
                     r.child(
-                        chip("session-only")
-                            .h(px(32.))
-                            .border_1()
-                            .border_color(line())
-                            .when(self.prompt_password, |b| {
-                                b.bg(selected()).text_color(accent())
-                            })
-                            .child(glyph(
-                                if self.prompt_password {
-                                    I::SquareCheck
-                                } else {
-                                    I::Square
-                                },
-                                15.,
-                            ))
-                            .child(tr("每次输入密码"))
+                        check_chip("session-only", tr("每次输入密码"), self.prompt_password)
                             .on_click(cx.listener(|s, _, _, cx| {
                                 s.prompt_password = !s.prompt_password;
                                 s.connection_settings_changed(cx);
@@ -864,26 +851,15 @@ impl Workspace {
                     )
                 })
                 .child(
-                    chip("connection-readonly")
-                        .h(px(32.))
-                        .border_1()
-                        .border_color(line())
-                        .when(self.connection_form_read_only, |b| {
-                            b.bg(selected()).text_color(accent())
-                        })
-                        .child(glyph(
-                            if self.connection_form_read_only {
-                                I::SquareCheck
-                            } else {
-                                I::Square
-                            },
-                            15.,
-                        ))
-                        .child(tr("只读连接"))
-                        .on_click(cx.listener(|s, _, _, cx| {
-                            s.connection_form_read_only = !s.connection_form_read_only;
-                            cx.notify();
-                        })),
+                    check_chip(
+                        "connection-readonly",
+                        tr("只读连接"),
+                        self.connection_form_read_only,
+                    )
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        s.connection_form_read_only = !s.connection_form_read_only;
+                        cx.notify();
+                    })),
                 ),
         );
         if network {

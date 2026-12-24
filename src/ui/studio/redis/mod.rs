@@ -141,7 +141,7 @@ impl Studio {
                     match r::load(&db, name, 0, &cancel).await {
                         Ok(page) => Some(page),
                         Err(e) => {
-                            error = Some(format!("{e:#}"));
+                            error = Some(error_text(&e));
                             None
                         }
                     }
@@ -153,8 +153,9 @@ impl Studio {
                         Ok(data) => Some(data),
                         Err(e) => {
                             error = Some(tf!(
-                                "键已更新，无法刷新详情 · {e:#}",
-                                "Key updated, but the details could not be refreshed · {e:#}"
+                                "键已更新，无法刷新详情 · {e}",
+                                "Key updated, but the details could not be refreshed · {e}",
+                                e = error_text(&e)
                             ));
                             None
                         }

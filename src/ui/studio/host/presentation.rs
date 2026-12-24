@@ -1,4 +1,6 @@
 //! Layout and keyboard ownership for pinned tools and separate windows.
+use gpui_kit::component::scroll::ScrollbarAxis;
+
 use super::*;
 use crate::i18n::tr;
 
@@ -120,6 +122,8 @@ impl Studio {
             Page::Access if self.access.showing_login() => 368.,
             _ => 692.,
         };
+        // `overflow_scrollbar` gives its content no definite height, and the pages size their
+        // panes in percent. Here the page is laid out against the visible area itself.
         let page = column()
             .w_full()
             .min_w(px(min_width))
@@ -131,8 +135,17 @@ impl Studio {
             .flex_1()
             .min_h_0()
             .min_w_0()
+            .relative()
             .overflow_hidden()
-            .child(div().size_full().child(page).overflow_scrollbar())
+            .child(
+                div()
+                    .id("tool-page")
+                    .size_full()
+                    .overflow_scroll()
+                    .track_scroll(&self.page_scroll)
+                    .child(page),
+            )
+            .scrollbar(&self.page_scroll, ScrollbarAxis::Both)
     }
 
     pub(in crate::ui::studio) fn tool_root(&self, content: Div, cx: &mut Context<Self>) -> Div {

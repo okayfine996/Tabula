@@ -153,7 +153,7 @@ impl Studio {
             });
             match q {
                 Err(e) => {
-                    self.error = Some(format!("{e:#}"));
+                    self.error = Some(error_text(&e));
                     cx.notify();
                     return;
                 }
@@ -342,7 +342,7 @@ impl Studio {
                 Ok(json) => out
                     .child(self.sql_preview(&json, w, cx))
                     .child(self.sql_actions(Some(json), "query.json", cx)),
-                Err(e) => out.child(blank(I::Braces, tr("命令尚未就绪"), &format!("{e:#}"))),
+                Err(e) => out.child(blank(I::Braces, tr("命令尚未就绪"), &error_text(&e))),
             };
         }
         let aggregate = m.q.aggregate;
@@ -363,7 +363,7 @@ impl Studio {
                                 cx,
                             ),
                             Err(e) => {
-                                s.error = Some(format!("{e:#}"));
+                                s.error = Some(error_text(&e));
                                 cx.notify();
                             }
                         }
@@ -411,7 +411,7 @@ impl Studio {
                     match s.mongo.query(cx).and_then(|q| q.json()) {
                         Ok(json) => s.to_editor(json, true, w, cx),
                         Err(e) => {
-                            s.error = Some(format!("{e:#}"));
+                            s.error = Some(error_text(&e));
                             cx.notify()
                         }
                     }

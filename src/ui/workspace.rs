@@ -200,7 +200,7 @@ impl Render for Workspace {
             }
         }
         if !self.opened_plugins.is_empty() {
-            self.refresh_plugin_rows();
+            self.refresh_plugin_rows(cx);
         }
         if self.dock_area.is_none() && !self.query_tabs.is_empty() {
             let workspace = cx.entity().downgrade();
@@ -285,7 +285,10 @@ impl Render for Workspace {
                 .as_ref()
                 .and_then(|saved| restore_dock_center_layout(&saved.center, &self.query_tabs))
                 .unwrap_or(default_layout);
-            let saved_layout = self.dock_layout_state.clone();
+            let saved_layout = self
+                .dock_layout_state
+                .clone()
+                .map(studio::host::layout::persistent);
             let restored = saved_layout.as_ref().is_some_and(|saved| {
                 saved.version == Some(2)
                     && !dock_state_has_duplicate_sql_editor_titles(saved)
@@ -580,10 +583,9 @@ impl Render for Workspace {
             self.analyze_editor(cx);
         }
         let history_filter = self.fields.history_filter.read(cx).value().to_string();
-        if self.requested_history_filter.as_deref() != Some(history_filter.as_str()) {
-            self.requested_history_filter = Some(history_filter.clone());
-            self.history_entries.clear();
-            self.favorite_entries.clear();
+        let requested = Some((history_filter.clone(), self.state.history_revision()));
+        if self.requested_history != requested {
+            self.requested_history = requested;
             let request_revision = self.history_load_revision.fetch_add(1, Ordering::Relaxed) + 1;
             let latest_revision = self.history_load_revision.clone();
             let history_state = self.state.clone();
@@ -679,12 +681,16 @@ impl Render for Workspace {
             return root
                 .on_action(cx.listener(|this, _: &StopQuery, w, cx| this.dismiss_overlay(w, cx)));
         }
-        root = root
-            .on_action(cx.listener(|s, _: &OpenPreferences, w, cx| s.preferences(0, w, cx)))
-            .on_action(cx.listener(|s, _: &NewConnection, w, cx| s.new_connection(w, cx)))
-            .on_action(cx.listener(|s, _: &ToggleQueryLog, w, cx| {
-                s.toggle_panel(DockPlacement::Bottom, w, cx)
-            }));
+        root =
+            root.on_action(cx.listener(|s, _: &OpenPreferences, w, cx| s.preferences(0, w, cx)))
+                .on_action(cx.listener(|s, _: &ShowAbout, w, cx| {
+                    s.preferences(preferences::about::PAGE, w, cx)
+                }))
+                .on_action(cx.listener(|s, _: &CheckForUpdates, w, cx| s.check_for_updates(w, cx)))
+                .on_action(cx.listener(|s, _: &NewConnection, w, cx| s.new_connection(w, cx)))
+                .on_action(cx.listener(|s, _: &ToggleQueryLog, w, cx| {
+                    s.toggle_panel(DockPlacement::Bottom, w, cx)
+                }));
         root = root.on_action(
             cx.listener(|this, _: &OpenScript, window, cx| this.open_script(window, cx)),
         );

@@ -12,8 +12,12 @@ repos:
       - id: check-symlinks
       - id: check-yaml
       - id: end-of-file-fixer
+        # Vendored sources are checked by fingerprint, so they must stay as published.
+        exclude: ^vendor/
       - id: mixed-line-ending
       - id: trailing-whitespace
+        # Vendored sources are checked by fingerprint, so they must stay as published.
+        exclude: ^vendor/
   - repo: local
     hooks:
       - id: cargo-fmt

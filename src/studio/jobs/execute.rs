@@ -17,7 +17,7 @@ use crate::{
 };
 
 enum Writer {
-    Stream(export::ExportStream),
+    Stream(Box<export::ExportStream>),
     Excel(Box<export::ExcelStream>),
 }
 impl Writer {
@@ -25,12 +25,12 @@ impl Writer {
         let file = folder.join(format!("{name}.{}", format.extension()));
         Ok(match format {
             Format::Excel => Self::Excel(Box::new(export::ExcelStream::create(name, file)?)),
-            Format::Stream(f) => Self::Stream(export::ExportStream::create(
+            Format::Stream(f) => Self::Stream(Box::new(export::ExportStream::create(
                 f,
                 db.kind.clone(),
                 name,
                 file,
-            )?),
+            )?)),
         })
     }
     fn page(&mut self, page: &QueryResultSet, cancel: &CancellationToken) -> Result<()> {

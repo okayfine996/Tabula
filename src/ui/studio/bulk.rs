@@ -300,9 +300,8 @@ impl Studio {
             );
         }
         rules = rules.child(caption(match options.method {
-            Method::Create => {
-                tr("保留主键、非空约束并转换字段类型。默认值、自增属性、索引和触发器需单独迁移。")
-            }
+            Method::Create => tr("保留主键和非空约束，不同数据库之间会转换字段类型。默认值、\
+                                  自增属性、索引和触发器需单独迁移。"),
             Method::Append => tr("按字段名匹配并追加到已有表。任一表写入冲突将回滚整批数据。"),
             Method::Sync => tr("按目标表主键比较同名字段。先写入父表，删除时先处理子表。\
                                 未映射的目标字段保留原值。"),

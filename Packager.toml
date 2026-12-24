@@ -3,10 +3,24 @@ product-name = "Tabula"
 version = "0.1.0"
 identifier = "dev.Tabula.Tabula"
 description = "A cross-platform database client"
+long-description = """
+Browse, query, edit and compare SQLite, PostgreSQL, MySQL, MariaDB, ClickHouse, Redis and MongoDB \
+databases in one native application."""
+authors = ["Tabula Contributors"]
+publisher = "Tabula Contributors"
+copyright = "Copyright (c) Tabula Contributors. MIT or Apache-2.0."
+homepage = "https://github.com/okayfine996/Tabula"
 category = "DeveloperTool"
 out-dir = "dist"
 binaries-dir = "target/release"
-resources = ["docs/odbc.md", "docs/licenses/unixODBC-LGPL-2.1.txt"]
+# `make licenses` writes the list of third-party components.
+resources = [
+  "LICENSE-MIT",
+  "LICENSE-APACHE",
+  "docs/odbc.md",
+  "docs/licenses/unixODBC-LGPL-2.1.txt",
+  { src = "target/licenses/THIRD-PARTY-LICENSES.txt", target = "THIRD-PARTY-LICENSES.txt" },
+]
 deep-link-protocols = [{ schemes = ["tabula"], name = "Tabula Object" }]
 binaries = [{ path = "tabula", main = true }]
 icons = ["icons/tabula.png", "icons/tabula.ico", "icons/tabula.icns"]
@@ -15,11 +29,47 @@ icons = ["icons/tabula.png", "icons/tabula.ico", "icons/tabula.icns"]
 # packages each supported OS independently to avoid cross-platform installers.
 formats = ["all"]
 
+[deb]
+section = "database"
+# The libraries that the program links or loads at run time, and one font: without any font the
+# program cannot start.
+depends = [
+  "fonts-dejavu-core",
+  "libc6",
+  "libgcc-s1",
+  "libegl1",
+  "libfreetype6",
+  "libgssapi-krb5-2",
+  "libvulkan1",
+  "libwayland-client0",
+  "libwayland-egl1",
+  "libxcb1",
+  "libxkbcommon0",
+  "libxkbcommon-x11-0",
+]
+
+[pacman]
+depends = [
+  "freetype2",
+  "gcc-libs",
+  "glibc",
+  "krb5",
+  "libglvnd",
+  "libxcb",
+  "libxkbcommon",
+  "libxkbcommon-x11",
+  "ttf-dejavu",
+  "vulkan-icd-loader",
+  "wayland",
+]
+
 [macos]
 # Merged into the generated Info.plist.
 info-plist-path = "packaging/macos-info.plist"
-# Sign the assembled app and its resources locally. Public releases need
-# a Developer ID identity and notarization.
+# The packager turns on the hardened runtime, which forbids what this file allows.
+entitlements = "packaging/macos-entitlements.plist"
+# An ad hoc signature for local builds. The release workflow puts a Developer ID here when the
+# signing secrets exist.
 signing-identity = "-"
 
 [nsis]

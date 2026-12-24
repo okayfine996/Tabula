@@ -67,8 +67,11 @@ impl Workspace {
                         Ok(Some(_)) => *s.notice.lock() = tr("请结束当前编辑后重新打开脚本").into(),
                         Ok(None) => return,
                         Err(e) => {
-                            *s.notice.lock() =
-                                tf!("打开脚本失败 · {e:#}", "Could not open the script · {e:#}")
+                            *s.notice.lock() = tf!(
+                                "打开脚本失败 · {e}",
+                                "Could not open the script · {e}",
+                                e = error_text(&e)
+                            )
                         }
                     }
                     cx.notify();
@@ -121,8 +124,11 @@ impl Workspace {
                     }
                     Ok(None) => return,
                     Err(e) => {
-                        *s.notice.lock() =
-                            tf!("保存脚本失败 · {e:#}", "Could not save the script · {e:#}")
+                        *s.notice.lock() = tf!(
+                            "保存脚本失败 · {e}",
+                            "Could not save the script · {e}",
+                            e = error_text(&e)
+                        )
                     }
                 }
                 cx.notify();

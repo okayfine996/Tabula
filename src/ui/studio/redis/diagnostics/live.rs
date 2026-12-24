@@ -111,7 +111,7 @@ impl Studio {
                              stopped"
                         ));
                     }
-                    Ok(Err(e)) => s.error = Some(format!("{e:#}")),
+                    Ok(Err(e)) => s.error = Some(error_text(&e)),
                     Err(_) => s.error = Some(tr("监听任务中断，请重新启动").into()),
                 }
                 cx.notify();

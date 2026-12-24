@@ -58,8 +58,9 @@ impl Studio {
                             Ok(doc) => doc,
                             Err(e) => {
                                 warning = Some(tf!(
-                                    "未读取库结构 · {e:#}",
-                                    "Database structure not read · {e:#}"
+                                    "未读取库结构 · {e}",
+                                    "Database structure not read · {e}",
+                                    e = error_text(&e)
                                 ));
                                 Document::blank(name, db.kind)
                             }
@@ -321,7 +322,11 @@ impl Studio {
                     }
                     Ok(None) => {}
                     Err(e) => {
-                        s.error = Some(tf!("无法读取模型 · {e:#}", "Cannot read the model · {e:#}"))
+                        s.error = Some(tf!(
+                            "无法读取模型 · {e}",
+                            "Cannot read the model · {e}",
+                            e = error_text(&e)
+                        ))
                     }
                 }
                 cx.notify()
@@ -355,7 +360,7 @@ impl Studio {
                 m.output = Some(script);
                 self.error = None
             }
-            Err(e) => self.error = Some(format!("{e:#}")),
+            Err(e) => self.error = Some(error_text(&e)),
         }
     }
     fn diff_model(&mut self, cx: &mut Context<Self>) {

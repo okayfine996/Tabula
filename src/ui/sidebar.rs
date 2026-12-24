@@ -347,6 +347,10 @@ impl Workspace {
                     connections = connections.child(
                         row()
                             .id(("connection", i))
+                            .test_support()
+                            .role(Role::TreeItem)
+                            .aria_label(c.name.clone())
+                            .aria_selected(current)
                             .group("connection")
                             .h(px(52.))
                             .flex_shrink_0()
@@ -610,6 +614,8 @@ impl Workspace {
                 .px_2()
                 .child(
                     chip("new-connection")
+                        .test_support()
+                        .aria_label(tr("新建连接"))
                         .flex_1()
                         .h(px(32.))
                         .text_color(accent())
@@ -883,6 +889,10 @@ impl Workspace {
                         let menu_owner = owner.clone();
                         let row = row()
                             .id(("db-object", ix))
+                            .test_support()
+                            .role(Role::TreeItem)
+                            .aria_label(name.clone())
+                            .aria_selected(current)
                             .h(px(30.))
                             .w_full()
                             .pl(px(37.))
@@ -985,8 +995,15 @@ impl Workspace {
     fn object_info_strip(&self, cx: &mut Context<Self>) -> Option<Div> {
         let schema = self.schema.lock().clone()?;
         let is_view = self.selected_table_is_view;
+        let filtered =
+            !self.visual_conditions.is_empty() || !self.fields.filter.read(cx).value().is_empty();
+        let designable = self
+            .active
+            .as_ref()
+            .is_some_and(|active| active.config.kind.engine().design().is_some());
         let rows = self
             .grid_total_rows
+            .filter(|_| !filtered)
             .map(|n| tf!("{n} 行", "{n} rows"))
             .unwrap_or_default();
         let summary = if rows.is_empty() {
@@ -1032,7 +1049,7 @@ impl Workspace {
                                 .text_size(px(12.))
                                 .child(table_name),
                         )
-                        .when(!is_view, |r| {
+                        .when(!is_view && designable, |r| {
                             r.child(
                                 chip("info-design")
                                     .h(px(22.))
@@ -1437,7 +1454,7 @@ impl Workspace {
                 if let Err(error) = result {
                     *s.notice.lock() = error.to_string();
                 }
-                s.requested_history_filter = None;
+                s.requested_history = None;
                 cx.notify();
             });
         })

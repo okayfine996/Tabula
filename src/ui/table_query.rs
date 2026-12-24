@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use super::*;
 use crate::{
     db::{Column, schema::TableColumn},
+    export::table_export_order,
     i18n::{tf, tr},
     state::QueryOutcome,
     studio::library::Library,
@@ -217,6 +218,20 @@ pub(super) fn foreign_key_jump_target(
     ))
 }
 
+fn has_columns_of(page: &QueryResultSet, schema: &TableSchema) -> bool {
+    let shown = page.columns.iter().map(|column| &column.name);
+    shown.eq(schema.columns.iter().map(|column| &column.name))
+}
+
+/// Appends the primary key to the requested order, so that a row keeps its page after an update.
+fn add_key_order(order_by: &mut Vec<(String, bool)>, schema: &TableSchema) {
+    for key in table_export_order(schema) {
+        if order_by.iter().all(|(name, _)| *name != key.0) {
+            order_by.push(key);
+        }
+    }
+}
+
 impl Workspace {
     /// Saves the current filter, order and columns as a profile of the table.
     pub(super) fn save_table_profile(
@@ -363,7 +378,7 @@ impl Workspace {
             order_by: Vec::new(),
             where_clause: Some(where_clause.clone()),
         };
-        let sql = crate::db::page_query_sql(&active.config.kind, &req);
+        let sql = active.config.kind.page_statement(&req);
         self.open_data_grid_tab(&table, sql, window, cx);
         self.fields
             .filter
@@ -484,11 +499,12 @@ impl Workspace {
         let driver = active.driver.clone();
         let database = active.config.catalog_namespace().to_owned();
         let history_database = history_database_name(&active.config);
-        let needs_schema = self
+        let known_schema = self
             .schema
             .lock()
-            .as_ref()
-            .is_none_or(|schema| schema.name != table);
+            .clone()
+            .filter(|schema| schema.name == table);
+        let stable_order = kind.commands().is_none();
         let completion_provider = self.completion_provider.clone();
         let state = self.state.clone();
         let runtime = self.runtime.clone();
@@ -498,7 +514,7 @@ impl Workspace {
             .wrapping_add(1);
         let latest_request_revision = self.grid_request_revision.clone();
         cx.spawn(async move |this, cx| {
-            let request = crate::db::PageQueryRequest {
+            let mut request = crate::db::PageQueryRequest {
                 table: table.clone(),
                 schema: None,
                 limit: if estimate_count {
@@ -514,34 +530,41 @@ impl Workspace {
                     Some(where_clause.clone())
                 },
             };
-            let page_sql = crate::db::page_query_sql(&kind, &request);
-            let count_sql =
-                crate::db::count_query_sql(&kind, &table, request.where_clause.as_deref());
+            let fallback_sql = kind.page_statement(&request);
+            let page_kind = kind.clone();
+            let count_sql = kind.count_statement(&table, request.where_clause.as_deref());
             let count_filter = request.where_clause.clone();
             let table_name = table.clone();
             let database_result = runtime
                 .run(async move {
-                    let schema_future = async {
-                        if needs_schema {
-                            driver.describe_table(&database, &table_name).await.ok()
-                        } else {
-                            None
-                        }
+                    let mut loaded_schema = if known_schema.is_none() {
+                        driver.describe_table(&database, &table_name).await.ok()
+                    } else {
+                        None
                     };
-                    let page_future = async {
-                        let started = std::time::Instant::now();
-                        let mut result = driver.query_page(request).await;
-                        let mut has_more = false;
-                        if estimate_count && let Ok(result) = &mut result {
-                            has_more = result.rows.len() > page_size as usize;
-                            if has_more {
-                                Arc::make_mut(&mut result.rows).truncate(page_size as usize);
-                            }
+                    if stable_order
+                        && let Some(schema) = loaded_schema.as_ref().or(known_schema.as_ref())
+                    {
+                        add_key_order(&mut request.order_by, schema);
+                    }
+                    let page_sql = page_kind.page_statement(&request);
+                    let started = std::time::Instant::now();
+                    let mut page = driver.query_page(request).await;
+                    let mut page_has_more = false;
+                    if estimate_count && let Ok(page) = &mut page {
+                        page_has_more = page.rows.len() > page_size as usize;
+                        if page_has_more {
+                            Arc::make_mut(&mut page.rows).truncate(page_size as usize);
                         }
-                        (result, has_more, started.elapsed().as_millis() as u64)
-                    };
-                    let ((page, page_has_more, page_elapsed), completion_schema) =
-                        tokio::join!(page_future, schema_future);
+                    }
+                    let page_elapsed = started.elapsed().as_millis() as u64;
+                    // Another client can alter the table while it is open here.
+                    if stable_order
+                        && let (Ok(page), Some(schema)) = (&page, &known_schema)
+                        && !has_columns_of(page, schema)
+                    {
+                        loaded_schema = driver.describe_table(&database, &table_name).await.ok();
+                    }
                     let count_started = std::time::Instant::now();
                     let total = if page.is_ok() {
                         Some(if estimate_count {
@@ -566,13 +589,17 @@ impl Workspace {
                     (
                         page,
                         total,
-                        completion_schema,
+                        loaded_schema,
                         page_elapsed,
                         count_elapsed,
                         page_has_more,
+                        page_sql,
                     )
                 })
                 .await;
+            let page_sql = database_result
+                .as_ref()
+                .map_or(fallback_sql, |result| result.6.clone());
             let loaded_schema = database_result
                 .as_ref()
                 .ok()
@@ -580,7 +607,7 @@ impl Workspace {
             if latest_request_revision.load(Ordering::Relaxed) != request_revision {
                 return;
             }
-            if let Ok((_, _, Some(schema), _, _, _)) = &database_result {
+            if let Ok((_, _, Some(schema), ..)) = &database_result {
                 completion_provider.cache_schema(schema);
             }
             let mut loaded_grid = false;
@@ -590,7 +617,7 @@ impl Workspace {
             let mut total_rows = None;
             let mut grid_has_more = false;
             match database_result {
-                Ok((Ok(result), Some(total), _, page_elapsed, count_elapsed, page_has_more)) => {
+                Ok((Ok(result), Some(total), _, page_elapsed, count_elapsed, page_has_more, _)) => {
                     loaded_grid = true;
                     let count = result.rows.len();
                     let _ = state
@@ -603,37 +630,33 @@ impl Workspace {
                             QueryOutcome::Success(count as u64),
                         )
                         .await;
+                    let record_count = async |outcome| {
+                        if let Some(sql) = &count_sql {
+                            let _ = state
+                                .record_query(
+                                    &runtime,
+                                    &connection,
+                                    &history_database,
+                                    sql,
+                                    count_elapsed,
+                                    outcome,
+                                )
+                                .await;
+                        }
+                    };
                     grid_has_more = page_has_more;
                     match total {
                         Ok(Some((total, estimated))) => {
                             total_rows = Some(total);
                             if !estimated {
                                 grid_has_more = offset.saturating_add(count as u64) < total;
-                                let _ = state
-                                    .record_query(
-                                        &runtime,
-                                        &connection,
-                                        &history_database,
-                                        &count_sql,
-                                        count_elapsed,
-                                        QueryOutcome::Success(total),
-                                    )
-                                    .await;
+                                record_count(QueryOutcome::Success(total)).await;
                             }
                             status = String::new();
                         }
                         Ok(None) => status = String::new(),
                         Err(error) => {
-                            let _ = state
-                                .record_query(
-                                    &runtime,
-                                    &connection,
-                                    &history_database,
-                                    &count_sql,
-                                    count_elapsed,
-                                    QueryOutcome::Failed,
-                                )
-                                .await;
+                            record_count(QueryOutcome::Failed).await;
                             status = tf!(
                                 "{table} · 已加载 {count} 行，统计失败 · {error}",
                                 "{table} · {count} rows loaded, count failed · {error}"
@@ -643,7 +666,7 @@ impl Workspace {
                     page = Some(result);
                     metrics = duration_label(page_elapsed);
                 }
-                Ok((Err(e), _, _, page_elapsed, _, _)) => {
+                Ok((Err(e), _, _, page_elapsed, ..)) => {
                     let _ = state
                         .record_query(
                             &runtime,
@@ -654,10 +677,10 @@ impl Workspace {
                             QueryOutcome::Failed,
                         )
                         .await;
-                    metrics = format!("{e:#}");
+                    metrics = error_text(&e);
                     status = tf!("查询失败 · {e}", "Query failed · {e}");
                 }
-                Ok((Ok(result), None, _, page_elapsed, _, page_has_more)) => {
+                Ok((Ok(result), None, _, page_elapsed, _, page_has_more, _)) => {
                     let returned_rows = result.rows.len() as u64;
                     page = Some(result);
                     metrics = duration_label(page_elapsed);
@@ -676,7 +699,7 @@ impl Workspace {
                     loaded_grid = true;
                 }
                 Err(error) => {
-                    metrics = format!("{error:#}");
+                    metrics = error_text(&error);
                     status = tf!("查询失败 · {error}", "Query failed · {error}");
                 }
             };
@@ -722,7 +745,16 @@ impl Workspace {
         .detach();
     }
 
-    pub(super) fn change_page(&mut self, delta: i8, cx: &mut Context<Self>) {
+    /// Shows what a tool wrote to the open table. Unsaved edits stay, so the grid then keeps its
+    /// rows until the next refresh.
+    pub(super) fn reload_page(&mut self, cx: &mut Context<Self>) {
+        let busy = self.is_running || self.is_importing || self.export_cancel.is_some();
+        if !busy && !self.has_grid_drafts() && self.editing_cell.is_none() {
+            self.apply_filter(cx);
+        }
+    }
+
+    pub(super) fn change_page(&mut self, forward: bool, cx: &mut Context<Self>) {
         if !self.grid_query {
             *self.notice.lock() = tr("请先打开表数据").into();
             cx.notify();
@@ -738,16 +770,17 @@ impl Workspace {
             cx.notify();
             return;
         }
-        if delta > 0 && !self.grid_has_more {
+        if forward && !self.grid_has_more {
             *self.notice.lock() = tr("已到最后一页").into();
             cx.notify();
             return;
         }
-        if delta < 0 {
-            self.page_offset = self.page_offset.saturating_sub(self.page_size as u64)
+        let size = u64::from(self.page_size);
+        self.page_offset = if forward {
+            self.page_offset.saturating_add(size)
         } else {
-            self.page_offset = self.page_offset.saturating_add(self.page_size as u64)
-        }
+            self.page_offset.saturating_sub(size)
+        };
         self.apply_filter(cx)
     }
 }
@@ -755,7 +788,7 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::{
-        FilterPreset, TableLayout, VisualCondition, build_visual_condition_sql,
+        FilterPreset, TableLayout, VisualCondition, add_key_order, build_visual_condition_sql,
         combine_visual_conditions, foreign_key_jump_target,
     };
     use crate::{
@@ -766,6 +799,27 @@ mod tests {
             value::DbValue,
         },
     };
+
+    #[test]
+    fn test_should_page_in_the_order_of_the_primary_key() -> anyhow::Result<()> {
+        let schema: TableSchema = serde_json::from_value(serde_json::json!({
+            "name": "t",
+            "ddl": "",
+            "columns": [
+                {"name": "id", "data_type": "int", "nullable": false, "default_value": null,
+                 "primary_key": true},
+                {"name": "city", "data_type": "text", "nullable": true, "default_value": null,
+                 "primary_key": false},
+            ],
+        }))?;
+        let mut order = vec![("city".to_owned(), true)];
+        add_key_order(&mut order, &schema);
+        assert_eq!(order, [("city".into(), true), ("id".into(), false)]);
+        let mut order = vec![("id".to_owned(), true)];
+        add_key_order(&mut order, &schema);
+        assert_eq!(order, [("id".into(), true)]);
+        Ok(())
+    }
 
     #[test]
     fn test_should_fit_a_table_profile_to_the_columns_that_are_left() -> anyhow::Result<()> {

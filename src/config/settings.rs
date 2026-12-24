@@ -11,7 +11,7 @@ use anyhow::{Context, Result};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
-use super::{dictionary::Template, palette::CellColors};
+use super::{dictionary::Template, dirs::project_dirs, palette::CellColors};
 use crate::{
     i18n::tr,
     local_file::{MIB, read_text, write_limited},
@@ -46,6 +46,9 @@ pub struct AppSettings {
     pub shortcut_overrides: BTreeMap<String, String>,
     pub vim_mode_enabled: bool,
     pub locale: crate::i18n::Locale,
+    /// Asks GitHub for a newer version at launch. Off until the user turns it on.
+    #[serde(rename = "checkUpdates")]
+    pub check_updates: bool,
     #[serde(rename = "dictionaryTemplate")]
     pub(crate) dictionary_template: Template,
 }
@@ -69,12 +72,13 @@ impl Default for AppSettings {
             shortcut_overrides: BTreeMap::new(),
             vim_mode_enabled: false,
             locale: crate::i18n::Locale::ZhCn,
+            check_updates: false,
             dictionary_template: Template::default(),
         }
     }
 }
 fn path() -> Result<PathBuf> {
-    Ok(directories::ProjectDirs::from("dev", "Tabula", "Tabula")
+    Ok(project_dirs()
         .context("no application config directory")?
         .config_dir()
         .join("settings.toml"))
@@ -82,7 +86,10 @@ fn path() -> Result<PathBuf> {
 fn load_for_edit() -> Result<AppSettings> {
     let path = path()?;
     if !path.try_exists()? {
-        return Ok(AppSettings::default());
+        return Ok(AppSettings {
+            locale: crate::i18n::Locale::of_system(),
+            ..AppSettings::default()
+        });
     }
     let text = read_text(&path, SETTINGS_LIMIT)?;
     toml::from_str(&text).context(tr("无法解析设置，已保留原文件"))
@@ -165,6 +172,13 @@ pub(crate) fn set_dictionary_template(template: Template) -> Result<()> {
     save_unlocked(&settings)
 }
 
+pub fn set_check_updates(enabled: bool) -> Result<()> {
+    let _guard = SETTINGS_WRITE_LOCK.get_or_init(|| Mutex::new(())).lock();
+    let mut settings = load_for_edit()?;
+    settings.check_updates = enabled;
+    save_unlocked(&settings)
+}
+
 pub fn set_vim_mode_enabled(enabled: bool) -> Result<()> {
     let _guard = SETTINGS_WRITE_LOCK.get_or_init(|| Mutex::new(())).lock();
     let mut settings = load_for_edit()?;
@@ -173,7 +187,7 @@ pub fn set_vim_mode_enabled(enabled: bool) -> Result<()> {
 }
 
 fn dock_layout_path() -> Result<PathBuf> {
-    Ok(directories::ProjectDirs::from("dev", "Tabula", "Tabula")
+    Ok(project_dirs()
         .context("no application config directory")?
         .config_dir()
         .join("dock-layout.json"))
@@ -193,7 +207,7 @@ pub fn save_dock_layout_if_current(
     write_limited(&dock_layout_path()?, layout.as_bytes(), LAYOUT_LIMIT)
 }
 fn draft_path() -> Result<PathBuf> {
-    Ok(directories::ProjectDirs::from("dev", "Tabula", "Tabula")
+    Ok(project_dirs()
         .context("no application config directory")?
         .data_dir()
         .join("draft.sql"))
@@ -202,7 +216,7 @@ pub fn load_draft() -> Option<String> {
     read_text(&draft_path().ok()?, DRAFT_LIMIT).ok()
 }
 fn drafts_path() -> Result<PathBuf> {
-    Ok(directories::ProjectDirs::from("dev", "Tabula", "Tabula")
+    Ok(project_dirs()
         .context("no application config directory")?
         .data_dir()
         .join("drafts.json"))

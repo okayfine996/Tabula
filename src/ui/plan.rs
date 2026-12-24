@@ -141,8 +141,11 @@ impl Workspace {
                     Ok(Some(file)) => *s.notice.lock() = tf!("已保存 · {file}", "Saved · {file}"),
                     Ok(None) => return,
                     Err(e) => {
-                        *s.notice.lock() =
-                            tf!("无法保存文件 · {e:#}", "Cannot save the file · {e:#}")
+                        *s.notice.lock() = tf!(
+                            "无法保存文件 · {e}",
+                            "Cannot save the file · {e}",
+                            e = error_text(&e)
+                        )
                     }
                 }
                 cx.notify();

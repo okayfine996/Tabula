@@ -6,7 +6,7 @@
 
 | 层级 | Crate / 方案 | 说明 |
 | :--- | :--- | :--- |
-| **GUI 框架** | `gpui-kit = "0.12"` + `gpui-shell = "0.12.0"` | 原生工作台使用 GPUI Kit；受控 JavaScript 扩展使用同版本 GPUI Shell / QuickJS，插件视图通过 Dock 加入主窗口 |
+| **GUI 框架** | `gpui-kit = "1.1"` + `gpui-shell = "1.1.0"` | 原生工作台使用 GPUI Kit；受控 JavaScript 扩展使用同版本 GPUI Shell / QuickJS，插件视图通过 Dock 加入主窗口 |
 | **异步运行时** | `tokio`（后台独立 Runtime） | 独立线程池运行数据库驱动、SSH 隧道与流式 I/O，绝不阻塞 GPUI 渲染线程 |
 | **数据库驱动** | `rusqlite`（bundled）+ `sqlx`（MySQL/PostgreSQL）+ `tiberius`（SQL Server TDS）+ `mongodb` + `redis-rs` + `reqwest`（ClickHouse HTTP） | 统一封装为内部 `DatabaseDriver` Async Trait；SQLite 内嵌零外部依赖，支持开箱即用 |
 | **安全凭证** | `keyring` | 调用 macOS Keychain / Windows Credential Manager / Linux Secret Service |
@@ -106,14 +106,14 @@
 ## 2.9 受控 JavaScript 插件
 
 - 插件位于应用数据目录的 `plugins/<plugin-id>/`，入口清单为 `gpui-shell.json`。启动时只发现并解析清单，不执行脚本；插件管理器展示清单及 capability 请求，用户点击批准并加载后才运行入口脚本。
-- 使用与 `gpui-kit` 同版本的 `gpui-shell 0.12.0` 和 QuickJS JIT，不使用 WebView。脚本可提供 GPUI Dock 工具面板。插件默认为空 capability；网络、文件、进程等系统能力需由清单请求并在加载时获用户批准。
+- 使用与 `gpui-kit` 同版本的 `gpui-shell 1.1.0` 和 QuickJS JIT，不使用 WebView。脚本可提供 GPUI Dock 工具面板。插件默认为空 capability；网络、文件、进程等系统能力需由清单请求并在加载时获用户批准。
 - `tabula` HostModule 提供 `currentRows()`（当前结果最多 1,000 行）、`maskRows()`、`generateMockRows()`、`formatCell()` 与 `registerCellFormatter()`。只有加载插件时才构造 `currentRows()` 快照，并按活动结果集、结果 Tab 和行列存储身份缓存；查询结果或网格页替换时主动失效并清空旧快照，避免相同行列数的新结果复用旧数据，也避免无结果时暴露之前的行。这样网格滚动等普通重绘不会反复复制 JSON。注册格式器仅能使用受限格式选项；总数上限 128，名称全局唯一。格式器应用到结果数据网格，不改写原始值或数据库数据。
 - 用户导出脱敏数据时，插件先调用 `currentRows()` / `maskRows()` 生成副本，再通过用户批准的文件 capability 自行写入目标文件。HostModule 不暴露数据库凭据、连接配置和系统 Keychain。
-- crates.io 的 `quickjs-jit-stdlib 0.14.1` 将 `rsa/sha2` feature 传给 RSA `0.10.0`，该 feature 已被移除且造成 Cargo 无法解析。项目在 `vendor/quickjs-jit-stdlib` 保留上游包，仅移除失效的 feature 引用；RSA 算法实现和 SSH 使用的 `rsa` 依赖均不修改。
+- crates.io 的 `quickjs-jit-stdlib 0.15.0` 将 `rsa/sha2` feature 传给 RSA `0.10.0`，该 feature 已被移除且造成 Cargo 无法解析。项目在 `vendor/quickjs-jit-stdlib` 保留上游包，仅移除失效的 feature 引用；RSA 算法实现和 SSH 使用的 `rsa` 依赖均不修改。
 - `vendor/tiberius` 保留 0.12.3 上游 crate，并作以下改动：rustls TLS 增加客户端证书与 PEM 私钥、可用于自签名 v1 证书的校验；新增 `src/batch.rs`，按批次返回结果集、影响行数与消息，支持 attention 取消并跟踪事务状态；支持 `sql_variant`、CLR 类型和 UTF-8 排序规则，修正 `money` 与大精度 `numeric` 的取值；协议异常返回错误而不再 panic。升级 tiberius 时需要重新加入这些改动。
 - `vendor/redis` 与 `vendor/mongodb` 为 loopback SSH 转发增加独立 TLS server name；SSH 转发默认保持证书链与主机名验证。显式选择 `no-verify` 时，Redis/MongoDB 驱动按 TLS insecure 模式关闭证书验证。
 - `vendor/sqlx-postgres` 保留 0.9.1 上游 crate，并在 `src/connection/gss.rs` 增加 GSSAPI 登录（认证消息 7 和 8），用系统的 Kerberos 票据登录并校验服务器身份；其余协议实现未改动。升级 sqlx 时需要重新加入此改动。
-- `vendor/quickjs-jit-sys` 保留 0.14.1 上游 crate，并补充 `aarch64-pc-windows-gnullvm` 绑定文件；该目标缺少上游预生成绑定，绑定按现有 AArch64 Windows ABI 生成配置供 LLVM-MinGW 编译。
+- `vendor/quickjs-jit-sys` 保留 0.15.0 上游 crate，并补充 `aarch64-pc-windows-gnullvm` 绑定文件；该目标缺少上游预生成绑定，绑定按现有 AArch64 Windows ABI 生成配置供 LLVM-MinGW 编译。
 
 ## 2.10 快捷键自定义
 
@@ -343,10 +343,12 @@ pub enum DbValue {
 - `Packager.toml` 使用固定版本 `cargo-packager 0.11.8` 将 release 可执行文件打为原生格式：macOS `.app`/`.dmg`、Windows x64 `.msi`/NSIS `.exe`、Windows ARM64 NSIS `.exe`、Linux `.deb`/`.AppImage`（以及工具支持的 Pacman 包）。Windows ARM64 跳过 WiX MSI：首轮原生 runner 能构建 ARM64 release binary，但 cargo-packager 0.11.8 自带的 WiX 3.11 `candle.exe` 无法在 Windows 11 ARM runner 启动。包标识 `dev.Tabula.Tabula` 与 `ProjectDirs::from("dev", "Tabula", "Tabula")` 一致。
 - `icons/tabula.svg` 为统一应用图标源，打包使用 512×512 8-bit PNG 与多尺寸 ICO；PNG 用于 Linux AppImage/Debian 和 macOS ICNS，ICO 用于 Windows 安装器。当前 macOS `.app` 临时目录打包已验证会生成 `Tabula.icns`；GitHub 首轮 Ubuntu x64/ARM64 jobs 都曾因缺少方形 PNG 图标在 AppImage 步骤失败，图标配置现已补齐，需由后续 CI 重验 Linux 安装包。
 - macOS ARM64 本地已用 `cargo packager --release --config Packager.toml` 成功生成 `.app` 与 `.dmg`；最新一份于 2026-12-13 11:14 生成，DMG 大小 35,764,264 bytes，`hdiutil verify` 校验通过，SHA-256 为 `6ab7d89e08411b9f7366fdfb6722f2cae54f723ee1e9068af00e349b99163b31`。包内可执行文件与 `target/release/tabula` 均为 115,471,456 bytes，SHA-256 均为 `64b0b4d4a16784090adf0beff8ded0f665a5d214fbb701ddb52ba6d8ff05b143`。该本地结果验证了 macOS 配置，不代表其余平台 CI 已经运行。
-- `.github/workflows/package.yml` 在 macOS Intel/Apple Silicon、Windows x64/ARM64、Ubuntu x64/ARM64 原生 runner 上分别构建并把安装包作为 workflow artifact 上传，覆盖 PRD 的六个 OS/架构目标；推送 `v*` 标签时将 `.dmg`、`.msi`、NSIS `*-setup.exe`、`.AppImage`、`.deb` 与 Pacman `.tar.gz` 产物附加到自动生成说明的 GitHub Release，手动触发只生成 workflow artifacts。Windows ARM64 runner 只创建 NSIS `.exe`，x64 runner 负责 `.msi` 和 NSIS `.exe`。截至 2026-12-13，GitHub-hosted runner 文档列出 Ubuntu 22.04 ARM64 与 Windows 11 ARM64 的对应标签；Windows 11 ARM64 已 GA。runner 标签和支持状态可能变化，CI 的实际运行结果仍是最终依据。CI 暂不签名/公证安装包。
+- `.github/workflows/package.yml` 在 macOS Intel/Apple Silicon、Windows x64/ARM64、Ubuntu x64/ARM64 原生 runner 上分别构建并把安装包作为 workflow artifact 上传，覆盖 PRD 的六个 OS/架构目标；推送 `v*` 标签时将 `.dmg`、`.msi`、NSIS `*-setup.exe`、`.AppImage`、`.deb` 与 Pacman `.tar.gz` 产物附加到自动生成说明的 GitHub Release，手动触发只生成 workflow artifacts。Windows ARM64 runner 只创建 NSIS `.exe`，x64 runner 负责 `.msi` 和 NSIS `.exe`。截至 2026-12-13，GitHub-hosted runner 文档列出 Ubuntu 22.04 ARM64 与 Windows 11 ARM64 的对应标签；Windows 11 ARM64 已 GA。runner 标签和支持状态可能变化，CI 的实际运行结果仍是最终依据。签名、公证、校验和与草稿发布见[发布流程](releasing.md)。
 - 发布工作流的 `validate` job 在 macOS ARM64 先运行 `cargo fmt --all -- --check` 和 `cargo test --locked --all-targets`；PR 触发只执行验证，手动触发和 tag 发布时六平台打包 job 通过 `needs: validate` 等待验收通过。`actionlint .github/workflows/package.yml` 在本地通过。该工作流仍需由 GitHub Actions 实际运行，才能确认托管 runner 和原生打包依赖均可用。
 - 更新：macOS ARM64 当前源码于 2026-12-13 本地通过 `cargo build --locked --release`，并用 `cargo-packager 0.11.8` 与 `cargo packager --release --config Packager.toml` 重新生成 `.app` 与 `.dmg`。包内 `tabula` 与 `target/release/tabula` 大小均为 115,498,352 bytes，SHA-256 均为 `bf921f7e7343a925cc71119b3b7497807e4515099ad926a25dcb58ac28879c28`；DMG 大小 35,768,504 bytes，SHA-256 为 `a67af53fd8c1c0947c9ea49674d617faeb9ca5c609455dbd545cc82191602173`，`hdiutil verify` 校验通过。该本地结果验证了当前 macOS 配置，不代表其余平台 CI 已经运行。
 - 更新：当前 worktree 于 2026-12-13 再次通过 Intel macOS (`x86_64-apple-darwin`)、Windows x64 GNU 与 Windows ARM64 GNU-LLVM 的 `cargo check --locked --all-targets`。Windows ARM64 使用 LLVM-MinGW 23.1.7 及其 AArch64 sysroot。以上为交叉编译检查，不代表 Windows 可执行文件、密钥链集成或原生 GUI 已运行验收。
 - 发布资产检查发现原 Release 文件列表遗漏 Windows NSIS `.exe` 与 Pacman `.tar.gz`。工作流已加入 `*-setup.exe` 和 `*.tar.gz` 匹配；`cargo-packager 0.11.8` 源码确认 NSIS 安装器使用 `-setup.exe` 后缀，Pacman 包使用含架构名的 `.tar.gz`。本地 `actionlint` 校验结果记录在本次实现验证中；GitHub Release 尚未实际运行。
 - 更新：GitHub Actions run `49071082908` 的源码验收通过；macOS x64/ARM64、Windows x64/ARM64 与 Linux ARM64 均完成打包并上传 artifacts。Linux x64 的 AppImage 生成失败，根因是 cargo-packager 下载的 `AppRun-x86_64` 只有 `0744` 权限，而 AppImage 要求 `0755`。工作流已在 commit `4b6112c` 中改为预下载对应架构的 AppRun 并设置 `0755`。随后 run `49074750968` 未能启动验收 job，GitHub 检查注释显示账号付款失败或 spending limit 需要调整，因此该权限修复尚待重跑验证；处理账号计费设置后需重新运行 `package.yml`。上一轮成功产物仍可从 run `49071082908` 下载。CI 不会在此状态下创建正式 Release。
-- Homebrew Cask 与 Winget 清单需基于正式 GitHub 仓库地址、发布者身份及安装包 SHA-256 生成；这些项目元数据未配置前，不提交含占位下载链接的清单。公开分发前仍需补齐仓库/许可证资料、代码签名与 macOS 公证。
+- Homebrew Cask 与 Winget 清单需要正式安装包的地址和 SHA-256，首个正式版本发布后再提交。
+- `packaging/macos-entitlements.plist` 放行两项强化运行时限制：插件引擎的 JIT，以及加载其他厂商签名的 ODBC 驱动。
+- 日志和崩溃报告由 `src/diagnostics.rs` 写入应用数据目录的 `logs`，不含格式化的 panic 信息。更新检查由 `src/update.rs` 查询 GitHub 最新发布，不下载或安装。

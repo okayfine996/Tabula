@@ -137,7 +137,7 @@ impl Records {
                         Ok(rows) => view.values = rows,
                         Err(e) => {
                             view.values.clear();
-                            s.error = Some(format!("{e:#}"));
+                            s.error = Some(error_text(&e));
                         }
                     }
                     cx.notify()

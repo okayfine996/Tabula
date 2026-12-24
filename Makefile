@@ -66,14 +66,40 @@ check-agent-sync:
 		exit 1; \
 	}
 
-release:
+# Lists the licenses of the crates in the program, for the packages.
+licenses:
+	@python3 -I scripts/third-party-licenses.py target/licenses/THIRD-PARTY-LICENSES.txt
+
+# The version must be the same in both manifests and, when TAG is given, in the tag.
+check-version:
+	@cargo_version=$$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1); \
+	package_version=$$(sed -n 's/^version = "\(.*\)"/\1/p' Packager.toml | head -1); \
+	if [ "$$cargo_version" != "$$package_version" ]; then \
+		echo "Cargo.toml has $$cargo_version, Packager.toml has $$package_version" >&2; exit 1; \
+	fi; \
+	if [ -n "$(TAG)" ] && [ "$(TAG)" != "v$$cargo_version" ]; then \
+		echo "The tag $(TAG) does not match version $$cargo_version" >&2; exit 1; \
+	fi; \
+	echo "version $$cargo_version"
+
+# Builds the packages of this platform. FORMATS and OUT_DIR are optional.
+package: check-version
+	@TABULA_COMMIT=$$(git rev-parse HEAD) cargo build --locked --release
+	@$(MAKE) licenses
+	@CI=true cargo packager --release --config Packager.toml \
+		$(if $(FORMATS),--formats $(FORMATS)) $(if $(OUT_DIR),--out-dir $(OUT_DIR))
+
+# Drafts the changelog entry of the version from the commits since the last tag, for editing.
+changelog: check-version
+	@git cliff --unreleased --tag v$$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1) \
+		--prepend CHANGELOG.md
+
+# Tags the reviewed commit and pushes the tag, which starts the release workflow.
+release: check-version
 	@cargo release tag --execute
-	@git cliff -o CHANGELOG.md
-	@git commit -a -n -m "Update CHANGELOG.md" || true
-	@git push origin master
 	@cargo release push --execute
 
 update-submodule:
 	@git submodule update --init --recursive --remote
 
-.PHONY: build build-cranelift check fmt lint test test-docker test-docker-redis test-docker-secure audit ci doc-backend check-agent-sync release update-submodule
+.PHONY: build build-cranelift check fmt lint test test-docker test-docker-redis test-docker-secure audit ci doc-backend check-agent-sync licenses check-version package changelog release update-submodule

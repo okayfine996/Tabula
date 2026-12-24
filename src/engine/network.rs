@@ -21,8 +21,9 @@ use options::Endpoint;
 use parking_lot::Mutex;
 use secrecy::SecretString;
 use sqlx::{
-    AssertSqlSafe, Column as SqlxColumn, Executor, MySqlPool, PgPool, Row, TypeInfo,
-    mysql::MySqlPoolOptions, postgres::PgPoolOptions,
+    AssertSqlSafe, Column as SqlxColumn, MySqlPool, PgPool, Row, TypeInfo,
+    mysql::{MySqlPoolOptions, MySqlRow, types::MySqlTime},
+    postgres::PgPoolOptions,
 };
 
 use crate::{
@@ -201,7 +202,7 @@ impl NetworkDriver {
                 crate::db::ssh_tunnel::SshTunnel::open(ssh, ssh_secret, remote_host, remote_port),
             )
             .await
-            .context("SSH tunnel connection timed out")??;
+            .context(tr("SSH 隧道连接超时"))??;
             Some(Arc::new(tunnel))
         } else {
             None
@@ -224,43 +225,45 @@ impl NetworkDriver {
                 let schema = config.schema.clone().filter(|s| !s.is_empty());
                 let pool = tokio::time::timeout_at(
                     connect_deadline,
-                    PgPoolOptions::new()
-                        .acquire_timeout(connect_timeout)
-                        .after_connect(move |conn, _| {
-                            let schema = schema.clone();
-                            let charset = charset.clone();
-                            let init_sql = init_sql.clone();
-                            Box::pin(async move {
-                                if let Some(name) = schema {
-                                    sqlx::query(
-                                        "SELECT pg_catalog.set_config('search_path', \
-                                         pg_catalog.quote_ident($1), false)",
-                                    )
-                                    .bind(name)
-                                    .execute(&mut *conn)
-                                    .await?;
-                                }
-                                if let Some(enc) = charset {
-                                    sqlx::query(
-                                        "SELECT pg_catalog.set_config('client_encoding', $1, \
-                                         false)",
-                                    )
-                                    .bind(enc)
-                                    .execute(&mut *conn)
-                                    .await?;
-                                }
-                                if let Some(sql) = init_sql {
-                                    sqlx::raw_sql(AssertSqlSafe(sql))
+                    endpoint.or_refused(
+                        PgPoolOptions::new()
+                            .acquire_timeout(connect_timeout)
+                            .after_connect(move |conn, _| {
+                                let schema = schema.clone();
+                                let charset = charset.clone();
+                                let init_sql = init_sql.clone();
+                                Box::pin(async move {
+                                    if let Some(name) = schema {
+                                        sqlx::query(
+                                            "SELECT pg_catalog.set_config('search_path', \
+                                             pg_catalog.quote_ident($1), false)",
+                                        )
+                                        .bind(name)
                                         .execute(&mut *conn)
                                         .await?;
-                                }
-                                Ok(())
+                                    }
+                                    if let Some(enc) = charset {
+                                        sqlx::query(
+                                            "SELECT pg_catalog.set_config('client_encoding', $1, \
+                                             false)",
+                                        )
+                                        .bind(enc)
+                                        .execute(&mut *conn)
+                                        .await?;
+                                    }
+                                    if let Some(sql) = init_sql {
+                                        sqlx::raw_sql(AssertSqlSafe(sql))
+                                            .execute(&mut *conn)
+                                            .await?;
+                                    }
+                                    Ok(())
+                                })
                             })
-                        })
-                        .connect_with(options),
+                            .connect_with(options),
+                    ),
                 )
                 .await
-                .context("PostgreSQL connection timed out")??;
+                .context(tr("连接 PostgreSQL 超时"))??;
                 Ok(Self::Postgres(
                     pool,
                     Arc::new(AtomicU64::new(0)),
@@ -281,46 +284,50 @@ impl NetworkDriver {
                         .context(tr("准备 MySQL / MariaDB 连接超时"))??;
                 let pool = tokio::time::timeout_at(
                     connect_deadline,
-                    MySqlPoolOptions::new()
-                        .acquire_timeout(connect_timeout)
-                        .after_connect(move |conn, _| {
-                            let charset = charset.clone();
-                            let init_sql = init_sql.clone();
-                            Box::pin(async move {
-                                if let Some(enc) = charset {
-                                    let stmt = format!("SET NAMES `{}`", enc.replace('`', ""));
-                                    sqlx::query(AssertSqlSafe(stmt)).execute(&mut *conn).await?;
-                                }
-                                if let Some(sql) = init_sql {
-                                    sqlx::raw_sql(AssertSqlSafe(sql))
-                                        .execute(&mut *conn)
-                                        .await?;
-                                }
-                                // Generated literals double each backslash. This mode would store
-                                // both of them.
-                                sqlx::raw_sql(
-                                    "SET SESSION \
-                                     sql_mode=REPLACE(@@SESSION.sql_mode,'NO_BACKSLASH_ESCAPES',''\
-                                     )",
-                                )
-                                .execute(&mut *conn)
-                                .await?;
-                                Ok(())
+                    endpoint.or_refused(
+                        MySqlPoolOptions::new()
+                            .acquire_timeout(connect_timeout)
+                            .after_connect(move |conn, _| {
+                                let charset = charset.clone();
+                                let init_sql = init_sql.clone();
+                                Box::pin(async move {
+                                    if let Some(enc) = charset {
+                                        let stmt = format!("SET NAMES `{}`", enc.replace('`', ""));
+                                        sqlx::query(AssertSqlSafe(stmt))
+                                            .execute(&mut *conn)
+                                            .await?;
+                                    }
+                                    if let Some(sql) = init_sql {
+                                        sqlx::raw_sql(AssertSqlSafe(sql))
+                                            .execute(&mut *conn)
+                                            .await?;
+                                    }
+                                    // Generated literals double each backslash. This mode would
+                                    // store both of them.
+                                    sqlx::raw_sql(
+                                        "SET SESSION \
+                                         sql_mode=REPLACE(@@SESSION.sql_mode,'\
+                                         NO_BACKSLASH_ESCAPES','')",
+                                    )
+                                    .execute(&mut *conn)
+                                    .await?;
+                                    Ok(())
+                                })
                             })
-                        })
-                        .connect_with(options),
+                            .connect_with(options),
+                    ),
                 )
                 .await
-                .context("MySQL / MariaDB connection timed out")?
-                .map_err(|error| match &error {
-                    sqlx::Error::Configuration(reason)
+                .context(tr("连接 MySQL / MariaDB 超时"))?
+                .map_err(|error| match error.downcast_ref::<sqlx::Error>() {
+                    Some(sqlx::Error::Configuration(reason))
                         if reason.to_string().starts_with("RSA auth backend disabled") =>
                     {
-                        anyhow::Error::from(error)
+                        error
                             .context(tr("服务器要求完整身份验证。请在连接设置中启用 \
                                          TLS，建议验证证书和主机名"))
                     }
-                    _ => error.into(),
+                    _ => error,
                 })?;
                 Ok(Self::Mysql(
                     pool,
@@ -341,11 +348,69 @@ impl NetworkDriver {
 }
 // Linux servers can expose case-sensitive catalog names as VARBINARY.
 // These specific columns always contain identifiers in the connection charset.
-fn mysql_catalog_name(row: sqlx::mysql::MySqlRow) -> sqlx::Result<String> {
+fn mysql_catalog_name(row: MySqlRow) -> sqlx::Result<String> {
     row.try_get_unchecked(0)
 }
 
-fn mysql_set(rows: Vec<sqlx::mysql::MySqlRow>, fallback_columns: Vec<Column>) -> QueryResultSet {
+/// Whether a column holds only flags. `TINYINT(1)` and `BIT` are how a flag is declared, but both
+/// also store larger numbers, which a boolean would change.
+fn mysql_flags(rows: &[MySqlRow], index: usize) -> bool {
+    let is_flag = |row: &MySqlRow| {
+        let number = match row.columns()[index].type_info().name() {
+            "BOOLEAN" => row.try_get::<Option<i64>, _>(index).ok(),
+            "BIT" => row
+                .try_get::<Option<u64>, _>(index)
+                .ok()
+                .map(|bits| bits.map(|bits| i64::try_from(bits).unwrap_or(i64::MAX))),
+            _ => None,
+        };
+        number.is_some_and(|number| number.is_none_or(|number| matches!(number, 0 | 1)))
+    };
+    rows.iter().all(is_flag)
+}
+
+/// A `TIME` that is not a time of day: it is negative or has more than 24 hours.
+fn mysql_duration(value: &MySqlTime) -> String {
+    let sign = if value.is_negative() { "-" } else { "" };
+    let (hours, minutes, seconds) = (value.hours(), value.minutes(), value.seconds());
+    let whole = format!("{sign}{hours:02}:{minutes:02}:{seconds:02}");
+    match value.microseconds() {
+        0 => whole,
+        fraction => format!("{whole}.{fraction:06}"),
+    }
+}
+
+/// A date without a month or a day, such as `0000-00-00`, which no calendar type can hold. The
+/// binary protocol sends its length, the date and the time, and leaves out trailing zeros.
+fn mysql_partial_date(raw: &[u8], with_time: bool) -> Option<String> {
+    let (&length, fields) = raw.split_first()?;
+    if length.is_ascii_digit() {
+        let text = std::str::from_utf8(raw).ok()?;
+        return text.contains("-00").then(|| text.to_owned());
+    }
+    if fields.len() != usize::from(length) || !matches!(length, 0 | 4 | 7 | 11) {
+        return None;
+    }
+    let field = |index: usize| fields.get(index).copied().unwrap_or_default();
+    let year = u16::from_le_bytes([field(0), field(1)]);
+    let (month, day) = (field(2), field(3));
+    if month != 0 && day != 0 {
+        return None;
+    }
+    let date = format!("{year:04}-{month:02}-{day:02}");
+    if !with_time {
+        return Some(date);
+    }
+    let time = format!("{date} {:02}:{:02}:{:02}", field(4), field(5), field(6));
+    let fraction = u32::from_le_bytes([field(7), field(8), field(9), field(10)]);
+    Some(if fraction == 0 {
+        time
+    } else {
+        format!("{time}.{fraction:06}")
+    })
+}
+
+fn mysql_set(rows: Vec<MySqlRow>, fallback_columns: Vec<Column>) -> QueryResultSet {
     let columns: Vec<Column> = rows.first().map_or(fallback_columns, |row| {
         row.columns()
             .iter()
@@ -354,21 +419,26 @@ fn mysql_set(rows: Vec<sqlx::mysql::MySqlRow>, fallback_columns: Vec<Column>) ->
             })
             .collect()
     });
+    let flags: Vec<bool> = (0..columns.len()).map(|i| mysql_flags(&rows, i)).collect();
     let values = rows
         .iter()
         .map(|r| {
             (0..columns.len())
                 .map(|i| {
-                    // MySQL's bool decoder also accepts integer protocol values. The
-                    // protocol metadata reports TINYINT(1) as BOOLEAN, so only decode
-                    // BOOLEAN/BIT as bool and keep other integer types numeric.
                     let mysql_type = r.columns()[i].type_info().name();
+                    // The driver reads a zero date as NULL of any type.
+                    if matches!(mysql_type, "DATE" | "DATETIME" | "TIMESTAMP")
+                        && let Ok(raw) = r.try_get_unchecked::<&[u8], _>(i)
+                        && let Some(date) = mysql_partial_date(raw, mysql_type != "DATE")
+                    {
+                        return DbValue::DateTime(date);
+                    }
                     if mysql_type == "DECIMAL"
                         && let Ok(v) = r.try_get_unchecked::<Option<String>, _>(i)
                     {
                         return v.map(DbValue::Text).unwrap_or(DbValue::Null);
                     }
-                    if matches!(mysql_type, "BOOLEAN" | "BIT")
+                    if flags[i]
                         && let Ok(v) = r.try_get::<Option<bool>, _>(i)
                     {
                         return v.map(DbValue::Bool).unwrap_or(DbValue::Null);
@@ -411,6 +481,11 @@ fn mysql_set(rows: Vec<sqlx::mysql::MySqlRow>, fallback_columns: Vec<Column>) ->
                     if let Ok(v) = r.try_get::<Option<chrono::NaiveTime>, _>(i) {
                         return v
                             .map(|value| DbValue::DateTime(value.to_string()))
+                            .unwrap_or(DbValue::Null);
+                    }
+                    if let Ok(v) = r.try_get::<Option<MySqlTime>, _>(i) {
+                        return v
+                            .map(|value| DbValue::DateTime(mysql_duration(&value)))
                             .unwrap_or(DbValue::Null);
                     }
                     if let Ok(v) = r.try_get::<Option<String>, _>(i) {

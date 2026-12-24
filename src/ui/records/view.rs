@@ -171,7 +171,6 @@ impl Render for Records {
             .w(px(width))
             .h(px(height))
             .overflow_hidden()
-            .bg(paper())
             .text_size(px(13.))
             .child(
                 bar()

@@ -351,7 +351,7 @@ impl CellDetail {
             return;
         }
         if let Err(error) = self.try_stage(w, cx) {
-            self.error = Some(format!("{error:#}"));
+            self.error = Some(error_text(&error));
             cx.notify();
         }
     }

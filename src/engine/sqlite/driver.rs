@@ -8,7 +8,7 @@ use worker::Worker;
 
 use crate::{
     db::{
-        Column, DatabaseDriver, PageQueryRequest, QueryResultSet, ServerInfo,
+        Column, DatabaseDriver, PageQueryRequest, QueryResultSet, ServerInfo, ensure_result_fits,
         schema::{ForeignKeySchema, IndexSchema, TableColumn, TableSchema},
         value::DbValue,
     },
@@ -369,7 +369,8 @@ impl DatabaseDriver for SqliteDriver {
                         let affected = if !cols.is_empty() {
                             let mut q = stmt.query([])?;
                             while let Some(row) = q.next()? {
-                                let mut r = Vec::new();
+                                ensure_result_fits(rows.len(), cols.len())?;
+                                let mut r = Vec::with_capacity(cols.len());
                                 for i in 0..cols.len() {
                                     r.push(convert(row.get(i)?));
                                 }
@@ -528,6 +529,25 @@ impl DatabaseDriver for SqliteDriver {
 mod tests {
     use super::SqliteDriver;
     use crate::db::{DatabaseDriver, PageQueryRequest, value::DbValue};
+
+    #[tokio::test]
+    async fn test_should_refuse_a_result_that_does_not_fit() -> anyhow::Result<()> {
+        let driver = SqliteDriver::open(":memory:")?;
+        let rows = |count: usize| {
+            format!(
+                "WITH RECURSIVE n(v) AS (SELECT 1 UNION ALL SELECT v + 1 FROM n WHERE v < \
+                 {count}) SELECT v FROM n"
+            )
+        };
+        let limit = crate::db::MAX_RESULT_ROWS;
+        assert_eq!(driver.execute_sql(&rows(limit)).await?[0].rows.len(), limit);
+        let Err(error) = driver.execute_sql(&rows(limit + 1)).await else {
+            anyhow::bail!("the result was not refused");
+        };
+        assert!(error.downcast_ref::<crate::db::ResultTooLarge>().is_some());
+        assert_eq!(driver.execute_sql("SELECT 1").await?.len(), 1);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn read_only_open_does_not_create_a_file_or_allow_writes() {

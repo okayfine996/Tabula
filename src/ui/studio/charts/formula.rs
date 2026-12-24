@@ -80,7 +80,7 @@ impl Studio {
                 self.draw_graph(cx);
             }
             Err(e) => {
-                self.error = Some(format!("{e:#}"));
+                self.error = Some(error_text(&e));
                 w.focus(draft.input.read(cx).presentation().focus_handle(), cx);
                 cx.notify();
             }

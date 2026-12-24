@@ -383,7 +383,8 @@ impl Options {
             );
             let schema = db.schema(from).await?;
             let (table, ddl) = if method == Method::Create {
-                let (table, ddl) = transfer::portable_table(&dest.db, to, &schema)?;
+                let (table, ddl) =
+                    transfer::portable_table(&dest.db, to, &schema, db.kind == dest.db.kind)?;
                 (table, Some(ddl))
             } else {
                 (dest.db.schema(to).await?, None)

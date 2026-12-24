@@ -113,7 +113,7 @@ impl Studio {
         let template = match self.dictionary.template(cx) {
             Ok(template) => template,
             Err(error) => {
-                self.error = Some(format!("{error:#}"));
+                self.error = Some(error_text(&error));
                 cx.notify();
                 return;
             }
@@ -143,7 +143,7 @@ impl Studio {
         let template = match self.dictionary.template(cx) {
             Ok(template) => template,
             Err(error) => {
-                self.error = Some(format!("{error:#}"));
+                self.error = Some(error_text(&error));
                 cx.notify();
                 return;
             }
@@ -157,8 +157,9 @@ impl Studio {
                 Ok(Err(error)) => {
                     let _ = this.update(cx, |s, cx| {
                         s.error = Some(tf!(
-                            "无法选择保存位置 · {error:#}",
-                            "Cannot choose where to save · {error:#}"
+                            "无法选择保存位置 · {error}",
+                            "Cannot choose where to save · {error}",
+                            error = error_text(&error)
                         ));
                         cx.notify();
                     });

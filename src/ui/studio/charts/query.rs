@@ -52,7 +52,7 @@ impl Studio {
                 self.load_chart(cx);
             }
             Err(error) => {
-                self.error = Some(format!("{error:#}"));
+                self.error = Some(error_text(&error));
                 cx.notify();
             }
         }

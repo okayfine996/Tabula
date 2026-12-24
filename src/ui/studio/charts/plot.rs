@@ -374,6 +374,7 @@ pub(super) fn data_table(graph: &Graph) -> Div {
             .id(("series-table", graph.identity))
             .w_full()
             .overflow_x_scroll()
+            .restrict_scroll_to_axis()
             .child(table.w_full().min_w(rems(width))),
     )
 }

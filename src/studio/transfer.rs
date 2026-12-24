@@ -1,8 +1,12 @@
 //! Interactive table transfer. An incomplete page is never a comparison
 //! source. This protects target-only rows when the caller enables deletes.
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::{
+    collections::{BTreeSet, HashMap, HashSet},
+    sync::LazyLock,
+};
 
 use anyhow::{Context, Result, ensure};
+use regex::Regex;
 use tokio_util::sync::CancellationToken;
 
 use super::{
@@ -158,20 +162,52 @@ pub(crate) fn type_name(field: &TableColumn, kind: &DatabaseKind) -> String {
     native.into()
 }
 
-/// Use a deliberately small, typed set of portable column declarations.
+/// Enumerate built-ins and numeric modifiers. Quoting arbitrary catalog types
+/// would allow user-defined types with side effects on the destination.
+pub(super) fn native_type(c: &TableColumn, kind: &DatabaseKind) -> Option<String> {
+    static BUILTIN: LazyLock<Result<Regex, regex::Error>> = LazyLock::new(|| {
+        Regex::new(
+            r"^(?:(?:TINYINT|SMALLINT|MEDIUMINT|INT|INTEGER|BIGINT|BIT)(?:\([0-9]{1,3}\))?(?: UNSIGNED)?|(?:N?CHAR|CHARACTER(?: VARYING)?|N?VARCHAR|VARBINARY|BINARY)(?:\((?:[0-9]{1,5}|MAX)\))?|(?:NUMERIC|DECIMAL)(?:\([0-9]{1,4}(?:, ?[0-9]{1,4})?\))?|(?:TIME|DATETIME|DATETIME2|TIMESTAMP)(?:\([0-9]\))?(?: WITH(?:OUT)? TIME ZONE)?|REAL|DOUBLE(?: PRECISION)?|FLOAT|BOOL|BOOLEAN|BLOB|BYTEA|NUMBER(?:\((?:[0-9]{1,2}|\*)(?:,-?[0-9]{1,3})?\))?|N?VARCHAR2\([0-9]{1,5}(?: CHAR| BYTE)?\)|CHAR\([0-9]{1,4} CHAR\)|RAW\([0-9]{1,5}\)|N?CLOB|BINARY_(?:FLOAT|DOUBLE)|FLOAT\([0-9]{1,3}\)|TIMESTAMP(?:\([0-9]\))? WITH LOCAL TIME ZONE|TEXT|LONGTEXT|MEDIUMTEXT|TINYTEXT|DATE|UUID|JSON|JSONB|XML)$",
+        )
+    });
+    let native = c.data_type.trim().to_ascii_uppercase();
+    if BUILTIN
+        .as_ref()
+        .is_ok_and(|pattern| pattern.is_match(&native))
+    {
+        return Some(native);
+    }
+    // Enumerated values keep their case.
+    let declared = c.data_type.trim();
+    kind.engine()
+        .design()
+        .is_some_and(|design| design.is_native_type(declared))
+        .then(|| declared.to_owned())
+}
+
+/// The type of a column in a copy of its table. The same engine keeps the declaration, and another
+/// one gets the closest portable type.
+pub(super) fn column_type(field: &TableColumn, kind: &DatabaseKind, same_engine: bool) -> String {
+    let portable = || type_name(field, kind);
+    if !same_engine {
+        return portable();
+    }
+    // A long text can be part of a key only with a prefix length, which the schema does not say.
+    let types = kind.engine().data().map(|data| &data.rules().types);
+    let short_key = field.primary_key && types.is_some_and(|types| types.key_text != types.text);
+    native_type(field, kind)
+        .filter(|native| !short_key || !native.ends_with("TEXT"))
+        .unwrap_or_else(portable)
+}
+
+/// A table with the columns, the primary key and the `NOT NULL` constraints of `source`.
+/// `same_engine` says that `source` comes from the engine of `db`, so that it keeps its types.
 /// Source defaults, indexes, triggers and constraints are not copied as raw SQL.
 pub fn portable_table(
     db: &Source,
     name: &str,
     source: &TableSchema,
-) -> Result<(TableSchema, String)> {
-    create_table_as(db, name, source, |c| type_name(c, &db.kind))
-}
-pub(super) fn create_table_as(
-    db: &Source,
-    name: &str,
-    source: &TableSchema,
-    mapped: impl Fn(&TableColumn) -> String,
+    same_engine: bool,
 ) -> Result<(TableSchema, String)> {
     let kind = &db.kind;
     let name = &listed_name(kind, name);
@@ -188,7 +224,7 @@ pub(super) fn create_table_as(
     let mut columns = vec![];
     let mut fields = vec![];
     for c in &source.columns {
-        let ty = mapped(c);
+        let ty = column_type(c, kind, same_engine);
         let nullable = c.nullable && !c.primary_key;
         fields.push(format!(
             "{} {ty}{}",
@@ -419,7 +455,7 @@ impl Request {
         let to = listed_name(&dest.db.kind, &self.to);
         let (table, ddl, mapping) = if self.method == Method::Create {
             ensure!(!names.contains(&to), tr("目标表已存在，请选择其他表名"));
-            let (table, ddl) = portable_table(&dest.db, &to, &schema)?;
+            let (table, ddl) = portable_table(&dest.db, &to, &schema, db.kind == dest.db.kind)?;
             let mapping = by_name(&schema, &table, &dest.db.kind);
             (table, Some(ddl), mapping)
         } else {

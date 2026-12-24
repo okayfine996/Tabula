@@ -317,6 +317,7 @@ pub(super) struct Studio {
     home: AnyWindowHandle,
     place: host::Place,
     pane_size: Option<Size<Pixels>>,
+    page_scroll: ScrollHandle,
     owner: WeakEntity<Workspace>,
     focus: FocusHandle,
     active: Active,
@@ -428,6 +429,7 @@ impl Workspace {
                 home: w.window_handle(),
                 place: host::Place::Quick,
                 pane_size: None,
+                page_scroll: ScrollHandle::default(),
                 focus: cx.focus_handle(),
                 active,
                 owner,
@@ -547,7 +549,7 @@ impl Studio {
                 ws.reload_catalog(false, cx);
                 if ws.grid_query && ws.selected_table.lock().as_deref() == Some(name) {
                     ws.grid_total_rows = None;
-                    ws.change_page(0, cx);
+                    ws.reload_page(cx);
                 }
                 cx.notify();
             }
@@ -684,7 +686,7 @@ impl Studio {
                 s.writing = false;
                 match result {
                     Ok(value) => done(s, value, cx),
-                    Err(err) => s.error = Some(format!("{err:#}")),
+                    Err(err) => s.error = Some(error_text(&err)),
                 }
                 cx.notify();
             });
@@ -802,11 +804,7 @@ fn choose(
         .into_any_element()
 }
 fn switch(id: impl Into<ElementId>, label: impl Into<SharedString>, on: bool) -> Stateful<Div> {
-    chip(id)
-        .gap_1()
-        .when(on, |b| b.bg(selected()).text_color(accent()))
-        .child(glyph(if on { I::SquareCheck } else { I::Square }, 14.))
-        .child(label.into())
+    check_chip(id, label, on).gap_1()
 }
 #[track_caller]
 fn scroll_body(body: Div) -> Div {
@@ -1002,9 +1000,10 @@ impl Render for Studio {
             .when(self.place == host::Place::Quick, |r| {
                 r.w(px(width)).h(px(height))
             })
-            .when(self.place != host::Place::Quick, |r| r.size_full())
+            .when(self.place != host::Place::Quick, |r| {
+                r.size_full().bg(paper())
+            })
             .text_size(px(13.))
-            .bg(paper())
             .text_color(ink())
             .overflow_hidden()
             .when(!tab, |r| r.child(self.navigation(compact, short, cx)))
@@ -1098,7 +1097,13 @@ impl Studio {
                     Ok(Some(label)) => {
                         s.message = Some(tf!("已保存到 {label}", "Saved to {label}"))
                     }
-                    Err(e) => s.error = Some(tf!("保存失败 · {e:#}", "Could not save · {e:#}")),
+                    Err(e) => {
+                        s.error = Some(tf!(
+                            "保存失败 · {e}",
+                            "Could not save · {e}",
+                            e = error_text(&e)
+                        ))
+                    }
                     _ => {}
                 }
                 cx.notify();

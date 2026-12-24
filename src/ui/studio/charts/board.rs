@@ -312,8 +312,9 @@ impl Studio {
             Ok(filter) => filter,
             Err(e) => {
                 self.error = Some(tf!(
-                    "无法按分组筛选 · {e:#}",
-                    "Cannot filter by group · {e:#}"
+                    "无法按分组筛选 · {e}",
+                    "Cannot filter by group · {e}",
+                    e = error_text(&e)
                 ));
                 cx.notify();
                 return;

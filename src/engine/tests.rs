@@ -3,7 +3,7 @@ use std::{collections::BTreeSet, fs::File, io::Read as _, path::Path};
 use regex::Regex;
 
 use super::*;
-use crate::db::{sql_splitter as splitter, string_literal};
+use crate::db::{PageQueryRequest, sql_splitter as splitter, string_literal};
 
 #[test]
 fn test_should_register_every_engine_once_with_distinct_schemes() {
@@ -57,7 +57,14 @@ fn test_should_refuse_sql_features_on_engines_without_sql() -> Result<()> {
             assert!(kind.data().is_err() && kind.design().is_err(), "{kind:?}");
             assert!(engine.accounts().is_none(), "{kind:?}");
             let commands = engine.commands().context("commands")?;
-            let browse = commands.parse(&commands.browse("items", 10))?;
+            let browse = commands.parse(&commands.browse(&PageQueryRequest {
+                table: "items".into(),
+                schema: None,
+                limit: 10,
+                offset: 0,
+                order_by: Vec::new(),
+                where_clause: None,
+            }))?;
             assert!(browse.iter().all(|statement| !statement.writes));
         }
     }
@@ -133,4 +140,16 @@ fn test_should_name_single_engines_only_in_listed_places() -> Result<()> {
          specs/database-engine-design.md describes."
     );
     Ok(())
+}
+
+#[test]
+fn test_should_filter_rows_in_the_language_of_the_engine() {
+    for kind in ALL {
+        let expected = match kind.info().name {
+            "MongoDB" => Some("JSON"),
+            "Redis" => None,
+            _ => Some("WHERE"),
+        };
+        assert_eq!(kind.row_filter(), expected, "{}", kind.info().name);
+    }
 }

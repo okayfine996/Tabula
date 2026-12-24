@@ -17,7 +17,7 @@ impl Studio {
                 m.path.update(cx, |i, cx| i.set_value("", w, cx));
                 m.arg.update(cx, |i, cx| i.set_value("", w, cx));
             }
-            Err(e) => self.error = Some(format!("{e:#}")),
+            Err(e) => self.error = Some(error_text(&e)),
         }
         cx.notify()
     }

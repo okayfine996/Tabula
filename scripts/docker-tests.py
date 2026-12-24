@@ -474,7 +474,10 @@ if [ "$MODE" = cluster ]; then
     done
 else
     redis-cli -p "$B" info replication | grep -q 'master_link_status:up'
-    redis-cli -p "$C" sentinel master tabula | tr -d '\r' | grep -A 1 '^num-slaves$' | grep -qx 1
+    # Sentinel promotes a replica only after it has read the state of the replica once.
+    replica=$(redis-cli -p "$C" sentinel replicas tabula | tr -d '\r')
+    echo "$replica" | grep -A 1 '^flags$' | grep -qx slave
+    echo "$replica" | grep -A 1 '^master-link-status$' | grep -qx ok
 fi
 """
 
@@ -853,8 +856,10 @@ def suite(binary, engine):
     if engine in ACCOUNTS or engine == "sqlserver":
         filters.extend(["live_relational_object_designer", "live_selected_structure_synchronization",
                         "live_column_changes_keep_defaults_and_comments"])
+    if engine in ACCOUNTS or engine == "clickhouse":
+        filters.append("live_large_results")
     if engine in ACCOUNTS:
-        filters.extend(["live_connection_options",
+        filters.extend(["live_connection_options", "live_copy_in_the_same_engine",
                         "test_should_manage_live_sql_logins_and_direct_grants",
                         "test_should_release_live_sql_sessions_on_a_non_tokio_ui_thread"])
     if engine in ("oracle", "sqlserver"):

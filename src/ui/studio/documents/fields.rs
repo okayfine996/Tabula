@@ -91,7 +91,7 @@ impl Studio {
         let text = match selector.editor(doc) {
             Ok(initial) => initial,
             Err(e) => {
-                self.error = Some(format!("{e:#}"));
+                self.error = Some(error_text(&e));
                 cx.notify();
                 return;
             }
@@ -158,7 +158,7 @@ impl Studio {
             return;
         };
         match f.prepare(&self.documents, remove, cx) {
-            Err(e) => self.error = Some(format!("{e:#}")),
+            Err(e) => self.error = Some(error_text(&e)),
             Ok(m) => {
                 if let Some(f) = &mut self.documents.field {
                     f.removing = remove;

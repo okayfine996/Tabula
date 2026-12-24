@@ -31,13 +31,14 @@ pub mod odbc;
 pub mod oracle;
 mod postgres;
 pub mod redis;
+mod refusal;
 pub mod snowflake;
 pub mod sqlite;
 pub mod sqlserver;
 #[cfg(test)]
 mod tests;
 
-pub use accounts::{AccountRules, Accounts};
+pub use accounts::{AccountRules, Accounts, GRANT_LIMIT};
 pub use backup::{BackupRules, ServerBackup};
 pub(crate) use connect::{SshAccess, open, open_with_access};
 pub use data::{ColumnTypes, Conflicts, DataRules, IdentityInsert, Merge, ReadRules, TableData};

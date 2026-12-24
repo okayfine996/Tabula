@@ -3,8 +3,11 @@ use anyhow::Result;
 
 use crate::{
     config::connection::DatabaseKind,
-    db::sql_splitter::{
-        is_unsafe_statement_with_kind, is_write_statement_with_kind, split_sql_with_kind, words,
+    db::{
+        PageQueryRequest,
+        sql_splitter::{
+            is_unsafe_statement_with_kind, is_write_statement_with_kind, split_sql_with_kind, words,
+        },
     },
 };
 
@@ -34,8 +37,15 @@ pub trait CommandLanguage: Send + Sync {
     /// If the script is invalid, or if the language has no other form.
     fn format(&self, script: &str) -> Result<(String, &'static str)>;
 
-    /// The command that shows the start of a table, or one entry.
-    fn browse(&self, table: &str, limit: u32) -> String;
+    /// The command that shows one page of a table, or one entry.
+    fn browse(&self, request: &PageQueryRequest) -> String;
+
+    /// The command that counts the rows of a table, or `None` if that takes more than one.
+    fn count(&self, table: &str, filter: Option<&str>) -> Option<String>;
+
+    /// The language of the filter above the rows of a table, or `None` if the rows can neither be
+    /// filtered nor sorted.
+    fn row_filter(&self) -> Option<&'static str>;
 
     /// Whether the script contains a secret, so that it must not be stored.
     fn has_credentials(&self, _script: &str) -> bool {
@@ -51,6 +61,29 @@ impl DatabaseKind {
 
     pub fn is_sql(&self) -> bool {
         self.commands().is_none()
+    }
+
+    /// The language of the filter above the rows of a table, or `None` if the rows can neither be
+    /// filtered nor sorted.
+    pub fn row_filter(&self) -> Option<&'static str> {
+        self.commands()
+            .map_or(Some("WHERE"), CommandLanguage::row_filter)
+    }
+
+    /// The statement that shows one page of a table, in the language of the database.
+    pub fn page_statement(&self, request: &PageQueryRequest) -> String {
+        match self.commands() {
+            Some(commands) => commands.browse(request),
+            None => self.rules().page(request),
+        }
+    }
+
+    /// The statement that counts the rows of a table, in the language of the database.
+    pub fn count_statement(&self, table: &str, filter: Option<&str>) -> Option<String> {
+        match self.commands() {
+            Some(commands) => commands.count(table, filter),
+            None => Some(self.rules().count(table, filter)),
+        }
     }
 
     /// Splits a script and classifies its parts.

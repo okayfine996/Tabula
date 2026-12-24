@@ -1,6 +1,7 @@
 pub mod connection;
 pub(crate) mod credentials;
 pub(crate) mod dictionary;
+pub(crate) mod dirs;
 pub(crate) mod exchange;
 pub(crate) mod http_tunnel;
 pub mod keyring;

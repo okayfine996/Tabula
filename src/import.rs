@@ -872,7 +872,7 @@ fn validate_temporal_import_value(
                 .any(|format| chrono::NaiveTime::parse_from_str(raw, format).is_ok())
         }
     } else if has_timezone {
-        chrono::DateTime::parse_from_rfc3339(raw).is_ok() || data.reads_zoned(raw)
+        chrono::DateTime::parse_from_rfc3339(raw).is_ok()
     } else {
         chrono::DateTime::parse_from_rfc3339(raw).is_err()
             && (chrono::NaiveDate::parse_from_str(raw, "%Y-%m-%d").is_ok()
@@ -885,7 +885,7 @@ fn validate_temporal_import_value(
                 .iter()
                 .any(|format| chrono::NaiveDateTime::parse_from_str(raw, format).is_ok()))
     };
-    if !valid {
+    if !valid && !data.reads_date_time(&data_type, raw) {
         let expected = if is_date {
             "YYYY-MM-DD"
         } else if has_timezone {

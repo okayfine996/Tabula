@@ -13,17 +13,19 @@ permissions:
 
 jobs:
   build-rust:
-    env:
-      CARGO_PROFILE_DEV_CODEGEN_BACKEND: llvm
     strategy:
       matrix:
-        platform: [macos-15]
+        platform: [macos-15, ubuntu-22.04, windows-2022]
+      fail-fast: false
     runs-on: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
           submodules: recursive
+      - name: Install Linux libraries
+        if: runner.os == 'Linux'
+        uses: ./.github/actions/linux-libraries
       - name: Install Rust (pinned in rust-toolchain.toml)
         run: rustup show active-toolchain
       - name: Install nightly rustfmt for the repository import grouping
@@ -32,8 +34,13 @@ jobs:
         uses: taiki-e/install-action@nextest
       - uses: Swatinem/rust-cache@v2
       - name: Check agent instructions sync
+        if: runner.os == 'macOS'
         run: make check-agent-sync
+      - name: Check that the manifests have the same version
+        if: runner.os == 'macOS'
+        run: make check-version
       - name: Check code format
+        if: runner.os == 'macOS'
         run: cargo +nightly fmt --all -- --check
       - name: Check the package for errors
         run: cargo check --workspace --all-targets --all-features
@@ -42,4 +49,5 @@ jobs:
       - name: Execute rust tests
         run: cargo nextest run --workspace --all-features
       - name: Check dependencies (advisories, licenses, bans, sources)
+        if: runner.os == 'Linux'
         uses: EmbarkStudios/cargo-deny-action@v2

@@ -2,6 +2,7 @@
 //! inferred from the first page, or the temporary output is discarded.
 use std::{
     fs::File,
+    io::{BufWriter, Read, Seek, SeekFrom},
     sync::{Arc, atomic::AtomicU64},
 };
 
@@ -16,6 +17,9 @@ use tokio_util::sync::CancellationToken;
 
 use super::{DbValue, QueryResultSet, StreamFormat, export_checkpoint};
 use crate::i18n::{tf, tr};
+
+/// The byte that closes a dBase file.
+const DBF_END: u8 = 0x1a;
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 enum CellType {
@@ -77,7 +81,8 @@ impl CellType {
 )]
 enum Encoder {
     Parquet(Box<SerializedFileWriter<File>>),
-    Dbf(Box<dbase::TableWriter<File>>),
+    /// The second handle checks the end of the file, because this writer only flushes on drop.
+    Dbf(Box<dbase::TableWriter<BufWriter<File>>>, File),
 }
 pub(super) struct Binary {
     types: Vec<CellType>,
@@ -137,7 +142,9 @@ impl Binary {
                         _ => builder.add_character_field(field, 254),
                     };
                 }
-                Encoder::Dbf(Box::new(builder.build_with_dest(file)))
+                let check = file.try_clone()?;
+                let writer = builder.build_with_dest(BufWriter::new(file));
+                Encoder::Dbf(Box::new(writer), check)
             }
             _ => unreachable!(),
         };
@@ -249,7 +256,7 @@ impl Binary {
                     }
                 }
             }
-            Encoder::Dbf(writer) => {
+            Encoder::Dbf(writer, _) => {
                 for row in result.rows.iter() {
                     ensure!(self.written < u32::MAX as u64, tr("DBF 记录数超过限制"));
                     let mut record = dbase::Record::default();
@@ -292,7 +299,14 @@ impl Binary {
     }
     pub(super) fn finish(self) -> Result<()> {
         match self.encoder {
-            Encoder::Dbf(mut w) => w.finalize()?,
+            Encoder::Dbf(mut w, mut check) => {
+                w.finalize()?;
+                drop(w);
+                let mut last = [0];
+                check.seek(SeekFrom::End(-1))?;
+                check.read_exact(&mut last)?;
+                ensure!(last == [DBF_END], tr("DBF 文件未完整写入"));
+            }
             Encoder::Parquet(w) => {
                 w.close()?;
             }

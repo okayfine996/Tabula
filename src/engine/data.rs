@@ -166,9 +166,10 @@ pub trait TableData: Send + Sync {
     /// Whether a dump leaves the column out.
     fn is_computed(&self, column: &TableColumn) -> bool;
 
-    /// Whether `value` is a time with a zone in a form that only this engine has.
-    fn reads_zoned(&self, value: &str) -> bool {
-        let _ = value;
+    /// Whether `value` is a date or a time of `data_type` in a form that only this engine has. The
+    /// server still checks the range.
+    fn reads_date_time(&self, data_type: &str, value: &str) -> bool {
+        let _ = (data_type, value);
         false
     }
 

@@ -96,8 +96,8 @@ impl TableData for Data {
         column.extra.to_ascii_uppercase().ends_with("VIRTUAL")
     }
 
-    fn reads_zoned(&self, value: &str) -> bool {
-        literals::zoned(value).is_some()
+    fn reads_date_time(&self, data_type: &str, value: &str) -> bool {
+        data_type.contains("time zone") && literals::zoned(value).is_some()
     }
 
     fn empty_row(&self, target: &str, schema: &TableSchema) -> Result<String> {

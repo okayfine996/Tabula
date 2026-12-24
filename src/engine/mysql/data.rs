@@ -1,5 +1,8 @@
 //! Rows of MySQL and MariaDB.
+use std::sync::LazyLock;
+
 use anyhow::Result;
+use regex::Regex;
 
 use crate::{
     db::{
@@ -36,7 +39,7 @@ static RULES: DataRules = DataRules {
         zoned_datetime: None,
     },
     reads: ReadRules {
-        booleans: &["bool", "boolean", "tinyint(1)"],
+        booleans: &["bool", "boolean"],
         binaries: &[
             "binary",
             "varbinary",
@@ -113,6 +116,27 @@ impl TableData for Data {
         }
     }
 
+    fn reads_date_time(&self, data_type: &str, value: &str) -> bool {
+        // A TIME is also a duration, and a date can have no month or day.
+        static DURATION: LazyLock<Result<Regex, regex::Error>> =
+            LazyLock::new(|| Regex::new(r"^-?[0-9]{2,3}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?$"));
+        static DATE: LazyLock<Result<Regex, regex::Error>> =
+            LazyLock::new(|| Regex::new("^[0-9]{4}-[0-9]{2}-[0-9]{2}$"));
+        // Sessions run in UTC, so a TIMESTAMP is read and written without an offset.
+        static MOMENT: LazyLock<Result<Regex, regex::Error>> = LazyLock::new(|| {
+            Regex::new(
+                r"^[0-9]{4}-[0-9]{2}-[0-9]{2}[ T][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?$",
+            )
+        });
+        let form = match base_type(data_type) {
+            "time" => &DURATION,
+            "date" => &DATE,
+            "datetime" | "timestamp" => &MOMENT,
+            _ => return false,
+        };
+        form.as_ref().is_ok_and(|form| form.is_match(value))
+    }
+
     fn is_computed(&self, column: &TableColumn) -> bool {
         let extra = column.extra.to_ascii_uppercase();
         extra.contains("GENERATED") && !extra.contains("DEFAULT_GENERATED")
@@ -123,8 +147,52 @@ impl TableData for Data {
     }
 }
 
-/// Independent of the character set and the `sql_mode` of the session.
+/// Independent of the character set and the `sql_mode` of the session. The mode decides whether a
+/// backslash is an escape, so only a text without one can stay readable.
 fn text(value: &str) -> String {
+    let readable = |c: char| c != '\\' && (!c.is_control() || matches!(c, '\n' | '\r' | '\t'));
+    if value.chars().all(readable) {
+        let charset = if value.is_ascii() { "" } else { "_utf8mb4" };
+        return format!("{charset}'{}'", value.replace('\'', "''"));
+    }
     let hex = crate::db::value::hex_bytes(value.as_bytes());
     format!("CONVERT(X'{hex}' USING utf8mb4)")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_should_keep_text_readable_unless_the_session_can_change_it() {
+        for (value, expected) in [
+            ("", "''"),
+            ("it's", "'it''s'"),
+            ("a\nb", "'a\nb'"),
+            ("杭州", "_utf8mb4'杭州'"),
+            ("a\\'b", "CONVERT(X'615c2762' USING utf8mb4)"),
+            ("a\0", "CONVERT(X'6100' USING utf8mb4)"),
+        ] {
+            assert_eq!(text(value).to_lowercase(), expected.to_lowercase());
+        }
+    }
+
+    #[test]
+    fn test_should_read_durations_and_partial_dates() {
+        for (data_type, value, expected) in [
+            ("time(3)", "-100:09:10.125", true),
+            ("time", "1 day", false),
+            ("date", "0000-00-00", true),
+            ("datetime(6)", "2024-00-00 00:00:00", true),
+            ("timestamp", "2024-02-29 08:09:10", true),
+            ("timestamp", "2024-02-29 08:09:10+00:00", false),
+            ("varchar(9)", "0000-00-00", false),
+        ] {
+            assert_eq!(
+                Data.reads_date_time(data_type, value),
+                expected,
+                "{data_type}: {value}"
+            );
+        }
+    }
 }

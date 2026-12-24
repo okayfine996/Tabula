@@ -28,6 +28,7 @@ use crate::{
         schema::{IndexSchema, TableColumn, TableSchema},
         value::DbValue,
     },
+    engine::refusal::or_refused,
     i18n::tr,
     local_file::read_pem,
     state::RawQueryLogger,
@@ -36,6 +37,8 @@ use crate::{
 pub struct MongoDriver {
     client: Client,
     database: String,
+    /// The server, when the driver connects to it directly.
+    address: Option<(String, u16)>,
     _ssh_tunnel: Option<Arc<crate::db::ssh_tunnel::SshTunnel>>,
     _tls_cert_file: Option<tempfile::NamedTempFile>,
     logger: Option<RawQueryLogger>,
@@ -192,7 +195,7 @@ impl MongoDriver {
                 ),
             )
             .await
-            .context("SSH tunnel connection timed out after 5 seconds")??;
+            .context(tr("SSH 隧道连接超时"))??;
             ssh_tunnel = Some(Arc::new(tunnel));
         }
         let local = forward.or_else(|| ssh_tunnel.as_ref().map(|t| t.local_addr()));
@@ -220,6 +223,10 @@ impl MongoDriver {
                     .finish(),
             ));
         }
+        let address = uri
+            .host_str()
+            .filter(|_| local.is_none() && scheme != "mongodb+srv")
+            .map(|host| (host.to_owned(), uri.port().unwrap_or(27017)));
         let client = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             let client = if local.is_some() && tls_requested {
                 let mut options = mongodb::options::ClientOptions::parse(uri.as_str()).await?;
@@ -236,10 +243,11 @@ impl MongoDriver {
             Ok::<_, anyhow::Error>(client)
         })
         .await
-        .context("MongoDB client setup timed out after 5 seconds")??;
+        .context(tr("连接 MongoDB 超时"))??;
         let driver = Self {
             client,
             database: database.to_owned(),
+            address,
             _ssh_tunnel: ssh_tunnel,
             _tls_cert_file: tls_cert_file,
             logger: None,
@@ -505,7 +513,7 @@ fn documents_result(documents: Vec<Document>) -> QueryResultSet {
     }
 }
 
-fn filter_document(raw: Option<&str>) -> Result<Document> {
+pub(super) fn filter_document(raw: Option<&str>) -> Result<Document> {
     let Some(raw) = raw.map(str::trim).filter(|raw| !raw.is_empty()) else {
         return Ok(Document::new());
     };
@@ -627,13 +635,18 @@ impl DatabaseDriver for MongoDriver {
     }
     async fn ping(&self) -> Result<ServerInfo> {
         let started = Instant::now();
-        let ping = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            self.client.database("admin").run_command(doc! {"ping": 1}),
-        )
-        .await
-        .map_err(|_| anyhow::anyhow!("MongoDB ping timed out after 5 seconds"))
-        .and_then(|result| result.map_err(Into::into));
+        let admin = self.client.database("admin");
+        let ping = async {
+            let ping = admin.run_command(doc! {"ping": 1}).into_future();
+            match &self.address {
+                Some((host, port)) => or_refused(host, *port, ping).await,
+                None => Ok(ping.await?),
+            }
+        };
+        let ping = tokio::time::timeout(std::time::Duration::from_secs(5), ping)
+            .await
+            .map_err(|_| anyhow::anyhow!(tr("连接 MongoDB 超时")))
+            .flatten();
         self.log(
             "{ ping: 1 }",
             started,
@@ -650,7 +663,7 @@ impl DatabaseDriver for MongoDriver {
                 .run_command(doc! {"buildInfo": 1}),
         )
         .await
-        .map_err(|_| anyhow::anyhow!("MongoDB buildInfo timed out after 5 seconds"))
+        .map_err(|_| anyhow::anyhow!(tr("读取 MongoDB 版本超时")))
         .and_then(|result| result.map_err(Into::into));
         self.log(
             "{ buildInfo: 1 }",

@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 use super::{
     Source, carried_name, check_cancel,
     dictionary::Dictionary,
-    transfer::{portable_table, type_name},
+    transfer::{column_type, portable_table},
 };
 use crate::{
     config::connection::DatabaseKind,
@@ -154,7 +154,7 @@ fn table_delta(
         {
             delta.sql = source.ddl.clone();
         } else {
-            delta.sql = portable_table(db, &name, source)?.1;
+            delta.sql = portable_table(db, &name, source, live_same_kind)?.1;
             delta
                 .notes
                 .push(tr("生成可移植建表语句，仅包含字段、主键和非空约束").into());
@@ -196,16 +196,7 @@ fn table_delta(
                 .push(tf!("目标缺少字段 {}", "The target lacks column {}", c.name));
             if c.nullable && !c.primary_key && c.extra.is_empty() && c.default_value.is_none() {
                 let alter = rules.add_column;
-                let ty = if rules.reuses_ddl
-                    && live_same_kind
-                    && matches!(
-                        c.data_type.to_ascii_uppercase().as_str(),
-                        "TEXT" | "INTEGER" | "REAL" | "NUMERIC" | "BLOB"
-                    ) {
-                    c.data_type.clone()
-                } else {
-                    type_name(c, kind)
-                };
+                let ty = column_type(c, kind, live_same_kind);
                 let _ = writeln!(
                     delta.sql,
                     "ALTER TABLE {} {alter} {} {ty};",

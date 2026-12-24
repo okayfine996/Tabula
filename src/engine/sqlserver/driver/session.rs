@@ -20,8 +20,8 @@ use tokio_util::{
 use super::{KIND, values};
 use crate::{
     db::{
-        Column, QueryResultSet, Transaction, quote_identifier, sql_splitter, ssh_tunnel::SshTunnel,
-        value::DbValue,
+        Column, MAX_RESULT_CELLS, MAX_RESULT_ROWS, QueryResultSet, ResultTooLarge, Transaction,
+        quote_identifier, sql_splitter, ssh_tunnel::SshTunnel, value::DbValue,
     },
     i18n::{tf, tr},
     state::RawQueryLogger,
@@ -39,8 +39,6 @@ const LOCK_TIMEOUT_MS: u32 = 10_000;
 const LOCK_TIMEOUT_ERROR: u32 = 1222;
 /// How long the server may take to acknowledge a cancelled statement.
 const CANCEL_GRACE: Duration = Duration::from_secs(5);
-const MAX_ROWS: usize = 250_000;
-const MAX_CELLS: usize = 8_000_000;
 const MAX_MESSAGES: usize = 10_000;
 /// Reports of the login, `USE` and `SET LANGUAGE`.
 const ROUTINE_MESSAGES: [u32; 3] = [5701, 5702, 5703];
@@ -516,10 +514,8 @@ async fn read(client: &mut TdsClient, sql: &str) -> Result<Vec<QueryResultSet>, 
             BatchItem::Row(row) => {
                 if let Some((_, rows)) = &mut open {
                     cells += row.len();
-                    if rows.len() >= MAX_ROWS || cells > MAX_CELLS {
-                        return Err(Failure::Refused(anyhow!(tr(
-                            "结果超过 25 万行或 800 万单元格，请分批查询"
-                        ))));
+                    if rows.len() >= MAX_RESULT_ROWS || cells > MAX_RESULT_CELLS {
+                        return Err(Failure::Refused(ResultTooLarge.into()));
                     }
                     rows.push(row.into_iter().map(values::cell).collect());
                 }

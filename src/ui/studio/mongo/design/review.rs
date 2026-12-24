@@ -27,7 +27,7 @@ impl Studio {
                 self.message = None;
                 self.error = None;
             }
-            Err(err) => self.error = Some(format!("{err:#}")),
+            Err(err) => self.error = Some(error_text(&err)),
         }
         cx.notify();
     }

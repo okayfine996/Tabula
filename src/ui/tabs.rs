@@ -381,21 +381,17 @@ impl Workspace {
             .as_ref()
             .map(|active| active.config.kind.clone())
             .unwrap_or_default();
-        let sql = if let Some(commands) = kind.commands() {
-            commands.browse(&table, self.page_size)
-        } else {
-            crate::db::page_query_sql(
-                &kind,
-                &crate::db::PageQueryRequest {
-                    table: table.clone(),
-                    schema: None,
-                    limit: self.page_size,
-                    offset: 0,
-                    order_by: Vec::new(),
-                    where_clause: None,
-                },
-            ) + ";"
-        };
+        let mut sql = kind.page_statement(&crate::db::PageQueryRequest {
+            table: table.clone(),
+            schema: None,
+            limit: self.page_size,
+            offset: 0,
+            order_by: Vec::new(),
+            where_clause: None,
+        });
+        if kind.is_sql() {
+            sql.push(';');
+        }
         self.open_data_grid_tab(&table, sql, window, cx);
     }
 
@@ -867,7 +863,7 @@ impl Workspace {
                     Ok(()) => {
                         *notice.lock() =
                             tf!("已保存 SQL 片段 · {name}", "SQL snippet saved · {name}");
-                        workspace.requested_history_filter = None;
+                        workspace.requested_history = None;
                         revision.fetch_add(1, Ordering::Relaxed);
                     }
                     Err(error) => {

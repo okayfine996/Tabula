@@ -10,7 +10,10 @@ use sqlx::{
 use tokio::net::lookup_host;
 use zeroize::Zeroizing;
 
-use crate::{config::connection::ConnectionConfig, i18n::tr, local_file::read_pem};
+use crate::{
+    config::connection::ConnectionConfig, engine::refusal::or_refused, i18n::tr,
+    local_file::read_pem,
+};
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Endpoint<'a> {
@@ -20,6 +23,20 @@ pub(super) struct Endpoint<'a> {
 }
 
 type Pem = Zeroizing<Vec<u8>>;
+
+impl Endpoint<'_> {
+    /// Waits for a pool to connect, and fails early when the server refuses connections.
+    pub(super) async fn or_refused<T>(
+        &self,
+        pool: impl Future<Output = sqlx::Result<T>>,
+    ) -> Result<T> {
+        // A tunnel accepts every local connection, and a path names a Unix socket.
+        if self.tunnel.is_some() || self.host.starts_with('/') {
+            return Ok(pool.await?);
+        }
+        or_refused(self.server_name(), self.port, pool).await
+    }
+}
 
 struct Tls {
     mode: PgSslMode,

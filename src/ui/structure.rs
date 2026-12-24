@@ -714,12 +714,13 @@ impl Workspace {
                 4 => self.relationships(width, cx),
                 _ => self.columns_grid(schema, width),
             };
-            page = page.child(
-                div()
-                    .flex_1()
-                    .overflow_hidden()
-                    .child(content.overflow_scrollbar()),
-            );
+            // The diagram fills its pane and scrolls by itself.
+            let content = if section == 4 {
+                content.into_any_element()
+            } else {
+                content.overflow_scrollbar().into_any_element()
+            };
+            page = page.child(div().flex_1().overflow_hidden().child(content));
         } else {
             page = page.child(blank(I::TableProperties, tr("点击读取表结构"), ""));
         }

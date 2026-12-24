@@ -528,15 +528,19 @@ impl Stream {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::{sync::Arc, time::Duration};
 
-    use tokio::time::timeout;
+    use tokio::{sync::watch, time::timeout};
 
     use super::*;
-    use crate::studio::{
-        checks::{named, scratch},
-        demo, listed_name,
-        transfer::free_name,
+    use crate::{
+        export::{SqlDumpMode, dump_database_sql},
+        restore::restore_sql_file,
+        studio::{
+            checks::{named, scratch},
+            demo, listed_name,
+            transfer::free_name,
+        },
     };
 
     fn request() -> Request {
@@ -769,6 +773,174 @@ mod tests {
             .rows("SELECT note FROM stream_copy WHERE id=4")
             .await?;
         assert_eq!(original.rows[0][0].display(), "original");
+        Ok(())
+    }
+
+    /// Declarations and values that a portable type would widen or turn into text.
+    fn native_columns(kind: &DatabaseKind) -> Vec<(&'static str, &'static str)> {
+        if *kind == DatabaseKind::Postgres {
+            return vec![
+                ("smallint", "-7"),
+                ("integer", "42"),
+                ("real", "1.5"),
+                ("numeric(12,2)", "10.50"),
+                ("boolean", "true"),
+                ("uuid", "'3f1c9b1e-6f0f-4a55-9d10-0f3b7f1f2a01'"),
+                ("jsonb", "'{\"a\": [1, null, \"it''s\"]}'"),
+                ("json", "'{\"b\":2}'"),
+                ("bytea", "'\\x00ff27'"),
+                ("date", "'2024-02-29'"),
+                ("date", "'infinity'"),
+                ("date", "'0044-03-15 BC'"),
+                ("time without time zone", "'08:09:10'"),
+                ("time with time zone", "'08:09:10+05:30'"),
+                ("timestamp without time zone", "'-infinity'"),
+                (
+                    "timestamp with time zone",
+                    "'2024-02-29 08:09:10.123456+00'",
+                ),
+                ("interval", "'1 day 02:03:04'"),
+                ("inet", "'10.0.0.1'"),
+                ("bit varying(8)", "B'1010'"),
+                ("integer[]", "'{1,NULL,3}'"),
+                ("text[]", "'{a,\"b,c\"}'"),
+                ("int4range", "'[1,5)'"),
+                ("point", "'(1,2)'"),
+            ];
+        }
+        let mut columns = vec![
+            ("smallint", "-7"),
+            ("int unsigned", "4294967295"),
+            ("bigint unsigned", "18446744073709551615"),
+            ("tinyint(1)", "1"),
+            ("tinyint(1)", "5"),
+            ("float", "1.1"),
+            ("decimal(12,2)", "10.50"),
+            ("enum('a','b')", "'b'"),
+            ("set('x','y')", "'x,y'"),
+            ("year", "2024"),
+            ("date", "'2024-02-29'"),
+            ("time", "'08:09:10'"),
+            ("time(3)", "'-100:09:10.125'"),
+            ("timestamp(3)", "'2024-02-29 08:09:10.120'"),
+            ("datetime(6)", "'2024-02-29 08:09:10.123456'"),
+            ("varbinary(8)", "X'00ff27'"),
+            ("mediumblob", "X'00ff27'"),
+            ("tinytext", "'it''s'"),
+            ("bit(1)", "b'1'"),
+            ("bit(8)", "b'10100101'"),
+            ("point", "ST_GeomFromText('POINT(1 2)')"),
+        ];
+        // MariaDB stores JSON as LONGTEXT, and the default mode of MySQL refuses a zero date.
+        if *kind == DatabaseKind::Mysql {
+            columns.push(("json", "'{\"a\": [1, null]}'"));
+        } else {
+            columns.extend([
+                ("date", "'0000-00-00'"),
+                ("datetime(3)", "'0000-00-00 00:00:00'"),
+            ]);
+        }
+        columns
+    }
+
+    #[tokio::test]
+    #[ignore = "a disposable PostgreSQL, MySQL or MariaDB server launched by \
+                scripts/docker-tests.py"]
+    async fn live_copy_in_the_same_engine_keeps_types_and_values() -> Result<()> {
+        let db = scratch("TABULA_TEST_STUDIO_URI").await?;
+        let (progress, cancel) = (Progress::default(), CancellationToken::new());
+        let (mut fields, mut values, mut nulls) = (vec![], vec![], vec![]);
+        for (index, (declared, value)) in native_columns(&db.kind).into_iter().enumerate() {
+            fields.push(format!("c{index} {declared} NULL"));
+            values.push(value);
+            nulls.push("NULL");
+        }
+        let statements = [
+            format!(
+                "CREATE TABLE typed(id INTEGER PRIMARY KEY, {})",
+                fields.join(", ")
+            ),
+            format!("INSERT INTO typed VALUES (1, {})", values.join(", ")),
+            format!("INSERT INTO typed VALUES (2, {})", nulls.join(", ")),
+        ];
+        for sql in &statements {
+            db.driver.execute_sql(sql).await?;
+        }
+        let folder = tempfile::tempdir()?;
+        let (dump, ..) = dump_database_sql(
+            db.driver.as_ref(),
+            db.kind.clone(),
+            &db.namespace,
+            SqlDumpMode::StructureAndData,
+            folder.path().join("typed.sql"),
+            cancel.clone(),
+            Arc::default(),
+        )
+        .await?;
+        db.driver.execute_sql("DROP TABLE typed").await?;
+        let (sent, _) = watch::channel(0);
+        restore_sql_file(
+            dump,
+            db.driver.clone(),
+            db.kind.clone(),
+            sent,
+            cancel.clone(),
+            false,
+        )
+        .await?;
+        db.driver
+            .execute_sql("ALTER TABLE typed RENAME TO typed_dump")
+            .await?;
+        if db.kind == DatabaseKind::Postgres {
+            // The index of the key keeps its name.
+            db.driver
+                .execute_sql("ALTER INDEX typed_pkey RENAME TO typed_dump_pkey")
+                .await?;
+        }
+        for sql in &statements {
+            db.driver.execute_sql(sql).await?;
+        }
+        Request::copy("typed".into(), "typed_stream".into())
+            .prepare_stream(db.clone(), destination(&db), 1, &progress, &cancel)
+            .await?
+            .apply(None, &progress, &cancel)
+            .await?;
+        Request::copy("typed".into(), "typed_plan".into())
+            .prepare(&db, destination(&db), &cancel)
+            .await?
+            .apply()
+            .await?;
+        let types = |table: &TableSchema| {
+            let columns = table.columns.iter();
+            columns.map(|c| c.data_type.clone()).collect::<Vec<_>>()
+        };
+        let expected = types(&db.schema("typed").await?);
+        for copy in ["typed_dump", "typed_stream", "typed_plan"] {
+            assert_eq!(types(&db.schema(copy).await?), expected, "{copy}");
+            assert_eq!(db.driver.count_rows(copy, None).await?, 2);
+            // The server compares, because a wrong reader would hide its own mistake.
+            for (index, declared) in expected.iter().enumerate().skip(1) {
+                let name = format!("c{}", index - 1);
+                let same = if db.kind == DatabaseKind::Postgres {
+                    format!("a.{name}::text IS NOT DISTINCT FROM b.{name}::text")
+                } else {
+                    format!("a.{name} <=> b.{name}")
+                };
+                let sql = format!(
+                    "SELECT a.id FROM typed a JOIN {copy} b ON a.id=b.id WHERE NOT ({same})"
+                );
+                let differs = db.rows(&sql).await?.rows;
+                assert!(
+                    differs.is_empty(),
+                    "{copy}: {declared} differs in {differs:?}"
+                );
+            }
+        }
+        for table in ["typed_dump", "typed_stream", "typed_plan", "typed"] {
+            db.driver
+                .execute_sql(&format!("DROP TABLE {table}"))
+                .await?;
+        }
         Ok(())
     }
 

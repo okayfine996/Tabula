@@ -1,12 +1,8 @@
 //! The executable subset of a structure comparison. The migration report
 //! contains source DDL for manual review. Never split or execute that text.
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::LazyLock,
-};
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, ensure};
-use regex::Regex;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -24,40 +20,9 @@ use crate::{
         dictionary::Dictionary,
         model::same_type,
         relational,
-        transfer::{create_table_as, type_name},
+        transfer::{column_type, native_type, portable_table, type_name},
     },
 };
-
-/// Enumerate built-ins and numeric modifiers. Quoting arbitrary catalog types
-/// would allow user-defined types with side effects on the destination.
-fn native_type(c: &TableColumn, db: &Db) -> Option<String> {
-    static BUILTIN: LazyLock<Result<Regex, regex::Error>> = LazyLock::new(|| {
-        Regex::new(
-            r"^(?:(?:TINYINT|SMALLINT|MEDIUMINT|INT|INTEGER|BIGINT|BIT)(?:\([0-9]{1,3}\))?(?: UNSIGNED)?|(?:N?CHAR|CHARACTER(?: VARYING)?|N?VARCHAR|VARBINARY|BINARY)(?:\((?:[0-9]{1,5}|MAX)\))?|(?:NUMERIC|DECIMAL)(?:\([0-9]{1,4}(?:, ?[0-9]{1,4})?\))?|(?:TIME|DATETIME|DATETIME2|TIMESTAMP)(?:\([0-9]\))?(?: WITH(?:OUT)? TIME ZONE)?|REAL|DOUBLE(?: PRECISION)?|FLOAT|BOOL|BOOLEAN|BLOB|BYTEA|NUMBER(?:\((?:[0-9]{1,2}|\*)(?:,-?[0-9]{1,3})?\))?|N?VARCHAR2\([0-9]{1,5}(?: CHAR| BYTE)?\)|CHAR\([0-9]{1,4} CHAR\)|RAW\([0-9]{1,5}\)|N?CLOB|BINARY_(?:FLOAT|DOUBLE)|FLOAT\([0-9]{1,3}\)|TIMESTAMP(?:\([0-9]\))? WITH LOCAL TIME ZONE|TEXT|LONGTEXT|MEDIUMTEXT|TINYTEXT|DATE|UUID|JSON|JSONB|XML)$",
-        )
-    });
-    let native = c.data_type.trim().to_ascii_uppercase();
-    if BUILTIN
-        .as_ref()
-        .is_ok_and(|pattern| pattern.is_match(&native))
-    {
-        return Some(native);
-    }
-    // Enumerated values keep their case.
-    let declared = c.data_type.trim();
-    db.engine()
-        .design()
-        .is_some_and(|design| design.is_native_type(declared))
-        .then(|| declared.to_owned())
-}
-
-/// The declaration for a new column.
-fn field_type(c: &TableColumn, db: &Db, same_kind: bool) -> String {
-    same_kind
-        .then(|| native_type(c, db))
-        .flatten()
-        .unwrap_or_else(|| type_name(c, db))
-}
 
 /// The type an existing column must change to. A portable replacement would
 /// downgrade the column, so a type without a safe declaration stays as it is.
@@ -258,7 +223,7 @@ impl Plan {
                         "ALTER TABLE {} {add} {} {} NULL",
                         db.object(name),
                         quote_identifier(&db.kind, &field.name),
-                        field_type(field, &db.kind, native)
+                        column_type(field, &db.kind, native)
                     );
                     pending.insert(field.name.as_str(), steps.len());
                     steps.push(Step {
@@ -343,8 +308,7 @@ impl Plan {
                 {
                     continue;
                 }
-                let (_, sql) =
-                    create_table_as(db, name, table, |c| field_type(c, &db.kind, native))?;
+                let (_, sql) = portable_table(db, name, table, native)?;
                 pending.extend(table.columns.iter().map(|c| (c.name.as_str(), steps.len())));
                 let names = table.columns.iter().map(|c| c.name.clone()).collect();
                 steps.push(Step {

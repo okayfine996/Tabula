@@ -1,12 +1,13 @@
 //! Tabula is a native GPUI Kit desktop workspace for inspecting databases,
 //! editing SQL and reviewing transactional changes before submission.
 #![forbid(unsafe_code)]
+// Without this, Windows opens a console next to the window.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 use std::io;
 
 use anyhow::Context as _;
-use tracing::{Level, error, warn};
-use tracing_subscriber::{filter::Targets, fmt, layer::SubscriberExt, util::SubscriberInitExt};
+use tracing::{error, info, warn};
 
 use crate::i18n::tr;
 
@@ -15,12 +16,14 @@ mod ai;
 mod app_menu;
 mod config;
 use gpui_kit::{
-    AppContext, KeyBinding,
+    App, AppContext, KeyBinding,
     component::input::{self, ShowCompletions},
 };
 
 mod db;
+mod diagnostics;
 mod engine;
+mod error_text;
 mod export;
 mod i18n;
 mod import;
@@ -36,6 +39,7 @@ mod startup_trace;
 mod state;
 mod studio;
 mod ui;
+mod update;
 
 struct TabulaAssets;
 
@@ -57,31 +61,26 @@ impl gpui_kit::AssetSource for TabulaAssets {
     }
 }
 
-fn setup_logging() -> anyhow::Result<()> {
-    // Database clients can log statement text and values. Only accept our own events.
-    let filter = Targets::new().with_target(env!("CARGO_CRATE_NAME"), Level::INFO);
-    let layer = fmt::layer().with_writer(io::stderr).with_target(false);
-    if cfg!(debug_assertions) {
-        tracing_subscriber::registry()
-            .with(filter)
-            .with(layer.without_time())
-            .try_init()?;
-    } else {
-        tracing_subscriber::registry()
-            .with(filter)
-            .with(layer.json())
-            .try_init()?;
-    }
-    Ok(())
-}
+const HELP: &str = "\
+Usage:
+  tabula                                 Open the window
+  tabula tabula://...                    Open a link to a database object
+  tabula list-jobs                       List the saved jobs
+  tabula run-job <name-or-id> [--allow-write]
+                                         Run a job without a window
+  tabula --version                       Print the version
+  tabula --help                          Print this help";
 
 fn run_cli(runtime: &runtime::AppRuntime, args: &[String]) -> Option<anyhow::Result<()>> {
     use std::io::Write;
     let first = args.first()?.as_str();
+    let print = |text: &str| Some(writeln!(io::stdout(), "{text}").map_err(Into::into));
     if matches!(first, "list-jobs" | "run-job") {
         i18n::set_current(config::settings::load().locale);
     }
     match first {
+        "--version" | "-V" => print(&format!("tabula {}", diagnostics::version())),
+        "--help" | "-h" => print(HELP),
         "list-jobs" => Some((|| {
             let jobs = studio::jobs::library()?
                 .load::<Vec<studio::jobs::Job>>()?
@@ -132,14 +131,39 @@ fn run_cli(runtime: &runtime::AppRuntime, args: &[String]) -> Option<anyhow::Res
     }
 }
 
+/// Shortcuts that belong to one part of the window and cannot be changed by the user.
+fn bind_workspace_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("ctrl-space", ShowCompletions, None),
+        KeyBinding::new("tab", ui::EditNextCell, Some("TabulaCellInput")),
+        KeyBinding::new("shift-tab", ui::EditPreviousCell, Some("TabulaCellInput")),
+        KeyBinding::new("escape", ui::CancelGridEdit, Some("TabulaCellInput")),
+        KeyBinding::new("cmd-a", input::SelectAll, Some("TabulaResultGrid")),
+        KeyBinding::new("ctrl-a", input::SelectAll, Some("TabulaResultGrid")),
+        KeyBinding::new("cmd-z", input::Undo, Some("TabulaResultGrid")),
+        KeyBinding::new("ctrl-z", input::Undo, Some("TabulaResultGrid")),
+        KeyBinding::new("cmd-shift-z", input::Redo, Some("TabulaResultGrid")),
+        KeyBinding::new("ctrl-shift-z", input::Redo, Some("TabulaResultGrid")),
+        KeyBinding::new("ctrl-y", input::Redo, Some("TabulaResultGrid")),
+        KeyBinding::new("cmd-v", input::Paste, Some("TabulaResultGrid")),
+        KeyBinding::new("ctrl-v", input::Paste, Some("TabulaResultGrid")),
+        KeyBinding::new("cmd-c", input::Copy, Some("TabulaResultGrid")),
+        KeyBinding::new("ctrl-c", input::Copy, Some("TabulaResultGrid")),
+        KeyBinding::new("cmd-f", ui::FindInGrid, Some("TabulaResultGrid")),
+        KeyBinding::new("ctrl-f", ui::FindInGrid, Some("TabulaResultGrid")),
+    ]);
+}
+
 fn main() -> anyhow::Result<()> {
     startup_trace::begin();
-    setup_logging().context(tr("初始化本地日志失败"))?;
+    diagnostics::start_logging().context(tr("初始化本地日志失败"))?;
+    diagnostics::report_panics();
     let runtime = runtime::AppRuntime::new()?;
     let cli_args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(result) = run_cli(&runtime, &cli_args) {
         return result;
     }
+    info!(version = diagnostics::version(), "starting");
     let app = gpui_kit::application().with_assets(TabulaAssets);
     let (sender, links) = async_channel::bounded(4);
     for arg in std::env::args_os().skip(1) {
@@ -166,25 +190,8 @@ fn main() -> anyhow::Result<()> {
         ui::initialize_theme(cx.window_appearance(), &mut settings, cx);
         #[cfg(target_os = "macos")]
         app_menu::init(cx);
-        cx.bind_keys([
-            KeyBinding::new("ctrl-space", ShowCompletions, None),
-            KeyBinding::new("tab", ui::EditNextCell, Some("TabulaCellInput")),
-            KeyBinding::new("shift-tab", ui::EditPreviousCell, Some("TabulaCellInput")),
-            KeyBinding::new("escape", ui::CancelGridEdit, Some("TabulaCellInput")),
-            KeyBinding::new("cmd-a", input::SelectAll, Some("TabulaResultGrid")),
-            KeyBinding::new("ctrl-a", input::SelectAll, Some("TabulaResultGrid")),
-            KeyBinding::new("cmd-z", input::Undo, Some("TabulaResultGrid")),
-            KeyBinding::new("ctrl-z", input::Undo, Some("TabulaResultGrid")),
-            KeyBinding::new("cmd-shift-z", input::Redo, Some("TabulaResultGrid")),
-            KeyBinding::new("ctrl-shift-z", input::Redo, Some("TabulaResultGrid")),
-            KeyBinding::new("ctrl-y", input::Redo, Some("TabulaResultGrid")),
-            KeyBinding::new("cmd-v", input::Paste, Some("TabulaResultGrid")),
-            KeyBinding::new("ctrl-v", input::Paste, Some("TabulaResultGrid")),
-            KeyBinding::new("cmd-c", input::Copy, Some("TabulaResultGrid")),
-            KeyBinding::new("ctrl-c", input::Copy, Some("TabulaResultGrid")),
-            KeyBinding::new("cmd-f", ui::FindInGrid, Some("TabulaResultGrid")),
-            KeyBinding::new("ctrl-f", ui::FindInGrid, Some("TabulaResultGrid")),
-        ]);
+        ui::init_help(cx);
+        bind_workspace_keys(cx);
         if shortcuts::install(&settings.shortcut_overrides, cx).is_err() {
             warn!("快捷键设置无法加载，正在恢复默认值");
             settings.shortcut_overrides.clear();
@@ -208,17 +215,20 @@ fn main() -> anyhow::Result<()> {
             }),
             ..gpui_kit::component::TitleBar::window_options()
         };
-        if gpui_kit::open_window(window_options, cx, move |window, cx| {
+        let opening = gpui_kit::open_window(window_options, cx, move |window, cx| {
             cx.new(|cx| {
                 ui::Workspace::listen_links(links, cx);
+                ui::Workspace::report_at_start(window, cx);
                 ui::Workspace::from_settings(settings, runtime, window, cx)
             })
+        });
+        cx.spawn(async move |cx| {
+            if opening.await.is_err() {
+                error!("无法打开 Tabula 主窗口");
+                cx.update(|cx| cx.quit());
+            }
         })
-        .is_err()
-        {
-            error!("无法打开 Tabula 主窗口");
-            cx.quit();
-        }
+        .detach();
     });
     Ok(())
 }

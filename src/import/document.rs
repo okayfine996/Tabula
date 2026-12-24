@@ -2,11 +2,14 @@
 //! expanding previous records when a later document introduces a field.
 use std::collections::{HashMap, HashSet};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 
 use super::{DbValue, ImportData, files::check_size, json_to_db_value};
 use crate::i18n::{tf, tr};
+
+/// The parser keeps each element, attribute owner and text as a node in memory.
+const MAX_NODES: u32 = 8_000_000;
 
 #[derive(Default)]
 struct Records {
@@ -146,10 +149,16 @@ pub(super) fn xml(text: &str) -> Result<ImportData> {
         text,
         roxmltree::ParsingOptions {
             allow_dtd: false,
-            nodes_limit: 8_000_000,
+            nodes_limit: MAX_NODES,
             ..Default::default()
         },
-    )?;
+    )
+    .map_err(|e| match e {
+        roxmltree::Error::NodesLimitReached => {
+            anyhow!(tr("XML 文件内容过多，请先拆分文件或改用 CSV"))
+        }
+        e => e.into(),
+    })?;
     let root = doc.root_element();
     let typed = root.attribute("format") == Some("tabula-1");
     let mut records = Records::default();

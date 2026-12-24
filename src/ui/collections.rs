@@ -79,8 +79,9 @@ impl Workspace {
                     Ok(saved) => s.replace_groups(saved, s.collections.filter.clone(), cx),
                     Err(e) => {
                         *s.notice.lock() = tf!(
-                            "无法读取对象分组 · {e:#}",
-                            "Cannot read object groups · {e:#}"
+                            "无法读取对象分组 · {e}",
+                            "Cannot read object groups · {e}",
+                            e = error_text(&e)
                         )
                     }
                 }
@@ -135,7 +136,11 @@ impl Workspace {
                         *s.notice.lock() = status;
                     }
                     Err(e) => {
-                        *s.notice.lock() = tf!("未更新分组 · {e:#}", "Group not updated · {e:#}");
+                        *s.notice.lock() = tf!(
+                            "未更新分组 · {e}",
+                            "Group not updated · {e}",
+                            e = error_text(&e)
+                        );
                         s.load_groups(cx);
                     }
                 }

@@ -78,7 +78,7 @@ impl Studio {
                 });
                 self.error = None
             }
-            Err(e) => self.error = Some(format!("{e:#}")),
+            Err(e) => self.error = Some(error_text(&e)),
         }
         cx.notify()
     }
@@ -266,7 +266,7 @@ impl Studio {
                             },
                         )
                         .on_click(cx.listener(|s, _, w, cx| {
-                            s.error = s.mongo.commit_stage(w, cx).err().map(|e| format!("{e:#}"));
+                            s.error = s.mongo.commit_stage(w, cx).err().map(|e| error_text(&e));
                             s.message = None;
                             cx.notify()
                         })),

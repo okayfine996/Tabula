@@ -78,7 +78,7 @@ impl Studio {
         let (tx, rx) = async_channel::bounded(180);
         runtime.spawn(async move {
             if let Err(e) = r::subscribe(db, channel, glob, cancel, tx.clone()).await {
-                let _ = tx.send(Event::Closed(format!("{e:#}"))).await;
+                let _ = tx.send(Event::Closed(error_text(&e))).await;
             }
         });
         cx.spawn(async move |this, cx| {

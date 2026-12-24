@@ -12,7 +12,7 @@ pub mod sql_tools;
 pub mod ssh_tunnel;
 pub mod transaction;
 pub mod value;
-use std::{future::Future, sync::Arc, time::Duration};
+use std::{error::Error, fmt, future::Future, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -52,6 +52,33 @@ impl QueryResultSet {
         } else {
             self.rows.len() as u64
         }
+    }
+}
+
+/// The most rows that one result keeps in memory.
+pub(crate) const MAX_RESULT_ROWS: usize = 250_000;
+/// The most values that one result keeps in memory.
+pub(crate) const MAX_RESULT_CELLS: usize = 8_000_000;
+
+/// The result does not fit in the memory set aside for one.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ResultTooLarge;
+
+impl fmt::Display for ResultTooLarge {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(tr("结果超过 25 万行或 800 万单元格，请分批查询"))
+    }
+}
+
+impl Error for ResultTooLarge {}
+
+/// Checks that a result with `rows` rows can take one more.
+pub(crate) fn ensure_result_fits(rows: usize, columns: usize) -> Result<(), ResultTooLarge> {
+    let cells = rows.saturating_add(1).saturating_mul(columns);
+    if rows < MAX_RESULT_ROWS && cells <= MAX_RESULT_CELLS {
+        Ok(())
+    } else {
+        Err(ResultTooLarge)
     }
 }
 

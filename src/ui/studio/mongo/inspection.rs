@@ -37,7 +37,7 @@ impl Studio {
         let stages = match q.stages_through(index) {
             Ok(stages) => stages,
             Err(e) => {
-                self.error = Some(format!("{e:#}"));
+                self.error = Some(error_text(&e));
                 cx.notify();
                 return;
             }

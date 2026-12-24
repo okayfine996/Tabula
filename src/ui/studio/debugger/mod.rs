@@ -161,7 +161,7 @@ impl Studio {
                 s.debugger.catalog = Some(list);
                 match plan {
                     Some(Ok(p)) => s.debugger.load(Some(p)),
-                    Some(Err(err)) => s.error = Some(format!("{err:#}")),
+                    Some(Err(err)) => s.error = Some(error_text(&err)),
                     None if target.is_some() => {
                         s.error = Some(tr("对象已删除或无权访问，请重新选择").into())
                     }

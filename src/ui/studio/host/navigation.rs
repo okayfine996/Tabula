@@ -101,6 +101,7 @@ impl Studio {
             .h_full()
             .flex_shrink_0()
             .bg(panel())
+            .rounded_l(px(FRAME_RADIUS - 1.))
             .border_r_1()
             .border_color(line())
             .child(

@@ -41,6 +41,7 @@ use crate::{
         value::DbValue,
     },
     engine::{NameQuotes, Namespace},
+    error_text::error_text,
     export,
     i18n::{tf, tr},
     import,
@@ -81,6 +82,7 @@ mod parameters;
 mod paste;
 mod pins;
 mod plan;
+mod plugins;
 mod preferences;
 mod profiles;
 mod query;
@@ -93,6 +95,8 @@ mod structure;
 mod studio;
 mod table_query;
 mod tabs;
+#[cfg(test)]
+mod tests;
 mod transactions;
 mod transfer;
 mod workspace;
@@ -102,6 +106,11 @@ use transactions::TransactionAction;
 gpui_kit::actions!([
     ToggleCommandPalette,
     OpenPreferences,
+    ShowAbout,
+    CheckForUpdates,
+    OpenGuide,
+    ReportIssue,
+    OpenLogs,
     NewConnection,
     ToggleQueryLog,
     NewQuery,
@@ -123,6 +132,11 @@ gpui_kit::actions!([
     RefreshObjects,
     StopQuery
 ]);
+/// Registers the help commands, which also work while a dialog is open.
+pub fn init_help(cx: &mut App) {
+    preferences::about::init(cx);
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TableChange {
     Create,
@@ -254,13 +268,14 @@ struct GridTabSession {
     condition_column: Option<String>,
     condition_operator: usize,
 }
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct PluginCatalogItem {
     id: String,
     name: String,
     version: String,
-    manifest: String,
-    error: Option<String>,
+    access: Vec<String>,
+    manifest_error: Option<String>,
+    load_error: Option<String>,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct PluginRowsCacheKey {
@@ -970,7 +985,7 @@ async fn load_object_catalog(
 }
 
 fn export_cancelled_notice(operation: &str, error: &anyhow::Error) -> String {
-    let detail = format!("{error:#}");
+    let detail = error_text(error);
     if detail.contains("database cancellation failed") {
         tf!(
             "已取消{operation}并移除临时文件。数据库查询可能仍在运行 · {detail}",
@@ -1365,6 +1380,7 @@ fn format_rows_copy_into_with_schema(
 pub struct Workspace {
     fields: fields::Fields,
     settings_snapshot: crate::config::settings::AppSettings,
+    about: preferences::about::State,
     configs: Vec<ConnectionConfig>,
     collapsed_connection_folders: BTreeSet<String>,
     active: Option<Active>,
@@ -1451,7 +1467,7 @@ pub struct Workspace {
     history_entries: Vec<HistoryEntry>,
     favorite_entries: Vec<HistoryEntry>,
     snippet_entries: Vec<SqlSnippet>,
-    requested_history_filter: Option<String>,
+    requested_history: Option<(String, u64)>,
     history_load_revision: Arc<AtomicU64>,
     objects: Arc<Mutex<Vec<String>>>,
     object_views: Arc<Mutex<std::collections::BTreeSet<String>>>,
@@ -1601,6 +1617,7 @@ impl Workspace {
         Self {
             fields: fields::Fields::new(&settings, &editor_font_family, window, cx),
             settings_snapshot,
+            about: preferences::about::State::default(),
             configs,
             collapsed_connection_folders: BTreeSet::new(),
             active: None,
@@ -1687,7 +1704,7 @@ impl Workspace {
             history_entries: Vec::new(),
             favorite_entries: Vec::new(),
             snippet_entries: Vec::new(),
-            requested_history_filter: None,
+            requested_history: None,
             history_load_revision: Arc::new(AtomicU64::new(0)),
             objects,
             object_views,
@@ -1805,7 +1822,7 @@ impl Workspace {
     }
 }
 #[cfg(test)]
-mod tests {
+mod grid_tests {
     use std::sync::Arc;
 
     use parking_lot::Mutex;

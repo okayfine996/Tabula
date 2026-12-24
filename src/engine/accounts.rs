@@ -24,6 +24,9 @@ pub struct AccountRules {
     pub database_note: Option<&'static str>,
 }
 
+/// The most grants that one account shows.
+pub const GRANT_LIMIT: usize = 3000;
+
 /// The accounts of one engine. Passwords are never read.
 #[async_trait]
 pub trait Accounts: Send + Sync {
@@ -35,7 +38,7 @@ pub trait Accounts: Send + Sync {
     async fn list(&self, db: &Source) -> Result<Principals>;
 
     /// The query for the direct grants of an account. `account` is written as an identifier and
-    /// `literal` as text.
+    /// `literal` as text. A query that can find thousands of grants stops at [`GRANT_LIMIT`].
     fn grants(&self, account: &str, literal: &str) -> String;
 
     /// The account as a statement names it.

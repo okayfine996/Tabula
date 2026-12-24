@@ -327,7 +327,7 @@ impl Studio {
                 self.jobs.screen = Screen::Setup;
                 self.jobs.editing = None;
             }
-            Err(e) => self.error = Some(format!("{e:#}")),
+            Err(e) => self.error = Some(error_text(&e)),
         }
         cx.notify();
     }

@@ -1,5 +1,5 @@
 use super::*;
-use crate::i18n::{tf, tr};
+use crate::i18n::{reads_as_failure, tf, tr};
 
 #[derive(Clone, Copy)]
 pub(super) enum DataFileAction {
@@ -414,10 +414,20 @@ impl Workspace {
             .child(files)
     }
 
-    fn grid_filters(&self, width: f32, cx: &mut Context<Self>) -> Div {
+    pub(super) fn grid_kind(&self) -> DatabaseKind {
+        self.active
+            .as_ref()
+            .map(|active| active.config.kind.clone())
+            .unwrap_or_default()
+    }
+
+    fn grid_filters(&self, width: f32, cx: &mut Context<Self>) -> Option<Div> {
+        let kind = self.grid_kind();
+        let language = kind.row_filter()?;
+        let sql = kind.is_sql();
         let locked = self.grid_locked();
         let filter = &self.fields.filter;
-        let expanded = self.grid_conditions_open;
+        let expanded = sql && self.grid_conditions_open;
         let filtered = !self.visual_conditions.is_empty() || !filter.read(cx).value().is_empty();
         let button = if width > 555. {
             tool("toggle-filter", I::ListFilter, tr("条件筛选"))
@@ -440,13 +450,13 @@ impl Workspace {
                                 .small()
                                 .h(px(30.))
                                 .disabled(locked)
-                                .aria_label(tr("WHERE 条件"))
+                                .aria_label(tf!("{language} 条件", "{language} filter"))
                                 .prefix(
                                     div()
                                         .font_family(mono_font())
                                         .text_size(px(12.))
                                         .text_color(muted())
-                                        .child("WHERE"),
+                                        .child(language),
                                 ),
                         ),
                     )
@@ -473,14 +483,14 @@ impl Workspace {
                                 s.apply_filter(cx);
                             })),
                     )
-                    .child(
+                    .children(sql.then(|| {
                         button
                             .when(expanded, |b| b.bg(selected()).text_color(accent()))
                             .on_click(cx.listener(|s, _, _, cx| {
                                 s.grid_conditions_open = !s.grid_conditions_open;
                                 cx.notify();
-                            })),
-                    )
+                            }))
+                    }))
                     .child(self.saved_filter_menu(cx)),
             );
         if expanded {
@@ -618,7 +628,7 @@ impl Workspace {
                 }),
             ));
         }
-        body
+        Some(body)
     }
 
     fn grid_footer(&self, width: f32, cx: &mut Context<Self>) -> Div {
@@ -737,7 +747,7 @@ impl Workspace {
             .child(
                 icon_btn("prev-page", I::ChevronLeft, tr("上一页"))
                     .disabled(locked || self.page_offset == 0)
-                    .on_click(cx.listener(|s, _, _, cx| s.change_page(-1, cx))),
+                    .on_click(cx.listener(|s, _, _, cx| s.change_page(false, cx))),
             )
             .child(
                 div()
@@ -750,7 +760,7 @@ impl Workspace {
             .child(
                 icon_btn("next-page", I::ChevronRight, tr("下一页"))
                     .disabled(locked || !self.grid_has_more)
-                    .on_click(cx.listener(|s, _, _, cx| s.change_page(1, cx))),
+                    .on_click(cx.listener(|s, _, _, cx| s.change_page(true, cx))),
             )
     }
 
@@ -872,7 +882,11 @@ impl Workspace {
                     .child(sql.body(h, cx))
                     .child(
                         div()
-                            .text_color(subtext())
+                            .text_color(if reads_as_failure(&self.notice.lock()) {
+                                danger()
+                            } else {
+                                subtext()
+                            })
                             .text_xs()
                             .max_h(px(60.))
                             .overflow_y_scrollbar()
@@ -915,7 +929,7 @@ impl Workspace {
             .bg(paper())
             .overflow_hidden()
             .child(self.grid_actions(width, cx))
-            .child(self.grid_filters(width, cx))
+            .children(self.grid_filters(width, cx))
             .child(
                 div()
                     .flex_1()

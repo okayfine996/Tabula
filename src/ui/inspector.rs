@@ -84,7 +84,7 @@ impl Workspace {
                 *s.notice.lock() = match result {
                     Ok(Some(path)) => tf!("已保存单元格 · {}", "Cell saved · {}", path.display()),
                     Ok(None) => return,
-                    Err(e) => tf!("保存失败 · {e:#}", "Could not save · {e:#}"),
+                    Err(e) => tf!("保存失败 · {e}", "Could not save · {e}", e = error_text(&e)),
                 };
                 cx.notify();
             });

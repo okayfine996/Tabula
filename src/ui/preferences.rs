@@ -4,15 +4,17 @@ use crate::{
     shortcuts::{self, SHORTCUTS},
 };
 
+pub(super) mod about;
 pub(super) mod colors;
 
-const PAGES: [(I, &str); 6] = [
+const PAGES: [(I, &str); 7] = [
     (I::SlidersHorizontal, "外观与编辑器"),
     (I::Keyboard, "快捷键"),
     (I::ArrowLeftRight, "连接与同步"),
     (I::Sparkles, "AI 助手"),
     (I::Puzzle, "插件"),
     (I::Palette, "数据颜色"),
+    (I::Info, "关于"),
 ];
 
 impl Workspace {
@@ -457,6 +459,7 @@ impl Workspace {
             .into()
         });
         row()
+            .rounded_b(px(FRAME_RADIUS - 1.))
             .border_t_1()
             .border_color(line())
             .px_4()
@@ -566,12 +569,17 @@ impl Workspace {
                      Anthropic。发送前可核对问题、SQL、表结构与历史消息。服务地址改变时，\
                      原密钥不会自动转用。",
                 )))
-                .child(field(tr("服务地址"), &self.fields.ai_endpoint))
-                .child(field(tr("模型"), &self.fields.ai_model))
-                .child(field(
-                    tr("API 密钥（远程留空沿用此地址的密钥，本机留空将免密访问）"),
-                    &self.fields.ai_api_key,
-                ))
+                .children(
+                    [
+                        (tr("服务地址"), &self.fields.ai_endpoint),
+                        (tr("模型"), &self.fields.ai_model),
+                        (
+                            tr("API 密钥（远程留空沿用此地址的密钥，本机留空将免密访问）"),
+                            &self.fields.ai_api_key,
+                        ),
+                    ]
+                    .map(|(title, input)| field(title, input).flex_none()),
+                )
                 .child(
                     row().child(
                         action_btn("save-ai", I::Check, tr("保存设置"))
@@ -594,7 +602,7 @@ impl Workspace {
                     div()
                         .text_xs()
                         .text_color(muted())
-                        .child(tr("请先检查清单与权限。只加载可信插件。")),
+                        .child(tr("加载前请确认插件要用的权限。只加载可信的插件。")),
                 )
                 .when(self.plugin_refreshing, |c| {
                     c.child(div().text_color(muted()).child(tr("正在读取插件清单…")))
@@ -623,27 +631,28 @@ impl Workspace {
                                 .font_medium()
                                 .child(format!("{}  {}", plugin.name, plugin.version)),
                         )
-                        .child(
-                            div().text_xs().child(
-                                plugin
-                                    .error
-                                    .clone()
-                                    .unwrap_or_else(|| plugin.manifest.clone()),
-                            ),
-                        )
-                        .child(
-                            row().child(
-                                tool(format!("load-{id}"), I::Puzzle, tr("加载插件"))
-                                    .disabled(
-                                        plugin.error.is_some() || self.opened_plugins.contains(&id),
+                        .map(|item| match &plugin.manifest_error {
+                            Some(error) => item
+                                .child(div().text_xs().text_color(danger()).child(error.clone())),
+                            None => {
+                                item.child(plugin_access(&plugin.access))
+                                    .children(plugin.load_error.clone().map(|error| {
+                                        div().text_xs().text_color(danger()).child(error)
+                                    }))
+                                    .child(
+                                        row().child(
+                                            tool(format!("load-{id}"), I::Puzzle, tr("加载插件"))
+                                                .disabled(self.opened_plugins.contains(&id))
+                                                .on_click(cx.listener(move |s, _, w, cx| {
+                                                    s.load_plugin_panel(&id, w, cx)
+                                                })),
+                                        ),
                                     )
-                                    .on_click(cx.listener(move |s, _, w, cx| {
-                                        s.load_plugin_panel(&id, w, cx)
-                                    })),
-                            ),
-                        )
+                            }
+                        })
                 })),
             5 => self.color_settings(cx),
+            about::PAGE => self.about_page(cx),
             _ => self.display_settings(cx),
         };
         column()
@@ -658,6 +667,9 @@ impl Workspace {
                             .w(px(168.))
                             .h_full()
                             .bg(panel())
+                            .when(matches!(page, 0 | 5 | about::PAGE), |nav| {
+                                nav.rounded_bl(px(FRAME_RADIUS - 1.))
+                            })
                             .border_r_1()
                             .border_color(line())
                             .gap_1()
@@ -689,6 +701,7 @@ impl Workspace {
                 d.child(
                     div()
                         .bg(panel())
+                        .rounded_b(px(FRAME_RADIUS - 1.))
                         .text_xs()
                         .text_color(muted())
                         .py_2()
@@ -815,4 +828,16 @@ impl Workspace {
         self.save_display_settings(true, tr("已跟随系统主题，保存设置失败"), cx);
         cx.notify();
     }
+}
+
+fn plugin_access(lines: &[String]) -> Div {
+    let list = column().gap_1().text_xs().text_color(muted());
+    if lines.is_empty() {
+        return list.child(tr("不需要额外权限，只能读取当前结果"));
+    }
+    list.child(tr("加载后可以：")).children(
+        lines
+            .iter()
+            .map(|line| div().text_color(warning()).child(format!("• {line}"))),
+    )
 }

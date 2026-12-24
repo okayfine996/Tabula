@@ -5,6 +5,7 @@ use dbtools::{
 
 use super::*;
 use crate::{
+    engine::GRANT_LIMIT,
     i18n::{tf, tr},
     studio::access::accounts::Realm,
 };
@@ -279,10 +280,17 @@ impl Studio {
             .flex_shrink_0()
             .border_t_1()
             .border_color(line())
-            .child(caption(tf!(
-                "{n} 条可见授权 · 不含全部继承权限",
-                "{n} visible grants · not all inherited permissions are included"
-            )))
+            .child(caption(if n < GRANT_LIMIT {
+                tf!(
+                    "{n} 条可见授权 · 不含全部继承权限",
+                    "{n} visible grants · not all inherited permissions are included"
+                )
+            } else {
+                tf!(
+                    "只显示前 {n} 条授权 · 不含全部继承权限",
+                    "Only the first {n} grants · not all inherited permissions are included"
+                )
+            }))
             .child(div().flex_1())
             .when(n > 50, |r| {
                 r.child(

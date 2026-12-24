@@ -278,8 +278,11 @@ impl Workspace {
                                 .into();
                     }
                     Err(e) => {
-                        *s.notice.lock() =
-                            tf!("无法解析文件 · {e:#}", "Cannot parse the file · {e:#}");
+                        *s.notice.lock() = tf!(
+                            "无法解析文件 · {e}",
+                            "Cannot parse the file · {e}",
+                            e = error_text(&e)
+                        );
                     }
                 }
                 cx.notify();

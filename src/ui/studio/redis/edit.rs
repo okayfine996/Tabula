@@ -187,7 +187,7 @@ impl Studio {
                     w.focus(&self.focus, cx);
                     self.redis.pending = Some(change)
                 }
-                Err(e) => self.error = Some(format!("{e:#}")),
+                Err(e) => self.error = Some(error_text(&e)),
             }
             cx.notify();
             return;

@@ -357,8 +357,9 @@ impl Studio {
                 Err(e) => {
                     s.gridfs.loaded = None;
                     s.error = Some(tf!(
-                        "{msg}，刷新列表失败 · {e:#}",
-                        "{msg}. Could not refresh the list · {e:#}"
+                        "{msg}，刷新列表失败 · {e}",
+                        "{msg}. Could not refresh the list · {e}",
+                        e = error_text(&e)
                     ));
                 }
             },

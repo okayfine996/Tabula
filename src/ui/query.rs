@@ -76,8 +76,9 @@ impl Workspace {
             Err(error) => {
                 let name = active.config.kind.info().name;
                 *self.notice.lock() = tf!(
-                    "无效的 {name} 命令 · {error:#}",
-                    "Invalid {name} command · {error:#}"
+                    "无效的 {name} 命令 · {error}",
+                    "Invalid {name} command · {error}",
+                    error = error_text(&error)
                 );
                 cx.notify();
                 return;
@@ -160,6 +161,7 @@ impl Workspace {
         self.is_running = true;
         self.running_editor = query_editor_id;
         self.query_started_at = Some(std::time::Instant::now());
+        notice.lock().clear();
         if editor_query {
             self.show_messages = false;
             self.grid_query = false;
@@ -268,7 +270,7 @@ impl Workspace {
                             QueryOutcome::Failed,
                         )
                         .await;
-                    *output.lock() = format!("{e:#}");
+                    *output.lock() = error_text(&e);
                     *notice.lock() = tr("查询失败").into();
                 }
             }
@@ -320,7 +322,7 @@ impl Workspace {
                     let panel = s.query_tabs[index].panel.clone();
                     panel.update(cx, |_, cx| cx.notify());
                 }
-                s.requested_history_filter = None;
+                s.requested_history = None;
                 s.history_load_revision.fetch_add(1, Ordering::Relaxed);
                 let ends_transaction = (started_with_transaction
                     && !s.editor_transaction().is_open())

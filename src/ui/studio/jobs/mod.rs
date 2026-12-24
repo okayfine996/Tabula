@@ -170,7 +170,7 @@ impl Studio {
         };
         let step = Step { source, action };
         if let Err(e) = step.action.validate(&step.source.kind) {
-            self.error = Some(format!("{e:#}"));
+            self.error = Some(error_text(&e));
             cx.notify();
             return;
         }
@@ -300,7 +300,7 @@ impl Studio {
                 self.error = None;
                 self.message = None;
             }
-            Err(e) => self.error = Some(format!("{e:#}")),
+            Err(e) => self.error = Some(error_text(&e)),
         }
         cx.notify()
     }
@@ -353,7 +353,7 @@ impl Studio {
         let (job, launch) = match result {
             Ok(r) => r,
             Err(e) => {
-                self.error = Some(format!("{e:#}"));
+                self.error = Some(error_text(&e));
                 cx.notify();
                 return;
             }
@@ -386,7 +386,7 @@ impl Studio {
                         armed,
                         s.jobs.acknowledged,
                     ) {
-                        Err(e) => s.error = Some(format!("{e:#}")),
+                        Err(e) => s.error = Some(error_text(&e)),
                         Ok(()) => {
                             s.jobs.history_index = 0;
                             s.jobs.screen = Screen::History;

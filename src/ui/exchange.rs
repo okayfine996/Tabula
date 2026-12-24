@@ -298,10 +298,18 @@ impl Workspace {
                                     tr("检查文件选项后，继续预览数据与字段映射。").into()
                                 }
                             }
-                            Err(e) => tf!("无法读取预设 · {e:#}", "Cannot read presets · {e:#}"),
+                            Err(e) => tf!(
+                                "无法读取预设 · {e}",
+                                "Cannot read presets · {e}",
+                                e = error_text(&e)
+                            ),
                         }
                     }
-                    Err(e) => tf!("无法读取样例 · {e:#}", "Cannot read the sample · {e:#}"),
+                    Err(e) => tf!(
+                        "无法读取样例 · {e}",
+                        "Cannot read the sample · {e}",
+                        e = error_text(&e)
+                    ),
                 };
                 cx.notify();
             });
@@ -337,7 +345,11 @@ impl Workspace {
     fn finish_file_dialog(&mut self, cx: &mut Context<Self>) {
         let result = self.submit_file(cx);
         if let Err(e) = result {
-            *self.notice.lock() = tf!("请检查文件选项 · {e:#}", "Check the file options · {e:#}");
+            *self.notice.lock() = tf!(
+                "请检查文件选项 · {e}",
+                "Check the file options · {e}",
+                e = error_text(&e)
+            );
         }
         cx.notify()
     }
@@ -393,7 +405,11 @@ impl Workspace {
                     Some(p)
                 }
                 Err(e) => {
-                    *self.notice.lock() = tf!("预设未保存 · {e:#}", "Preset not saved · {e:#}");
+                    *self.notice.lock() = tf!(
+                        "预设未保存 · {e}",
+                        "Preset not saved · {e}",
+                        e = error_text(&e)
+                    );
                     cx.notify();
                     return;
                 }
@@ -438,7 +454,11 @@ impl Workspace {
                             if remove { tr("移除") } else { tr("保存") }
                         )
                     }
-                    Err(e) => tf!("无法更改预设 · {e:#}", "Cannot change the preset · {e:#}"),
+                    Err(e) => tf!(
+                        "无法更改预设 · {e}",
+                        "Cannot change the preset · {e}",
+                        e = error_text(&e)
+                    ),
                 };
                 cx.notify();
             });
@@ -489,11 +509,7 @@ fn switch(
     cx: &mut Context<Workspace>,
     apply: fn(&mut FileDialog),
 ) -> Stateful<Div> {
-    chip(id)
-        .when(active, |b| b.bg(selected()).text_color(accent()))
-        .child(glyph(if active { I::Check } else { I::Circle }, 14.))
-        .child(label)
-        .on_click(cx.listener(move |s, _, _, cx| edit(s, cx, apply)))
+    check_chip(id, label, active).on_click(cx.listener(move |s, _, _, cx| edit(s, cx, apply)))
 }
 
 fn choices<T: Copy + 'static>(

@@ -95,7 +95,7 @@ impl Studio {
         let account = match self.jobs.mail.as_ref().map(|form| form.account(cx)) {
             Some(Ok(account)) => account,
             Some(Err(error)) => {
-                self.error = Some(format!("{error:#}"));
+                self.error = Some(error_text(&error));
                 cx.notify();
                 return;
             }

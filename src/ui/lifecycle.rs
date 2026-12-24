@@ -133,9 +133,10 @@ impl Workspace {
         }
         if let Err(error) = self.flush_session(cx) {
             messages.push(tf!(
-                "写入本地工作区失败，最近的草稿或布局可能丢失。\n{error:#}",
+                "写入本地工作区失败，最近的草稿或布局可能丢失。\n{error}",
                 "Could not write the local workspace. Recent drafts or the layout may be \
-                 lost.\n{error:#}"
+                 lost.\n{error}",
+                error = error_text(&error)
             ));
         }
         if messages.is_empty() {

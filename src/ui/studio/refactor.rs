@@ -60,7 +60,7 @@ impl Refactor {
                 return prepared
                     .query
                     .extract_to_cte(&name)
-                    .map_err(|e| format!("{e:#}"));
+                    .map_err(|e| error_text(&e));
             }
             Mode::Rename => {}
         }
@@ -81,7 +81,7 @@ impl Refactor {
         let result = prepared
             .query
             .rename(index, &name)
-            .map_err(|e| format!("{e:#}"));
+            .map_err(|e| error_text(&e));
         prepared.renamed = Some((index, name, result.clone()));
         result
     }
@@ -139,10 +139,8 @@ impl Studio {
                             }
                         }
                     }
-                    let expanded = query.expand(&schemas).map_err(|e| format!("{e:#}"));
-                    let qualified = query
-                        .qualify_columns(&schemas)
-                        .map_err(|e| format!("{e:#}"));
+                    let expanded = query.expand(&schemas).map_err(|e| error_text(&e));
+                    let qualified = query.qualify_columns(&schemas).map_err(|e| error_text(&e));
                     Ok::<_, anyhow::Error>((expanded, qualified))
                 }
                 .await?;

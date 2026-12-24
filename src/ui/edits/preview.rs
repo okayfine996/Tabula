@@ -163,7 +163,11 @@ impl GridPreview {
                         tf!("已保存完整 SQL · {}", "Full SQL saved · {}", path.display())
                     }
                     Ok(None) => return,
-                    Err(e) => tf!("保存 SQL 失败 · {e:#}", "Could not save SQL · {e:#}"),
+                    Err(e) => tf!(
+                        "保存 SQL 失败 · {e}",
+                        "Could not save SQL · {e}",
+                        e = error_text(&e)
+                    ),
                 };
                 cx.notify();
             });

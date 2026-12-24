@@ -256,7 +256,7 @@ impl Records {
             match self.page.stage(&self.changes) {
                 Ok(drafts) => Some(drafts),
                 Err(e) => {
-                    self.error = Some(format!("{e:#}"));
+                    self.error = Some(error_text(&e));
                     cx.notify();
                     return;
                 }

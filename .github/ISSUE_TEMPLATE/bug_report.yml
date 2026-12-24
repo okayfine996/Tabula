@@ -48,6 +48,7 @@ body:
     id: version
     attributes:
       label: Tabula Version / Commit
+      description: Settings → About → Copy version details
       placeholder: "e.g. v0.1.0 or commit SHA"
     validations:
       required: true
@@ -55,5 +56,6 @@ body:
     id: logs
     attributes:
       label: Logs or Screenshots
-      description: Paste relevant sanitized logs or drag-and-drop screenshots.
-      render: shell
+      description: >-
+        Paste relevant sanitized logs, or drop screenshots here. If Tabula quit unexpectedly, attach
+        the crash report: Settings → About → Open log folder.

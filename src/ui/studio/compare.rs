@@ -80,8 +80,9 @@ impl Studio {
                     }
                     Err(e) => {
                         s.error = Some(tf!(
-                            "读取字典失败 · {e:#}",
-                            "Could not read the dictionary · {e:#}"
+                            "读取字典失败 · {e}",
+                            "Could not read the dictionary · {e}",
+                            e = error_text(&e)
                         ))
                     }
                     Ok(None) => {}

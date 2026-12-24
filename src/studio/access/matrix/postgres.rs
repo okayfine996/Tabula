@@ -29,6 +29,8 @@ pub(super) async fn read(
         !ns.is_empty() || scope == Scope::Database,
         tr("请先选择模式")
     );
+    // An object has no stored list until its first grant. The owner then holds the default
+    // privileges.
     let objects = if matches!(scope, Scope::Functions | Scope::Procedures) {
         routines(pool, db, &ns, uid, &scope).await?
     } else {
@@ -37,8 +39,9 @@ pub(super) async fn read(
                 query_as(
                     "SELECT n.oid::bigint,n.nspname::text,p.privilege_type,COALESCE(p.\
                      is_grantable,false)
-                 FROM pg_catalog.pg_namespace n LEFT JOIN LATERAL pg_catalog.aclexplode(n.nspacl) \
-                     p ON p.grantee::bigint=$1
+                 FROM pg_catalog.pg_namespace n LEFT JOIN LATERAL \
+                     pg_catalog.aclexplode(COALESCE(n.nspacl,pg_catalog.acldefault('n',n.\
+                     nspowner))) p ON p.grantee::bigint=$1
                  WHERE n.nspname::text=$2 LIMIT 50001",
                 )
                 .bind(uid)
@@ -50,8 +53,9 @@ pub(super) async fn read(
                 query_as(
                     "SELECT d.oid::bigint,d.datname::text,p.privilege_type,COALESCE(p.\
                      is_grantable,false)
-                 FROM pg_catalog.pg_database d LEFT JOIN LATERAL pg_catalog.aclexplode(d.datacl) p \
-                     ON p.grantee::bigint=$1
+                 FROM pg_catalog.pg_database d LEFT JOIN LATERAL \
+                     pg_catalog.aclexplode(COALESCE(d.datacl,pg_catalog.acldefault('d',d.\
+                     datdba))) p ON p.grantee::bigint=$1
                  WHERE d.datname=pg_catalog.current_database() LIMIT 50001",
                 )
                 .bind(uid)
@@ -80,7 +84,10 @@ pub(super) async fn read(
                     "SELECT c.oid::bigint,c.relname::text,p.privilege_type,COALESCE(p.\
                      is_grantable,false)
                  FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
-                 LEFT JOIN LATERAL pg_catalog.aclexplode(c.relacl) p ON p.grantee::bigint=$1
+                 LEFT JOIN LATERAL \
+                     pg_catalog.aclexplode(COALESCE(c.relacl,pg_catalog.acldefault(CASE WHEN \
+                     c.relkind='S' THEN 's'::\"char\" ELSE 'r'::\"char\" END,c.relowner))) p ON \
+                     p.grantee::bigint=$1
                  WHERE n.nspname::text=$2 AND (CASE WHEN $3 THEN c.relkind='S' ELSE c.relkind IN \
                      ('r','v','m','f','p') END)
                  ORDER BY c.relname LIMIT 50001",
@@ -159,7 +166,9 @@ async fn routines(
          ORDINALITY a(id,ord)
                    JOIN pg_catalog.pg_type t ON t.oid=a.id ORDER BY a.ord)
          FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace
-         LEFT JOIN LATERAL pg_catalog.aclexplode(p.proacl) g ON g.grantee::bigint=$1
+         LEFT JOIN LATERAL \
+         pg_catalog.aclexplode(COALESCE(p.proacl,pg_catalog.acldefault('f',p.proowner))) g ON \
+         g.grantee::bigint=$1
          WHERE n.nspname::text=$2 AND p.prokind::text=$3 ORDER BY p.proname,p.oid LIMIT 10001",
     )
     .bind(uid)

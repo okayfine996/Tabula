@@ -208,7 +208,7 @@ impl Studio {
                 self.error = None;
                 w.focus(&self.focus, cx);
             }
-            Err(error) => self.error = Some(format!("{error:#}")),
+            Err(error) => self.error = Some(error_text(&error)),
         }
         cx.notify();
     }

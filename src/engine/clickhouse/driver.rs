@@ -15,14 +15,19 @@ use serde_json::Value;
 use crate::{
     config::connection::{ConnectionConfig, DatabaseKind},
     db::{
-        Column, DatabaseDriver, PageQueryRequest, QueryResultSet, ServerInfo,
+        Column, DatabaseDriver, PageQueryRequest, QueryResultSet, ResultTooLarge, ServerInfo,
+        ensure_result_fits,
         proxy::route_http,
         schema::{TableColumn, TableSchema},
         value::DbValue,
     },
+    i18n::tr,
     local_file::read_pem,
     state::RawQueryLogger,
 };
+
+/// The largest answer that is read into memory.
+const MAX_BODY: usize = 512 * 1024 * 1024;
 
 pub struct ClickHouseDriver {
     client: reqwest::Client,
@@ -88,7 +93,7 @@ impl ClickHouseDriver {
                     crate::db::ssh_tunnel::SshTunnel::open(ssh, ssh_secret, host, port),
                 )
                 .await
-                .context("SSH tunnel connection timed out")??,
+                .context(tr("SSH 隧道连接超时"))??,
             ))
         } else {
             None
@@ -220,7 +225,7 @@ impl ClickHouseDriver {
                         })
                 })
                 .unwrap_or(0);
-            let body = response.text().await.context("read ClickHouse response")?;
+            let body = read_body(response).await?;
             if !status.is_success() {
                 anyhow::bail!("ClickHouse returned HTTP {status}: {}", body.trim());
             }
@@ -243,26 +248,31 @@ impl ClickHouseDriver {
                 Ok(value) => value,
                 Err(_) => parse_json_each_row(&body)?,
             };
-            let columns = value
+            let (columns, types): (Vec<_>, Vec<_>) = value
                 .get("meta")
                 .and_then(Value::as_array)
                 .into_iter()
                 .flatten()
-                .filter_map(|column| column.get("name").and_then(Value::as_str))
-                .map(|name| Column { name: name.into() })
-                .collect::<Vec<_>>();
-            let rows = value
-                .get("data")
-                .and_then(Value::as_array)
+                .filter_map(|column| {
+                    let text = |key| column.get(key).and_then(Value::as_str);
+                    let name = text("name")?.into();
+                    Some((Column { name }, text("type").unwrap_or_default()))
+                })
+                .unzip();
+            let data = value.get("data").and_then(Value::as_array);
+            if let Some(last) = data.map(Vec::len).and_then(|rows| rows.checked_sub(1)) {
+                ensure_result_fits(last, columns.len())?;
+            }
+            let rows = data
                 .into_iter()
                 .flatten()
                 .map(|row| {
                     columns
                         .iter()
-                        .map(|column| {
+                        .zip(&types)
+                        .map(|(column, data_type)| {
                             row.get(&column.name)
-                                .map(json_value)
-                                .unwrap_or(DbValue::Null)
+                                .map_or(DbValue::Null, |value| typed_value(value, data_type))
                         })
                         .collect::<Vec<_>>()
                 })
@@ -282,6 +292,23 @@ impl ClickHouseDriver {
         );
         result
     }
+}
+
+/// Reads the answer up to a limit. Dropping the rest closes the connection, which makes the server
+/// stop the query.
+async fn read_body(mut response: reqwest::Response) -> Result<String> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.context("read ClickHouse response")? {
+        if body.len().saturating_add(chunk.len()) > MAX_BODY {
+            return Err(ResultTooLarge.into());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    // The server passes through text of any encoding.
+    Ok(match String::from_utf8(body) {
+        Ok(text) => text,
+        Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
+    })
 }
 
 fn has_format_clause(sql: &str) -> bool {
@@ -307,6 +334,27 @@ fn parse_json_each_row(body: &str) -> Result<Value> {
         .map(|name| serde_json::json!({"name": name, "type": "Unknown"}))
         .collect::<Vec<_>>();
     Ok(serde_json::json!({"meta": columns, "data": rows}))
+}
+
+/// Decodes a value by its type. The server writes 64-bit integers as text, and a decimal can have
+/// more digits than a float.
+fn typed_value(value: &Value, data_type: &str) -> DbValue {
+    let mut data_type = data_type;
+    for wrapper in ["LowCardinality(", "Nullable("] {
+        data_type = data_type
+            .strip_prefix(wrapper)
+            .and_then(|inner| inner.strip_suffix(')'))
+            .unwrap_or(data_type);
+    }
+    match value {
+        Value::String(text) if matches!(data_type, "Int64" | "UInt64") => text
+            .parse()
+            .map_or_else(|_| DbValue::Text(text.clone()), DbValue::Int),
+        Value::Number(number) if data_type.starts_with("Decimal") => {
+            DbValue::Text(number.to_string())
+        }
+        _ => json_value(value),
+    }
 }
 
 fn json_value(value: &Value) -> DbValue {
@@ -354,7 +402,7 @@ impl DatabaseDriver for ClickHouseDriver {
             self.query_result("SELECT version() AS version"),
         )
         .await
-        .context("ClickHouse connection timed out after 5 seconds")??;
+        .context(tr("连接 ClickHouse 超时"))??;
         let version = result
             .rows
             .first()
@@ -653,12 +701,40 @@ fn is_result_query(sql: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use anyhow::Result;
+    use serde_json::json;
 
-    use super::{ClickHouseDriver, literal};
+    use super::{ClickHouseDriver, literal, typed_value};
     use crate::{
         config::connection::{ConnectionConfig, DatabaseKind},
         db::{DatabaseDriver, PageQueryRequest, value::DbValue},
     };
+
+    #[test]
+    fn test_should_decode_values_by_their_type() {
+        for (value, data_type, expected) in [
+            (json!("1667"), "UInt64", DbValue::Int(1667)),
+            (json!("-5"), "Nullable(Int64)", DbValue::Int(-5)),
+            (
+                json!("18446744073709551615"),
+                "UInt64",
+                DbValue::Text("18446744073709551615".into()),
+            ),
+            (
+                json!("7"),
+                "LowCardinality(Nullable(String))",
+                DbValue::Text("7".into()),
+            ),
+            (json!(1.5), "Float64", DbValue::Float(1.5)),
+            (json!(null), "Nullable(UInt64)", DbValue::Null),
+        ] {
+            assert_eq!(typed_value(&value, data_type), expected, "{data_type}");
+        }
+        let decimal = serde_json::from_str("12345678901234567890.123456789").unwrap();
+        assert_eq!(
+            typed_value(&decimal, "Decimal(38, 9)"),
+            DbValue::Text("12345678901234567890.123456789".into())
+        );
+    }
 
     #[tokio::test]
     #[ignore = "requires TABULA_TEST_CLICKHOUSE_URI pointing to a disposable ClickHouse database"]

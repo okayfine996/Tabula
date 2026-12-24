@@ -89,7 +89,7 @@ impl RedisDriver {
                     ),
                 )
                 .await
-                .context("SSH tunnel connection timed out after 5 seconds")??,
+                .context(tr("SSH 隧道连接超时"))??,
             ))
         } else {
             None

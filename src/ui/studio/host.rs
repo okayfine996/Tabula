@@ -59,11 +59,10 @@ impl Mounted {
     }
 }
 
-fn separate_window(
-    tool: &Entity<Studio>,
-    owner: WeakEntity<Workspace>,
-    cx: &mut App,
-) -> anyhow::Result<Frame> {
+/// Opens a window for `tool` and moves the tool there. The window opens later, so the move is
+/// checked again when it does. If the tool was closed or the connection changed in the meantime,
+/// the new window closes and the tool shows why.
+fn open_tool_window(tool: &Entity<Studio>, owner: WeakEntity<Workspace>, cx: &mut App) {
     let view = tool.clone();
     let id = tool.entity_id();
     let options = WindowOptions {
@@ -79,7 +78,27 @@ fn separate_window(
         }),
         ..Default::default()
     };
-    let (handle, _) = open_window(options, cx, move |w, cx| {
+    let opening = open_window(options, cx, move |w, cx| {
+        let handle = w.window_handle();
+        let moved = view.read(cx).home.update(cx, |_, home, cx| {
+            owner.update(cx, |workspace, cx| {
+                let tool = workspace.movable_tool(id, cx)?;
+                workspace.settle_tool(
+                    &tool,
+                    Destination::Window,
+                    Some(Frame::Window(handle)),
+                    home,
+                    cx,
+                );
+                Ok(())
+            })?
+        });
+        if let Err(error) = moved.and_then(|result| result) {
+            view.update(cx, |s, cx| s.move_failed(&error, cx));
+            cx.defer(move |cx| {
+                let _ = handle.update(cx, |_, w, _| w.remove_window());
+            });
+        }
         let weak = view.downgrade();
         w.on_window_should_close(cx, move |w, cx| {
             if let Some(tool) = weak.upgrade()
@@ -103,8 +122,14 @@ fn separate_window(
         w.set_window_title(&state.window_title());
         w.focus(&state.focus.clone(), cx);
         view
-    })?;
-    Ok(Frame::Window(handle))
+    });
+    let tool = tool.downgrade();
+    cx.spawn(async move |cx| {
+        if let Err(error) = opening.await {
+            let _ = tool.update(cx, |s, cx| s.move_failed(&error, cx));
+        }
+    })
+    .detach();
 }
 
 impl Workspace {
@@ -165,6 +190,31 @@ impl Workspace {
             .is_some_and(|tool| tool.entity_id() == id)
     }
 
+    fn tool(&self, id: EntityId) -> anyhow::Result<Entity<Studio>> {
+        if self.quick_tool(id) {
+            self.studio.clone()
+        } else {
+            self.tools.get(&id).map(|m| m.tool.clone())
+        }
+        .context(tr("工具已关闭"))
+    }
+
+    /// The tool, if it may change its place now.
+    fn movable_tool(&self, id: EntityId, cx: &App) -> anyhow::Result<Entity<Studio>> {
+        let tool = self.tool(id)?;
+        anyhow::ensure!(
+            self.quick_tool(id) || !self.has_overlay(),
+            tr("请先关闭主窗口中的对话框")
+        );
+        anyhow::ensure!(
+            self.active
+                .as_ref()
+                .is_some_and(|a| Arc::ptr_eq(&a.driver, &tool.read(cx).active.driver)),
+            tr("当前连接已经切换")
+        );
+        Ok(tool)
+    }
+
     fn move_tool(
         &mut self,
         id: EntityId,
@@ -172,42 +222,46 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> anyhow::Result<()> {
-        let tool = if self.quick_tool(id) {
-            self.studio.clone()
-        } else {
-            self.tools.get(&id).map(|m| m.tool.clone())
-        }
-        .context(tr("工具已关闭"))?;
         if to == Destination::Close {
-            if !tool.read(cx).may_close() {
+            let tool = self.tool(id)?;
+            if tool.read(cx).may_close() {
+                self.settle_tool(&tool, to, None, w, cx);
+            } else {
                 tool.update(cx, |s, cx| s.blocked_close(cx));
-                return Ok(());
             }
-        } else {
-            anyhow::ensure!(
-                self.quick_tool(id) || !self.has_overlay(),
-                tr("请先关闭主窗口中的对话框")
-            );
-            anyhow::ensure!(
-                self.active
-                    .as_ref()
-                    .is_some_and(|a| Arc::ptr_eq(&a.driver, &tool.read(cx).active.driver)),
-                tr("当前连接已经切换")
-            );
+            return Ok(());
         }
-        let next = match to {
+        let tool = self.movable_tool(id, cx)?;
+        let frame = match to {
             Destination::Tab | Destination::Split => {
                 Some(dock::insert(self, &tool, to == Destination::Split, w, cx)?)
             }
-            Destination::Window => Some(separate_window(&tool, cx.weak_entity(), cx)?),
+            Destination::Window => {
+                open_tool_window(&tool, cx.weak_entity(), cx);
+                return Ok(());
+            }
             Destination::Quick | Destination::Close => None,
         };
+        self.settle_tool(&tool, to, frame, w, cx);
+        Ok(())
+    }
+
+    /// Takes the tool out of its old place and records the new one.
+    fn settle_tool(
+        &mut self,
+        tool: &Entity<Studio>,
+        to: Destination,
+        frame: Option<Frame>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = tool.entity_id();
         if self.quick_tool(id) {
             self.studio = None;
         } else if let Some(old) = self.tools.remove(&id) {
             old.remove(self.dock_area.as_ref(), w, cx);
         }
-        if let Some(frame) = next {
+        if let Some(frame) = frame {
             self.tools.insert(
                 id,
                 Mounted {
@@ -229,11 +283,10 @@ impl Workspace {
                 cx.notify();
             });
             if to != Destination::Window {
-                dock::show(&tool, w, cx);
+                dock::show(tool, w, cx);
             }
         }
         cx.notify();
-        Ok(())
     }
 }
 
@@ -260,6 +313,15 @@ impl Studio {
         cx.notify();
     }
 
+    fn move_failed(&mut self, error: &anyhow::Error, cx: &mut Context<Self>) {
+        self.error = Some(tf!(
+            "无法切换工具窗口 · {error}",
+            "Cannot switch the tool window · {error}",
+            error = error_text(error)
+        ));
+        cx.notify();
+    }
+
     fn relocate(&self, to: Destination, cx: &mut Context<Self>) {
         let home = self.home;
         let id = cx.entity_id();
@@ -272,13 +334,7 @@ impl Studio {
                 owner.update(cx, |workspace, cx| workspace.move_tool(id, to, w, cx))?
             });
             if let Err(e) = change.and_then(|result| result) {
-                let _ = view.update(cx, |s, cx| {
-                    s.error = Some(tf!(
-                        "无法切换工具窗口 · {e:#}",
-                        "Cannot switch the tool window · {e:#}"
-                    ));
-                    cx.notify();
-                });
+                let _ = view.update(cx, |s, cx| s.move_failed(&e, cx));
             }
         });
     }
@@ -327,7 +383,7 @@ impl Studio {
             });
             if let Err(error) = result.and_then(|r| r) {
                 let _ = view.update(cx, |s, cx| {
-                    s.error = Some(format!("{error:#}"));
+                    s.error = Some(error_text(&error));
                     cx.notify();
                 });
             }

@@ -593,6 +593,7 @@ impl TableDraft {
                 self.indexes.is_empty() && self.drop_indexes.is_empty(),
                 tr("请在 SQL 编辑器中定义 ClickHouse 数据跳数索引")
             );
+            ensure!(self.foreign_keys.is_empty(), tr("该数据库不支持外键"));
         }
         if let Some(schema) = schema
             && let Some(script) = design.rebuild(self, table, schema)

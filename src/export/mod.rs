@@ -1,7 +1,7 @@
 use std::{
     collections::BTreeSet,
     fs,
-    io::Write,
+    io::{BufWriter, Write},
     path::PathBuf,
     sync::{
         Arc,
@@ -294,7 +294,7 @@ pub struct ExportStream {
         reason = "The streaming encoders require a synchronous Write handle from \
                   NamedTempFile::into_parts"
     )]
-    file: Option<fs::File>,
+    file: Option<BufWriter<fs::File>>,
     path: PathBuf,
     temporary_path: tempfile::TempPath,
     format: StreamFormat,
@@ -439,7 +439,7 @@ pub struct SqlDumpStream {
         reason = "The streaming encoders require a synchronous Write handle from \
                   NamedTempFile::into_parts"
     )]
-    file: Option<fs::File>,
+    file: Option<BufWriter<fs::File>>,
     path: PathBuf,
     temporary_path: tempfile::TempPath,
     kind: DatabaseKind,
@@ -589,7 +589,8 @@ impl SqlDumpStream {
         schema: Option<&crate::db::schema::TableSchema>,
         path: PathBuf,
     ) -> Result<Self> {
-        let (mut file, temporary_path) = export_scratch(&path)?.into_parts();
+        let (file, temporary_path) = export_scratch(&path)?.into_parts();
+        let mut file = BufWriter::new(file);
         if let Some(schema) = schema.filter(|_| {
             matches!(
                 mode,
@@ -712,7 +713,7 @@ impl SqlDumpStream {
         clippy::disallowed_types,
         reason = "The codecs share the synchronous output handle until the final flush"
     )]
-    fn file_mut(&mut self) -> Result<&mut fs::File> {
+    fn file_mut(&mut self) -> Result<&mut BufWriter<fs::File>> {
         self.file
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("SQL dump is already finalized"))
@@ -928,7 +929,7 @@ impl ExportStream {
         let (file, temporary_path) = export_scratch(&path)?.into_parts();
         Ok(Self {
             csv,
-            file: Some(file),
+            file: Some(BufWriter::new(file)),
             path,
             temporary_path,
             binary: None,
@@ -970,7 +971,11 @@ impl ExportStream {
                     .file
                     .take()
                     .ok_or_else(|| anyhow::anyhow!(tr("输出文件已关闭")))?;
-                self.binary = Some(binary::Binary::new(self.format, file, result)?);
+                self.binary = Some(binary::Binary::new(
+                    self.format,
+                    file.into_inner()?,
+                    result,
+                )?);
             } else {
                 let title = self.table.clone();
                 self.format.header(self.file_mut()?, &title, &columns)?;
@@ -1086,7 +1091,7 @@ impl ExportStream {
         clippy::disallowed_types,
         reason = "The codecs share the synchronous output handle until the final flush"
     )]
-    fn file_mut(&mut self) -> Result<&mut fs::File> {
+    fn file_mut(&mut self) -> Result<&mut BufWriter<fs::File>> {
         self.file
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("Export stream is already finalized"))
