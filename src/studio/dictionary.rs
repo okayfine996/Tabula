@@ -6,7 +6,13 @@ use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use super::{Source, check_cancel, html};
-use crate::db::schema::{TableColumn, TableSchema};
+use crate::{
+    config::dictionary::{Part, Template},
+    db::schema::{ForeignKeySchema, IndexSchema, TableColumn, TableSchema},
+    i18n::{tf, tr},
+};
+
+mod pdf;
 
 #[derive(Serialize, Deserialize)]
 pub struct Dictionary {
@@ -21,15 +27,17 @@ pub struct Dictionary {
     pub failures: Vec<(String, String)>,
     #[serde(default)]
     pub missing: Vec<String>,
+    #[serde(default)]
+    pub extra_objects: Vec<(String, String)>,
 }
 
 pub fn attributes(c: &TableColumn) -> String {
     let mut tags = Vec::new();
     if c.primary_key {
-        tags.push("主键");
+        tags.push(tr("主键"));
     }
     if !c.nullable {
-        tags.push("非空");
+        tags.push(tr("非空"));
     }
     if !c.extra.trim().is_empty() {
         tags.push(&c.extra);
@@ -55,7 +63,47 @@ pub fn related(schema: &TableSchema, name: &str) -> String {
         .join(", ")
 }
 
+fn optional_cell(part: Part, object: &TableSchema, column: &TableColumn) -> String {
+    match part {
+        Part::Defaults => column.default_value.clone().unwrap_or_default(),
+        Part::References => related(object, &column.name),
+        Part::Comments => column.comment.clone().unwrap_or_default(),
+        Part::Indexes | Part::ForeignKeys | Part::Definitions | Part::Others => String::new(),
+    }
+}
+
+fn index_line(index: &IndexSchema) -> String {
+    tf!(
+        "{}索引 {} · {} · {}",
+        "{}Index {} · {} · {}",
+        if index.unique { tr("唯一") } else { "" },
+        index.name,
+        index.index_type,
+        index.columns.join(", ")
+    )
+}
+
+fn key_line(key: &ForeignKeySchema) -> String {
+    tf!(
+        "外键 {} · {} → {}.{} · 更新 {} · 删除 {}",
+        "Foreign key {} · {} → {}.{} · update {} · delete {}",
+        key.name,
+        key.column,
+        key.referenced_table,
+        key.referenced_column,
+        key.on_update,
+        key.on_delete
+    )
+}
+
 impl Dictionary {
+    fn title<'a>(&'a self, template: &'a Template) -> &'a str {
+        match template.title.trim() {
+            "" => &self.label,
+            title => title,
+        }
+    }
+
     pub async fn load(
         db: &Source,
         label: String,
@@ -74,6 +122,7 @@ impl Dictionary {
             views,
             failures: vec![],
             missing: vec![],
+            extra_objects: vec![],
         };
         for name in names {
             check_cancel(cancel)?;
@@ -93,6 +142,26 @@ impl Dictionary {
                 }
             }
         }
+        let available = super::object::Kind::available(&db.kind);
+        for kind in [
+            super::object::Kind::Trigger,
+            super::object::Kind::Function,
+            super::object::Kind::Procedure,
+            super::object::Kind::Sequence,
+            super::object::Kind::Materialized,
+        ] {
+            if !available.contains(&kind) {
+                continue;
+            }
+            check_cancel(cancel)?;
+            if let Ok(items) = super::object::list(db, kind).await {
+                for item in items.into_iter().take(200) {
+                    dictionary
+                        .extra_objects
+                        .push((kind.label().to_owned(), item.display()));
+                }
+            }
+        }
         check_cancel(cancel)?;
         Ok(dictionary)
     }
@@ -109,21 +178,22 @@ impl Dictionary {
             .iter()
             .map(|s| s.foreign_keys.len())
             .sum::<usize>();
-        format!(
+        tf!(
             "{} 张表 · {views} 个视图 · {columns} 个字段 · {links} 个外键",
+            "{} tables · {views} views · {columns} columns · {links} foreign keys",
             self.objects.len() - views
         )
     }
 
     fn kind(&self, object: &TableSchema) -> &'static str {
         if self.views.contains(&object.name) {
-            "视图"
+            tr("视图")
         } else {
-            "表"
+            tr("表")
         }
     }
 
-    pub fn markdown(&self) -> String {
+    pub(crate) fn markdown(&self, template: &Template) -> String {
         fn md(s: &str) -> String {
             let mut out = String::new();
             for c in html(s).chars() {
@@ -139,56 +209,101 @@ impl Dictionary {
             }
             out
         }
-        let mut out = format!(
+        let mut out = tf!(
             "# {} · 数据字典\n\n{} · {}\n\n",
-            md(&self.label),
+            "# {} · Data dictionary\n\n{} · {}\n\n",
+            md(self.title(template)),
             self.stats(),
             self.captured
         );
+        if !template.note.trim().is_empty() {
+            let _ = writeln!(out, "{}\n", md(template.note.trim()));
+        }
+        let optional: Vec<_> = [Part::Defaults, Part::References, Part::Comments]
+            .into_iter()
+            .filter(|part| template.shows(*part))
+            .collect();
         for name in &self.missing {
-            let _ = writeln!(out, "> 未读取对象 {}  \n", md(name));
+            let _ = writeln!(
+                out,
+                "{}",
+                tf!(
+                    "> 未读取对象 {}  \n",
+                    "> Objects not read: {}  \n",
+                    md(name)
+                )
+            );
         }
         for s in &self.objects {
             let _ = writeln!(out, "## {} · {}\n", md(&s.name), self.kind(s));
-            out.push_str(
-                "| 字段 | 类型 | 约束 | 默认值 | 引用 | 注释 |\n| --- | --- | --- | --- | --- | \
-                 --- |\n",
-            );
+            out.push_str(tr("| 字段 | 类型 | 约束 |"));
+            for part in &optional {
+                let _ = write!(out, " {} |", part.label());
+            }
+            let _ = writeln!(out, "\n|{}", " --- |".repeat(3 + optional.len()));
             for c in &s.columns {
-                let _ = writeln!(
+                let _ = write!(
                     out,
-                    "| {} | {} | {} | {} | {} | {} |",
+                    "| {} | {} | {} |",
                     md(&c.name),
                     md(&c.data_type),
-                    md(&attributes(c)),
-                    md(c.default_value.as_deref().unwrap_or("")),
-                    md(&related(s, &c.name)),
-                    md(c.comment.as_deref().unwrap_or(""))
+                    md(&attributes(c))
                 );
+                for part in &optional {
+                    let _ = write!(out, " {} |", md(&optional_cell(*part, s, c)));
+                }
+                out.push('\n');
             }
             out.push('\n');
-            for ix in &s.indexes {
-                let _ = writeln!(
-                    out,
-                    "- {}索引 {} · {} · {}",
-                    if ix.unique { "唯一" } else { "" },
-                    md(&ix.name),
-                    md(&ix.index_type),
-                    md(&ix.columns.join(", "))
-                );
+            if template.shows(Part::Indexes) {
+                for ix in &s.indexes {
+                    let _ = writeln!(out, "- {}", md(&index_line(ix)));
+                }
+            }
+            if template.shows(Part::ForeignKeys) {
+                for key in &s.foreign_keys {
+                    let _ = writeln!(out, "- {}", md(&key_line(key)));
+                }
+            }
+            out.push('\n');
+        }
+        if template.shows(Part::Others) && !self.extra_objects.is_empty() {
+            let _ = writeln!(
+                out,
+                "{}",
+                tf!("## 其他数据库对象\n", "## Other database objects\n")
+            );
+            let _ = writeln!(
+                out,
+                "{}",
+                tf!(
+                    "| 类型 | 对象 |\n| --- | --- |",
+                    "| Type | Object |\n| --- | --- |"
+                )
+            );
+            for (kind_label, name) in &self.extra_objects {
+                let _ = writeln!(out, "| {} | {} |", md(kind_label), md(name));
             }
             out.push('\n');
         }
         out
     }
 
-    pub fn to_html(&self) -> String {
-        let mut out = format!(
-            r#"<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{} · 数据字典</title><style>{}</style>
+    pub(crate) fn to_html(&self, template: &Template) -> String {
+        let (accent, head) = template.theme.colors();
+        let title = html(self.title(template));
+        let optional: Vec<_> = [Part::Defaults, Part::References, Part::Comments]
+            .into_iter()
+            .filter(|part| template.shows(*part))
+            .collect();
+        let mut out = tf!(
+            r#"<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{} · 数据字典</title><style>:root{{--accent:{accent};--head:{head}}}{}</style>
         <body><header id="top"><small>TABULA &nbsp; / &nbsp; 数据字典</small><h1>{}</h1><p>{} · {}</p></header><main><nav><strong>目录</strong>"#,
-            html(&self.label),
+            r#"<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{} · Data dictionary</title><style>:root{{--accent:{accent};--head:{head}}}{}</style>
+        <body><header id="top"><small>TABULA &nbsp; / &nbsp; Data dictionary</small><h1>{}</h1><p>{} · {}</p></header><main><nav><strong>Contents</strong>"#,
+            title,
             include_str!("dictionary.css"),
-            html(&self.label),
+            title,
             self.stats(),
             html(&self.captured)
         );
@@ -196,57 +311,87 @@ impl Dictionary {
             let _ = write!(out, r##"<a href="#o{index}">{}</a>"##, html(&s.name));
         }
         out.push_str("</nav><div>");
+        for line in template.note.lines().filter(|line| !line.trim().is_empty()) {
+            let _ = write!(out, "<p>{}</p>", html(line));
+        }
         for name in &self.missing {
-            let _ = write!(out, "<p>未读取对象 {}</p>", html(name));
+            let _ = write!(
+                out,
+                "{}",
+                tf!(
+                    "<p>未读取对象 {}</p>",
+                    "<p>Objects not read: {}</p>",
+                    html(name)
+                )
+            );
         }
         for (index, s) in self.objects.iter().enumerate() {
             let _ = write!(
                 out,
-                r##"<section id="o{index}"><h2>{} <small>{}</small></h2>
-            <table><thead><tr><th>字段</th><th>类型</th><th>约束</th><th>默认值</th><th>引用</th><th>注释</th></tr></thead><tbody>"##,
-                html(&s.name),
-                self.kind(s)
+                "{}",
+                tf!(
+                    r##"<section id="o{index}"><h2>{} <small>{}</small></h2>
+            <table><thead><tr><th>字段</th><th>类型</th><th>约束</th>"##,
+                    r##"<section id="o{index}"><h2>{} <small>{}</small></h2>
+            <table><thead><tr><th>Column</th><th>Type</th><th>Constraint</th>"##,
+                    html(&s.name),
+                    self.kind(s)
+                )
             );
+            for part in &optional {
+                let _ = write!(out, "<th>{}</th>", part.label());
+            }
+            out.push_str("</tr></thead><tbody>");
             for c in &s.columns {
                 let _ = write!(
                     out,
-                    "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                    "<tr><td>{}</td><td>{}</td><td>{}</td>",
                     html(&c.name),
                     html(&c.data_type),
-                    html(&attributes(c)),
-                    html(c.default_value.as_deref().unwrap_or("")),
-                    html(&related(s, &c.name)),
-                    html(c.comment.as_deref().unwrap_or(""))
+                    html(&attributes(c))
                 );
+                for part in &optional {
+                    let _ = write!(out, "<td>{}</td>", html(&optional_cell(*part, s, c)));
+                }
+                out.push_str("</tr>");
             }
             out.push_str("</tbody></table>");
-            for ix in &s.indexes {
+            if template.shows(Part::Indexes) {
+                for ix in &s.indexes {
+                    let _ = write!(out, "<p>{}</p>", html(&index_line(ix)));
+                }
+            }
+            if template.shows(Part::ForeignKeys) {
+                for key in &s.foreign_keys {
+                    let _ = write!(out, "<p>{}</p>", html(&key_line(key)));
+                }
+            }
+            if template.shows(Part::Definitions) {
                 let _ = write!(
                     out,
-                    "<p>{}索引 <b>{}</b> · {} · {}</p>",
-                    if ix.unique { "唯一" } else { "" },
-                    html(&ix.name),
-                    html(&ix.index_type),
-                    html(&ix.columns.join(", "))
+                    "{}",
+                    tf!(
+                        "<details><summary>查看定义</summary><pre>{}</pre></details>",
+                        "<details><summary>View definition</summary><pre>{}</pre></details>",
+                        html(&s.ddl)
+                    )
                 );
             }
-            for fk in &s.foreign_keys {
+            out.push_str(tr(r##"<a href="#top">回到顶部 ↑</a></section>"##));
+        }
+        if template.shows(Part::Others) && !self.extra_objects.is_empty() {
+            out.push_str(tr("<section><h2>其他数据库对象</\
+                             h2><table><thead><tr><th>类型</th><th>对象</th></tr></\
+                             thead><tbody>"));
+            for (kind_label, name) in &self.extra_objects {
                 let _ = write!(
                     out,
-                    "<p>外键 <b>{}</b> · {} → {}.{} · 更新 {} · 删除 {}</p>",
-                    html(&fk.name),
-                    html(&fk.column),
-                    html(&fk.referenced_table),
-                    html(&fk.referenced_column),
-                    html(&fk.on_update),
-                    html(&fk.on_delete)
+                    "<tr><td>{}</td><td>{}</td></tr>",
+                    html(kind_label),
+                    html(name)
                 );
             }
-            let _ = write!(
-                out,
-                r##"<details><summary>查看定义</summary><pre>{}</pre></details><a href="#top">回到顶部 ↑</a></section>"##,
-                html(&s.ddl)
-            );
+            out.push_str("</tbody></table></section>");
         }
         out.push_str("</div></main></body></html>");
         out
@@ -273,13 +418,25 @@ mod tests {
         .await?;
         assert_eq!(dict.objects.len(), 10);
         assert_eq!(dict.failures.len(), 1);
+        let template = Template::default();
         dict.objects[0].columns[0].comment = Some("A|B\n</td><script>".into());
-        assert!(dict.markdown().contains("A\\|B<br>"));
-        let html = dict.to_html();
+        assert!(dict.markdown(&template).contains("A\\|B<br>"));
+        let html = dict.to_html(&template);
         assert!(!html.contains("<script>"));
         assert!(html.contains("customers.id"));
         assert!(html.contains("CREATE VIEW"));
         assert!(html.contains("索引"));
+        let pdf = dict.to_pdf(&template)?;
+        assert!(pdf.starts_with(b"%PDF-"));
+        let short = Template {
+            title: "<b>".into(),
+            hidden: Part::ALL.to_vec(),
+            ..template
+        };
+        let html = dict.to_html(&short);
+        assert!(html.contains("&lt;b&gt;") && !html.contains("CREATE VIEW"));
+        assert!(!html.contains("customers.id") && !html.contains("<th>默认值"));
+        assert!(!dict.markdown(&short).contains("A\\|B"));
         Ok(())
     }
 }

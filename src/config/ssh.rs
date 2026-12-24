@@ -10,6 +10,8 @@ use typed_builder::TypedBuilder;
 use url::Url;
 use validator::Validate;
 
+use crate::i18n::tr;
+
 const DEFAULT_PORT: NonZeroU16 = NonZeroU16::MIN.saturating_add(21);
 const MAX_SECRET_BYTES: usize = 4096;
 
@@ -49,7 +51,7 @@ impl FromStr for SshAuth {
             "agent" => Ok(Self::Agent),
             "password" => Ok(Self::Password),
             "key" | "private-key" | "private_key" => Ok(Self::Key),
-            _ => bail!("SSH 认证方式须为 agent、password 或 key"),
+            _ => bail!(tr("SSH 认证方式须为 agent、password 或 key")),
         }
     }
 }
@@ -106,25 +108,25 @@ pub(super) fn is_ssh_option(key: &str) -> bool {
 
 impl SshTunnelConfig {
     pub(crate) fn check(&self) -> Result<()> {
-        ensure!(self.validate().is_ok(), "请填写跳板机地址和 SSH 用户名");
+        ensure!(self.validate().is_ok(), tr("请填写跳板机地址和 SSH 用户名"));
         ensure!(
             self.host.len() <= 253 && valid_host(&self.host),
-            "SSH 主机须为主机名或 IP 地址，不含端口和协议"
+            tr("SSH 主机须为主机名或 IP 地址，不含端口和协议")
         );
         ensure!(
             self.username.len() <= 256
                 && self.username.chars().all(|c| {
                     c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | '@' | '\\' | '+' | '$')
                 }),
-            "SSH 用户名格式无效"
+            tr("SSH 用户名格式无效")
         );
         match (&self.private_key, self.auth) {
             (Some(path), SshAuth::Key) => ensure!(
                 (1..=4096).contains(&path.len()) && !path.chars().any(char::is_control),
-                "SSH 私钥路径无效"
+                tr("SSH 私钥路径无效")
             ),
-            (None, SshAuth::Key) => bail!("请选择 SSH 私钥文件"),
-            (Some(_), _) => bail!("私钥文件仅适用于 SSH 密钥认证"),
+            (None, SshAuth::Key) => bail!(tr("请选择 SSH 私钥文件")),
+            (Some(_), _) => bail!(tr("私钥文件仅适用于 SSH 密钥认证")),
             (None, _) => (),
         }
         if let Some(value) = &self.fingerprint {
@@ -133,7 +135,7 @@ impl SshTunnelConfig {
                     && value
                         .parse::<Fingerprint>()
                         .is_ok_and(|fp| fp.is_sha256() && fp.to_string() == *value),
-                "SSH 主机指纹格式无效，请使用 SHA256: 开头的 OpenSSH 指纹"
+                tr("SSH 主机指纹格式无效，请使用 SHA256: 开头的 OpenSSH 指纹")
             );
         }
         Ok(())
@@ -159,25 +161,25 @@ impl SshTunnelConfig {
                         | "password"
                         | "passphrase"
                 ),
-                "不支持此 SSH 参数"
+                tr("不支持此 SSH 参数")
             );
             ensure!(
                 value.len() <= MAX_SECRET_BYTES && !value.contains(['\0', '\u{fffd}']),
-                "SSH 参数过长或编码无效"
+                tr("SSH 参数过长或编码无效")
             );
             ensure!(
                 fields.insert(key.to_owned(), value.into_owned()).is_none(),
-                "重复的 SSH 参数"
+                tr("重复的 SSH 参数")
             );
         }
         if fields.is_empty() {
             return Ok((None, None));
         }
-        let mut host = fields.remove("host").context("请填写 SSH 跳板机地址")?;
+        let mut host = fields.remove("host").context(tr("请填写 SSH 跳板机地址"))?;
         if let Some(ip) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
             ensure!(
                 matches!(ip.parse::<IpAddr>(), Ok(IpAddr::V6(_))),
-                "SSH IPv6 地址无效"
+                tr("SSH IPv6 地址无效")
             );
             host = ip.to_owned();
         }
@@ -185,9 +187,9 @@ impl SshTunnelConfig {
             Some(value) => {
                 ensure!(
                     value.bytes().all(|b| b.is_ascii_digit()),
-                    "SSH 端口须为 1 到 65535"
+                    tr("SSH 端口须为 1 到 65535")
                 );
-                value.parse().context("SSH 端口须为 1 到 65535")?
+                value.parse().context(tr("SSH 端口须为 1 到 65535"))?
             }
             None => DEFAULT_PORT,
         };
@@ -199,7 +201,7 @@ impl SshTunnelConfig {
         let config = Self::builder()
             .host(host)
             .port(port)
-            .username(fields.remove("user").context("请填写 SSH 用户名")?)
+            .username(fields.remove("user").context(tr("请填写 SSH 用户名"))?)
             .auth(auth)
             .private_key(fields.remove("key"))
             .fingerprint(fields.remove("fingerprint"))
@@ -209,7 +211,7 @@ impl SshTunnelConfig {
             .keyring_slot()
             .and_then(|key| fields.remove(key))
             .map(SecretString::from);
-        ensure!(fields.is_empty(), "SSH 凭据与认证方式不匹配");
+        ensure!(fields.is_empty(), tr("SSH 凭据与认证方式不匹配"));
         Ok((Some(config), secret))
     }
 }

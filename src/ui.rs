@@ -37,12 +37,14 @@ use crate::{
     db::{
         DatabaseDriver, QueryResultSet,
         ddl::{ColumnChange as DdlColumnChange, FieldAction, NewColumn, TableDraft},
-        network::NetworkDriver,
         schema::TableSchema,
-        sqlite::SqliteDriver,
         value::DbValue,
     },
-    export, import,
+    engine::{NameQuotes, Namespace},
+    error_text::error_text,
+    export,
+    i18n::{tf, tr},
+    import,
     runtime::AppRuntime,
     sql_completion::SqlCompletionProvider,
     state::{AppState, HistoryEntry, SqlSnippet},
@@ -57,13 +59,14 @@ mod catalog;
 mod chrome;
 mod collections;
 mod connection_sync;
-mod connections;
+pub(crate) mod connections;
 mod ddl;
 mod designer;
 mod diagram;
 mod editor;
 mod editor_commands;
 mod edits;
+mod exchange;
 mod exports;
 mod field_editor;
 mod fields;
@@ -79,6 +82,7 @@ mod parameters;
 mod paste;
 mod pins;
 mod plan;
+mod plugins;
 mod preferences;
 mod profiles;
 mod query;
@@ -91,6 +95,8 @@ mod structure;
 mod studio;
 mod table_query;
 mod tabs;
+#[cfg(test)]
+mod tests;
 mod transactions;
 mod transfer;
 mod workspace;
@@ -100,6 +106,11 @@ use transactions::TransactionAction;
 gpui_kit::actions!([
     ToggleCommandPalette,
     OpenPreferences,
+    ShowAbout,
+    CheckForUpdates,
+    OpenGuide,
+    ReportIssue,
+    OpenLogs,
     NewConnection,
     ToggleQueryLog,
     NewQuery,
@@ -114,12 +125,18 @@ gpui_kit::actions!([
     ExecuteQuery,
     ExecuteAllQuery,
     CommitGridChanges,
+    FindInGrid,
     EditNextCell,
     EditPreviousCell,
     CancelGridEdit,
     RefreshObjects,
     StopQuery
 ]);
+/// Registers the help commands, which also work while a dialog is open.
+pub fn init_help(cx: &mut App) {
+    preferences::about::init(cx);
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TableChange {
     Create,
@@ -247,17 +264,18 @@ struct GridTabSession {
     column_widths: BTreeMap<String, f32>,
     frozen_columns: BTreeSet<String>,
     filter: String,
-    visual_conditions: Vec<String>,
+    visual_conditions: Vec<table_query::VisualCondition>,
     condition_column: Option<String>,
     condition_operator: usize,
 }
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct PluginCatalogItem {
     id: String,
     name: String,
     version: String,
-    manifest: String,
-    error: Option<String>,
+    access: Vec<String>,
+    manifest_error: Option<String>,
+    load_error: Option<String>,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct PluginRowsCacheKey {
@@ -641,10 +659,10 @@ impl DockBasePanel for SidebarDockPanel {
 }
 impl DockPanel for SidebarDockPanel {
     fn tab_name(&self, _: &App) -> Option<SharedString> {
-        Some("数据库".into())
+        Some(tr("数据库").into())
     }
     fn title(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div().child("数据库")
+        div().child(tr("数据库"))
     }
     fn title_bar(&self, _: &App) -> bool {
         false
@@ -755,7 +773,7 @@ fn parse_grid_input(
     if let Some(field) = field {
         anyhow::ensure!(
             !import::is_non_importable_column(kind, field),
-            "该字段由数据库生成，不能直接修改"
+            tr("该字段由数据库生成，不能直接修改")
         );
         if input.eq_ignore_ascii_case("NULL") {
             return Ok(DbValue::Null);
@@ -815,31 +833,31 @@ fn parse_grid_value(input: &str, original: &DbValue) -> anyhow::Result<DbValue> 
         DbValue::Bool(_) => match text.trim().to_ascii_lowercase().as_str() {
             "true" | "1" => DbValue::Bool(true),
             "false" | "0" => DbValue::Bool(false),
-            _ => anyhow::bail!("请输入 true 或 false"),
+            _ => anyhow::bail!(tr("请输入 true 或 false")),
         },
-        DbValue::Int(_) => DbValue::Int(text.trim().parse().context("请输入整数")?),
+        DbValue::Int(_) => DbValue::Int(text.trim().parse().context(tr("请输入整数"))?),
         DbValue::Float(_) => {
-            let value = text.trim().parse::<f64>().context("请输入数字")?;
+            let value = text.trim().parse::<f64>().context(tr("请输入数字"))?;
             if !value.is_finite() {
-                anyhow::bail!("数值必须是有限数");
+                anyhow::bail!(tr("数值必须是有限数"));
             }
             DbValue::Float(value)
         }
         DbValue::Json(_) => {
             let parsed: serde_json::Value =
-                serde_json::from_str(text).context("请输入有效的 JSON")?;
+                serde_json::from_str(text).context(tr("请输入有效的 JSON"))?;
             DbValue::Json(parsed.to_string())
         }
         DbValue::Bytes(_) => {
             let text = text.trim();
             if !text.is_ascii() || !text.len().is_multiple_of(2) {
-                anyhow::bail!("二进制值需要偶数个十六进制字符");
+                anyhow::bail!(tr("二进制值需要偶数个十六进制字符"));
             }
             let bytes = (0..text.len())
                 .step_by(2)
                 .map(|index| {
                     u8::from_str_radix(&text[index..index + 2], 16)
-                        .context("请输入有效的十六进制字节")
+                        .context(tr("请输入有效的十六进制字节"))
                 })
                 .collect::<anyhow::Result<Vec<_>>>()?;
             DbValue::Bytes(bytes)
@@ -866,22 +884,11 @@ pub fn initialize_theme(
     apply_theme(light, cx);
 }
 
-fn get_database_password(
-    config: &ConnectionConfig,
-) -> anyhow::Result<Option<zeroize::Zeroizing<String>>> {
-    keyring::get_password_if_present(&config.id)
-        .with_context(|| format!("无法从系统密钥库读取 {} 的密码", config.name))
-        .map(|password| password.map(zeroize::Zeroizing::new))
-}
-
 fn history_database_name(config: &ConnectionConfig) -> String {
-    match &config.kind {
-        DatabaseKind::Sqlite => config.sqlite_path.clone().unwrap_or_else(|| "main".into()),
-        DatabaseKind::Clickhouse => config.database.clone().unwrap_or_else(|| "default".into()),
-        DatabaseKind::Redis => config.database.clone().unwrap_or_else(|| "0".into()),
-        DatabaseKind::SqlServer => config.database.clone().unwrap_or_else(|| "master".into()),
-        DatabaseKind::MongoDb => config.database.clone().unwrap_or_else(|| "test".into()),
-        _ => config.database.clone().unwrap_or_default(),
+    match config.kind.info().namespace {
+        Namespace::Fixed(name) => config.sqlite_path.clone().unwrap_or_else(|| name.into()),
+        Namespace::Database(fallback) => config.database.clone().unwrap_or_else(|| fallback.into()),
+        Namespace::Schema { .. } => config.database.clone().unwrap_or_default(),
     }
 }
 
@@ -978,11 +985,18 @@ async fn load_object_catalog(
 }
 
 fn export_cancelled_notice(operation: &str, error: &anyhow::Error) -> String {
-    let detail = format!("{error:#}");
+    let detail = error_text(error);
     if detail.contains("database cancellation failed") {
-        format!("已取消{operation}并移除临时文件。数据库查询可能仍在运行 · {detail}")
+        tf!(
+            "已取消{operation}并移除临时文件。数据库查询可能仍在运行 · {detail}",
+            "Canceled {operation} and removed the temporary file. The database query may still be \
+             running · {detail}"
+        )
     } else {
-        format!("已取消{operation}，临时文件已清理")
+        tf!(
+            "已取消{operation}，临时文件已清理",
+            "Canceled {operation} and removed the temporary file"
+        )
     }
 }
 
@@ -1131,6 +1145,9 @@ fn matching_sql_brackets(
     cursor: usize,
     kind: &DatabaseKind,
 ) -> Option<(std::ops::Range<usize>, std::ops::Range<usize>)> {
+    let rules = kind.rules();
+    let lexical = &rules.lexical;
+    let brackets_quote = rules.text.quotes == NameQuotes::Bracket;
     let bytes = sql.as_bytes();
     let is_bracket = |byte: u8| matches!(byte, b'(' | b')' | b'[' | b']' | b'{' | b'}');
     let candidates = [
@@ -1202,7 +1219,7 @@ fn matching_sql_brackets(
             )
         });
         if bytes[index..].starts_with(b"--")
-            || (bytes[index] == b'#' && *kind != DatabaseKind::SqlServer && !hash_operator)
+            || (bytes[index] == b'#' && lexical.hash_comments && !hash_operator)
         {
             while index < bytes.len() && bytes[index] != b'\n' {
                 index += 1;
@@ -1214,7 +1231,7 @@ fn matching_sql_brackets(
             index += 2;
             continue;
         }
-        if *kind == DatabaseKind::SqlServer && bytes[index] == b'[' {
+        if brackets_quote && bytes[index] == b'[' {
             index += 1;
             while index < bytes.len() {
                 if bytes[index] == b']' {
@@ -1230,7 +1247,7 @@ fn matching_sql_brackets(
             }
             continue;
         }
-        if bytes[index] == b'$' {
+        if lexical.dollar_quotes && bytes[index] == b'$' {
             let mut end = index + 1;
             while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
                 end += 1;
@@ -1243,15 +1260,20 @@ fn matching_sql_brackets(
         }
         if matches!(bytes[index], b'\'' | b'"' | b'`') {
             quote = Some(bytes[index]);
-            backslash_escapes_quote = *kind == DatabaseKind::Mysql
-                || (*kind == DatabaseKind::Postgres
-                    && bytes[index] == b'\''
-                    && index > 0
-                    && matches!(bytes[index - 1], b'E' | b'e')
-                    && (index < 2
-                        || !(bytes[index - 2].is_ascii_alphanumeric()
-                            || matches!(bytes[index - 2], b'_' | b'$')
-                            || bytes[index - 2] >= 0x80)));
+            backslash_escapes_quote = match bytes[index] {
+                b'"' => lexical.backslash_double_quotes,
+                b'`' => lexical.backslash_backticks,
+                _ => {
+                    lexical.backslash_strings
+                        || lexical.escape_strings
+                            && index > 0
+                            && matches!(bytes[index - 1], b'E' | b'e')
+                            && (index < 2
+                                || !(bytes[index - 2].is_ascii_alphanumeric()
+                                    || matches!(bytes[index - 2], b'_' | b'$')
+                                    || bytes[index - 2] >= 0x80))
+                }
+            };
             index += 1;
             continue;
         }
@@ -1352,17 +1374,19 @@ fn format_rows_copy_into_with_schema(
             export::to_sql_insert_for_schema(&result, kind, namespace, table, schema)
         }
         "sql" => export::to_sql_insert_into(&result, kind, table),
-        _ => anyhow::bail!("不支持的复制格式"),
+        _ => anyhow::bail!(tr("不支持的复制格式")),
     }
 }
 pub struct Workspace {
     fields: fields::Fields,
     settings_snapshot: crate::config::settings::AppSettings,
+    about: preferences::about::State,
     configs: Vec<ConnectionConfig>,
     collapsed_connection_folders: BTreeSet<String>,
     active: Option<Active>,
     runtime: Arc<AppRuntime>,
     job_hub: crate::studio::jobs::Hub,
+    copied_table: Option<studio::CopiedTable>,
     plugin_manager: Option<gpui_shell::plugin::PluginManager>,
     plugin_runtime: Option<Rc<gpui_shell::ShellRuntime>>,
     plugin_formatters: crate::plugin_api::SharedCellFormatters,
@@ -1398,9 +1422,11 @@ pub struct Workspace {
     form_test: Option<tokio_util::sync::DropGuard>,
     form_revision: u64,
     form_connect_on_save: bool,
-    connection_form_kind: u8,
+    connection_form_kind: DatabaseKind,
     odbc_sources: Vec<(String, String)>,
     redis_form: Option<connections::RedisForm>,
+    oracle_form: Option<connections::OracleForm>,
+    snowflake_form: Option<connections::SnowflakeForm>,
     connection_ssl_mode: u8,
     connection_form_read_only: bool,
     editing_connection_id: Option<String>,
@@ -1413,7 +1439,7 @@ pub struct Workspace {
     find_case_sensitive: bool,
     condition_column: Option<String>,
     condition_operator: usize,
-    visual_conditions: Vec<String>,
+    visual_conditions: Vec<table_query::VisualCondition>,
     selected_table: Arc<Mutex<Option<String>>>,
     selected_table_is_view: bool,
     page_offset: u64,
@@ -1429,6 +1455,7 @@ pub struct Workspace {
     grid_vertical_scroll: UniformListScrollHandle,
     output: Arc<Mutex<String>>,
     results: Arc<Mutex<Vec<QueryResultSet>>>,
+    file_dialog: Option<exchange::FileDialog>,
     import_preview: Option<ImportPreview>,
     import_error_log: Option<Vec<u8>>,
     import_conflict: import::ConflictStrategy,
@@ -1440,7 +1467,7 @@ pub struct Workspace {
     history_entries: Vec<HistoryEntry>,
     favorite_entries: Vec<HistoryEntry>,
     snippet_entries: Vec<SqlSnippet>,
-    requested_history_filter: Option<String>,
+    requested_history: Option<(String, u64)>,
     history_load_revision: Arc<AtomicU64>,
     objects: Arc<Mutex<Vec<String>>>,
     object_views: Arc<Mutex<std::collections::BTreeSet<String>>>,
@@ -1479,6 +1506,7 @@ pub struct Workspace {
     completed_table_change: Option<(String, TableChange)>,
     ddl_new_table: bool,
     ddl_draft: TableDraft,
+    ddl_form: ddl::DdlDesignerForm,
     staged_row_edits: BTreeMap<usize, StagedRowEdit>,
     staged_row_deletions: BTreeMap<usize, StagedRowDelete>,
     staged_row_inserts: Vec<StagedRowInsert>,
@@ -1498,6 +1526,7 @@ pub struct Workspace {
     palette_open: bool,
     workspace_tools_open: bool,
     studio: Option<Entity<studio::Studio>>,
+    tools: BTreeMap<EntityId, studio::host::Mounted>,
     model_drafts: studio::Drafts,
     param_prompt: Option<parameters::Prompt>,
     records: Option<Entity<records::Records>>,
@@ -1516,6 +1545,7 @@ pub struct Workspace {
     history_favorites_only: bool,
     connection_page: connections::ConnectionPage,
     ssh_form: connections::SshForm,
+    tunnel_form: connections::TunnelForm,
     form_uri_mode: bool,
     preferences_page: usize,
     overlay_feedback: Option<String>,
@@ -1587,11 +1617,13 @@ impl Workspace {
         Self {
             fields: fields::Fields::new(&settings, &editor_font_family, window, cx),
             settings_snapshot,
+            about: preferences::about::State::default(),
             configs,
             collapsed_connection_folders: BTreeSet::new(),
             active: None,
             runtime: Arc::new(runtime),
             job_hub: crate::studio::jobs::Hub::default(),
+            copied_table: None,
             plugin_manager: None,
             plugin_runtime: None,
             plugin_formatters: Arc::new(Mutex::new(Vec::new())),
@@ -1628,8 +1660,10 @@ impl Workspace {
             form_revision: 0,
             odbc_sources: Vec::new(),
             form_connect_on_save: false,
-            connection_form_kind: 1,
+            connection_form_kind: DatabaseKind::Postgres,
             redis_form: None,
+            oracle_form: None,
+            snowflake_form: None,
             connection_ssl_mode: 0,
             connection_form_read_only: false,
             editing_connection_id: None,
@@ -1658,18 +1692,19 @@ impl Workspace {
             grid_vertical_scroll: UniformListScrollHandle::new(),
             output: Arc::new(Mutex::new(String::new())),
             results: Arc::new(Mutex::new(vec![])),
+            file_dialog: None,
             import_preview: None,
             import_error_log: None,
             import_conflict: import::ConflictStrategy::Abort,
             sql_dump_mode: export::SqlDumpMode::StructureAndData,
             selected_result: 0,
-            notice: Arc::new(Mutex::new("未连接".into())),
+            notice: Arc::new(Mutex::new(tr("未连接").into())),
             status_detail: None,
             state: AppState::default(),
             history_entries: Vec::new(),
             favorite_entries: Vec::new(),
             snippet_entries: Vec::new(),
-            requested_history_filter: None,
+            requested_history: None,
             history_load_revision: Arc::new(AtomicU64::new(0)),
             objects,
             object_views,
@@ -1708,6 +1743,7 @@ impl Workspace {
             completed_table_change: None,
             ddl_new_table: false,
             ddl_draft: TableDraft::default(),
+            ddl_form: ddl::DdlDesignerForm::new(window, cx),
             staged_row_edits: BTreeMap::new(),
             staged_row_deletions: BTreeMap::new(),
             staged_row_inserts: Vec::new(),
@@ -1727,6 +1763,7 @@ impl Workspace {
             palette_open: false,
             workspace_tools_open: false,
             studio: None,
+            tools: BTreeMap::new(),
             model_drafts: Default::default(),
             param_prompt: None,
             records: None,
@@ -1745,6 +1782,7 @@ impl Workspace {
             history_favorites_only: false,
             connection_page: connections::ConnectionPage::General,
             ssh_form: connections::SshForm::new(None, window, cx),
+            tunnel_form: connections::TunnelForm::new(None, window, cx),
             form_uri_mode: false,
             preferences_page: 0,
             overlay_feedback: None,
@@ -1784,7 +1822,7 @@ impl Workspace {
     }
 }
 #[cfg(test)]
-mod tests {
+mod grid_tests {
     use std::sync::Arc;
 
     use parking_lot::Mutex;

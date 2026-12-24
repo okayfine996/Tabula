@@ -1,4 +1,8 @@
 use super::*;
+use crate::{
+    db::explain::can_profile,
+    i18n::{tf, tr},
+};
 
 impl Workspace {
     fn toggle_find(&mut self, w: &mut Window, cx: &mut Context<Self>) {
@@ -22,10 +26,10 @@ impl Workspace {
             .child(
                 div()
                     .flex_1()
-                    .child(Input::new(&self.fields.find).small().aria_label("查找")),
+                    .child(Input::new(&self.fields.find).small().aria_label(tr("查找"))),
             )
             .child(
-                icon_btn("case-sensitive", I::CaseSensitive, "区分大小写")
+                icon_btn("case-sensitive", I::CaseSensitive, tr("区分大小写"))
                     .when(self.find_case_sensitive, |b| {
                         b.text_color(accent()).bg(selected())
                     })
@@ -35,7 +39,7 @@ impl Workspace {
                     })),
             )
             .child(
-                icon_btn("find-regex", I::Regex, "正则表达式")
+                icon_btn("find-regex", I::Regex, tr("正则表达式"))
                     .when(self.find_regex, |b| b.text_color(accent()).bg(selected()))
                     .on_click(cx.listener(|s, _, _, cx| {
                         s.find_regex = !s.find_regex;
@@ -43,30 +47,30 @@ impl Workspace {
                     })),
             )
             .child(
-                icon_btn("find-next", I::ArrowDown, "下一处")
+                icon_btn("find-next", I::ArrowDown, tr("下一处"))
                     .on_click(cx.listener(|s, _, w, cx| s.find_next(w, cx))),
             )
             .child(
-                icon_btn("find-all", I::ListChecks, "选择所有匹配")
+                icon_btn("find-all", I::ListChecks, tr("选择所有匹配"))
                     .on_click(cx.listener(|s, _, w, cx| s.select_all_matches(w, cx))),
             )
             .child(
                 div().flex_1().child(
                     Input::new(&self.fields.replace)
                         .small()
-                        .aria_label("替换为"),
+                        .aria_label(tr("替换为")),
                 ),
             )
             .child(
-                icon_btn("replace", I::Replace, "替换")
+                icon_btn("replace", I::Replace, tr("替换"))
                     .on_click(cx.listener(|s, _, w, cx| s.replace_current(w, cx))),
             )
             .child(
-                icon_btn("replace-all", I::ReplaceAll, "全部替换")
+                icon_btn("replace-all", I::ReplaceAll, tr("全部替换"))
                     .on_click(cx.listener(|s, _, w, cx| s.replace_all(w, cx))),
             )
             .child(
-                icon_btn("close-find", I::X, "关闭")
+                icon_btn("close-find", I::X, tr("关闭"))
                     .on_click(cx.listener(|s, _, w, cx| s.toggle_find(w, cx))),
             )
     }
@@ -81,72 +85,84 @@ impl Workspace {
             .as_ref()
             .is_some_and(|a| studio::Page::Query.supported(&a.config.kind));
         let explain = self.active.as_ref().is_some_and(|a| {
-            !matches!(a.dialect(), DatabaseKind::Redis | DatabaseKind::Odbc)
-                && !(a.config.kind == DatabaseKind::Odbc && *a.dialect() == DatabaseKind::SqlServer)
+            a.dialect()
+                .engine()
+                .explain()
+                .is_some_and(|plan| a.config.kind == *a.dialect() || !plan.needs_driver())
         });
-        let sql_editor = self
+        let sql_editor = self.active.as_ref().is_none_or(|a| a.config.kind.is_sql());
+        let profile = self
             .active
             .as_ref()
-            .is_none_or(|a| !matches!(a.config.kind, DatabaseKind::MongoDb | DatabaseKind::Redis));
-        let extra = icon_btn("query-more", I::Ellipsis, "更多查询工具").dropdown_menu_with_anchor(
-            Anchor::TopRight,
-            move |menu, _, _| {
+            .is_some_and(|a| can_profile(a.dialect()));
+        let extra = icon_btn("query-more", I::Ellipsis, tr("更多查询工具"))
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
                 menu.item(item(
                     &owner,
-                    "执行全部语句",
+                    tr("执行全部语句"),
                     I::FilePlay,
                     |s, w, cx| s.run_all_query(w, cx),
                 ))
                 .when(explain, |m| {
                     m.item(item(
                         &owner,
-                        "执行并分析 · EXPLAIN ANALYZE",
+                        tr("执行并分析 · EXPLAIN ANALYZE"),
                         I::ChartNoAxesColumn,
                         |s, w, cx| s.run_explain(true, w, cx),
+                    ))
+                })
+                .when(profile, |m| {
+                    m.item(item(
+                        &owner,
+                        tr("剖析执行阶段 · SHOW PROFILE"),
+                        I::Clock,
+                        |s, w, cx| s.run_profile(w, cx),
                     ))
                 })
                 .when(tools, |menu| {
                     menu.item(item(
                         &owner,
-                        "跳转到声明",
+                        tr("跳转到声明"),
                         I::ArrowRight,
                         |s, w, cx| s.select_usages(true, w, cx),
                     ))
                     .item(item(
                         &owner,
-                        "选择全部引用",
+                        tr("选择全部引用"),
                         I::ListChecks,
                         |s, w, cx| s.select_usages(false, w, cx),
                     ))
-                    .item(item(&owner, "重构 SQL…", I::Braces, |s, w, cx| {
+                    .item(item(&owner, tr("重构 SQL…"), I::Braces, |s, w, cx| {
                         s.show_tool(studio::Page::Refactor, None, w, cx)
                     }))
                     .item(item(
                         &owner,
-                        "可视化查询生成器",
+                        tr("可视化查询生成器"),
                         I::Workflow,
                         |s, w, cx| s.show_tool(studio::Page::Query, None, w, cx),
                     ))
                     .item(item(
                         &owner,
-                        "新建参数查询",
+                        tr("新建参数查询"),
                         I::Braces,
                         |s, w, cx| {
-                            let sql = if s.active.as_ref().is_some_and(|a| a.config.is_demo) {
-                                "-- 运行时填写参数。同名参数只需填写一次。\nSELECT id, amount, \
-                                 status, ordered_at\nFROM orders\nWHERE status = :status AND \
-                                 amount >= :minimum\nORDER BY ordered_at DESC;"
-                            } else {
-                                "-- 使用 :参数名 引用值，点击运行时选择类型并填写。\nSELECT :value \
-                                 AS example_value;"
-                            };
+                            let sql =
+                                if s.active.as_ref().is_some_and(|a| a.config.is_demo) {
+                                    tr("-- 运行时填写参数。同名参数只需填写一次。\nSELECT id, \
+                                        amount, status, ordered_at\nFROM orders\nWHERE status = \
+                                        :status AND amount >= :minimum\nORDER BY ordered_at DESC;")
+                                } else {
+                                    tr("-- 使用 :参数名 \
+                                        引用值，点击运行时选择类型并填写。\nSELECT :value AS \
+                                        example_value;")
+                                };
                             s.open_sql_copy(sql, w, cx)
                         },
                     ))
                 })
                 .when(can_begin && width <= 760., |m| {
                     m.item(
-                        item(&owner, "开启事务", I::GitBranch, |s, _, cx| {
+                        item(&owner, tr("开启事务"), I::GitBranch, |s, _, cx| {
                             s.transaction_action(TransactionAction::Begin, cx)
                         })
                         .disabled(session_busy),
@@ -155,38 +171,74 @@ impl Workspace {
                 .separator()
                 .item(item(
                     &owner,
-                    "打开 SQL 脚本…",
+                    tr("打开 SQL 脚本…"),
                     I::FolderOpen,
                     |s, w, cx| s.open_script(w, cx),
                 ))
-                .item(item(&owner, "另存 SQL 脚本…", I::Save, |s, _, cx| {
-                    s.save_script_as(cx)
-                }))
+                .item(item(
+                    &owner,
+                    tr("另存 SQL 脚本…"),
+                    I::Save,
+                    |s, _, cx| s.save_script_as(cx),
+                ))
                 .separator()
                 .when(sql_editor, |menu| {
                     menu.item(item(
                         &owner,
-                        "压缩 SQL 选区或全文",
+                        tr("格式化 · 紧凑"),
+                        I::Wand,
+                        |s, w, cx| {
+                            s.format_with_profile(
+                                crate::db::sql_splitter::FormatProfile::compact(),
+                                w,
+                                cx,
+                            )
+                        },
+                    ))
+                    .item(item(
+                        &owner,
+                        tr("格式化 · 展开（前置逗号）"),
+                        I::Wand,
+                        |s, w, cx| {
+                            s.format_with_profile(
+                                crate::db::sql_splitter::FormatProfile::expanded(),
+                                w,
+                                cx,
+                            )
+                        },
+                    ))
+                    .item(item(
+                        &owner,
+                        tr("压缩 SQL 选区或全文"),
                         I::FileCode,
                         |s, w, cx| s.reformat(true, w, cx),
                     ))
                 })
-                .item(item(&owner, "定位配对括号", I::Braces, |s, _, cx| {
-                    s.highlight_matching_bracket(cx)
-                }))
+                .item(item(
+                    &owner,
+                    tr("定位配对括号"),
+                    I::Braces,
+                    |s, _, cx| s.highlight_matching_bracket(cx),
+                ))
                 .when(sql_editor, |m| {
-                    m.item(item(&owner, "SQL 助手…", I::Sparkles, |s, w, cx| {
-                        s.show_tool(studio::Page::Assistant, None, w, cx)
-                    }))
+                    m.item(item(
+                        &owner,
+                        tr("SQL 助手…"),
+                        I::Sparkles,
+                        |s, w, cx| s.show_tool(studio::Page::Assistant, None, w, cx),
+                    ))
                 })
                 .item(
-                    item(&owner, "Vim 模式", I::Keyboard, |s, _, cx| {
+                    item(&owner, tr("Vim 模式"), I::Keyboard, |s, _, cx| {
                         s.vim_mode_enabled = !s.vim_mode_enabled;
                         s.vim_insert_mode = false;
                         if let Err(error) =
                             crate::config::settings::set_vim_mode_enabled(s.vim_mode_enabled)
                         {
-                            *s.notice.lock() = format!("无法保存 Vim 设置 · {error}");
+                            *s.notice.lock() = tf!(
+                                "无法保存 Vim 设置 · {error}",
+                                "Could not save the Vim setting · {error}"
+                            );
                         }
                         cx.notify();
                     })
@@ -195,15 +247,14 @@ impl Workspace {
                 .separator()
                 .item(item(
                     &owner,
-                    "编辑器设置",
+                    tr("编辑器设置"),
                     I::SlidersHorizontal,
                     |s, w, cx| s.preferences(0, w, cx),
                 ))
-            },
-        );
+            });
         let running = self.is_running;
-        let format = tool("format-sql", I::Wand, "格式化")
-            .tooltip("格式化选区或全文")
+        let format = tool("format-sql", I::Wand, tr("格式化"))
+            .tooltip(tr("格式化选区或全文"))
             .on_click(cx.listener(|s, _, w, cx| s.format_active_query(w, cx)));
         row()
             .w_full()
@@ -216,24 +267,26 @@ impl Workspace {
             .border_color(hairline())
             .when(self.active.is_none(), |bar| {
                 bar.child(
-                    action_btn("connect-editor", I::Plug, "连接数据库")
+                    action_btn("connect-editor", I::Plug, tr("连接数据库"))
                         .on_click(cx.listener(|s, _, w, cx| s.open_palette(true, w, cx))),
                 )
             })
             .when(self.active.is_some() && !running, |bar| {
                 bar.child(
-                    action_btn("dock-sql-run-current", I::Play, "运行")
-                        .tooltip(format!(
+                    action_btn("dock-sql-run-current", I::Play, tr("运行"))
+                        .tooltip(tf!(
                             "执行选区或当前语句  {}",
+                            "Run selection or current statement  {}",
                             self.shortcut_hint("execute_query", cx)
                         ))
                         .on_click(cx.listener(|s, _, w, cx| s.run_current_query(w, cx))),
                 )
                 .when(width > 640., |bar| {
                     bar.child(
-                        tool("run-all", I::FilePlay, "运行全部")
-                            .tooltip(format!(
+                        tool("run-all", I::FilePlay, tr("运行全部"))
+                            .tooltip(tf!(
                                 "执行全部语句  {}",
+                                "Run all statements  {}",
                                 self.shortcut_hint("execute_all", cx)
                             ))
                             .on_click(cx.listener(|s, _, w, cx| s.run_all_query(w, cx))),
@@ -246,7 +299,7 @@ impl Workspace {
                         .danger()
                         .small()
                         .icon(glyph(I::Square, 14.))
-                        .label("停止")
+                        .label(tr("停止"))
                         .on_click(cx.listener(|s, _, _, cx| {
                             s.cancel_query();
                             cx.notify();
@@ -256,7 +309,7 @@ impl Workspace {
             .when(width > 362., |bar| bar.child(separator()).child(format))
             .when(width > 495. && explain, |bar| {
                 bar.child(
-                    tool("explain", I::ListTree, "执行计划")
+                    tool("explain", I::ListTree, tr("执行计划"))
                         .disabled(self.active.is_none() || running)
                         .on_click(cx.listener(|s, _, w, cx| s.run_explain(false, w, cx))),
                 )
@@ -264,9 +317,9 @@ impl Workspace {
             .when(width > 760. && self.has_transaction_controls(), |bar| {
                 if can_begin {
                     bar.child(
-                        tool("begin-transaction", I::GitBranch, "开启事务")
+                        tool("begin-transaction", I::GitBranch, tr("开启事务"))
                             .disabled(session_busy)
-                            .tooltip("此连接的所有 SQL 标签页共用一个事务")
+                            .tooltip(tr("此连接的所有 SQL 标签页共用一个事务"))
                             .on_click(cx.listener(|s, _, _, cx| {
                                 s.transaction_action(TransactionAction::Begin, cx)
                             })),
@@ -282,9 +335,9 @@ impl Workspace {
                         .text_xs()
                         .text_color(accent())
                         .child(if self.vim_insert_mode {
-                            "Vim · 插入"
+                            tr("Vim · 插入")
                         } else {
-                            "Vim · 普通"
+                            tr("Vim · 普通")
                         }),
                 )
             })
@@ -293,12 +346,12 @@ impl Workspace {
                     div().mr_1().text_size(px(12.)).text_color(muted()).child(
                         self.active
                             .as_ref()
-                            .map_or("SQL", |a| engine_name(&a.config.kind)),
+                            .map_or("SQL", |a| a.config.kind.info().name),
                     ),
                 )
             })
             .child(
-                icon_btn("editor-find", I::Search, "查找和替换")
+                icon_btn("editor-find", I::Search, tr("查找和替换"))
                     .when(self.find_replace_open, |b| {
                         b.bg(selected()).text_color(accent())
                     })
@@ -341,7 +394,7 @@ impl Workspace {
             .on_click(cx.listener(|s, e: &ClickEvent, _, cx| {
                 if e.click_count() == 2 {
                     s.result_panel_height = 0.;
-                    s.save_display_settings(s.follow_system_theme, "无法保存面板布局", cx);
+                    s.save_display_settings(s.follow_system_theme, tr("无法保存面板布局"), cx);
                     cx.notify();
                 }
             }))
@@ -365,7 +418,7 @@ impl Workspace {
                         workspace.result_panel_height = height;
                         workspace.save_display_settings(
                             workspace.follow_system_theme,
-                            "无法保存面板布局",
+                            tr("无法保存面板布局"),
                             cx,
                         );
                         cx.notify();
@@ -569,7 +622,7 @@ impl Workspace {
                     .child(
                         Editor::new(&editor)
                             .h(relative(1.))
-                            .aria_label("SQL 编辑器")
+                            .aria_label(tr("SQL 编辑器"))
                             .bordered(false)
                             .appearance(false)
                             .when(self.editor_font_family != "monospace", |editor| {

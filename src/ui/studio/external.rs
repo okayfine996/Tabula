@@ -3,7 +3,14 @@
 use zeroize::Zeroizing;
 
 use super::*;
-use crate::db::odbc::{self, OdbcDriver};
+use crate::{
+    config::credentials::get_database_password,
+    engine::{
+        Transport,
+        odbc::{driver as odbc, driver::OdbcDriver},
+    },
+    i18n::{tf, tr},
+};
 
 struct Session {
     driver: Arc<OdbcDriver>,
@@ -33,15 +40,15 @@ impl External {
         Self {
             saved: None,
             names: vec![],
-            name: text_input("系统数据源名称", "", w, cx),
-            schema: text_input("默认 Schema", "", w, cx),
-            user: text_input("用户名（可选）", "", w, cx),
+            name: text_input(tr("系统数据源名称"), "", w, cx),
+            schema: text_input(tr("默认 Schema"), "", w, cx),
+            user: text_input(tr("用户名（可选）"), "", w, cx),
             password: cx.new(|cx| {
                 InputState::new(w, cx)
                     .masked(true)
-                    .placeholder("密码（仅本次）")
+                    .placeholder(tr("密码（仅本次）"))
             }),
-            filter: text_input("筛选源表或视图", "", w, cx),
+            filter: text_input(tr("筛选源表或视图"), "", w, cx),
             session: None,
             loaded: None,
             target: None,
@@ -72,7 +79,7 @@ impl Studio {
             return;
         }
         self.run(
-            "正在读取系统数据源",
+            tr("正在读取系统数据源"),
             move |_| async move { odbc::sources().await },
             |s, names, _| s.external.names = names.into_iter().map(|(name, _)| name).collect(),
             cx,
@@ -101,7 +108,7 @@ impl Studio {
             .filter
             .update(cx, |i, cx| i.set_value("", w, cx));
         self.run(
-            "正在读取 ODBC 目录",
+            tr("正在读取 ODBC 目录"),
             move |token| async move {
                 let password = if config.prompt_password {
                     password
@@ -135,7 +142,7 @@ impl Studio {
         };
         let driver = source.driver.clone();
         self.run(
-            format!("正在读取 {table}"),
+            tf!("正在读取 {table}", "Reading {table}"),
             move |cancel| async move {
                 let data = driver.read_for_import(&table, cancel.clone()).await?;
                 dbtools::check_cancel(&cancel)?;
@@ -149,7 +156,7 @@ impl Studio {
             cx,
         );
     }
-    fn map_external(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    fn map_external(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         if self.busy.is_some() {
             return;
         }
@@ -183,19 +190,17 @@ impl Studio {
             options: Default::default(),
             sheets: Vec::new(),
         };
-        let _ = self.owner.update(cx, |ws, cx| {
-            if !ws.active.as_ref().is_some_and(|a| {
-                Arc::ptr_eq(&a.driver, &self.active.driver)
-                    && !a.config.read_only
-                    && a.driver.supports_transactions()
-            }) || ws.grid_locked()
+        self.handoff(cx, move |ws, w, cx| {
+            if !ws
+                .active
+                .as_ref()
+                .is_some_and(|a| !a.config.read_only && a.driver.supports_transactions())
+                || ws.grid_locked()
                 || ws.has_grid_drafts()
                 || ws.editor_transaction().is_open()
             {
-                self.error = Some("当前连接已切换、只读或存在未提交修改，请处理后重试".into());
-                return;
+                anyhow::bail!(tr("当前连接只读或存在未提交修改，请处理后重试"));
             }
-            ws.studio = None;
             if let Some(table) = target {
                 ws.open_sidebar_table(&table, w, cx);
                 if ws.selected_table.lock().as_deref() == Some(table.as_str()) {
@@ -210,7 +215,7 @@ impl Studio {
                     schema,
                 });
             }
-            cx.notify();
+            Ok(())
         });
         cx.notify();
     }
@@ -219,23 +224,25 @@ impl Studio {
         let saved = self
             .configs
             .iter()
-            .filter(|config| config.kind == DatabaseKind::Odbc)
+            .filter(|config| config.kind.info().transport == Transport::Dsn)
             .cloned()
             .collect::<Vec<_>>();
-        let mut profiles = vec!["本次连接".to_string()];
+        let mut profiles = vec![tr("本次连接").to_string()];
         profiles.extend(saved.iter().map(|cfg| cfg.name.clone()));
         let active = panel
             .saved
             .as_ref()
-            .map_or_else(|| "本次连接".to_string(), |c| c.name.clone());
+            .map_or_else(|| tr("本次连接").to_string(), |c| c.name.clone());
         let options = panel.names.clone();
         let busy = self.busy.is_some();
         let mut body = column()
             .p_4()
             .gap_3()
-            .child(heading(I::Plug, "从 ODBC 数据源读取"))
-            .child(caption("选择已有 ODBC 连接，或使用在系统中配置的 DSN。"))
-            .child(row().gap_3().child(cell(88., "来源")).child(choice(
+            .child(heading(I::Plug, tr("从 ODBC 数据源读取")))
+            .child(caption(
+                tr("选择已有 ODBC 连接，或使用在系统中配置的 DSN。"),
+            ))
+            .child(row().gap_3().child(cell(88., tr("来源"))).child(choice(
                 "external-profile",
                 224.,
                 active,
@@ -253,7 +260,7 @@ impl Studio {
             body = body.child(
                 row()
                     .gap_3()
-                    .child(cell(88., "数据源"))
+                    .child(cell(88., tr("数据源")))
                     .child(caption(transfer::connection_label(c))),
             );
         } else {
@@ -261,11 +268,11 @@ impl Studio {
                 .child(
                     row()
                         .gap_3()
-                        .child(cell(88., "数据源"))
+                        .child(cell(88., tr("数据源")))
                         .child(
                             div()
                                 .flex_1()
-                                .child(Input::new(&panel.name).aria_label("数据源名称")),
+                                .child(Input::new(&panel.name).aria_label(tr("数据源名称"))),
                         )
                         .child(choice(
                             "external-dsn",
@@ -283,7 +290,7 @@ impl Studio {
                             },
                         ))
                         .child(
-                            icon_btn("external-reload", I::RefreshCw, "刷新 DSN")
+                            icon_btn("external-reload", I::RefreshCw, tr("刷新 DSN"))
                                 .disabled(busy)
                                 .on_click(cx.listener(|s, _, _, cx| s.init_external(cx))),
                         ),
@@ -296,28 +303,28 @@ impl Studio {
                     ),
                 )
                 .child(
-                    row().gap_3().child(cell(88., "用户名")).child(
+                    row().gap_3().child(cell(88., tr("用户名"))).child(
                         div()
                             .flex_1()
-                            .child(Input::new(&panel.user).aria_label("用户名")),
+                            .child(Input::new(&panel.user).aria_label(tr("用户名"))),
                     ),
                 );
         }
         if panel.saved.as_ref().is_none_or(|c| c.prompt_password) {
             body = body.child(
-                row().gap_3().child(cell(88., "密码")).child(
+                row().gap_3().child(cell(88., tr("密码"))).child(
                     div()
                         .flex_1()
-                        .child(Input::new(&panel.password).aria_label("密码")),
+                        .child(Input::new(&panel.password).aria_label(tr("密码"))),
                 ),
             );
         }
         column().flex_1().min_h_0().child(scroll_body(body)).child(
             footer()
-                .child(caption("读取源表后可预览数据和调整映射。"))
+                .child(caption(tr("读取源表后可预览数据和调整映射。")))
                 .child(div().flex_1())
                 .child(
-                    action_btn("external-read", I::Plug, "连接并选择表")
+                    action_btn("external-read", I::Plug, tr("连接并选择表"))
                         .disabled(busy)
                         .on_click(cx.listener(|s, _, w, cx| s.connect_external(w, cx))),
                 ),
@@ -341,9 +348,9 @@ impl Studio {
                     "external-return",
                     I::ArrowLeft,
                     if panel.loaded.is_some() {
-                        "重选表"
+                        tr("重选表")
                     } else {
-                        "更换来源"
+                        tr("更换来源")
                     },
                 )
                 .disabled(busy)
@@ -373,7 +380,7 @@ impl Studio {
                         .child(glyph(I::Table2, 15.).text_color(muted()))
                         .child(cell(0., table.clone()))
                         .child(
-                            tool(("external-load", i), I::Eye, "读取并预览")
+                            tool(("external-load", i), I::Eye, tr("读取并预览"))
                                 .disabled(busy)
                                 .on_click(cx.listener(move |s, _, _, cx| {
                                     s.load_external(name.clone(), cx)
@@ -384,13 +391,13 @@ impl Studio {
             if count == 0 {
                 list = list.child(blank(
                     I::Table2,
-                    "没有匹配的源表",
-                    "请检查 Schema、权限或筛选条件。",
+                    tr("没有匹配的源表"),
+                    tr("请检查 Schema、权限或筛选条件。"),
                 ));
             }
             if count > 200 {
-                list =
-                    list.child(section().child(caption("已显示前 200 项，请输入关键词缩小范围。")));
+                list = list
+                    .child(section().child(caption(tr("已显示前 200 项，请输入关键词缩小范围。"))));
             }
             return column()
                 .flex_1()
@@ -399,12 +406,13 @@ impl Studio {
                     bar.child(
                         div()
                             .w(px(210.))
-                            .child(Input::new(&panel.filter).small().aria_label("筛选源表")),
+                            .child(Input::new(&panel.filter).small().aria_label(tr("筛选源表"))),
                     ),
                 )
                 .child(scroll_body(list))
-                .child(footer().child(caption(format!(
-                    "匹配 {count} 项 · 单次最多 25 万行、800 万个单元格、256 MiB"
+                .child(footer().child(caption(tf!(
+                    "匹配 {count} 项 · 单次最多 25 万行、800 万个单元格、256 MiB",
+                    "{count} matches · at most 250,000 rows, 8 million cells and 256 MiB at a time"
                 ))));
         };
         let rows = batch.data.rows.len();
@@ -414,7 +422,9 @@ impl Studio {
             let value = batch.data.rows.get(i).and_then(|row| row.get(col));
             let text = match value {
                 None => "—".into(),
-                Some(DbValue::Bytes(data)) => format!("二进制 · {} 字节", data.len()),
+                Some(DbValue::Bytes(data)) => {
+                    tf!("二进制 · {} 字节", "Binary · {} bytes", data.len())
+                }
                 Some(DbValue::Text(s) | DbValue::Json(s)) => s.chars().take(140).collect(),
                 Some(other) => other.display(),
             };
@@ -425,7 +435,7 @@ impl Studio {
                     .child(cell(0., text)),
             );
         }
-        let mut targets = vec!["新建数据表…".to_owned()];
+        let mut targets = vec![tr("新建数据表…").to_owned()];
         targets.extend(
             self.objects
                 .iter()
@@ -438,9 +448,9 @@ impl Studio {
             .flex_1()
             .min_h_0()
             .child(
-                bar.child(caption("样本"))
+                bar.child(caption(tr("样本")))
                     .child(
-                        icon_btn("external-previous", I::ChevronLeft, "上一行")
+                        icon_btn("external-previous", I::ChevronLeft, tr("上一行"))
                             .disabled(i == 0)
                             .on_click(cx.listener(|s, _, _, cx| {
                                 if let Some(b) = &mut s.external.loaded {
@@ -451,7 +461,7 @@ impl Studio {
                     )
                     .child(format!("{} / {rows}", (i + 1).min(rows)))
                     .child(
-                        icon_btn("external-next", I::ChevronRight, "下一行")
+                        icon_btn("external-next", I::ChevronRight, tr("下一行"))
                             .disabled(i + 1 >= rows)
                             .on_click(cx.listener(|s, _, _, cx| {
                                 if let Some(b) = &mut s.external.loaded {
@@ -463,9 +473,9 @@ impl Studio {
             )
             .child(
                 table_header()
-                    .child(cell(if compact { 163. } else { 230. }, "源字段"))
-                    .child(cell(104., "值类型"))
-                    .child(cell(0., "示例值")),
+                    .child(cell(if compact { 163. } else { 230. }, tr("源字段")))
+                    .child(cell(104., tr("值类型")))
+                    .child(cell(0., tr("示例值"))),
             )
             .child(scroll_body(list))
             .child(
@@ -473,9 +483,9 @@ impl Studio {
                     .child(cell(
                         0.,
                         if lock {
-                            "目标连接为只读".into()
+                            tr("目标连接为只读").into()
                         } else {
-                            format!("{} · {rows} 行", batch.table)
+                            tf!("{} · {rows} 行", "{} · {rows} rows", batch.table)
                         },
                     ))
                     .child(glyph(I::ArrowRight, 16.).text_color(muted()))
@@ -494,9 +504,9 @@ impl Studio {
                             "external-map",
                             I::ArrowRight,
                             if panel.target.is_some() {
-                                "核对字段映射"
+                                tr("核对字段映射")
                             } else {
-                                "预览建表 SQL"
+                                tr("预览建表 SQL")
                             },
                         )
                         .disabled(busy || lock)

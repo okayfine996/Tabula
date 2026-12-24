@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use url::{Url, form_urlencoded::Serializer};
 
 use super::library::{Library, Snapshot};
-use crate::config::connection::ConnectionConfig;
+use crate::{config::connection::ConnectionConfig, i18n::tr};
 
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]
 pub struct Book {
@@ -29,7 +29,7 @@ pub enum Group {
 impl Group {
     pub fn label(&self) -> &str {
         match self {
-            Self::Starred => "已收藏",
+            Self::Starred => tr("已收藏"),
             Self::Folder(name) => name,
         }
     }
@@ -50,7 +50,7 @@ impl Book {
     pub fn toggle(&mut self, group: &Group, name: &str) -> Result<bool> {
         let names = match group {
             Group::Starred => &mut self.stars,
-            Group::Folder(folder) => self.folders.get_mut(folder).context("分组已被移除")?,
+            Group::Folder(folder) => self.folders.get_mut(folder).context(tr("分组已被移除"))?,
         };
         if names.remove(name) {
             return Ok(false);
@@ -74,13 +74,16 @@ impl Book {
                 !name.is_empty()
                     && name.chars().count() <= 64
                     && !name.chars().any(char::is_control),
-                "分组名需为 1 至 64 个可见字符"
+                tr("分组名需为 1 至 64 个可见字符")
             );
-            ensure!(!matches!(name, "已收藏" | "全部对象"), "请使用其他分组名称");
+            ensure!(
+                !matches!(name, "已收藏" | "全部对象"),
+                tr("请使用其他分组名称")
+            );
             Group::Folder(name.into())
         };
         let mut members = if let Some(previous) = previous {
-            self.members(previous).context("分组已被移除")?.clone()
+            self.members(previous).context(tr("分组已被移除"))?.clone()
         } else {
             BTreeSet::new()
         };
@@ -93,7 +96,7 @@ impl Book {
             Group::Folder(key) => {
                 ensure!(
                     previous == Some(&group) || !self.folders.contains_key(key),
-                    "已存在同名分组"
+                    tr("已存在同名分组")
                 );
                 if let Some(Group::Folder(old)) = previous {
                     self.folders.remove(old);
@@ -124,7 +127,7 @@ fn scope(config: &ConnectionConfig) -> Result<String> {
         &config.username,
         config.is_demo,
     );
-    let bytes = serde_json::to_vec(&identity).context("无法识别链接所属的数据库")?;
+    let bytes = serde_json::to_vec(&identity).context(tr("无法识别链接所属的数据库"))?;
     Ok(format!("{:x}", Sha256::digest(&bytes)))
 }
 
@@ -133,7 +136,7 @@ impl ObjectLink {
     pub fn new(config: &ConnectionConfig, name: &str) -> Result<Self> {
         ensure!(
             !name.is_empty() && name.len() <= 4096 && !name.chars().any(char::is_control),
-            "对象名无效或过长"
+            tr("对象名无效或过长")
         );
         Ok(Self {
             scope: scope(config)?,

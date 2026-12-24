@@ -9,6 +9,7 @@ use super::{
     DbValue, ImportData,
     files::{FileSettings, TextEncoding, check_size, headings},
 };
+use crate::i18n::{tf, tr};
 
 #[expect(
     clippy::disallowed_types,
@@ -29,10 +30,15 @@ fn cell(value: &Data) -> Result<DbValue> {
         Data::Bool(v) => DbValue::Bool(*v),
         Data::DateTimeIso(s) => DbValue::DateTime(s.clone()),
         Data::DateTime(v) if v.is_duration() => {
-            DbValue::Text(v.as_duration().context("无法读取时长")?.to_string())
+            DbValue::Text(v.as_duration().context(tr("无法读取时长"))?.to_string())
         }
-        Data::DateTime(v) => DbValue::DateTime(v.as_datetime().context("无效的日期")?.to_string()),
-        Data::Error(e) => bail!("单元格错误 {e}，请先在工作表中修复"),
+        Data::DateTime(v) => {
+            DbValue::DateTime(v.as_datetime().context(tr("无效的日期"))?.to_string())
+        }
+        Data::Error(e) => bail!(tf!(
+            "单元格错误 {e}，请先在工作表中修复",
+            "Cell error {e}. Fix it in the worksheet first"
+        )),
     })
 }
 
@@ -69,8 +75,9 @@ fn sheet_data(book: &mut Book, name: &str, settings: &FileSettings) -> Result<Im
             .enumerate()
             .map(|(c, v)| {
                 cell(v).with_context(|| {
-                    format!(
+                    tf!(
                         "工作表 {name}，第 {} 行第 {} 列",
+                        "Worksheet {name}, row {} column {}",
                         r0 as usize + r + 1,
                         c0 as usize + c + 1
                     )
@@ -85,7 +92,13 @@ fn sheet_data(book: &mut Book, name: &str, settings: &FileSettings) -> Result<Im
         }
         rows.push(values);
     }
-    ensure!(!rows.is_empty(), "工作表 {name} 没有可导入的数据行");
+    ensure!(
+        !rows.is_empty(),
+        tf!(
+            "工作表 {name} 没有可导入的数据行",
+            "Worksheet {name} has no data rows to import"
+        )
+    );
     Ok(ImportData { columns, rows })
 }
 
@@ -105,21 +118,21 @@ pub(super) fn workbook(path: &Path, settings: &mut FileSettings) -> Result<Impor
             let entry = z.by_index(i)?;
             ensure!(
                 entry.size() <= remaining,
-                "工作簿解压后超过 512 MiB，请先拆分"
+                tr("工作簿解压后超过 512 MiB，请先拆分")
             );
             let len = io::copy(&mut entry.take(remaining + 1), &mut io::sink())?;
             remaining = remaining
                 .checked_sub(len)
-                .context("工作簿解压后超过 512 MiB，请先拆分")?;
+                .context(tr("工作簿解压后超过 512 MiB，请先拆分"))?;
         }
     }
     let mut book =
-        calamine::open_workbook_auto(path).context("无法读取工作簿，请检查格式及加密状态")?;
+        calamine::open_workbook_auto(path).context(tr("无法读取工作簿，请检查格式及加密状态"))?;
     settings.sheets = book.sheet_names();
     if let Some(name) = settings.options.sheet.as_deref() {
         ensure!(
             settings.sheets.iter().any(|s| s == name),
-            "找不到工作表 {name}"
+            tf!("找不到工作表 {name}", "Worksheet {name} was not found")
         );
         return sheet_data(&mut book, name, settings);
     }
@@ -134,7 +147,7 @@ pub(super) fn workbook(path: &Path, settings: &mut FileSettings) -> Result<Impor
             Err(_) => {}
         }
     }
-    Err(error.unwrap_or_else(|| anyhow::anyhow!("文件没有工作表")))
+    Err(error.unwrap_or_else(|| anyhow::anyhow!(tr("文件没有工作表"))))
 }
 
 pub(super) fn dbf(path: &Path, encoding: Option<TextEncoding>) -> Result<ImportData> {
@@ -157,9 +170,12 @@ pub(super) fn dbf(path: &Path, encoding: Option<TextEncoding>) -> Result<ImportD
             columns
                 .iter()
                 .map(|name| -> Result<DbValue> {
-                    let value = record
-                        .remove(name)
-                        .with_context(|| format!("DBF 字段缺失或重名 · {name}"))?;
+                    let value = record.remove(name).with_context(|| {
+                        tf!(
+                            "DBF 字段缺失或重名 · {name}",
+                            "A DBF field is missing or duplicate · {name}"
+                        )
+                    })?;
                     Ok(match value {
                         V::Character(Some(s)) | V::Memo(s) => DbValue::Text(s),
                         V::Character(None)
@@ -210,17 +226,17 @@ fn parquet_value(field: parquet::record::Field) -> Result<DbValue> {
             chrono::DateTime::UNIX_EPOCH
                 .date_naive()
                 .checked_add_signed(chrono::TimeDelta::days(i64::from(n)))
-                .context("日期超出可用范围")?
+                .context(tr("日期超出可用范围"))?
                 .to_string(),
         ),
-        TimeMillis(n) if !(0..86_400_000).contains(&n) => bail!("无效的毫秒时间"),
-        TimeMicros(n) if !(0..86_400_000_000).contains(&n) => bail!("无效的微秒时间"),
+        TimeMillis(n) if !(0..86_400_000).contains(&n) => bail!(tr("无效的毫秒时间")),
+        TimeMicros(n) if !(0..86_400_000_000).contains(&n) => bail!(tr("无效的微秒时间")),
         TimeMillis(n) => DbValue::DateTime(
             chrono::NaiveTime::from_num_seconds_from_midnight_opt(
                 (n / 1000) as u32,
                 (n % 1000) as u32 * 1_000_000,
             )
-            .context("无效的时间")?
+            .context(tr("无效的时间"))?
             .to_string(),
         ),
         TimeMicros(n) => DbValue::DateTime(
@@ -228,18 +244,18 @@ fn parquet_value(field: parquet::record::Field) -> Result<DbValue> {
                 (n / 1_000_000) as u32,
                 (n % 1_000_000) as u32 * 1000,
             )
-            .context("无效的时间")?
+            .context(tr("无效的时间"))?
             .to_string(),
         ),
         TimestampMillis(n) => DbValue::DateTime(
             chrono::DateTime::from_timestamp_millis(n)
-                .context("时间戳超出范围")?
+                .context(tr("时间戳超出范围"))?
                 .naive_utc()
                 .to_string(),
         ),
         TimestampMicros(n) => DbValue::DateTime(
             chrono::DateTime::from_timestamp_micros(n)
-                .context("时间戳超出范围")?
+                .context(tr("时间戳超出范围"))?
                 .naive_utc()
                 .to_string(),
         ),
@@ -272,14 +288,14 @@ pub(super) fn parquet(path: &Path) -> Result<ImportData> {
         .try_fold(0u64, |n, g| n.checked_add(g.total_byte_size() as u64));
     ensure!(
         size.is_some_and(|v| v <= 512 * 1024 * 1024),
-        "Parquet 解压后超过 512 MiB，请先拆分"
+        tr("Parquet 解压后超过 512 MiB，请先拆分")
     );
     let mut rows = Vec::new();
     for record in reader.get_row_iter(None)? {
         let fields = record?.into_columns();
         ensure!(
             fields.iter().map(|(name, _)| name).eq(columns.iter()),
-            "Parquet 行中的字段与结构不一致"
+            tr("Parquet 行中的字段与结构不一致")
         );
         check_size(rows.len() + 1, columns.len())?;
         rows.push(
@@ -289,6 +305,6 @@ pub(super) fn parquet(path: &Path) -> Result<ImportData> {
                 .collect::<Result<Vec<_>>>()?,
         );
     }
-    ensure!(rows.len() == count, "Parquet 行数与元数据不匹配");
+    ensure!(rows.len() == count, tr("Parquet 行数与元数据不匹配"));
     Ok(ImportData { columns, rows })
 }

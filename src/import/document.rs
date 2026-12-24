@@ -2,10 +2,14 @@
 //! expanding previous records when a later document introduces a field.
 use std::collections::{HashMap, HashSet};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 
 use super::{DbValue, ImportData, files::check_size, json_to_db_value};
+use crate::i18n::{tf, tr};
+
+/// The parser keeps each element, attribute owner and text as a node in memory.
+const MAX_NODES: u32 = 8_000_000;
 
 #[derive(Default)]
 struct Records {
@@ -20,8 +24,11 @@ impl Records {
         for (name, value) in fields {
             ensure!(
                 !name.is_empty(),
-                "第 {} 条记录包含空列名",
-                self.rows.len() + 1
+                tf!(
+                    "第 {} 条记录包含空列名",
+                    "Record {} has an empty column name",
+                    self.rows.len() + 1
+                )
             );
             let index = *self.index.entry(name.clone()).or_insert_with(|| {
                 self.columns.push(name.clone());
@@ -29,8 +36,11 @@ impl Records {
             });
             ensure!(
                 seen.insert(index),
-                "第 {} 条记录包含同名字段 {name}",
-                self.rows.len() + 1
+                tf!(
+                    "第 {} 条记录包含同名字段 {name}",
+                    "Record {} has a duplicate column {name}",
+                    self.rows.len() + 1
+                )
             );
             row.push((index, value));
         }
@@ -41,11 +51,11 @@ impl Records {
     fn json(&mut self, value: &serde_json::Value) -> Result<()> {
         let object = value
             .as_object()
-            .context("每条 JSON 记录都必须是一个对象")?;
+            .context(tr("每条 JSON 记录都必须是一个对象"))?;
         self.push(object.iter().map(|(k, v)| (k.clone(), json_to_db_value(v))))
     }
     fn finish(self) -> Result<ImportData> {
-        ensure!(!self.columns.is_empty(), "没有可导入的字段");
+        ensure!(!self.columns.is_empty(), tr("没有可导入的字段"));
         let rows = self
             .rows
             .into_iter()
@@ -75,7 +85,9 @@ pub(super) fn json(text: &str, lines: bool) -> Result<ImportData> {
             serde_json::from_str(line)
                 .map_err(anyhow::Error::from)
                 .and_then(|v| records.json(&v))
-                .with_context(|| format!("JSON 第 {} 行格式错误", i + 1))?;
+                .with_context(|| {
+                    tf!("JSON 第 {} 行格式错误", "JSON line {} is not valid", i + 1)
+                })?;
         }
     } else {
         let value: serde_json::Value = serde_json::from_str(text)?;
@@ -93,7 +105,7 @@ pub(super) fn json(text: &str, lines: bool) -> Result<ImportData> {
 fn xml_value(field: roxmltree::Node<'_, '_>, typed: bool) -> Result<DbValue> {
     ensure!(
         !field.children().any(|n| n.is_element()),
-        "XML 数据单元格不能包含嵌套元素"
+        tr("XML 数据单元格不能包含嵌套元素")
     );
     if matches!(
         field.attribute(("http://www.w3.org/2001/XMLSchema-instance", "nil")),
@@ -125,7 +137,10 @@ fn xml_value(field: roxmltree::Node<'_, '_>, typed: bool) -> Result<DbValue> {
         "binary" => DbValue::Bytes(STANDARD.decode(value)?),
         "datetime" => DbValue::DateTime(value),
         "text" => DbValue::Text(value),
-        ty => bail!("未知的 XML 单元格类型 {ty}"),
+        ty => bail!(tf!(
+            "未知的 XML 单元格类型 {ty}",
+            "Unknown XML cell type {ty}"
+        )),
     })
 }
 
@@ -134,10 +149,16 @@ pub(super) fn xml(text: &str) -> Result<ImportData> {
         text,
         roxmltree::ParsingOptions {
             allow_dtd: false,
-            nodes_limit: 8_000_000,
+            nodes_limit: MAX_NODES,
             ..Default::default()
         },
-    )?;
+    )
+    .map_err(|e| match e {
+        roxmltree::Error::NodesLimitReached => {
+            anyhow!(tr("XML 文件内容过多，请先拆分文件或改用 CSV"))
+        }
+        e => e.into(),
+    })?;
     let root = doc.root_element();
     let typed = root.attribute("format") == Some("tabula-1");
     let mut records = Records::default();
@@ -146,7 +167,7 @@ pub(super) fn xml(text: &str) -> Result<ImportData> {
         ensure!(
             !row.children()
                 .any(|n| n.is_text() && n.text().is_some_and(|v| !v.trim().is_empty())),
-            "XML 根元素下应当是一组记录，每条记录包含字段元素"
+            tr("XML 根元素下应当是一组记录，每条记录包含字段元素")
         );
         if !typed {
             fields.extend(
@@ -161,8 +182,13 @@ pub(super) fn xml(text: &str) -> Result<ImportData> {
             } else {
                 tag
             };
-            let value = xml_value(item, typed)
-                .with_context(|| format!("XML 记录 {}，字段 {name}", i + 1))?;
+            let value = xml_value(item, typed).with_context(|| {
+                tf!(
+                    "XML 记录 {}，字段 {name}",
+                    "XML record {}, field {name}",
+                    i + 1
+                )
+            })?;
             fields.push((name.to_owned(), value));
         }
         records.push(fields)?;

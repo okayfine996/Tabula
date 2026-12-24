@@ -5,12 +5,23 @@ use anyhow::{Context, Result};
 
 use crate::{
     config::connection::DatabaseKind,
-    db::{quote_identifier, schema::TableSchema, table_identifier, value::DbValue},
+    db::{
+        quote_identifier,
+        schema::{TableColumn, TableSchema},
+        table_identifier,
+        value::DbValue,
+    },
+    engine::{Conflicts, Merge, ReadRules, data::literal},
+    i18n::{tf, tr},
 };
+mod access;
 mod document;
 mod files;
+mod fixed;
+mod html;
 mod office;
 pub use files::{DELIMITERS, FileOptions, FileSettings, Format, TextEncoding, load_file};
+pub use fixed::FixedWidths;
 
 #[derive(Clone)]
 pub struct ImportData {
@@ -25,42 +36,43 @@ pub enum ConflictStrategy {
     Replace,
 }
 
-pub fn is_generated_column(kind: &DatabaseKind, column: &crate::db::schema::TableColumn) -> bool {
+pub fn is_generated_column(kind: &DatabaseKind, column: &TableColumn) -> bool {
     let extra = column.extra.to_ascii_lowercase();
     extra.contains("identity")
         || extra.contains("computed")
         || extra.contains("generated") && !extra.contains("default_generated")
         || extra.contains("hidden")
         || extra.contains("auto_increment")
-        || *kind == DatabaseKind::SqlServer
-            && matches!(
-                column.data_type.to_ascii_lowercase().as_str(),
-                "timestamp" | "rowversion"
-            )
+        || is_row_version(kind, column)
 }
 
-pub fn is_non_importable_column(
-    kind: &DatabaseKind,
-    column: &crate::db::schema::TableColumn,
-) -> bool {
+fn is_row_version(kind: &DatabaseKind, column: &TableColumn) -> bool {
+    kind.engine().data().is_some_and(|data| {
+        ReadRules::is(
+            &column.data_type.to_ascii_lowercase(),
+            data.rules().reads.row_versions,
+        )
+    })
+}
+
+pub fn is_non_importable_column(kind: &DatabaseKind, column: &TableColumn) -> bool {
     let extra = column.extra.to_ascii_lowercase();
     extra.contains("computed")
         || extra.contains("hidden")
         || extra.contains("generated")
             && !extra.contains("default_generated")
             && !extra.contains("identity")
-        || *kind == DatabaseKind::SqlServer
-            && (extra.contains("identity")
-                || matches!(
-                    column.data_type.to_ascii_lowercase().as_str(),
-                    "timestamp" | "rowversion"
-                ))
-        || *kind == DatabaseKind::Postgres && extra.starts_with("generated always as identity")
+        || is_row_version(kind, column)
+        || kind
+            .engine()
+            .data()
+            .is_some_and(|data| data.refuses_value(column))
 }
 
 pub struct InferredTable {
     kind: DatabaseKind,
     fields: String,
+    suffix: &'static str,
 }
 
 impl InferredTable {
@@ -69,29 +81,33 @@ impl InferredTable {
             "CREATE TABLE {} (\n  {}\n){};",
             table_identifier(&self.kind, name),
             self.fields,
-            if self.kind == DatabaseKind::Mysql {
-                " ENGINE=InnoDB"
-            } else {
-                ""
-            }
+            self.suffix
         )
     }
 }
 
 pub fn infer_table(kind: &DatabaseKind, data: &ImportData) -> Result<InferredTable> {
-    anyhow::ensure!(!data.columns.is_empty(), "导入文件没有列名");
+    let rules = kind.data()?.rules();
+    let types = &rules.types;
+    anyhow::ensure!(!data.columns.is_empty(), tr("导入文件没有列名"));
     let mut seen = std::collections::BTreeSet::new();
     for name in &data.columns {
         anyhow::ensure!(
             !name.trim().is_empty() && !name.contains(char::from(0)),
-            "文件中存在空白或无效的列名"
+            tr("文件中存在空白或无效的列名")
         );
-        let key = if *kind == DatabaseKind::Postgres {
+        let key = if rules.case_sensitive_names {
             name.clone()
         } else {
             name.to_lowercase()
         };
-        anyhow::ensure!(seen.insert(key), "文件中有重名列 · {name}");
+        anyhow::ensure!(
+            seen.insert(key),
+            tf!(
+                "文件中有重名列 · {name}",
+                "The file has duplicate columns · {name}"
+            )
+        );
     }
     let quote = |name: &str| quote_identifier(kind, name);
     let fields = data
@@ -138,87 +154,31 @@ pub fn infer_table(kind: &DatabaseKind, data: &ImportData) -> Result<InferredTab
                 all_numeric &= text.parse::<f64>().is_ok();
                 all_json &= serde_json::from_str::<serde_json::Value>(&text).is_ok();
             }
-            let ty = if binary {
-                match kind {
-                    DatabaseKind::Postgres => "BYTEA",
-                    DatabaseKind::Mysql => "LONGBLOB",
-                    DatabaseKind::SqlServer => "VARBINARY(MAX)",
-                    _ => "BLOB",
-                }
-                .to_string()
-            } else if !seen {
-                if *kind == DatabaseKind::SqlServer {
-                    "NVARCHAR(MAX)".to_string()
-                } else {
-                    "TEXT".to_string()
-                }
-            } else if all_bool {
-                match kind {
-                    DatabaseKind::Postgres => "BOOLEAN".to_string(),
-                    DatabaseKind::SqlServer => "BIT".to_string(),
-                    _ => "INTEGER".to_string(),
-                }
-            } else if all_integer {
-                if all_i64 {
-                    match kind {
-                        DatabaseKind::Mysql => "BIGINT".to_string(),
-                        DatabaseKind::Postgres => "BIGINT".to_string(),
-                        DatabaseKind::SqlServer => "BIGINT".to_string(),
-                        _ => "INTEGER".to_string(),
-                    }
-                } else {
-                    match kind {
-                        DatabaseKind::Mysql if max_integer_precision <= 65 => {
-                            format!("DECIMAL({max_integer_precision},0)")
-                        }
-                        DatabaseKind::Postgres => "NUMERIC".to_string(),
-                        DatabaseKind::SqlServer if max_integer_precision <= 38 => {
-                            format!("DECIMAL({max_integer_precision},0)")
-                        }
-                        DatabaseKind::Mysql => "LONGTEXT".to_string(),
-                        DatabaseKind::SqlServer | DatabaseKind::Sqlite => "TEXT".to_string(),
-                        _ => "TEXT".to_string(),
-                    }
-                }
+            let exact = if all_integer {
+                (types.exact)(max_integer_precision, 0)
             } else if all_plain_decimal {
-                let decimal_precision = max_decimal_integer_digits + max_decimal_scale;
-                match kind {
-                    DatabaseKind::Mysql if decimal_precision <= 65 && max_decimal_scale <= 30 => {
-                        format!(
-                            "DECIMAL({},{})",
-                            decimal_precision.max(1),
-                            max_decimal_scale
-                        )
-                    }
-                    DatabaseKind::Postgres => "NUMERIC".to_string(),
-                    DatabaseKind::SqlServer if decimal_precision <= 38 => format!(
-                        "DECIMAL({},{})",
-                        decimal_precision.max(1),
-                        max_decimal_scale
-                    ),
-                    DatabaseKind::Mysql => "LONGTEXT".to_string(),
-                    DatabaseKind::SqlServer | DatabaseKind::Sqlite => "TEXT".to_string(),
-                    _ => "TEXT".to_string(),
-                }
-            } else if all_numeric {
-                match kind {
-                    DatabaseKind::SqlServer => "NVARCHAR(MAX)".to_string(),
-                    _ => "TEXT".to_string(),
-                }
-            } else if all_json {
-                match kind {
-                    DatabaseKind::Postgres => "JSONB".to_string(),
-                    DatabaseKind::Mysql => "JSON".to_string(),
-                    DatabaseKind::SqlServer => "NVARCHAR(MAX)".to_string(),
-                    _ => "TEXT".to_string(),
-                }
+                (types.exact)(
+                    max_decimal_integer_digits + max_decimal_scale,
+                    max_decimal_scale,
+                )
             } else {
-                match kind {
-                    DatabaseKind::Mysql => "LONGTEXT".to_string(),
-                    DatabaseKind::Postgres => "TEXT".to_string(),
-                    DatabaseKind::SqlServer => "NVARCHAR(MAX)".to_string(),
-                    _ => "TEXT".to_string(),
-                }
+                None
+            };
+            // Only a sample decides the type, so everything else becomes text.
+            let ty = if binary {
+                types.binary.to_owned()
+            } else if !seen {
+                types.unknown.to_owned()
+            } else if all_bool {
+                types.flag.to_owned()
+            } else if all_integer && all_i64 {
+                types.integer.to_owned()
+            } else if let Some(exact) = exact {
+                exact
+            } else if all_json && !all_numeric {
+                types.json.to_owned()
+            } else {
+                types.text.to_owned()
             };
             format!("{} {ty}", quote(name))
         })
@@ -227,6 +187,7 @@ pub fn infer_table(kind: &DatabaseKind, data: &ImportData) -> Result<InferredTab
     Ok(InferredTable {
         kind: kind.clone(),
         fields,
+        suffix: rules.table_suffix,
     })
 }
 
@@ -307,14 +268,27 @@ pub fn default_mapping(
     source: &[String],
     schema: &TableSchema,
 ) -> Vec<Option<String>> {
+    let writable = || {
+        schema
+            .columns
+            .iter()
+            .filter(|target| !is_generated_column(kind, target))
+    };
     source
         .iter()
         .map(|column| {
-            schema
-                .columns
-                .iter()
-                .find(|target| target.name == *column && !is_generated_column(kind, target))
-                .map(|target| target.name.clone())
+            if let Some(target) = writable().find(|target| target.name == *column) {
+                return Some(target.name.clone());
+            }
+            // Servers fold unquoted names, so `id` in a file usually means `ID` in the table.
+            let same = |name: &str| name.to_lowercase() == column.to_lowercase();
+            let mut similar = writable().filter(|target| same(&target.name));
+            match (similar.next(), similar.next()) {
+                (Some(target), None) if source.iter().filter(|name| same(name)).count() == 1 => {
+                    Some(target.name.clone())
+                }
+                _ => None,
+            }
         })
         .collect()
 }
@@ -392,7 +366,7 @@ pub fn import_error_detail(detail: &str, row_index: Option<usize>) -> String {
         .filter(|(index, _)| index.parse::<usize>().is_ok())
         .map_or(detail, |(_, error)| error.trim_start());
     let row = match row_index {
-        Some(n) if !detail.starts_with("第 ") => format!("第 {} 行 · ", n + 1),
+        Some(n) if !detail.starts_with(tr("第 ")) => tf!("第 {} 行 · ", "Row {} · ", n + 1),
         _ => String::new(),
     };
     if let Some(constraint) = detail.strip_prefix("UNIQUE constraint failed: ") {
@@ -400,13 +374,19 @@ pub fn import_error_detail(detail: &str, row_index: Option<usize>) -> String {
             .split(": Error code ")
             .next()
             .unwrap_or(constraint);
-        format!("{row}唯一键冲突 · {field}")
+        tf!(
+            "{row}唯一键冲突 · {field}",
+            "{row}unique key conflict · {field}"
+        )
     } else if detail.contains("duplicate key value violates unique constraint")
         || detail.contains("Duplicate entry ")
         || detail.contains("Violation of PRIMARY KEY constraint")
         || detail.contains("Violation of UNIQUE KEY constraint")
     {
-        format!("{row}唯一键冲突 · {detail}")
+        tf!(
+            "{row}唯一键冲突 · {detail}",
+            "{row}unique key conflict · {detail}"
+        )
     } else {
         format!("{row}{detail}")
     }
@@ -444,7 +424,7 @@ pub fn error_row_index(detail: &str, row_count: usize) -> Option<usize> {
 /// Normalize one source value before either a file import or data transfer.
 pub(crate) fn checked_value(
     kind: &DatabaseKind,
-    field: &crate::db::schema::TableColumn,
+    field: &TableColumn,
     value: &DbValue,
     row: usize,
 ) -> Result<DbValue> {
@@ -457,7 +437,7 @@ pub(crate) fn checked_value(
         )
     }
     validate_numeric_value(kind, field, &v)
-        .with_context(|| format!("第 {row} 行 · 字段 {}", field.name))?;
+        .with_context(|| tf!("第 {row} 行 · 字段 {}", "Row {row} · column {}", field.name))?;
     validate_temporal_import_value(kind, field, &v, row)?;
     validate_json_import_value(kind, field, &v, row)?;
     Ok(v)
@@ -471,11 +451,7 @@ pub fn build_insert_statements(
     schema: &TableSchema,
     strategy: ConflictStrategy,
 ) -> Result<Vec<String>> {
-    if *kind == DatabaseKind::MongoDb {
-        anyhow::bail!(
-            "MongoDB import uses document operations and cannot generate SQL INSERT statements"
-        );
-    }
+    let data = kind.data()?;
     if columns.is_empty() {
         anyhow::bail!("Select at least one mapped column");
     }
@@ -515,120 +491,115 @@ pub fn build_insert_statements(
             .collect::<Result<Vec<_>>>()?;
         let values = converted_row
             .iter()
-            .map(|value| sql_literal(value, kind))
-            .collect::<Vec<_>>()
-            .join(", ");
-        if *kind == DatabaseKind::SqlServer && strategy != ConflictStrategy::Abort {
-            let primary_keys = schema
-                .columns
-                .iter()
-                .filter(|column| column.primary_key)
-                .map(|column| column.name.clone())
-                .collect::<Vec<_>>();
-            if primary_keys.is_empty()
-                || primary_keys
-                    .iter()
-                    .any(|primary_key| !columns.contains(primary_key))
-            {
-                anyhow::bail!(
-                    "SQL Server ignore/replace requires every primary-key column to be mapped"
-                );
-            }
-            let predicate = primary_keys
-                .iter()
-                .map(|column| format!("target.{} = source.{}", quote(column), quote(column)))
-                .collect::<Vec<_>>()
-                .join(" AND ");
-            let source_values = columns
-                .iter()
-                .map(|column| format!("source.{}", quote(column)))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let updates = if strategy == ConflictStrategy::Replace {
-                columns
-                    .iter()
-                    .filter(|column| !primary_keys.contains(column))
-                    .map(|column| format!("{0} = source.{0}", quote(column)))
-                    .collect::<Vec<_>>()
-            } else {
-                Vec::new()
-            };
-            let matched = if updates.is_empty() {
-                String::new()
-            } else {
-                format!(" WHEN MATCHED THEN UPDATE SET {}", updates.join(", "))
-            };
-            statements.push(format!(
-                "MERGE {target} WITH (HOLDLOCK) AS target USING (VALUES ({values})) AS source \
-                 ({column_sql}) ON {predicate}{matched} WHEN NOT MATCHED THEN INSERT \
-                 ({column_sql}) VALUES ({source_values});"
-            ));
-            continue;
-        }
-        let mut prefix = "INSERT";
-        let mut suffix = String::new();
-        match (kind, strategy) {
-            (_, ConflictStrategy::Abort) => {}
-            (DatabaseKind::Mysql, ConflictStrategy::Ignore) => prefix = "INSERT IGNORE",
-            (DatabaseKind::Mysql, ConflictStrategy::Replace) => prefix = "REPLACE",
-            (DatabaseKind::Postgres | DatabaseKind::Sqlite, ConflictStrategy::Ignore) => {
-                suffix = " ON CONFLICT DO NOTHING".into();
-            }
-            (DatabaseKind::Postgres | DatabaseKind::Sqlite, ConflictStrategy::Replace) => {
-                let keys = schema
-                    .columns
-                    .iter()
-                    .filter(|column| column.primary_key && columns.contains(&column.name))
-                    .map(|column| column.name.clone())
-                    .collect::<Vec<_>>();
-                let primary_key_count = schema
-                    .columns
-                    .iter()
-                    .filter(|column| column.primary_key)
-                    .count();
-                if primary_key_count == 0 || keys.len() != primary_key_count {
-                    anyhow::bail!("Replace requires every primary-key column to be mapped");
+            .map(|value| data.stored_literal(value))
+            .collect::<Vec<_>>();
+        let plain = |verb: &str, suffix: &str| {
+            data.declared(format!(
+                "{verb} INTO {target} ({column_sql}) VALUES ({}){suffix}",
+                values.join(", ")
+            ))
+        };
+        statements.push(if strategy == ConflictStrategy::Abort {
+            plain("INSERT", "")
+        } else {
+            match data.rules().conflicts {
+                Conflicts::Verbs { ignore, replace } => plain(
+                    if strategy == ConflictStrategy::Ignore {
+                        ignore
+                    } else {
+                        replace
+                    },
+                    "",
+                ),
+                Conflicts::Clause => {
+                    plain("INSERT", &conflict_clause(kind, columns, schema, strategy)?)
                 }
-                let updates = columns
-                    .iter()
-                    .filter(|column| !keys.contains(column))
-                    .map(|column| format!("{} = excluded.{}", quote(column), quote(column)))
-                    .collect::<Vec<_>>();
-                if updates.is_empty() {
-                    suffix = " ON CONFLICT DO NOTHING".into();
-                } else {
-                    let target = keys
-                        .iter()
-                        .map(|column| quote(column))
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    suffix = format!(
-                        " ON CONFLICT ({target}) DO UPDATE SET {}",
-                        updates.join(", ")
-                    );
+                Conflicts::Merge => merge_row(kind, &target, columns, &values, schema, strategy)?,
+                Conflicts::Unsupported => {
+                    anyhow::bail!(tr("无法为该数据库生成冲突处理语句"))
                 }
             }
-            (DatabaseKind::Clickhouse, ConflictStrategy::Ignore | ConflictStrategy::Replace) => {
-                anyhow::bail!(
-                    "ClickHouse import does not support generic ignore/replace conflict strategies"
-                )
-            }
-            (DatabaseKind::Redis, ConflictStrategy::Ignore | ConflictStrategy::Replace) => {
-                anyhow::bail!("Redis does not support SQL import conflict strategies")
-            }
-            (DatabaseKind::SqlServer, ConflictStrategy::Ignore | ConflictStrategy::Replace) => {
-                unreachable!("SQL Server conflict strategies are generated above")
-            }
-            (DatabaseKind::Odbc, _) => anyhow::bail!("通用 ODBC 连接仅支持作为导入源"),
-            (DatabaseKind::MongoDb, ConflictStrategy::Ignore | ConflictStrategy::Replace) => {
-                anyhow::bail!("MongoDB does not support generic SQL import conflict strategies")
-            }
-        }
-        statements.push(format!(
-            "{prefix} INTO {target} ({column_sql}) VALUES ({values}){suffix}"
-        ));
+        });
     }
     Ok(statements)
+}
+
+fn primary_keys(schema: &TableSchema) -> Vec<&String> {
+    schema
+        .columns
+        .iter()
+        .filter(|column| column.primary_key)
+        .map(|column| &column.name)
+        .collect()
+}
+
+fn conflict_clause(
+    kind: &DatabaseKind,
+    columns: &[String],
+    schema: &TableSchema,
+    strategy: ConflictStrategy,
+) -> Result<String> {
+    const IGNORE: &str = " ON CONFLICT DO NOTHING";
+    if strategy == ConflictStrategy::Ignore {
+        return Ok(IGNORE.into());
+    }
+    let keys = primary_keys(schema);
+    if keys.is_empty() || keys.iter().any(|key| !columns.contains(key)) {
+        anyhow::bail!("Replace requires every primary-key column to be mapped");
+    }
+    let quote = |name: &String| quote_identifier(kind, name);
+    let updates = columns
+        .iter()
+        .filter(|column| !keys.contains(column))
+        .map(|column| format!("{0} = excluded.{0}", quote(column)))
+        .collect::<Vec<_>>();
+    if updates.is_empty() {
+        return Ok(IGNORE.into());
+    }
+    let target = keys.into_iter().map(quote).collect::<Vec<_>>().join(", ");
+    Ok(format!(
+        " ON CONFLICT ({target}) DO UPDATE SET {}",
+        updates.join(", ")
+    ))
+}
+
+fn merge_row(
+    kind: &DatabaseKind,
+    target: &str,
+    columns: &[String],
+    values: &[String],
+    schema: &TableSchema,
+    strategy: ConflictStrategy,
+) -> Result<String> {
+    let keys = primary_keys(schema);
+    if keys.is_empty() || keys.iter().any(|key| !columns.contains(key)) {
+        anyhow::bail!(tr("忽略或替换冲突行时，需要映射全部主键字段"));
+    }
+    let quote = |name: &String| quote_identifier(kind, name);
+    let predicate = keys
+        .iter()
+        .map(|key| format!("target.{0} = source.{0}", quote(key)))
+        .collect::<Vec<_>>()
+        .join(" AND ");
+    let updates = columns
+        .iter()
+        .filter(|column| strategy == ConflictStrategy::Replace && !keys.contains(column))
+        .map(|column| format!("{0} = source.{0}", quote(column)))
+        .collect::<Vec<_>>();
+    let matched = if updates.is_empty() {
+        String::new()
+    } else {
+        format!(" WHEN MATCHED THEN UPDATE SET {}", updates.join(", "))
+    };
+    kind.data()?
+        .merge(&Merge {
+            target,
+            columns: &columns.iter().map(quote).collect::<Vec<_>>(),
+            values,
+            predicate: &predicate,
+            matched: &matched,
+        })
+        .with_context(|| tr("无法为该数据库生成冲突处理语句"))
 }
 
 pub(crate) fn key_predicate(
@@ -639,21 +610,26 @@ pub(crate) fn key_predicate(
 ) -> Result<String> {
     anyhow::ensure!(
         columns.len() == original.len(),
-        "记录与表格列不一致，请刷新后重试"
+        tr("记录与表格列不一致，请刷新后重试")
     );
     let mut keys = Vec::new();
     for column in schema.columns.iter().filter(|c| c.primary_key) {
         let name = &column.name;
-        let index = columns
-            .iter()
-            .position(|c| c == name)
-            .ok_or_else(|| anyhow::anyhow!("记录缺少主键字段 {name}，请刷新表格"))?;
+        let index = columns.iter().position(|c| c == name).ok_or_else(|| {
+            anyhow::anyhow!(tf!(
+                "记录缺少主键字段 {name}，请刷新表格",
+                "The record has no primary key column {name}. Refresh the table"
+            ))
+        })?;
         let value = &original[index];
         // SQLite rowid tables may accept nulls in non-integer or composite
         // primary keys. IS NULL can then match several unrelated rows.
         anyhow::ensure!(
             !matches!(value, DbValue::Null),
-            "主键字段 {name} 为空，无法唯一定位该行"
+            tf!(
+                "主键字段 {name} 为空，无法唯一定位该行",
+                "Primary key column {name} is null, so the row cannot be identified"
+            )
         );
         keys.push(format!(
             "{} = {}",
@@ -663,7 +639,7 @@ pub(crate) fn key_predicate(
     }
     anyhow::ensure!(
         !keys.is_empty(),
-        "此表没有主键，无法唯一定位要修改或删除的行"
+        tr("此表没有主键，无法唯一定位要修改或删除的行")
     );
     Ok(keys.join(" AND "))
 }
@@ -677,30 +653,33 @@ fn row_predicate(
     original: &[DbValue],
     schema: &TableSchema,
 ) -> Result<String> {
+    let data = kind.data()?;
     let mut predicate = key_predicate(kind, names, original, schema)?;
     for (name, value) in names.iter().zip(original) {
         let field = schema
             .columns
             .iter()
             .find(|c| &c.name == name)
-            .with_context(|| format!("字段 {name} 已不存在，请刷新表格"))?;
+            .with_context(|| {
+                tf!(
+                    "字段 {name} 已不存在，请刷新表格",
+                    "Column {name} no longer exists. Refresh the table"
+                )
+            })?;
         if field.primary_key && !matches!(value, DbValue::Text(_) | DbValue::Json(_)) {
             continue;
         }
         let col = quote_identifier(kind, name);
-        let ty = field
-            .data_type
-            .split(['(', ' '])
-            .next()
-            .unwrap_or("")
-            .to_ascii_lowercase();
         let mut literal = sql_literal(value, kind);
         if let DbValue::Float(v) = value
             && !v.is_finite()
         {
             anyhow::ensure!(
-                *kind == DatabaseKind::Postgres,
-                "字段 {name} 含有无法精确核对的非有限数值"
+                data.rules().stores_non_finite,
+                tf!(
+                    "字段 {name} 含有无法精确核对的非有限数值",
+                    "Column {name} has a non-finite number that cannot be compared exactly"
+                )
             );
             literal = if v.is_nan() {
                 "'NaN'"
@@ -711,42 +690,10 @@ fn row_predicate(
             }
             .into();
         }
-        let condition = match (kind, value) {
-            (_, DbValue::Null) => format!("{col} IS NULL"),
-            (DatabaseKind::Sqlite, DbValue::Text(_) | DbValue::Json(_)) => {
-                format!("{col} COLLATE BINARY = {literal}")
-            }
-            (DatabaseKind::Postgres, DbValue::Json(_) | DbValue::Text(_))
-                if matches!(
-                    ty.as_str(),
-                    "json" | "text" | "varchar" | "citext" | "character" | "name"
-                ) =>
-            {
-                format!(r#"{col}::text COLLATE "C" = {literal}"#)
-            }
-            // MySQL's native JSON driver can reformat whitespace. Compare
-            // parsed JSON. MariaDB exposes the same column as LONGTEXT.
-            (DatabaseKind::Mysql, DbValue::Json(_)) if ty == "json" => {
-                format!("{col} = CAST({literal} AS JSON)")
-            }
-            (DatabaseKind::Mysql, DbValue::Text(_) | DbValue::Json(_)) => {
-                format!("CAST(CONVERT({col} USING utf8mb4) AS BINARY) = CAST({literal} AS BINARY)")
-            }
-            (DatabaseKind::SqlServer, DbValue::Text(_) | DbValue::Json(_))
-                if matches!(
-                    ty.as_str(),
-                    "text" | "ntext" | "varchar" | "nvarchar" | "char" | "nchar" | "xml"
-                ) =>
-            {
-                format!(
-                    "CONVERT(VARBINARY(MAX),CONVERT(NVARCHAR(MAX),{col})) = \
-                     CONVERT(VARBINARY(MAX),{literal})"
-                )
-            }
-            (DatabaseKind::SqlServer, DbValue::Bytes(_)) if ty == "image" => {
-                format!("CONVERT(VARBINARY(MAX),{col}) = {literal}")
-            }
-            _ => format!("{col} = {literal}"),
+        let condition = if matches!(value, DbValue::Null) {
+            format!("{col} IS NULL")
+        } else {
+            data.matches(&col, &field.data_type, value, &literal)
         };
         predicate.push_str(" AND ");
         predicate.push_str(&condition);
@@ -762,7 +709,10 @@ pub fn build_update_row_statement(
     updated: &[DbValue],
     schema: &TableSchema,
 ) -> Result<String> {
-    anyhow::ensure!(columns.len() == updated.len(), "修改后的记录与表格列不一致");
+    anyhow::ensure!(
+        columns.len() == updated.len(),
+        tr("修改后的记录与表格列不一致")
+    );
     let predicates = row_predicate(kind, columns, original, schema)?;
     let mut assignments = Vec::new();
     for (name, (old, new)) in columns.iter().zip(original.iter().zip(updated)) {
@@ -773,27 +723,35 @@ pub fn build_update_row_statement(
             .columns
             .iter()
             .find(|field| field.name == *name)
-            .ok_or_else(|| anyhow::anyhow!("字段 {name} 已不存在，请刷新表格"))?;
+            .ok_or_else(|| {
+                anyhow::anyhow!(tf!(
+                    "字段 {name} 已不存在，请刷新表格",
+                    "Column {name} no longer exists. Refresh the table"
+                ))
+            })?;
         anyhow::ensure!(
             !is_non_importable_column(kind, field),
-            "字段 {name} 由数据库生成，不能直接修改"
+            tf!(
+                "字段 {name} 由数据库生成，不能直接修改",
+                "The database generates column {name}. It cannot be changed directly"
+            )
         );
         anyhow::ensure!(
             field.nullable || !matches!(new, DbValue::Null),
-            "字段 {name} 不能为空"
+            tf!("字段 {name} 不能为空", "Column {name} cannot be null")
         );
         assignments.push(format!(
             "{} = {}",
             quote_identifier(kind, name),
-            sql_literal(new, kind)
+            stored_literal(new, kind)
         ));
     }
-    anyhow::ensure!(!assignments.is_empty(), "此行没有待提交的修改");
-    Ok(format!(
+    anyhow::ensure!(!assignments.is_empty(), tr("此行没有待提交的修改"));
+    Ok(kind.data()?.declared(format!(
         "UPDATE {} SET {} WHERE {predicates}",
         table_identifier(kind, table),
         assignments.join(", ")
-    ))
+    )))
 }
 
 pub fn build_delete_row_statement(
@@ -804,35 +762,28 @@ pub fn build_delete_row_statement(
     schema: &TableSchema,
 ) -> Result<String> {
     let predicates = row_predicate(kind, columns, original, schema)?;
-    Ok(format!(
+    Ok(kind.data()?.declared(format!(
         "DELETE FROM {} WHERE {predicates}",
         table_identifier(kind, table)
-    ))
+    )))
 }
 
 pub(crate) fn validate_numeric_value(
     kind: &DatabaseKind,
-    column: &crate::db::schema::TableColumn,
+    column: &TableColumn,
     value: &DbValue,
 ) -> Result<()> {
     if matches!(value, DbValue::Null | DbValue::Bytes(_) | DbValue::Json(_)) {
         return Ok(());
     }
     let data_type = column.data_type.to_ascii_lowercase();
-    let base = data_type
-        .split('(')
-        .next()
-        .unwrap_or(&data_type)
-        .split_whitespace()
-        .next()
-        .unwrap_or_default();
-    if *kind == DatabaseKind::Mysql
-        && (data_type.contains("unsigned") || data_type.contains("zerofill"))
+    let reads = &kind.data()?.rules().reads;
+    if reads.has_unsigned(&data_type)
         && numeric_import_text(value).is_some_and(|text| text.trim().starts_with('-'))
     {
-        anyhow::bail!("该字段是无符号类型，不能输入负数");
+        anyhow::bail!(tr("该字段是无符号类型，不能输入负数"));
     }
-    if let Some((bits, unsigned)) = integer_type(kind, base, &data_type) {
+    if let Some((bits, unsigned)) = reads.integer(&data_type) {
         let text = numeric_import_text(value).unwrap_or_default();
         let parsed = text
             .trim()
@@ -841,27 +792,35 @@ pub(crate) fn validate_numeric_value(
             .filter(|_| is_integer_text(text.trim()));
         let range = integer_range(bits, unsigned);
         if !parsed.is_some_and(|number| range.0 <= number && number <= range.1) {
-            anyhow::bail!("请输入 {} 至 {} 之间的整数", range.0, range.1);
+            anyhow::bail!(tf!(
+                "请输入 {} 至 {} 之间的整数",
+                "Enter an integer from {} to {}",
+                range.0,
+                range.1
+            ));
         }
         return Ok(());
     }
-    if matches!(base, "decimal" | "numeric") {
+    if ReadRules::is(&data_type, reads.decimals) {
         let Some(text) = numeric_import_text(value) else {
             return Ok(());
         };
         let Some((integer_digits, _fraction_digits, effective_scale)) = decimal_shape(&text) else {
-            anyhow::bail!("请输入有效的小数，不支持科学计数法");
+            anyhow::bail!(tr("请输入有效的小数，不支持科学计数法"));
         };
         if let Some((precision, scale)) = decimal_type_params(&data_type) {
             let integer_capacity = precision.saturating_sub(scale);
             if effective_scale > scale || integer_digits > integer_capacity {
-                anyhow::bail!("输入值超出 DECIMAL({precision},{scale}) 的精度范围");
+                anyhow::bail!(tf!(
+                    "输入值超出 DECIMAL({precision},{scale}) 的精度范围",
+                    "The value does not fit in DECIMAL({precision},{scale})"
+                ));
             }
         }
-        if *kind == DatabaseKind::Sqlite && matches!(base, "numeric" | "decimal") {
+        if reads.inexact_decimals {
             let significant_digits = integer_digits + effective_scale;
             if significant_digits > 15 {
-                anyhow::bail!("此数值超出 SQLite NUMERIC 的精确范围，请使用 TEXT 字段");
+                anyhow::bail!(tr("此数值超出 SQLite NUMERIC 的精确范围，请使用 TEXT 字段"));
             }
         }
     }
@@ -870,7 +829,7 @@ pub(crate) fn validate_numeric_value(
 
 fn validate_temporal_import_value(
     kind: &DatabaseKind,
-    column: &crate::db::schema::TableColumn,
+    column: &TableColumn,
     value: &DbValue,
     row_number: usize,
 ) -> Result<()> {
@@ -878,7 +837,10 @@ fn validate_temporal_import_value(
         return Ok(());
     }
     let data_type = column.data_type.to_ascii_lowercase();
+    let data = kind.data()?;
+    let reads = &data.rules().reads;
     let is_datetime = data_type.starts_with("timestamp")
+        || reads.date_has_time && data_type == "date"
         || data_type.contains("datetime")
         || data_type.starts_with("smalldatetime");
     let is_date = !is_datetime && data_type.starts_with("date");
@@ -897,7 +859,8 @@ fn validate_temporal_import_value(
     };
     let has_timezone = data_type.contains("with time zone")
         || data_type.contains("datetimeoffset")
-        || *kind == DatabaseKind::Mysql && data_type.starts_with("timestamp");
+        || data_type.contains("with local time zone")
+        || reads.timestamp_is_zoned && data_type.starts_with("timestamp");
     let valid = if is_date {
         chrono::NaiveDate::parse_from_str(raw, "%Y-%m-%d").is_ok()
     } else if is_time {
@@ -922,7 +885,7 @@ fn validate_temporal_import_value(
                 .iter()
                 .any(|format| chrono::NaiveDateTime::parse_from_str(raw, format).is_ok()))
     };
-    if !valid {
+    if !valid && !data.reads_date_time(&data_type, raw) {
         let expected = if is_date {
             "YYYY-MM-DD"
         } else if has_timezone {
@@ -937,17 +900,15 @@ fn validate_temporal_import_value(
             column.name
         );
     }
-    if *kind != DatabaseKind::Sqlite {
-        let precision = temporal_fractional_precision(kind, &data_type);
-        if fractional_second_scale(raw) > precision {
-            anyhow::bail!(
-                "Row {row_number}, column {} exceeds its {precision}-digit fractional-second \
-                 precision",
-                column.name
-            );
-        }
+    if let Some(precision) = fraction_digits(reads, &data_type)
+        && fractional_second_scale(raw) > precision
+    {
+        anyhow::bail!(
+            "Row {row_number}, column {} exceeds its {precision}-digit fractional-second precision",
+            column.name
+        );
     }
-    if *kind == DatabaseKind::SqlServer && data_type.starts_with("smalldatetime") {
+    if ReadRules::is(&data_type, reads.whole_minutes) {
         let datetime = [
             "%Y-%m-%d %H:%M:%S%.f",
             "%Y-%m-%dT%H:%M:%S%.f",
@@ -960,7 +921,7 @@ fn validate_temporal_import_value(
             chrono::Timelike::second(&datetime) != 0 || chrono::Timelike::nanosecond(&datetime) != 0
         }) {
             anyhow::bail!(
-                "Row {row_number}, column {} smalldatetime values must have zero seconds",
+                "Row {row_number}, column {} values must have zero seconds",
                 column.name
             );
         }
@@ -970,7 +931,7 @@ fn validate_temporal_import_value(
 
 fn validate_json_import_value(
     kind: &DatabaseKind,
-    column: &crate::db::schema::TableColumn,
+    column: &TableColumn,
     value: &DbValue,
     row_number: usize,
 ) -> Result<()> {
@@ -978,11 +939,7 @@ fn validate_json_import_value(
         return Ok(());
     }
     let data_type = column.data_type.to_ascii_lowercase();
-    let is_json = match kind {
-        DatabaseKind::Mysql => data_type.starts_with("json"),
-        DatabaseKind::Postgres => matches!(data_type.as_str(), "json" | "jsonb"),
-        _ => false,
-    };
+    let is_json = ReadRules::is(&data_type, kind.data()?.rules().reads.json);
     if !is_json {
         return Ok(());
     }
@@ -1003,28 +960,15 @@ fn validate_json_import_value(
     Ok(())
 }
 
-fn temporal_fractional_precision(kind: &DatabaseKind, data_type: &str) -> usize {
-    if let Some((_, parameters)) = data_type.split_once('(')
-        && let Some(precision) = parameters
-            .split_once(')')
-            .and_then(|(precision, _)| precision.parse::<usize>().ok())
-    {
-        return precision;
+fn fraction_digits(reads: &ReadRules, data_type: &str) -> Option<usize> {
+    if !reads.enforces_types {
+        return None;
     }
-    match kind {
-        DatabaseKind::Mysql => 0,
-        DatabaseKind::Postgres => 6,
-        DatabaseKind::SqlServer if data_type.starts_with("smalldatetime") => 0,
-        DatabaseKind::SqlServer
-            if data_type.starts_with("datetime2")
-                || data_type.starts_with("datetimeoffset")
-                || data_type.starts_with("time") =>
-        {
-            7
-        }
-        DatabaseKind::SqlServer if data_type.starts_with("datetime") => 3,
-        _ => usize::MAX,
-    }
+    let declared = data_type
+        .split_once('(')
+        .and_then(|(_, parameters)| parameters.split_once(')'))
+        .and_then(|(precision, _)| precision.parse().ok());
+    declared.or_else(|| (reads.fraction_digits)(data_type))
 }
 
 fn fractional_second_scale(value: &str) -> usize {
@@ -1041,7 +985,7 @@ fn fractional_second_scale(value: &str) -> usize {
 
 fn coerce_boolean_import_value(
     kind: &DatabaseKind,
-    column: &crate::db::schema::TableColumn,
+    column: &TableColumn,
     value: &DbValue,
     row_number: usize,
 ) -> Result<DbValue> {
@@ -1049,25 +993,21 @@ fn coerce_boolean_import_value(
         return Ok(DbValue::Null);
     }
     let data_type = column.data_type.to_ascii_lowercase();
-    let base = data_type
-        .split('(')
-        .next()
-        .unwrap_or(&data_type)
-        .split_whitespace()
-        .next()
-        .unwrap_or_default();
-    let is_boolean = match kind {
-        DatabaseKind::Postgres => matches!(base, "bool" | "boolean"),
-        DatabaseKind::SqlServer => base == "bit",
-        DatabaseKind::Mysql => {
-            matches!(base, "bool" | "boolean")
-                || base == "tinyint" && data_type.contains("tinyint(1)")
-        }
-        DatabaseKind::Sqlite => matches!(base, "bool" | "boolean"),
-        _ => false,
-    };
-    if !is_boolean {
-        return Ok(value.clone());
+    let reads = &kind.data()?.rules().reads;
+    if !ReadRules::is(&data_type, reads.booleans) {
+        let is_number =
+            reads.integer(&data_type).is_some() || ReadRules::is(&data_type, reads.decimals);
+        // Several engines keep flags in a numeric column.
+        return Ok(match value {
+            DbValue::Bool(flag) if is_number => DbValue::Int((*flag).into()),
+            DbValue::Text(text) if is_number && text.trim().eq_ignore_ascii_case("true") => {
+                DbValue::Int(1)
+            }
+            DbValue::Text(text) if is_number && text.trim().eq_ignore_ascii_case("false") => {
+                DbValue::Int(0)
+            }
+            _ => value.clone(),
+        });
     }
     let parsed = match value {
         DbValue::Bool(value) => Some(*value),
@@ -1094,7 +1034,7 @@ fn coerce_boolean_import_value(
 
 fn coerce_binary_import_value(
     kind: &DatabaseKind,
-    column: &crate::db::schema::TableColumn,
+    column: &TableColumn,
     value: &DbValue,
     row_number: usize,
 ) -> Result<DbValue> {
@@ -1102,23 +1042,7 @@ fn coerce_binary_import_value(
         return Ok(value.clone());
     }
     let data_type = column.data_type.to_ascii_lowercase();
-    let base = data_type
-        .split('(')
-        .next()
-        .unwrap_or(&data_type)
-        .split_whitespace()
-        .next()
-        .unwrap_or_default();
-    let is_binary = match kind {
-        DatabaseKind::Mysql => matches!(
-            base,
-            "binary" | "varbinary" | "tinyblob" | "blob" | "mediumblob" | "longblob"
-        ),
-        DatabaseKind::Postgres => base == "bytea",
-        DatabaseKind::SqlServer => matches!(base, "binary" | "varbinary" | "image"),
-        DatabaseKind::Sqlite => base == "blob",
-        _ => false,
-    };
+    let is_binary = ReadRules::is(&data_type, kind.data()?.rules().reads.binaries);
     if !is_binary {
         return Ok(value.clone());
     }
@@ -1196,33 +1120,6 @@ fn coerce_binary_import_value(
     Ok(DbValue::Bytes(bytes))
 }
 
-fn integer_type(kind: &DatabaseKind, base: &str, data_type: &str) -> Option<(u32, bool)> {
-    let bits = match (kind, base) {
-        (DatabaseKind::Mysql, "tinyint") | (DatabaseKind::SqlServer, "tinyint") => 8,
-        (DatabaseKind::Mysql, "smallint")
-        | (DatabaseKind::Postgres, "smallint" | "int2")
-        | (DatabaseKind::SqlServer, "smallint") => 16,
-        (DatabaseKind::Mysql, "mediumint") => 24,
-        (DatabaseKind::Mysql, "int" | "integer")
-        | (DatabaseKind::Postgres, "int" | "integer" | "int4")
-        | (DatabaseKind::SqlServer, "int") => 32,
-        (DatabaseKind::Mysql, "bigint" | "serial")
-        | (DatabaseKind::Postgres, "bigint" | "int8" | "serial")
-        | (DatabaseKind::SqlServer, "bigint")
-        | (
-            DatabaseKind::Sqlite,
-            "tinyint" | "smallint" | "mediumint" | "int" | "integer" | "bigint",
-        ) => 64,
-        _ => return None,
-    };
-    let unsigned = match kind {
-        DatabaseKind::Mysql => data_type.contains("unsigned") || data_type.contains("zerofill"),
-        DatabaseKind::SqlServer => base == "tinyint",
-        _ => false,
-    };
-    Some((bits, unsigned))
-}
-
 fn integer_range(bits: u32, unsigned: bool) -> (i128, i128) {
     if unsigned {
         (0, (1_i128 << bits) - 1)
@@ -1270,48 +1167,35 @@ fn decimal_shape(value: &str) -> Option<(usize, usize, usize)> {
     ))
 }
 
-pub fn build_default_insert_statement(kind: &DatabaseKind, table: &str) -> String {
+pub fn build_default_insert_statement(
+    kind: &DatabaseKind,
+    table: &str,
+    schema: &TableSchema,
+) -> Result<String> {
     let target = table_identifier(kind, table);
-    match kind {
-        DatabaseKind::Mysql => format!("INSERT INTO {target} () VALUES ()"),
-        _ => format!("INSERT INTO {target} DEFAULT VALUES"),
-    }
+    kind.data()?.empty_row(&target, schema)
+}
+
+/// A literal for a value that is written to a column.
+pub(crate) fn stored_literal(value: &DbValue, kind: &DatabaseKind) -> String {
+    kind.engine().data().map_or_else(
+        || sql_literal(value, kind),
+        |data| data.stored_literal(value),
+    )
 }
 
 pub(crate) fn sql_literal(value: &DbValue, kind: &DatabaseKind) -> String {
-    match value {
-        DbValue::Null => "NULL".into(),
-        DbValue::Bool(value) => match kind {
-            DatabaseKind::Mysql | DatabaseKind::SqlServer => if *value { "1" } else { "0" }.into(),
-            _ => value.to_string(),
+    kind.engine().data().map_or_else(
+        || {
+            literal(
+                value,
+                ["false", "true"],
+                |text| kind.rules().string(text),
+                |hex| format!("X'{hex}'"),
+            )
         },
-        DbValue::Int(value) => value.to_string(),
-        DbValue::Float(value) if value.is_finite() => value.to_string(),
-        DbValue::Float(_) => "NULL".into(),
-        DbValue::Bytes(bytes) => {
-            let hex = crate::db::value::hex_bytes(bytes);
-            match kind {
-                DatabaseKind::Postgres => format!("decode('{hex}', 'hex')"),
-                DatabaseKind::SqlServer => format!("0x{hex}"),
-                _ => format!("X'{hex}'"),
-            }
-        }
-        DbValue::Text(value) | DbValue::Json(value) | DbValue::DateTime(value) => {
-            if *kind == DatabaseKind::Mysql {
-                let hex = crate::db::value::hex_bytes(value.as_bytes());
-                format!("CONVERT(X'{hex}' USING utf8mb4)")
-            } else if *kind == DatabaseKind::Sqlite && value.contains('\0') {
-                let hex = crate::db::value::hex_bytes(value.as_bytes());
-                format!("CAST(X'{hex}' AS TEXT)")
-            } else if *kind == DatabaseKind::SqlServer {
-                format!("N'{}'", value.replace('\'', "''"))
-            } else if *kind == DatabaseKind::Postgres && value.contains('\\') {
-                format!("E'{}'", value.replace('\\', "\\\\").replace('\'', "''"))
-            } else {
-                format!("'{}'", value.replace('\'', "''"))
-            }
-        }
-    }
+        |data| data.literal(value),
+    )
 }
 
 #[cfg(test)]
@@ -1394,7 +1278,7 @@ mod tests {
     #[tokio::test]
     async fn grid_transactions_roll_back_previous_edits_when_the_match_is_not_unique() -> Result<()>
     {
-        use crate::db::{DatabaseDriver, sqlite::SqliteDriver};
+        use crate::{db::DatabaseDriver, engine::sqlite::driver::SqliteDriver};
         let driver = SqliteDriver::open(":memory:")?;
         driver
             .execute_sql(
@@ -1604,7 +1488,10 @@ mod tests {
 
     #[tokio::test]
     async fn sqlite_replace_import_updates_existing_and_inserts_new_rows_atomically() {
-        use crate::db::{DatabaseDriver, PageQueryRequest, sqlite::SqliteDriver};
+        use crate::{
+            db::{DatabaseDriver, PageQueryRequest},
+            engine::sqlite::driver::SqliteDriver,
+        };
         let driver = SqliteDriver::open(":memory:").expect("open in-memory SQLite database");
         driver
             .execute_sql(

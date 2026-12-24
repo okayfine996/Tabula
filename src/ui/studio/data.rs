@@ -1,24 +1,29 @@
-use dbtools::{Sample, Source};
+use dbtools::{Sample, Source, charts::Origin};
 
 use super::*;
+use crate::i18n::{tf, tr};
 
 #[derive(Clone, Default)]
 pub(super) struct Picker {
     table: Option<String>,
+    query: Option<String>,
     limit: Option<usize>,
 }
 pub(super) struct Request {
     db: Source,
     table: String,
+    query: Option<String>,
     limit: usize,
     current: Option<QueryResultSet>,
 }
 
 impl Request {
     pub async fn load(self) -> anyhow::Result<Sample> {
-        if self.table.is_empty() {
-            let set = self.current.context("请先选择数据源或运行查询")?;
-            Ok(Sample::new("当前结果".to_string(), set, self.limit))
+        if let Some(sql) = &self.query {
+            self.db.query_sample(sql, self.limit).await
+        } else if self.table.is_empty() {
+            let set = self.current.context(tr("请先选择数据源或运行查询"))?;
+            Ok(Sample::new(tr("当前结果").to_string(), set, self.limit))
         } else {
             self.db.sample(&self.table, self.limit).await
         }
@@ -32,8 +37,30 @@ impl Picker {
     pub fn specific(table: String, count: usize) -> Self {
         Self {
             table: Some(table),
+            query: None,
             limit: Some(count),
         }
+    }
+
+    pub fn query(sql: String, count: usize) -> Self {
+        Self {
+            table: Some(String::new()),
+            query: Some(sql),
+            limit: Some(count),
+        }
+    }
+
+    pub fn sql(&self) -> Option<&str> {
+        self.query.as_deref()
+    }
+
+    /// Where the rows can be read again. `None` for the current result.
+    pub fn origin(&self, s: &Studio) -> Option<Origin> {
+        if let Some(sql) = &self.query {
+            return Some(Origin::Query(sql.clone()));
+        }
+        let table = self.table(s);
+        (!table.is_empty()).then_some(Origin::Table(table))
     }
 
     pub fn table(&self, s: &Studio) -> String {
@@ -50,6 +77,7 @@ impl Picker {
         Request {
             db: s.source(),
             table: self.table(s),
+            query: self.query.clone(),
             limit: self.limit.unwrap_or(1000),
             current: s.current.clone(),
         }
@@ -59,22 +87,25 @@ impl Picker {
         &self,
         s: &Studio,
         compact: bool,
+        slim: bool,
         cx: &Context<Studio>,
         on_change: fn(&mut Studio, Self, &mut Context<Studio>),
     ) -> Div {
         let table = self.table(s);
-        let title = if table.is_empty() {
+        let title = if self.query.is_some() {
+            tr("自定义查询").into()
+        } else if table.is_empty() {
             if s.current.is_some() {
-                "当前结果".into()
+                tr("当前结果").into()
             } else {
-                "选择数据源".into()
+                tr("选择数据源").into()
             }
         } else {
             table
         };
         let mut options = Vec::new();
         if s.current.is_some() {
-            options.push("当前结果".into());
+            options.push(tr("当前结果").into());
         }
         options.extend(s.objects.iter().cloned());
         let mut picker = self.clone();
@@ -83,15 +114,22 @@ impl Picker {
         let limits = [100usize, 1000, 5000, 10000, 50000];
         picker.limit = Some(limit);
         toolbar()
-            .child(caption("数据源"))
+            .when(!slim, |r| r.child(caption(tr("数据源"))))
             .child(choice(
                 "inspected-table",
-                if compact { 162. } else { 218. },
+                if slim {
+                    148.
+                } else if compact {
+                    162.
+                } else {
+                    218.
+                },
                 title,
                 options,
                 cx,
                 move |s, index, _, cx| {
                     let mut picker = table_picker.clone();
+                    picker.query = None;
                     picker.table = Some(
                         index
                             .checked_sub(usize::from(s.current.is_some()))
@@ -101,16 +139,19 @@ impl Picker {
                     on_change(s, picker, cx)
                 },
             ))
-            .child(caption("读取上限"))
+            .when(!slim, |r| r.child(caption(tr("读取上限"))))
             .child(choice(
                 "sample-size",
                 114.,
-                format!("{limit} 行"),
-                limits.iter().map(|n| format!("{n} 行")).collect(),
+                tf!("{limit} 行", "{limit} rows"),
+                limits.iter().map(|n| tf!("{n} 行", "{n} rows")).collect(),
                 cx,
                 move |s, i, _, cx| {
                     let mut picker = picker.clone();
-                    picker.limit = Some(limits[i]);
+                    let Some(value) = limits.get(i) else {
+                        return;
+                    };
+                    picker.limit = Some(*value);
                     on_change(s, picker, cx);
                 },
             ))

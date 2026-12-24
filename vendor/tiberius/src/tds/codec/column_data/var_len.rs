@@ -41,7 +41,14 @@ where
         Text => super::text::decode(src, collation).await?,
         NText => super::text::decode(src, None).await?,
         Image => super::image::decode(src).await?,
-        t => unimplemented!("{:?}", t),
+        // CLR types such as geography and hierarchyid arrive in their own binary format.
+        Udt => super::binary::decode(src, 0xffff).await?,
+        SSVariant => super::variant::decode(src).await?,
+        t => {
+            return Err(crate::Error::Protocol(
+                format!("column type {:?} is not supported", t).into(),
+            ))
+        }
     };
 
     Ok(res)

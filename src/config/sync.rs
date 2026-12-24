@@ -22,7 +22,10 @@ use super::{
     credentials::{self, CredentialKind},
     keyring,
 };
-use crate::local_file::{ensure_folder, read_limited, write_limited};
+use crate::{
+    i18n::tr,
+    local_file::{ensure_folder, read_limited, write_limited},
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FileStamp {
@@ -248,7 +251,7 @@ fn export_connections_unlocked(
     let mut credentials = Vec::new();
     for connection in connections.iter().filter(|item| !item.is_demo) {
         if !connection.prompt_password
-            && connection.kind != connection::DatabaseKind::Sqlite
+            && connection.kind.info().has_login()
             && let Some(secret) = keyring::get_password_if_present(&connection.id)
                 .with_context(|| format!("read Keychain password for {}", connection.name))?
         {
@@ -258,23 +261,43 @@ fn export_connections_unlocked(
                 secret,
             });
         }
-        if connection.ssh_tunnel.is_none() {
-            continue;
-        }
-        for (name, kind) in [
-            ("password", CredentialKind::SshPassword),
-            ("passphrase", CredentialKind::SshPassphrase),
-        ] {
-            if kind.active(connection)
-                && let Some(secret) = keyring::get_ssh_secret_if_present(&connection.id, name)
-                    .with_context(|| format!("read SSH {name} for {}", connection.name))?
-            {
-                credentials.push(SyncCredential {
-                    connection_id: connection.id.clone(),
-                    kind,
-                    secret,
-                });
+        if connection.ssh_tunnel.is_some() {
+            for (name, kind) in [
+                ("password", CredentialKind::SshPassword),
+                ("passphrase", CredentialKind::SshPassphrase),
+            ] {
+                if kind.active(connection)
+                    && let Some(secret) =
+                        keyring::get_ssh_secret_if_present(&connection.id, name)
+                            .with_context(|| format!("read SSH {name} for {}", connection.name))?
+                {
+                    credentials.push(SyncCredential {
+                        connection_id: connection.id.clone(),
+                        kind,
+                        secret,
+                    });
+                }
             }
+        }
+        if CredentialKind::HttpTunnelSecret.active(connection)
+            && let Some(secret) = keyring::get_tunnel_secret_if_present(&connection.id)
+                .with_context(|| format!("read HTTP tunnel secret for {}", connection.name))?
+        {
+            credentials.push(SyncCredential {
+                connection_id: connection.id.clone(),
+                kind: CredentialKind::HttpTunnelSecret,
+                secret,
+            });
+        }
+        if CredentialKind::ProxyPassword.active(connection)
+            && let Some(secret) = keyring::get_proxy_password_if_present(&connection.id)
+                .with_context(|| format!("read proxy password for {}", connection.name))?
+        {
+            credentials.push(SyncCredential {
+                connection_id: connection.id.clone(),
+                kind: CredentialKind::ProxyPassword,
+                secret,
+            });
         }
     }
     let document = SyncDocument {
@@ -353,22 +376,22 @@ fn imported_changes(
     existing: &[ConnectionConfig],
 ) -> Result<Vec<credentials::Change>> {
     anyhow::ensure!(
-        document.connections.len() <= 4096 && document.credentials.len() <= 3 * 4096,
-        "同步包中的连接或凭据过多"
+        document.connections.len() <= 4096 && document.credentials.len() <= 5 * 4096,
+        tr("同步包中的连接或凭据过多")
     );
     let mut pending = BTreeMap::new();
     for credential in &document.credentials {
         anyhow::ensure!(
             (1..=4096).contains(&credential.secret.len())
                 && !credential.secret.contains(char::from(0)),
-            "同步凭据内容无效"
+            tr("同步凭据内容无效")
         );
         let key = (credential.connection_id.as_str(), credential.kind);
         anyhow::ensure!(
             pending
                 .insert(key, SecretString::from(credential.secret.clone()))
                 .is_none(),
-            "同步包中有重复的连接凭据"
+            tr("同步包中有重复的连接凭据")
         );
     }
     let current = existing
@@ -382,13 +405,23 @@ fn imported_changes(
         let mut secret = None;
         for slot in [CredentialKind::SshPassword, CredentialKind::SshPassphrase] {
             if let Some(value) = pending.remove(&(id, slot)) {
-                anyhow::ensure!(slot.active(next), "同步包中的 SSH 凭据与认证方式不匹配");
+                anyhow::ensure!(slot.active(next), tr("同步包中的 SSH 凭据与认证方式不匹配"));
                 secret = Some(value);
             }
         }
         anyhow::ensure!(
             password.is_none() || CredentialKind::DatabasePassword.active(next),
-            "该连接不应在同步包中保存密码"
+            tr("该连接不应在同步包中保存密码")
+        );
+        let tunnel_secret = pending.remove(&(id, CredentialKind::HttpTunnelSecret));
+        anyhow::ensure!(
+            tunnel_secret.is_none() || CredentialKind::HttpTunnelSecret.active(next),
+            tr("同步包中的 HTTP 隧道凭据与配置不匹配")
+        );
+        let proxy_password = pending.remove(&(id, CredentialKind::ProxyPassword));
+        anyhow::ensure!(
+            proxy_password.is_none() || CredentialKind::ProxyPassword.active(next),
+            tr("同步包中的代理密码与配置不匹配")
         );
         changes.extend(credentials::for_edit(
             current.get(id).copied(),
@@ -396,8 +429,14 @@ fn imported_changes(
             password,
             secret,
         ));
+        changes.extend(credentials::for_transport_edit(
+            current.get(id).copied(),
+            next,
+            tunnel_secret,
+            proxy_password,
+        ));
     }
-    anyhow::ensure!(pending.is_empty(), "同步包中的凭据缺少对应的连接");
+    anyhow::ensure!(pending.is_empty(), tr("同步包中的凭据缺少对应的连接"));
     Ok(changes)
 }
 

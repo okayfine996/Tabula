@@ -12,8 +12,12 @@ repos:
       - id: check-symlinks
       - id: check-yaml
       - id: end-of-file-fixer
+        # Vendored sources are checked by fingerprint, so they must stay as published.
+        exclude: ^vendor/
       - id: mixed-line-ending
       - id: trailing-whitespace
+        # Vendored sources are checked by fingerprint, so they must stay as published.
+        exclude: ^vendor/
   - repo: local
     hooks:
       - id: cargo-fmt
@@ -53,8 +57,8 @@ repos:
         pass_filenames: false
       - id: cargo-test
         name: cargo test
-        description: unit test for the project
-        entry: bash -c 'cargo nextest run --workspace --all-features --run-ignored all'
+        description: Run the local tests. Ignored tests need database servers, see `make test-docker`.
+        entry: bash -c 'cargo nextest run --workspace --all-features'
         language: system
         files: \.rs$
         pass_filenames: false

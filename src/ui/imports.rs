@@ -1,10 +1,13 @@
 //! Map source data, validate it and commit a transactional import.
 use super::*;
-use crate::state::QueryOutcome;
+use crate::{
+    i18n::{tf, tr},
+    state::QueryOutcome,
+};
 
 impl Workspace {
     pub(super) fn load_import_preview(&mut self, path: std::path::PathBuf, cx: &mut Context<Self>) {
-        self.map_import(path, None, Default::default(), cx);
+        self.start_file_import(path, false, cx);
     }
 
     pub(super) fn map_import(
@@ -16,11 +19,11 @@ impl Workspace {
     ) {
         let (Some(active), Some(table)) = (self.active.clone(), self.selected_table.lock().clone())
         else {
-            *self.notice.lock() = "导入前请先选择目标表".into();
+            *self.notice.lock() = tr("导入前请先选择目标表").into();
             return;
         };
         if self.is_running || self.is_importing || self.export_cancel.is_some() {
-            *self.notice.lock() = "请等待当前操作完成".into();
+            *self.notice.lock() = tr("请等待当前操作完成").into();
             return;
         }
         let kind = active.config.kind.clone();
@@ -28,12 +31,13 @@ impl Workspace {
         let driver = active.driver.clone();
         let runtime = self.runtime.clone();
         let notice = self.notice.clone();
+        let profile = self.file_dialog.as_ref().and_then(|d| d.mapping_for(&path));
         let path_for_preview = path.clone();
         let table_for_query = table.clone();
         let origin = active.clone();
         self.is_importing = true;
         self.import_error_log = None;
-        *notice.lock() = format!("正在读取 {}…", path.display());
+        *notice.lock() = tf!("正在读取 {}…", "Reading {}…", path.display());
         cx.spawn(async move |this, cx| {
             let result = runtime
                 .run(async move {
@@ -48,7 +52,10 @@ impl Workspace {
                         }
                     };
                     let schema = driver.describe_table(&database, &table_for_query).await?;
-                    let mapping = import::default_mapping(&kind, &data.columns, &schema);
+                    let mapping = match profile {
+                        Some(profile) => profile.checked_mapping(&data.columns, &kind, &schema)?,
+                        None => import::default_mapping(&kind, &data.columns, &schema),
+                    };
                     Ok::<_, anyhow::Error>((schema, data, mapping, detected))
                 })
                 .await;
@@ -63,13 +70,14 @@ impl Workspace {
                             || !state.is_grid_tab()
                             || state.selected_table.lock().as_deref() != Some(table.as_str())
                         {
-                            *state.notice.lock() = "目标表已切换，导入已取消".into();
+                            *state.notice.lock() = tr("目标表已切换，导入已取消").into();
                             cx.notify();
                             return;
                         }
                         state.completion_provider.cache_schema(&schema);
                         let rows = source_data.rows.len();
                         state.import_conflict = import::ConflictStrategy::Abort;
+                        state.file_dialog = None;
                         state.import_preview = Some(ImportPreview {
                             file: detected,
                             sample: 0,
@@ -79,10 +87,17 @@ impl Workspace {
                             source_data,
                             mapping,
                         });
-                        *state.notice.lock() = format!("已读取 {rows} 行，请核对字段映射。");
+                        *state.notice.lock() = tf!(
+                            "已读取 {rows} 行，请核对字段映射。",
+                            "Read {rows} rows. Check the column mapping."
+                        );
                     }
                     Ok(Err(error)) | Err(error) => {
-                        *state.notice.lock() = format!("导入预览失败 · {error:#}");
+                        *state.notice.lock() = tf!(
+                            "导入预览失败 · {error}",
+                            "Could not preview the import · {error}",
+                            error = error_text(&error)
+                        );
                     }
                 }
                 cx.notify();
@@ -97,30 +112,30 @@ impl Workspace {
             return;
         }
         let Some(preview) = self.import_preview.clone() else {
-            *self.notice.lock() = "请先选择要导入的数据文件".into();
+            *self.notice.lock() = tr("请先选择要导入的数据文件").into();
             return;
         };
         let Some(active) = self.active.clone() else {
-            *self.notice.lock() = "导入前请先连接数据库".into();
+            *self.notice.lock() = tr("导入前请先连接数据库").into();
             return;
         };
         if active.config.read_only {
-            *self.notice.lock() = "只读连接无法导入数据".into();
+            *self.notice.lock() = tr("只读连接无法导入数据").into();
             return;
         }
         if !active.driver.supports_transactions() {
-            *self.notice.lock() = "当前连接不支持事务导入，已禁用批量写入".into();
+            *self.notice.lock() = tr("当前连接不支持事务导入，已禁用批量写入").into();
             return;
         }
         if self.is_running || self.is_importing || self.export_cancel.is_some() {
-            *self.notice.lock() = "请等待当前操作完成".into();
+            *self.notice.lock() = tr("请等待当前操作完成").into();
             return;
         }
         if !self.is_grid_tab()
             || self.has_grid_drafts()
             || self.selected_table.lock().as_deref() != Some(preview.table.as_str())
         {
-            *self.notice.lock() = "请先确认当前表与暂存的修改".into();
+            *self.notice.lock() = tr("请先确认当前表与暂存的修改").into();
             cx.notify();
             return;
         }
@@ -145,7 +160,12 @@ impl Workspace {
         let started = std::time::Instant::now();
         self.is_importing = true;
         self.import_error_log = None;
-        *notice.lock() = format!("正在导入 {} 行到 {}…", source_data.rows.len(), table);
+        *notice.lock() = tf!(
+            "正在导入 {} 行到 {}…",
+            "Importing {} rows into {}…",
+            source_data.rows.len(),
+            table
+        );
         cx.spawn(async move |this, cx| {
             let result = runtime
                 .run(async move {
@@ -180,7 +200,11 @@ impl Workspace {
                             QueryOutcome::Success(affected),
                         )
                         .await;
-                    *notice.lock() = format!("已导入 {affected} 行到 {}", preview.table);
+                    *notice.lock() = tf!(
+                        "已导入 {affected} 行到 {}",
+                        "Imported {affected} rows into {}",
+                        preview.table
+                    );
                     let _ = this.update(cx, |state, cx| {
                         state.is_importing = false;
                         state.import_preview = None;
@@ -188,7 +212,7 @@ impl Workspace {
                     });
                 }
                 Ok(Err(error)) | Err(error) => {
-                    let error_detail = format!("{error:#}");
+                    let error_detail = error_text(&error);
                     let rollback_failed = error.chain().any(|cause| {
                         cause
                             .to_string()
@@ -218,11 +242,20 @@ impl Workspace {
                     let error_log =
                         import::error_log_csv(&source_data_for_log, &error_detail, row_index).ok();
                     *notice.lock() = if preflight_failed {
-                        format!("导入未开始 · {error_detail}")
+                        tf!(
+                            "导入未开始 · {error_detail}",
+                            "Import not started · {error_detail}"
+                        )
                     } else if rollback_failed || commit_uncertain {
-                        format!("导入失败，无法确认事务状态 · {error_detail}")
+                        tf!(
+                            "导入失败，无法确认事务状态 · {error_detail}",
+                            "Import failed and the transaction state is unknown · {error_detail}"
+                        )
                     } else {
-                        format!("导入失败 · {error_detail}")
+                        tf!(
+                            "导入失败 · {error_detail}",
+                            "Import failed · {error_detail}"
+                        )
                     };
                     let _ = this.update(cx, |state, cx| {
                         state.is_importing = false;
@@ -273,7 +306,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Div {
         use import::{Format::*, TextEncoding};
-        let mut bar = row().gap_2();
+        let mut bar = row().flex_wrap().gap_2();
         let o = &settings.options;
         let format = settings.format;
         let busy = self.is_importing || self.is_running;
@@ -302,7 +335,18 @@ impl Workspace {
                         m
                     })
             };
-        if format == Workbook {
+        if format != Odbc {
+            let path = file.to_owned();
+            let config = settings.clone();
+            bar = bar.child(
+                tool("file-options", I::SlidersHorizontal, tr("文件选项"))
+                    .disabled(busy)
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.configure_import(path.clone(), create, config.clone(), cx)
+                    })),
+            );
+        }
+        if matches!(format, Workbook | Html | Access) {
             let choices = settings
                 .sheets
                 .iter()
@@ -313,7 +357,11 @@ impl Workspace {
                     (name.clone(), next.sheet == o.sheet, next)
                 })
                 .collect();
-            let sheet = o.sheet.as_deref().unwrap_or("工作表");
+            let sheet = o.sheet.as_deref().unwrap_or(if format == Access {
+                tr("数据表")
+            } else {
+                tr("工作表")
+            });
             let short = if sheet.chars().count() > 11 {
                 format!("{}…", sheet.chars().take(10).collect::<String>())
             } else {
@@ -323,7 +371,7 @@ impl Workspace {
                 .child(glyph(I::FileSpreadsheet, 16.).text_color(muted()))
                 .child(control("file-sheet", short, choices))
         }
-        if matches!(format, Delimited | Json | JsonLines | Xml | Dbf) {
+        if matches!(format, Delimited | Json | JsonLines | Xml | Dbf | Html) {
             let choices = TextEncoding::ALL
                 .iter()
                 .copied()
@@ -338,55 +386,68 @@ impl Workspace {
                 .collect();
             bar = bar.child(control(
                 "file-encoding",
-                o.encoding.map_or("自动编码", TextEncoding::label).into(),
+                o.encoding
+                    .map_or(tr("自动编码"), TextEncoding::label)
+                    .into(),
                 choices,
             ));
         }
-        if format == Delimited {
+        if format == Delimited && o.fixed_widths.is_none() {
             let choices = import::DELIMITERS
                 .iter()
                 .map(|(byte, name)| {
                     let mut next = o.clone();
                     next.delimiter = Some(*byte);
-                    ((*name).to_owned(), next.delimiter == o.delimiter, next)
+                    (tr(name).to_owned(), next.delimiter == o.delimiter, next)
                 })
                 .collect();
             let title = import::DELIMITERS
                 .iter()
                 .find(|(d, _)| Some(*d) == o.delimiter)
-                .map_or("分隔符", |(_, s)| *s);
+                .map_or(tr("分隔符"), |(_, s)| tr(s));
             bar = bar.child(control("file-delimiter", title.into(), choices));
         }
-        if matches!(format, Workbook | Delimited) {
+        if let Some(widths) = &o.fixed_widths {
+            bar = bar.child(
+                div()
+                    .max_w(px(116.))
+                    .truncate()
+                    .text_xs()
+                    .text_color(muted())
+                    .child(tf!("定宽 · {widths}", "Fixed width · {widths}")),
+            );
+        }
+        if matches!(format, Workbook | Delimited | Html) {
             let mut items = Vec::new();
             let mut toggle = o.clone();
             toggle.no_header = !o.no_header;
-            items.push(("首行用作列名".into(), !o.no_header, toggle));
-            if format == Delimited {
+            items.push((tr("首行用作列名").into(), !o.no_header, toggle));
+            if matches!(format, Delimited | Html) {
                 let mut toggle = o.clone();
                 toggle.empty_null = !o.empty_null;
-                items.push(("空字段作为 NULL".into(), o.empty_null, toggle))
+                items.push((tr("空字段作为 NULL").into(), o.empty_null, toggle))
             }
             for i in 0..=10 {
                 let mut next = o.clone();
                 next.skip = i;
                 items.push((
                     if i == 0 {
-                        "从文件开头读取".into()
+                        tr("从文件开头读取").into()
                     } else {
-                        format!("跳过前 {i} 行")
+                        tf!("跳过前 {i} 行", "Skip first {i} rows")
                     },
                     o.skip == i,
                     next,
                 ));
             }
-            let title = format!(
+            let title = tf!(
                 "{} 起 · {}{}",
+                "From {} · {}{}",
                 o.skip + 1,
                 if o.no_header {
-                    "无表头"
+                    tr("无表头")
                 } else {
-                    "有表头"
+                    tr("有表头")
                 },
                 if o.empty_null { " · NULL" } else { "" }
             );
@@ -397,7 +458,7 @@ impl Workspace {
                 div()
                     .text_xs()
                     .text_color(muted())
-                    .child("使用已读取的 ODBC 数据"),
+                    .child(tr("使用已读取的 ODBC 数据")),
             );
         }
         if format == Parquet {
@@ -405,7 +466,7 @@ impl Workspace {
                 div()
                     .text_xs()
                     .text_color(muted())
-                    .child("Parquet · 嵌套字段按 JSON 读取"),
+                    .child(tr("Parquet · 嵌套字段按 JSON 读取")),
             )
         }
         bar
@@ -413,14 +474,14 @@ impl Workspace {
 
     pub(super) fn mapping_menu(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let owner = cx.entity();
-        tool("file-automatic", I::Columns2, "自动映射")
+        tool("file-automatic", I::Columns2, tr("自动映射"))
             .disabled(self.is_importing)
             .dropdown_menu(move |mut m, _, _| {
                 for (index, label) in [
-                    "按相同列名",
-                    "匹配列名时忽略大小写",
-                    "按字段顺序",
-                    "清空所有映射",
+                    tr("按相同列名"),
+                    tr("匹配列名时忽略大小写"),
+                    tr("按字段顺序"),
+                    tr("清空所有映射"),
                 ]
                 .into_iter()
                 .enumerate()
@@ -470,7 +531,10 @@ impl Workspace {
                                 used.insert(dest).then(|| dest.clone())
                             })
                             .collect();
-                        *s.notice.lock() = format!("{label} · 确认导入前请核对样本。");
+                        *s.notice.lock() = tf!(
+                            "{label} · 确认导入前请核对样本。",
+                            "{label} · check the sample before you import."
+                        );
                         cx.notify()
                     }));
                 }

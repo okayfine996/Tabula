@@ -1,15 +1,20 @@
 use super::{connections::field, *};
-use crate::shortcuts::{self, SHORTCUTS};
+use crate::{
+    i18n::{tf, tr},
+    shortcuts::{self, SHORTCUTS},
+};
 
+pub(super) mod about;
 pub(super) mod colors;
 
-const PAGES: [(I, &str); 6] = [
+const PAGES: [(I, &str); 7] = [
     (I::SlidersHorizontal, "外观与编辑器"),
     (I::Keyboard, "快捷键"),
     (I::ArrowLeftRight, "连接与同步"),
     (I::Sparkles, "AI 助手"),
     (I::Puzzle, "插件"),
     (I::Palette, "数据颜色"),
+    (I::Info, "关于"),
 ];
 
 impl Workspace {
@@ -46,7 +51,7 @@ impl Workspace {
                 Ok(Ok(Some(path))) => s.export_connection_configs_to(path, cx),
                 Ok(Ok(None)) => {}
                 _ => {
-                    s.overlay_feedback = Some("无法打开保存窗口".into());
+                    s.overlay_feedback = Some(tr("无法打开保存窗口").into());
                     cx.notify();
                 }
             });
@@ -58,7 +63,7 @@ impl Workspace {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("导入连接配置".into()),
+            prompt: Some(tr("导入连接配置").into()),
         });
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(paths))) = receiver.await else {
@@ -77,6 +82,40 @@ impl Workspace {
         .detach();
     }
 
+    fn choose_ncx_export(&self, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_new_path(std::path::Path::new("."), Some("connections.ncx"));
+        cx.spawn(async move |this, cx| {
+            let result = receiver.await;
+            let _ = this.update(cx, |s, cx| match result {
+                Ok(Ok(Some(path))) => s.export_navicat_ncx_to(path, cx),
+                Ok(Ok(None)) => {}
+                _ => {
+                    s.overlay_feedback = Some(tr("无法打开保存窗口").into());
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn choose_ncx_import(&self, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(tr("导入 Navicat (.ncx)").into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = receiver.await else {
+                return;
+            };
+            if let Some(path) = paths.into_iter().next() {
+                let _ = this.update(cx, |s, cx| s.import_navicat_ncx_from(path, cx));
+            }
+        })
+        .detach();
+    }
+
     fn display_settings(&self, cx: &mut Context<Self>) -> Div {
         let current = if self.follow_system_theme {
             0
@@ -87,7 +126,7 @@ impl Workspace {
         };
         let owner = cx.entity();
         let active_font = self.editor_font_family.clone();
-        let font_menu = icon_btn("choose-font", I::ChevronDown, "选择已安装的等宽字体")
+        let font_menu = icon_btn("choose-font", I::ChevronDown, tr("选择已安装的等宽字体"))
             .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, cx| {
                 menu = menu.min_w(px(204.)).max_h(px(285.)).scrollable(true);
                 for name in [
@@ -111,7 +150,7 @@ impl Workspace {
                         continue;
                     }
                     let title = if name == "monospace" {
-                        format!("默认 · {}", mono_font())
+                        tf!("默认 · {}", "Default · {}", mono_font())
                     } else {
                         name.clone()
                     };
@@ -130,15 +169,16 @@ impl Workspace {
                 }
                 menu
             });
+        let locale = self.settings_snapshot.locale;
         column()
             .gap_3()
-            .child(div().font_medium().child("主题"))
+            .child(div().font_medium().child(tr("主题")))
             .child(
                 row().gap_2().children(
                     [
-                        (I::Monitor, "跟随系统"),
-                        (I::Sun, "浅色"),
-                        (I::Moon, "深色"),
+                        (I::Monitor, tr("跟随系统")),
+                        (I::Sun, tr("浅色")),
+                        (I::Moon, tr("深色")),
                     ]
                     .into_iter()
                     .enumerate()
@@ -161,32 +201,71 @@ impl Workspace {
                                     s.light_theme = i == 1;
                                     s.follow_system_theme = false;
                                     apply_theme(s.light_theme, cx);
-                                    s.save_display_settings(false, "无法保存主题", cx);
+                                    s.save_display_settings(false, tr("无法保存主题"), cx);
                                     cx.notify();
                                 }
                             }))
                     }),
                 ),
             )
+            .child(div().font_medium().child(tr("语言 / Language")))
+            .child(
+                row()
+                    .gap_2()
+                    .children(crate::i18n::Locale::ALL.into_iter().enumerate().map(
+                        |(i, choice)| {
+                            chip(("locale", i))
+                                .h(px(34.))
+                                .flex_1()
+                                .justify_center()
+                                .border_1()
+                                .border_color(line())
+                                .when(choice == locale, |s| {
+                                    s.text_color(accent()).bg(selected()).border_color(accent())
+                                })
+                                .child(choice.label())
+                                .on_click(cx.listener(move |s, _, _, cx| {
+                                    s.settings_snapshot.locale = choice;
+                                    crate::i18n::set_current(choice);
+                                    #[cfg(target_os = "macos")]
+                                    crate::app_menu::refresh(cx);
+                                    s.save_display_settings(
+                                        s.follow_system_theme,
+                                        tr("无法保存语言设置"),
+                                        cx,
+                                    );
+                                    cx.refresh_windows();
+                                }))
+                        },
+                    )),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(muted())
+                    .child(tr("已打开的输入框提示在重新打开页面后更新")),
+            )
             .child(rule().my_1())
             .child(
                 row()
                     .items_end()
                     .gap_2()
-                    .child(field("SQL 编辑器字体", &self.fields.font_family))
+                    .child(field(tr("SQL 编辑器字体"), &self.fields.font_family))
                     .child(font_menu)
-                    .child(tool("apply-font", I::Check, "应用").on_click(cx.listener(
-                        |s, _, _, cx| {
-                            let name = s.fields.font_family.read(cx).value().to_string();
-                            s.apply_editor_font_family(name, cx);
-                        },
-                    ))),
+                    .child(
+                        tool("apply-font", I::Check, tr("应用")).on_click(cx.listener(
+                            |s, _, _, cx| {
+                                let name = s.fields.font_family.read(cx).value().to_string();
+                                s.apply_editor_font_family(name, cx);
+                            },
+                        )),
+                    ),
             )
             .when_some(self.overlay_feedback.clone(), |r, message| {
                 r.child(div().text_xs().text_color(danger()).child(message))
             })
             .child(setting_choices(
-                "编辑器字号",
+                tr("编辑器字号"),
                 self.editor_font_size,
                 &[
                     (10, "10"),
@@ -203,25 +282,29 @@ impl Workspace {
                 cx,
             ))
             .child(setting_choices(
-                "表格行高",
+                tr("表格行高"),
                 self.grid_row_height,
-                &[(28, "紧凑"), (36, "标准"), (44, "宽松")],
+                &[(28, tr("紧凑")), (36, tr("标准")), (44, tr("宽松"))],
                 |s, v| s.grid_row_height = v,
                 cx,
             ))
             .child(rule().my_1())
-            .child(div().font_medium().child("SQL 格式化"))
+            .child(div().font_medium().child(tr("SQL 格式化")))
             .child(setting_choices(
-                "关键字",
+                tr("关键字"),
                 u8::from(self.formatter_lowercase_keywords),
-                &[(0, "大写"), (1, "小写")],
+                &[(0, tr("大写")), (1, tr("小写"))],
                 |s, v| s.formatter_lowercase_keywords = v > 0,
                 cx,
             ))
             .child(setting_choices(
-                "缩进",
+                tr("缩进"),
                 self.formatter_indent_width,
-                &[(2, "2 个空格"), (4, "4 个空格"), (8, "8 个空格")],
+                &[
+                    (2, tr("2 个空格")),
+                    (4, tr("4 个空格")),
+                    (8, tr("8 个空格")),
+                ],
                 |s, v| s.formatter_indent_width = v,
                 cx,
             ))
@@ -299,11 +382,14 @@ impl Workspace {
                         self.settings_snapshot
                             .shortcut_overrides
                             .clone_from(&self.shortcut_draft);
-                        "快捷键已生效".to_owned()
+                        tr("快捷键已生效").to_owned()
                     }
                     Err(error) => {
                         let _ = shortcuts::install(&self.settings_snapshot.shortcut_overrides, cx);
-                        format!("无法保存快捷键 · {error}")
+                        tf!(
+                            "无法保存快捷键 · {error}",
+                            "Cannot save the shortcut · {error}"
+                        )
                     }
                 }
             }
@@ -320,7 +406,7 @@ impl Workspace {
                 .is_some_and(|(ix, _)| *ix == i);
             let customized = self.shortcut_draft.contains_key(entry.id);
             let label = if recording {
-                "请按组合键".into()
+                tr("请按组合键").into()
             } else {
                 entry.hint(&self.shortcut_draft, os)
             };
@@ -329,7 +415,7 @@ impl Workspace {
                 .gap_2()
                 .flex_shrink_0()
                 .text_size(px(13.))
-                .child(div().flex_1().child(entry.label))
+                .child(div().flex_1().child(tr(entry.label)))
                 .child(
                     chip(("record-shortcut", i))
                         .h(px(26.))
@@ -349,14 +435,13 @@ impl Workspace {
                 )
                 .child(div().w(px(30.)).when(customized, |d| {
                     d.child(
-                        icon_btn(("reset-shortcut", i), I::RotateCcw, "恢复默认快捷键").on_click(
-                            cx.listener(move |s, _, _, cx| {
+                        icon_btn(("reset-shortcut", i), I::RotateCcw, tr("恢复默认快捷键"))
+                            .on_click(cx.listener(move |s, _, _, cx| {
                                 s.shortcut_capture = None;
                                 s.shortcut_draft.remove(entry.id);
                                 s.overlay_feedback = shortcuts::validate(&s.shortcut_draft).err();
                                 cx.notify();
-                            }),
-                        ),
+                            })),
                     )
                 }))
         }))
@@ -367,20 +452,21 @@ impl Workspace {
         let dirty = self.shortcut_draft != self.settings_snapshot.shortcut_overrides;
         let message = self.overlay_feedback.clone().unwrap_or_else(|| {
             if recording {
-                "按 Esc 取消录制"
+                tr("按 Esc 取消录制")
             } else {
-                "点击快捷键后按下新的组合键"
+                tr("点击快捷键后按下新的组合键")
             }
             .into()
         });
         row()
+            .rounded_b(px(FRAME_RADIUS - 1.))
             .border_t_1()
             .border_color(line())
             .px_4()
             .h(px(54.))
             .gap_2()
             .child(
-                tool("reset-bindings", I::RotateCcw, "恢复默认")
+                tool("reset-bindings", I::RotateCcw, tr("恢复默认"))
                     .disabled(self.shortcut_draft.is_empty())
                     .on_click(cx.listener(|s, _, _, cx| {
                         s.shortcut_capture = None;
@@ -399,7 +485,7 @@ impl Workspace {
                     .child(message),
             )
             .child(
-                action_btn("save-bindings", I::Check, "应用快捷键")
+                action_btn("save-bindings", I::Check, tr("应用快捷键"))
                     .disabled(recording || !dirty)
                     .on_click(cx.listener(|s, _, _, cx| s.save_shortcuts(cx))),
             )
@@ -411,73 +497,100 @@ impl Workspace {
             1 => self.shortcut_list(cx),
             2 => column()
                 .gap_3()
-                .child(div().font_semibold().child("连接配置"))
+                .child(div().font_semibold().child(tr("连接配置")))
                 .child(
                     div()
                         .text_xs()
                         .text_color(muted())
-                        .child("导出 TOML 仅包含连接信息，密码保留在本机系统凭据库中。"),
+                        .child(tr("导出 TOML 仅包含连接信息，密码保留在本机系统凭据库中。")),
                 )
                 .child(
                     row()
                         .gap_2()
-                        .child(tool("config-import", I::FileUp, "导入 TOML").on_click(
+                        .child(tool("config-import", I::FileUp, tr("导入 TOML")).on_click(
                             cx.listener(|s, _, _, cx| s.choose_connection_import(false, cx)),
                         ))
-                        .child(tool("config-export", I::FileDown, "导出 TOML").on_click(
-                            cx.listener(|s, _, _, cx| s.choose_connection_export(false, cx)),
-                        )),
+                        .child(
+                            tool("config-export", I::FileDown, tr("导出 TOML")).on_click(
+                                cx.listener(|s, _, _, cx| s.choose_connection_export(false, cx)),
+                            ),
+                        ),
                 )
-                .child(rule())
-                .child(div().font_semibold().child("加密同步"))
-                .child(field("同步口令", &self.fields.connection_sync_passphrase))
-                .child(field("本地同步目录", &self.fields.connection_sync_folder))
                 .child(
                     row()
                         .gap_2()
                         .child(
-                            tool("enable-sync", I::RefreshCw, "开启同步")
+                            tool("ncx-import", I::FileUp, tr("导入 Navicat (.ncx)"))
+                                .on_click(cx.listener(|s, _, _, cx| s.choose_ncx_import(cx))),
+                        )
+                        .child(
+                            tool("ncx-export", I::FileDown, tr("导出 Navicat (.ncx)"))
+                                .on_click(cx.listener(|s, _, _, cx| s.choose_ncx_export(cx))),
+                        ),
+                )
+                .child(rule())
+                .child(div().font_semibold().child(tr("加密同步")))
+                .child(field(
+                    tr("同步口令"),
+                    &self.fields.connection_sync_passphrase,
+                ))
+                .child(field(
+                    tr("本地同步目录"),
+                    &self.fields.connection_sync_folder,
+                ))
+                .child(
+                    row()
+                        .gap_2()
+                        .child(
+                            tool("enable-sync", I::RefreshCw, tr("开启同步"))
                                 .on_click(cx.listener(|s, _, _, cx| s.enable_auto_sync(cx))),
                         )
                         .child(
-                            tool("disable-sync", I::CircleStop, "停止同步")
+                            tool("disable-sync", I::CircleStop, tr("停止同步"))
                                 .on_click(cx.listener(|s, _, _, cx| s.disable_auto_sync(cx))),
                         ),
                 )
                 .child(
                     row()
                         .gap_2()
-                        .child(tool("bundle-import", I::FileUp, "导入加密包").on_click(
+                        .child(tool("bundle-import", I::FileUp, tr("导入加密包")).on_click(
                             cx.listener(|s, _, _, cx| s.choose_connection_import(true, cx)),
                         ))
-                        .child(tool("bundle-export", I::FileDown, "导出加密包").on_click(
-                            cx.listener(|s, _, _, cx| s.choose_connection_export(true, cx)),
-                        )),
+                        .child(
+                            tool("bundle-export", I::FileDown, tr("导出加密包")).on_click(
+                                cx.listener(|s, _, _, cx| s.choose_connection_export(true, cx)),
+                            ),
+                        ),
                 ),
             3 => column()
                 .gap_3()
-                .child(div().text_size(px(13.)).text_color(subtext()).child(
+                .child(div().text_size(px(13.)).text_color(subtext()).child(tr(
                     "支持本机服务、兼容 OpenAI 的接口和 \
                      Anthropic。发送前可核对问题、SQL、表结构与历史消息。服务地址改变时，\
                      原密钥不会自动转用。",
-                ))
-                .child(field("服务地址", &self.fields.ai_endpoint))
-                .child(field("模型", &self.fields.ai_model))
-                .child(field(
-                    "API 密钥（远程留空沿用此地址的密钥，本机留空将免密访问）",
-                    &self.fields.ai_api_key,
-                ))
+                )))
+                .children(
+                    [
+                        (tr("服务地址"), &self.fields.ai_endpoint),
+                        (tr("模型"), &self.fields.ai_model),
+                        (
+                            tr("API 密钥（远程留空沿用此地址的密钥，本机留空将免密访问）"),
+                            &self.fields.ai_api_key,
+                        ),
+                    ]
+                    .map(|(title, input)| field(title, input).flex_none()),
+                )
                 .child(
                     row().child(
-                        action_btn("save-ai", I::Check, "保存设置")
+                        action_btn("save-ai", I::Check, tr("保存设置"))
                             .on_click(cx.listener(|s, _, w, cx| s.save_ai_settings(w, cx))),
                     ),
                 ),
             4 => column()
                 .gap_3()
                 .child(
-                    row().justify_between().child("JavaScript 插件").child(
-                        icon_btn("refresh-plugins", I::RefreshCw, "刷新")
+                    row().justify_between().child(tr("JavaScript 插件")).child(
+                        icon_btn("refresh-plugins", I::RefreshCw, tr("刷新"))
                             .disabled(self.plugin_refreshing)
                             .on_click(cx.listener(|s, _, _, cx| {
                                 s.refresh_plugin_catalog(cx);
@@ -489,17 +602,20 @@ impl Workspace {
                     div()
                         .text_xs()
                         .text_color(muted())
-                        .child("请先检查清单与权限。只加载可信插件。"),
+                        .child(tr("加载前请确认插件要用的权限。只加载可信的插件。")),
                 )
                 .when(self.plugin_refreshing, |c| {
-                    c.child(div().text_color(muted()).child("正在读取插件清单…"))
+                    c.child(div().text_color(muted()).child(tr("正在读取插件清单…")))
                 })
                 .when(
                     self.plugin_catalog.is_empty() && !self.plugin_refreshing,
                     |c| {
-                        c.child(div().text_color(muted()).child(
-                            "在应用数据目录的 plugins 文件夹下添加含 gpui-shell.json 的插件。",
-                        ))
+                        c.child(
+                            div()
+                                .text_color(muted())
+                                .child(tr("在应用数据目录的 plugins 文件夹下添加含 \
+                                           gpui-shell.json 的插件。")),
+                        )
                     },
                 )
                 .when_some(self.plugin_manager_error.clone(), |c, e| {
@@ -515,32 +631,33 @@ impl Workspace {
                                 .font_medium()
                                 .child(format!("{}  {}", plugin.name, plugin.version)),
                         )
-                        .child(
-                            div().text_xs().child(
-                                plugin
-                                    .error
-                                    .clone()
-                                    .unwrap_or_else(|| plugin.manifest.clone()),
-                            ),
-                        )
-                        .child(
-                            row().child(
-                                tool(format!("load-{id}"), I::Puzzle, "加载插件")
-                                    .disabled(
-                                        plugin.error.is_some() || self.opened_plugins.contains(&id),
+                        .map(|item| match &plugin.manifest_error {
+                            Some(error) => item
+                                .child(div().text_xs().text_color(danger()).child(error.clone())),
+                            None => {
+                                item.child(plugin_access(&plugin.access))
+                                    .children(plugin.load_error.clone().map(|error| {
+                                        div().text_xs().text_color(danger()).child(error)
+                                    }))
+                                    .child(
+                                        row().child(
+                                            tool(format!("load-{id}"), I::Puzzle, tr("加载插件"))
+                                                .disabled(self.opened_plugins.contains(&id))
+                                                .on_click(cx.listener(move |s, _, w, cx| {
+                                                    s.load_plugin_panel(&id, w, cx)
+                                                })),
+                                        ),
                                     )
-                                    .on_click(cx.listener(move |s, _, w, cx| {
-                                        s.load_plugin_panel(&id, w, cx)
-                                    })),
-                            ),
-                        )
+                            }
+                        })
                 })),
             5 => self.color_settings(cx),
+            about::PAGE => self.about_page(cx),
             _ => self.display_settings(cx),
         };
         column()
             .w(px(686.))
-            .child(self.modal_header(I::Settings2, "设置", cx))
+            .child(self.modal_header(I::Settings2, tr("设置"), cx))
             .child(
                 row()
                     .items_start()
@@ -550,6 +667,9 @@ impl Workspace {
                             .w(px(168.))
                             .h_full()
                             .bg(panel())
+                            .when(matches!(page, 0 | 5 | about::PAGE), |nav| {
+                                nav.rounded_bl(px(FRAME_RADIUS - 1.))
+                            })
                             .border_r_1()
                             .border_color(line())
                             .gap_1()
@@ -559,7 +679,7 @@ impl Workspace {
                                     .h(px(35.))
                                     .gap_2()
                                     .child(glyph(*icon, 16.))
-                                    .child(*name)
+                                    .child(tr(name))
                                     .when(page == ix, |item| {
                                         item.text_color(accent()).bg(selected())
                                     })
@@ -581,6 +701,7 @@ impl Workspace {
                 d.child(
                     div()
                         .bg(panel())
+                        .rounded_b(px(FRAME_RADIUS - 1.))
                         .text_xs()
                         .text_color(muted())
                         .py_2()
@@ -629,7 +750,11 @@ fn setting_choices(
                         .child(label)
                         .on_click(cx.listener(move |s, _, _, cx| {
                             update(s, value);
-                            s.save_display_settings(s.follow_system_theme, "无法保存外观设置", cx);
+                            s.save_display_settings(
+                                s.follow_system_theme,
+                                tr("无法保存外观设置"),
+                                cx,
+                            );
                             cx.notify();
                         }))
                 })),
@@ -680,13 +805,13 @@ impl Workspace {
     pub(super) fn apply_editor_font_family(&mut self, family: String, cx: &mut Context<Self>) {
         let family = family.trim();
         let Some(family) = installed_font(family, cx) else {
-            self.overlay_feedback = Some("未找到该字体，请从下拉列表中选择已安装的字体".into());
+            self.overlay_feedback = Some(tr("未找到该字体，请从下拉列表中选择已安装的字体").into());
             cx.notify();
             return;
         };
         self.overlay_feedback = None;
         self.editor_font_family = family;
-        self.save_display_settings(self.follow_system_theme, "无法保存编辑器字体设置", cx);
+        self.save_display_settings(self.follow_system_theme, tr("无法保存编辑器字体设置"), cx);
         cx.notify();
     }
 
@@ -694,13 +819,25 @@ impl Workspace {
         self.light_theme = !self.light_theme;
         apply_theme(self.light_theme, cx);
         self.follow_system_theme = false;
-        self.save_display_settings(false, "主题已切换，保存设置失败", cx);
+        self.save_display_settings(false, tr("主题已切换，保存设置失败"), cx);
         cx.notify();
     }
 
     pub(super) fn use_system_theme(&mut self, cx: &mut Context<Self>) {
         self.follow_system_theme = true;
-        self.save_display_settings(true, "已跟随系统主题，保存设置失败", cx);
+        self.save_display_settings(true, tr("已跟随系统主题，保存设置失败"), cx);
         cx.notify();
     }
+}
+
+fn plugin_access(lines: &[String]) -> Div {
+    let list = column().gap_1().text_xs().text_color(muted());
+    if lines.is_empty() {
+        return list.child(tr("不需要额外权限，只能读取当前结果"));
+    }
+    list.child(tr("加载后可以：")).children(
+        lines
+            .iter()
+            .map(|line| div().text_color(warning()).child(format!("• {line}"))),
+    )
 }

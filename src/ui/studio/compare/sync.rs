@@ -1,6 +1,7 @@
 use diff::sync::Plan;
 
 use super::*;
+use crate::i18n::{tf, tr};
 const PAGE: usize = 50;
 impl Studio {
     fn apply_structure(&mut self, cx: &mut Context<Self>) {
@@ -21,7 +22,7 @@ impl Studio {
                 && Arc::ptr_eq(&t.db.driver, &plan.destination.db.driver)
         }) {
             self.compare.reset();
-            self.error = Some("同步目标已经切换，请重新比较".into());
+            self.error = Some(tr("同步目标已经切换，请重新比较").into());
             cx.notify();
             return;
         }
@@ -31,7 +32,7 @@ impl Studio {
         self.writing = true;
         self.compare.confirmed = false;
         self.run(
-            "正在复核目标并同步结构",
+            tr("正在复核目标并同步结构"),
             move |_| async move { Ok(plan.apply(&picked).await) },
             move |s, result, cx| {
                 s.compare.reset();
@@ -48,13 +49,14 @@ impl Studio {
                                 s.data_changed(name, cx);
                             }
                         }
-                        s.message = Some(format!(
+                        s.message = Some(tf!(
                             "已同步并复核 {count} 项变更 · 涉及 {} 张表",
+                            "Synced and rechecked {count} changes · {} tables",
                             tables.len()
                         ));
                     }
                     Err(err) => {
-                        s.error = Some(format!("{err:#}"));
+                        s.error = Some(error_text(&err));
                         if active {
                             let _ = s.owner.update(cx, |ws, cx| ws.reload_catalog(false, cx));
                         }
@@ -86,9 +88,9 @@ impl Studio {
                     "structure-back",
                     I::ArrowLeft,
                     if preview {
-                        "调整选择"
+                        tr("调整选择")
                     } else {
-                        "差异报告"
+                        tr("差异报告")
                     },
                 )
                 .disabled(busy)
@@ -101,24 +103,27 @@ impl Studio {
                 })),
             )
             .child(div().w(px(1.)).h(px(16.)).bg(line()))
-            .child(cell(0., format!("目标 · {}", dest.label)).font_medium())
-            .child(caption(format!("已选 {count} / {total} 项")));
+            .child(cell(0., tf!("目标 · {}", "Target · {}", dest.label)).font_medium())
+            .child(caption(tf!(
+                "已选 {count} / {total} 项",
+                "{count} / {total} selected"
+            )));
         let root = column().flex_1().min_h_0().overflow_hidden().child(head);
         if preview {
             let Ok(sql) = plan.script(&self.compare.selected) else {
                 return root.child(blank(
                     I::TableColumnsSplit,
-                    "请调整选择",
-                    "要创建的索引依赖其他变更。",
+                    tr("请调整选择"),
+                    tr("要创建的索引依赖其他变更。"),
                 ));
             };
-            let parts = dest.db.kind == DatabaseKind::Mysql;
+            let parts = !dest.db.kind.info().transactional_ddl;
             let note = if dest.read_only {
-                "目标为只读连接，可导出以下 SQL。"
+                tr("目标为只读连接，可导出以下 SQL。")
             } else if parts {
-                "MySQL 和 MariaDB 会逐条提交。若中途失败，已完成的变更将保留。"
+                tr("此数据库会逐条提交。若中途失败，已完成的变更将保留。")
             } else {
-                "提交前将重新核对目标表的结构，以下语句在同一事务中执行。"
+                tr("提交前将重新核对目标表的结构，以下语句在同一事务中执行。")
             };
             let editor = self.sql_preview(&sql, w, cx);
             return root
@@ -142,7 +147,7 @@ impl Studio {
                             f.child(
                                 switch(
                                     "structure-confirmed",
-                                    "我已核对目标和语句",
+                                    tr("我已核对目标和语句"),
                                     self.compare.confirmed,
                                 )
                                 .on_click(cx.listener(
@@ -157,16 +162,20 @@ impl Studio {
                         })
                         .child(div().flex_1())
                         .child(
-                            tool("save-structure", I::FileDown, "保存 SQL")
+                            tool("save-structure", I::FileDown, tr("保存 SQL"))
                                 .disabled(busy)
                                 .on_click(cx.listener(move |s, _, _, cx| {
                                     s.save_text("selected-structure.sql", sql.clone(), cx)
                                 })),
                         )
                         .child(
-                            action_btn("apply-structure", I::Check, format!("同步 {count} 项"))
-                                .disabled(dest.read_only || busy || !self.compare.confirmed)
-                                .on_click(cx.listener(|s, _, _, cx| s.apply_structure(cx))),
+                            action_btn(
+                                "apply-structure",
+                                I::Check,
+                                tf!("同步 {count} 项", "Sync {count} items"),
+                            )
+                            .disabled(dest.read_only || busy || !self.compare.confirmed)
+                            .on_click(cx.listener(|s, _, _, cx| s.apply_structure(cx))),
                         ),
                 );
         }
@@ -215,7 +224,7 @@ impl Studio {
         root.child(
             table_header()
                 .child(
-                    switch("structure-all", "全选", count == total).on_click(cx.listener(
+                    switch("structure-all", tr("全选"), count == total).on_click(cx.listener(
                         move |s, _, _, cx| {
                             s.compare.selected = if count < total {
                                 (0..total).collect()
@@ -226,10 +235,10 @@ impl Studio {
                         },
                     )),
                 )
-                .child(cell(0., "勾选索引时会自动选中所需的表和字段。"))
+                .child(cell(0., tr("勾选索引时会自动选中所需的表和字段。")))
                 .when(pages > 1, |r| {
                     r.child(
-                        icon_btn("structure-prev", I::ChevronLeft, "上一页")
+                        icon_btn("structure-prev", I::ChevronLeft, tr("上一页"))
                             .disabled(page == 0)
                             .on_click(cx.listener(move |s, _, _, cx| {
                                 s.compare.page = page.saturating_sub(1);
@@ -238,7 +247,7 @@ impl Studio {
                     )
                     .child(caption(format!("{} / {pages}", page + 1)))
                     .child(
-                        icon_btn("structure-next", I::ChevronRight, "下一页")
+                        icon_btn("structure-next", I::ChevronRight, tr("下一页"))
                             .disabled(page + 1 >= pages)
                             .on_click(cx.listener(move |s, _, _, cx| {
                                 s.compare.page = page + 1;
@@ -254,16 +263,15 @@ impl Studio {
                 .py_2()
                 .border_t_1()
                 .border_color(line())
-                .child(caption(
-                    "新表只保留字段、主键与非空约束。已有表只增加可空字段和普通索引。\
-                     类型可能转换，请核对 SQL。",
-                )),
+                .child(caption(tr("新表只保留字段、主键与非空约束。\
+                                   已有表只增加可空字段和普通索引。\
+                                   类型可能转换，请核对 SQL。"))),
         )
         .child(
             footer()
-                .child(caption("保留目标现有数据和对象").flex_1().truncate())
+                .child(caption(tr("保留目标现有数据和对象")).flex_1().truncate())
                 .child(
-                    action_btn("preview-structure", I::FileCode, "预览所选 SQL")
+                    action_btn("preview-structure", I::FileCode, tr("预览所选 SQL"))
                         .disabled(count == 0)
                         .on_click(cx.listener(|s, _, _, cx| {
                             s.compare.stage = Stage::Preview;

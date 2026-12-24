@@ -3,6 +3,8 @@ use std::future::Future;
 use anyhow::{Context, Result};
 use tokio::runtime::{Builder, Runtime};
 
+use crate::i18n::tr;
+
 pub struct AppRuntime(Runtime);
 impl AppRuntime {
     pub fn new() -> Result<Self> {
@@ -14,8 +16,14 @@ impl AppRuntime {
                 .worker_threads(4)
                 .enable_all()
                 .build()
-                .context("无法初始化 Tokio 后台任务")?,
+                .context(tr("无法初始化 Tokio 后台任务"))?,
         ))
+    }
+    pub fn block_on<F>(&self, future: F) -> F::Output
+    where
+        F: Future,
+    {
+        self.0.block_on(future)
     }
     pub fn spawn<F>(&self, future: F) -> tokio::task::JoinHandle<F::Output>
     where
@@ -29,7 +37,7 @@ impl AppRuntime {
         F: Future<Output = T> + Send + 'static,
         T: Send + 'static,
     {
-        self.spawn(future).await.context("后台任务中断")
+        self.spawn(future).await.context(tr("后台任务中断"))
     }
 
     pub async fn run_blocking<F, T>(&self, operation: F) -> Result<T>

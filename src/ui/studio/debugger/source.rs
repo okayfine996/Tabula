@@ -3,7 +3,10 @@
 use std::ops::Range;
 
 use super::*;
-use crate::db::sql_tools::{SqlStyle, plpgsql_styles};
+use crate::{
+    db::sql_tools::{SqlStyle, plpgsql_styles},
+    i18n::tr,
+};
 
 #[derive(Default)]
 pub(super) struct Code {
@@ -95,7 +98,7 @@ impl Code {
         cx: &Context<Studio>,
     ) -> Div {
         if self.rows.is_empty() {
-            return blank(I::FileCode, "没有源码", "请选择 PL/pgSQL 函数或过程");
+            return blank(I::FileCode, tr("没有源码"), tr("请选择函数或过程"));
         }
         let rows = self.rows.clone();
         let owner = cx.weak_entity();

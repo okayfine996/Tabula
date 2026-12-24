@@ -1,6 +1,6 @@
 use gpui_kit::component::highlighter::{GrammarConfig, LanguageRegistry};
 
-use crate::config::connection::DatabaseKind;
+use crate::{config::connection::DatabaseKind, engine::ALL};
 
 /// Register dialect aliases over the same SQL grammar. The extra captures
 /// distinguish dialect-only keywords while retaining GPUI's incremental parser
@@ -15,11 +15,10 @@ pub fn register_dialect_languages() {
         let Some(grammar) = sql.language.clone() else {
             return;
         };
-        for (name, words) in [
-            ("sql-mysql", MYSQL_KEYWORDS),
-            ("sql-postgres", POSTGRES_KEYWORDS),
-            ("sql-sqlite", SQLITE_KEYWORDS),
-        ] {
+        let engines = ALL.iter().map(|kind| kind.engine().editor());
+        // MySQL and MariaDB share one language. Registering it twice changes nothing.
+        for rules in engines.filter(|rules| !rules.highlights.is_empty()) {
+            let (name, words) = (rules.language, rules.highlights);
             let mut config = sql.clone();
             config.name = name.into();
             let mut captures = Vec::new();
@@ -56,39 +55,8 @@ pub fn register_dialect_languages() {
 }
 
 pub fn language_for(kind: &DatabaseKind) -> &'static str {
-    match kind {
-        DatabaseKind::MongoDb => "json",
-        DatabaseKind::Mysql => "sql-mysql",
-        DatabaseKind::Postgres => "sql-postgres",
-        DatabaseKind::Sqlite => "sql-sqlite",
-        _ => "sql",
-    }
+    kind.engine().editor().language
 }
-
-const MYSQL_KEYWORDS: &[&str] = &[
-    "AUTO_INCREMENT",
-    "ENGINE",
-    "REPLACE",
-    "SHOW",
-    "STRAIGHT_JOIN",
-    "UNSIGNED",
-    "ZEROFILL",
-];
-
-const POSTGRES_KEYWORDS: &[&str] = &[
-    "ILIKE",
-    "JSONB",
-    "LATERAL",
-    "RETURNING",
-    "SERIAL",
-    "BIGSERIAL",
-    "SIMILAR",
-    "TABLESAMPLE",
-    "UNNEST",
-    "VACUUM",
-];
-
-const SQLITE_KEYWORDS: &[&str] = &["CONFLICT", "NOTHING", "WITHOUT"];
 
 #[cfg(test)]
 mod tests {

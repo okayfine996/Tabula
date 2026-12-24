@@ -2,6 +2,7 @@
 use gpui_kit::component::{Icon, Theme, ThemeMode};
 
 use super::*;
+use crate::i18n::tr;
 
 pub(super) fn tone(light: u32, dark: u32) -> Rgba {
     rgb(if LIGHT_THEME.load(Ordering::Relaxed) {
@@ -65,17 +66,54 @@ pub(super) fn info() -> Rgba {
 pub(super) fn faint_danger() -> Rgba {
     tone(0xffebe9, 0x462a2d)
 }
-pub(super) fn environment_color(env: &str) -> Rgba {
-    match env.to_ascii_lowercase().as_str() {
-        "local" => good(),
-        "development" | "dev" => info(),
-        "staging" | "stage" => warning(),
-        "production" | "prod" => danger(),
-        _ => tone(0x7752af, 0xc3abff),
+/// The environments with a meaning. The field takes any text, and people fill it in both languages.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Environment {
+    Local,
+    Development,
+    Staging,
+    Production,
+}
+
+impl Environment {
+    fn of(name: &str) -> Option<Self> {
+        Some(match name.trim().to_ascii_lowercase().as_str() {
+            "local" | "本地" => Self::Local,
+            "development" | "dev" | "开发" | "开发环境" => Self::Development,
+            "staging" | "stage" | "预发" | "预发布" | "预发布环境" => Self::Staging,
+            "production" | "prod" | "生产" | "生产环境" | "线上" | "正式环境" => {
+                Self::Production
+            }
+            _ => return None,
+        })
     }
 }
+
+pub(super) fn environment_color(env: &str) -> Rgba {
+    match Environment::of(env) {
+        Some(Environment::Local) => good(),
+        Some(Environment::Development) => info(),
+        Some(Environment::Staging) => warning(),
+        Some(Environment::Production) => danger(),
+        None => tone(0x7752af, 0xc3abff),
+    }
+}
+pub(super) fn parse_hex_color(hex: &str) -> Option<Rgba> {
+    let raw = hex.trim().strip_prefix('#')?;
+    if raw.len() != 6 || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u32::from_str_radix(raw, 16).ok().map(rgb)
+}
+pub(super) fn connection_color(config: &ConnectionConfig) -> Rgba {
+    config
+        .color
+        .as_deref()
+        .and_then(parse_hex_color)
+        .unwrap_or_else(|| environment_color(&config.environment))
+}
 pub(super) fn production(env: &str) -> bool {
-    matches!(env.to_ascii_lowercase().as_str(), "production" | "prod")
+    Environment::of(env) == Some(Environment::Production)
 }
 
 // Use GPUI Kit's platform-resolved family. A literal CSS "monospace" is
@@ -189,9 +227,16 @@ pub(super) fn glyph(name: I, size: f32) -> Icon {
 pub(super) fn dot(color: Rgba) -> Div {
     div().flex_shrink_0().size(px(7.)).rounded_full().bg(color)
 }
+/// The corner radius of a dialog frame. A child that paints up to the edge of the frame needs its
+/// own corners, because the frame clips children to a rectangle.
+pub(super) const FRAME_RADIUS: f32 = 13.;
+
 pub(super) fn chip(id: impl Into<ElementId>) -> Stateful<Div> {
     row()
         .id(id)
+        .role(Role::Button)
+        .tab_index(0)
+        .focus_visible(|s| s.bg(selected()).text_color(accent()))
         .h(px(28.))
         .px_2()
         .gap(px(6.))
@@ -204,6 +249,21 @@ pub(super) fn chip(id: impl Into<ElementId>) -> Stateful<Div> {
         .cursor_pointer()
         .hover(|s| s.bg(hover()).text_color(ink()))
         .active(|s| s.bg(selected()).text_color(accent()))
+}
+/// A chip that turns one option on or off.
+pub(super) fn check_chip(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    on: bool,
+) -> Stateful<Div> {
+    let label = label.into();
+    chip(id)
+        .role(Role::CheckBox)
+        .aria_label(label.clone())
+        .aria_toggled(if on { Toggled::True } else { Toggled::False })
+        .when(on, |b| b.bg(selected()).text_color(accent()))
+        .child(glyph(if on { I::SquareCheck } else { I::Square }, 14.))
+        .child(label)
 }
 pub(super) fn tool(id: impl Into<ElementId>, icon: I, label: impl Into<SharedString>) -> Button {
     Button::new(id)
@@ -253,28 +313,19 @@ pub(super) fn item(
             owner.update(app, |this, cx| handler(this, window, cx));
         })
 }
-pub(super) fn engine_name(kind: &DatabaseKind) -> &'static str {
-    match kind {
-        DatabaseKind::Odbc => "ODBC",
-        DatabaseKind::Sqlite => "SQLite",
-        DatabaseKind::Mysql => "MySQL",
-        DatabaseKind::Postgres => "PostgreSQL",
-        DatabaseKind::Clickhouse => "ClickHouse",
-        DatabaseKind::Redis => "Redis",
-        DatabaseKind::MongoDb => "MongoDB",
-        DatabaseKind::SqlServer => "SQL Server",
-    }
-}
 pub(super) fn engine_icon(kind: &DatabaseKind) -> Icon {
     let (icon, color) = match kind {
         DatabaseKind::Odbc => (I::Plug, info()),
         DatabaseKind::Sqlite => (I::Database, info()),
         DatabaseKind::Mysql => (I::Database, tone(0x007e98, 0x69c6da)),
+        DatabaseKind::MariaDb => (I::Database, tone(0x006f8f, 0x5cc3d8)),
         DatabaseKind::Postgres => (I::Database, tone(0x375e98, 0x8db8ef)),
         DatabaseKind::Clickhouse => (I::ChartNoAxesColumn, warning()),
         DatabaseKind::Redis => (I::Layers, danger()),
         DatabaseKind::MongoDb => (I::Leaf, good()),
         DatabaseKind::SqlServer => (I::Server, danger()),
+        DatabaseKind::Oracle => (I::Database, tone(0xc74634, 0xff8a7a)),
+        DatabaseKind::Snowflake => (I::Sparkles, tone(0x29b5e8, 0x7ad7f6)),
     };
     glyph(icon, 17.).text_color(color)
 }
@@ -283,16 +334,7 @@ pub(super) fn database_name(config: &ConnectionConfig) -> &str {
         .database
         .as_deref()
         .filter(|db| !db.is_empty())
-        .unwrap_or(match config.kind {
-            DatabaseKind::Clickhouse => "default",
-            DatabaseKind::Redis => "0",
-            DatabaseKind::SqlServer => "master",
-            DatabaseKind::MongoDb => "test",
-            DatabaseKind::Postgres => "postgres",
-            DatabaseKind::Odbc => "DSN",
-            DatabaseKind::Mysql => "选择数据库",
-            DatabaseKind::Sqlite => "main",
-        })
+        .unwrap_or_else(|| tr(config.kind.info().database_label))
 }
 
 pub(super) fn duration_label(ms: u64) -> String {
@@ -300,5 +342,20 @@ pub(super) fn duration_label(ms: u64) -> String {
         "<1 ms".to_owned()
     } else {
         format!("{ms} ms")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::production;
+
+    #[test]
+    fn test_should_recognize_a_production_server_in_both_languages() {
+        for name in ["Production", "PROD", " 生产 ", "生产环境"] {
+            assert!(production(name), "{name}");
+        }
+        for name in ["", "开发", "Staging", "非生产环境", "prod-copy"] {
+            assert!(!production(name), "{name}");
+        }
     }
 }
