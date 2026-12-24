@@ -168,10 +168,14 @@ jobs:
           chmod 0755 "$runtime"
       - name: Use the Developer ID if there is one
         if: runner.os == 'macOS'
+        shell: bash
         env:
           CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          API_KEY: ${{ secrets.APPLE_API_KEY }}
+          API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          API_KEY_CONTENT: ${{ secrets.APPLE_API_KEY_CONTENT }}
           ACCOUNT: ${{ secrets.APPLE_ID }}
           PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           TEAM: ${{ secrets.APPLE_TEAM_ID }}
@@ -180,21 +184,58 @@ jobs:
             echo "::warning::The macOS packages are not signed with a Developer ID"
             exit 0
           fi
-          for name in CERTIFICATE_PASSWORD IDENTITY ACCOUNT PASSWORD TEAM; do
+          for name in CERTIFICATE_PASSWORD IDENTITY; do
             if [ -z "${!name}" ]; then
               echo "::error::APPLE_CERTIFICATE is set, but the secret for $name is missing"
               exit 1
             fi
           done
+          has_api_key=0
+          if [ -n "$API_KEY" ] && [ -n "$API_ISSUER" ] && [ -n "$API_KEY_CONTENT" ]; then
+            has_api_key=1
+          fi
+          has_apple_id=0
+          if [ -n "$ACCOUNT" ] && [ -n "$PASSWORD" ] && [ -n "$TEAM" ]; then
+            has_apple_id=1
+          fi
+          if (( has_api_key == 0 && has_apple_id == 0 )); then
+            echo "::error::APPLE_CERTIFICATE is set, but notarization secrets are incomplete (provide APPLE_API_KEY + APPLE_API_ISSUER + APPLE_API_KEY_CONTENT, or APPLE_ID + APPLE_PASSWORD + APPLE_TEAM_ID)"
+            exit 1
+          fi
           # The packager reads these names, and takes an empty value for a real one.
           cert_b64="$(printf '%s' "$CERTIFICATE" | tr -d '\r\n')"
           {
             printf 'APPLE_CERTIFICATE<<__EOF_CERT__\n%s\n__EOF_CERT__\n' "$cert_b64"
             printf 'APPLE_CERTIFICATE_PASSWORD<<__EOF_PASS__\n%s\n__EOF_PASS__\n' "$CERTIFICATE_PASSWORD"
-            printf 'APPLE_ID<<__EOF_ID__\n%s\n__EOF_ID__\n' "$ACCOUNT"
-            printf 'APPLE_PASSWORD<<__EOF_APP_PASS__\n%s\n__EOF_APP_PASS__\n' "$PASSWORD"
-            printf 'APPLE_TEAM_ID<<__EOF_TEAM__\n%s\n__EOF_TEAM__\n' "$TEAM"
           } >> "$GITHUB_ENV"
+          if (( has_api_key == 1 )); then
+            key_path="$RUNNER_TEMP/AuthKey_${API_KEY}.p8"
+            KEY_OUT="$key_path" python3 - <<'PY'
+          import base64
+          import os
+          from pathlib import Path
+
+          raw = os.environ["API_KEY_CONTENT"].strip()
+          if raw.startswith("-----BEGIN"):
+              data = (raw + "\n").encode("utf-8")
+          else:
+              data = base64.b64decode("".join(raw.split()))
+          out = Path(os.environ["KEY_OUT"])
+          out.write_bytes(data)
+          os.chmod(out, 0o600)
+          PY
+            {
+              printf 'APPLE_API_KEY<<__EOF_API_KEY__\n%s\n__EOF_API_KEY__\n' "$API_KEY"
+              printf 'APPLE_API_ISSUER<<__EOF_API_ISSUER__\n%s\n__EOF_API_ISSUER__\n' "$API_ISSUER"
+              printf 'APPLE_API_KEY_PATH<<__EOF_API_KEY_PATH__\n%s\n__EOF_API_KEY_PATH__\n' "$key_path"
+            } >> "$GITHUB_ENV"
+          else
+            {
+              printf 'APPLE_ID<<__EOF_ID__\n%s\n__EOF_ID__\n' "$ACCOUNT"
+              printf 'APPLE_PASSWORD<<__EOF_APP_PASS__\n%s\n__EOF_APP_PASS__\n' "$PASSWORD"
+              printf 'APPLE_TEAM_ID<<__EOF_TEAM__\n%s\n__EOF_TEAM__\n' "$TEAM"
+            } >> "$GITHUB_ENV"
+          fi
           python3 - <<'PY'
           import json
           import os
@@ -241,7 +282,21 @@ jobs:
           if [ -n "${APPLE_CERTIFICATE:-}" ]; then
             xcrun stapler validate dist/Tabula.app
             spctl --assess --type execute dist/Tabula.app
+            if [ -n "${APPLE_API_KEY_PATH:-}" ]; then
+              notary_args=(--key "$APPLE_API_KEY_PATH" --key-id "$APPLE_API_KEY" --issuer "$APPLE_API_ISSUER")
+            else
+              notary_args=(--apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID")
+            fi
+            for dmg in "${dmgs[@]}"; do
+              xcrun notarytool submit "$dmg" "${notary_args[@]}" --wait
+              xcrun stapler staple "$dmg"
+              xcrun stapler validate "$dmg"
+            done
           fi
+      - name: Clean up temporary notarization key
+        if: always() && runner.os == 'macOS'
+        shell: bash
+        run: rm -f "${APPLE_API_KEY_PATH:-}"
       - name: Preserve and verify Linux packages
         if: runner.os == 'Linux'
         shell: bash

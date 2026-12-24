@@ -6,16 +6,26 @@ The requirements and the release gate are in [the product release PRD](../specs/
 
 Without these secrets the release still builds, but macOS users see a warning when they open the app. Add them under *Settings → Secrets and variables → Actions*:
 
+Signing secrets (required together to enable signing):
+
 | Secret | Value |
 | --- | --- |
 | `APPLE_CERTIFICATE` | The *Developer ID Application* certificate as `.p12`, encoded with `base64 -i certificate.p12` |
 | `APPLE_CERTIFICATE_PASSWORD` | The password of the `.p12` file |
 | `APPLE_SIGNING_IDENTITY` | The full name, such as `Developer ID Application: Name (TEAMID)` |
-| `APPLE_ID` | The account that submits the app for notarization |
-| `APPLE_PASSWORD` | An app-specific password of that account |
-| `APPLE_TEAM_ID` | The team ID |
 
-The workflow signs, notarizes and staples the app when `APPLE_CERTIFICATE` exists, and stops if another of the six is missing. This path has not run yet, because the project has no certificate.
+Notarization secrets — provide **either** option 1 (recommended) **or** option 2:
+
+| Option | Secret | Value |
+| --- | --- | --- |
+| Option 1 (API Key) | `APPLE_API_KEY` | App Store Connect API Key ID (e.g. `ABC123DEFG`) |
+| Option 1 (API Key) | `APPLE_API_ISSUER` | App Store Connect Issuer ID (UUID) |
+| Option 1 (API Key) | `APPLE_API_KEY_CONTENT` | Contents of `AuthKey_<ID>.p8`, either raw PEM or single-line base64 |
+| Option 2 (Apple ID) | `APPLE_ID` | The account that submits the app for notarization |
+| Option 2 (Apple ID) | `APPLE_PASSWORD` | An app-specific password of that account |
+| Option 2 (Apple ID) | `APPLE_TEAM_ID` | The team ID |
+
+When `APPLE_CERTIFICATE` exists, the workflow signs, notarizes and staples both `Tabula.app` and the `.dmg`, and stops if the signing secrets or notarization secrets are incomplete. This path has not run yet, because the signing certificate secrets are not yet configured.
 
 Windows packages are not signed. Signing needs a certificate, and `sign-command` in the `[windows]` section of `Packager.toml`.
 
