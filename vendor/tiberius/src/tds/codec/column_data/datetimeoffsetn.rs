@@ -9,7 +9,7 @@ where
     let dto = match rlen {
         0 => ColumnData::DateTimeOffset(None),
         _ => {
-            let dto = DateTimeOffset::decode(src, len, rlen - 5).await?;
+            let dto = DateTimeOffset::decode(src, len, rlen.saturating_sub(5)).await?;
             ColumnData::DateTimeOffset(Some(dto))
         }
     };

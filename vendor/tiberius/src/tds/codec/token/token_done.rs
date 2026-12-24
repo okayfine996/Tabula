@@ -50,6 +50,13 @@ impl TokenDone {
         })
     }
 
+    /// The row count, when the server marked it as valid.
+    pub(crate) fn count(&self) -> Option<u64> {
+        self.status
+            .contains(DoneStatus::Count)
+            .then_some(self.done_rows)
+    }
+
     pub(crate) fn is_final(&self) -> bool {
         self.status.is_empty()
     }

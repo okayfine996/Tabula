@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
     config::connection::{self, ConnectionConfig},
+    i18n::{tf, tr},
     local_file::{FileLease, read_limited, write_atomic},
 };
 
@@ -21,6 +22,12 @@ pub struct Library {
 pub struct Snapshot<T> {
     pub data: T,
     revision: u64,
+}
+impl<T> Snapshot<T> {
+    /// Generation used for optimistic concurrency across local editors.
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
+    }
 }
 impl<T: Default> Default for Snapshot<T> {
     fn default() -> Self {
@@ -67,9 +74,15 @@ impl Library {
         if !self.file.try_exists()? {
             return Ok(BTreeMap::new());
         }
-        let bytes = read_limited(&self.file, MAX_BYTES).context("无法读取本地数据，最大 32 MiB")?;
-        serde_json::from_slice(&bytes)
-            .with_context(|| format!("无法解析本地文件 {}，请检查文件格式", self.file.display()))
+        let bytes =
+            read_limited(&self.file, MAX_BYTES).context(tr("无法读取本地数据，最大 32 MiB"))?;
+        serde_json::from_slice(&bytes).with_context(|| {
+            tf!(
+                "无法解析本地文件 {}，请检查文件格式",
+                "Cannot parse local file {}. Check its format",
+                self.file.display()
+            )
+        })
     }
     pub fn load<T: Default + DeserializeOwned>(&self) -> Result<Snapshot<T>> {
         Ok(self.read()?.remove(&self.scope).unwrap_or_default())
@@ -79,21 +92,21 @@ impl Library {
         mut updated: Snapshot<T>,
     ) -> Result<Snapshot<T>> {
         let _lock = FileLease::acquire(&self.file.with_extension("lock"))
-            .context("另一窗口正在更新本地文件，请稍后重试")?;
+            .context(tr("另一窗口正在更新本地文件，请稍后重试"))?;
         let mut all = self.read()?;
         ensure!(
             all.get(&self.scope).map_or(0, |s| s.revision) == updated.revision,
-            "另一窗口已修改数据，请重新载入后再保存"
+            tr("另一窗口已修改数据，请重新载入后再保存")
         );
         updated.revision = updated
             .revision
             .checked_add(1)
-            .context("本地文件版本已到上限")?;
+            .context(tr("本地文件版本已到上限"))?;
         all.insert(self.scope.clone(), updated.clone());
         let bytes = serde_json::to_vec(&all)?;
         ensure!(
             bytes.len() as u64 <= MAX_BYTES,
-            "保存后将超过 32 MiB 的本地文件上限"
+            tr("保存后将超过 32 MiB 的本地文件上限")
         );
         write_atomic(&self.file, &bytes)?;
         Ok(updated)

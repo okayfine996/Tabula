@@ -5,6 +5,7 @@ pub mod changes;
 
 pub mod debugger;
 pub mod dictionary;
+pub(crate) mod graphics;
 pub mod jobs;
 pub mod library;
 
@@ -15,6 +16,7 @@ pub mod assistant;
 pub mod charts;
 pub mod collections;
 pub mod compare;
+pub mod mail;
 pub mod maintenance;
 pub mod model;
 pub mod mongo;
@@ -23,26 +25,27 @@ pub mod object;
 pub mod profile;
 pub mod redis;
 pub mod search;
+pub mod server_backup;
 pub mod synthesis;
 pub mod transfer;
 
 use crate::{
-    config::connection::DatabaseKind,
-    db::{quote_identifier, table_identifier, value::DbValue},
+    config::connection::{ConnectionConfig, DatabaseKind},
+    db::{
+        carried_name, listed_name, quote_identifier, sql_splitter, table_identifier, value::DbValue,
+    },
+    i18n::{tf, tr},
 };
 
+/// The longest query that Tabula saves with a chart, in bytes.
+const MAX_QUERY: usize = 65_536;
+
 pub fn relational(kind: &DatabaseKind) -> bool {
-    matches!(
-        kind,
-        DatabaseKind::Sqlite
-            | DatabaseKind::Postgres
-            | DatabaseKind::Mysql
-            | DatabaseKind::SqlServer
-    )
+    kind.is_relational()
 }
 
 pub fn object_name(kind: &DatabaseKind, namespace: &str, table: &str) -> String {
-    if matches!(kind, DatabaseKind::Postgres | DatabaseKind::Mysql) && !namespace.is_empty() {
+    if kind.rules().text.qualified && !namespace.is_empty() {
         return format!(
             "{}.{}",
             quote_identifier(kind, namespace),
@@ -79,7 +82,12 @@ impl Source {
         self.driver
             .describe_table(&self.namespace, name)
             .await
-            .with_context(|| format!("无法读取 {name} 的结构"))
+            .with_context(|| {
+                tf!(
+                    "无法读取 {name} 的结构",
+                    "Cannot read the structure of {name}"
+                )
+            })
     }
 
     pub async fn rows(&self, sql: &str) -> Result<QueryResultSet> {
@@ -88,19 +96,33 @@ impl Source {
             .await?
             .into_iter()
             .next()
-            .context("查询没有返回结果集")
+            .context(tr("查询没有返回结果集"))
     }
 
     pub fn limited(&self, projection: &str, from: &str, limit: usize) -> String {
-        match self.kind {
-            DatabaseKind::SqlServer => format!("SELECT TOP ({limit}) {projection}\nFROM {from}"),
-            _ => format!("SELECT {projection}\nFROM {from}\nLIMIT {limit}"),
-        }
+        let (head, tail) = self.kind.rules().row_range(Some(limit as u64), None);
+        format!("SELECT{head} {projection}\nFROM {from}{tail}")
     }
 }
 
+/// The namespace of a connection. The server names it if the configuration does not.
+///
+/// # Errors
+///
+/// If the server has no usable schema.
+pub async fn namespace(config: &ConnectionConfig, driver: &dyn DatabaseDriver) -> Result<String> {
+    let namespace = config.catalog_namespace();
+    if !config.kind.spans_schemas() || !namespace.is_empty() {
+        return Ok(namespace.into());
+    }
+    driver
+        .current_schema()
+        .await?
+        .context(tr("当前连接没有可用的架构"))
+}
+
 pub fn check_cancel(cancel: &CancellationToken) -> Result<()> {
-    ensure!(!cancel.is_cancelled(), "操作已取消");
+    ensure!(!cancel.is_cancelled(), tr("操作已取消"));
     Ok(())
 }
 
@@ -123,7 +145,7 @@ async fn demo() -> Result<Source> {
 
 impl Source {
     pub async fn sample(&self, table: &str, limit: usize) -> Result<Sample> {
-        ensure!((1..=100_000).contains(&limit), "样本大小超出范围");
+        ensure!((1..=100_000).contains(&limit), tr("样本大小超出范围"));
         let set = self
             .driver
             .query_page(crate::db::PageQueryRequest {
@@ -137,6 +159,41 @@ impl Source {
             .await?;
         Ok(Sample::new(table.to_string(), set, limit))
     }
+
+    /// Runs one query that only reads and keeps its first `limit` rows.
+    ///
+    /// # Errors
+    /// Returns an error when `sql` is not a single `SELECT`, or when it fails.
+    pub async fn query_sample(&self, sql: &str, limit: usize) -> Result<Sample> {
+        ensure!((1..=100_000).contains(&limit), tr("样本大小超出范围"));
+        let statement = single_query(&self.kind, sql)?;
+        Ok(Sample::new(
+            tr("自定义查询").into(),
+            self.rows(&statement).await?,
+            limit,
+        ))
+    }
+}
+
+/// Checks that `sql` is one `SELECT` that changes nothing, and returns it.
+///
+/// # Errors
+/// Returns an error for scripts, for statements that write and for overlong text.
+pub fn single_query(kind: &DatabaseKind, sql: &str) -> Result<String> {
+    ensure!(sql.len() <= MAX_QUERY, tr("查询超过 64 KiB"));
+    let mut statements = sql_splitter::split_sql_with_kind(sql, Some(kind));
+    let statement = statements.pop().context(tr("请输入查询语句"))?;
+    ensure!(statements.is_empty(), tr("只能使用一条查询语句"));
+    let words = sql_splitter::top_level_words(&statement);
+    ensure!(
+        words
+            .first()
+            .is_some_and(|word| matches!(word.as_str(), "SELECT" | "WITH"))
+            && !words.iter().any(|word| word == "INTO")
+            && !sql_splitter::is_unsafe_statement_with_kind(&statement, Some(kind)),
+        tr("只能使用不修改数据的 SELECT 查询")
+    );
+    Ok(statement)
 }
 
 #[derive(Clone)]
@@ -157,9 +214,10 @@ impl Sample {
         &self.set.rows[..self.len]
     }
     pub fn summary(&self) -> String {
-        let prefix = if self.partial() { "前 " } else { "" };
-        format!(
+        let prefix = if self.partial() { tr("前 ") } else { "" };
+        tf!(
             "{} · {prefix}{} 行 · {} 列",
+            "{} · {prefix}{} rows · {} columns",
             self.label,
             self.len,
             self.set.columns.len()
@@ -193,8 +251,8 @@ pub fn decimal(n: f64) -> String {
 
 pub fn short_value(v: &DbValue) -> String {
     let label = match v {
-        DbValue::Bytes(bytes) => return format!("二进制 · {} B", bytes.len()),
-        DbValue::Text(s) if s.is_empty() => return "（空字符串）".to_owned(),
+        DbValue::Bytes(bytes) => return tf!("二进制 · {} B", "Binary · {} B", bytes.len()),
+        DbValue::Text(s) if s.is_empty() => return tr("（空字符串）").to_owned(),
         DbValue::Text(s) | DbValue::Json(s) | DbValue::DateTime(s) => s,
         _ => return v.display(),
     };

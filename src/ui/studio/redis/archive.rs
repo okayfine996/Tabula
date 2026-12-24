@@ -3,7 +3,10 @@ use std::path::{Path, PathBuf};
 use r::archive::{self, Snapshot};
 
 use super::*;
-use crate::local_file::{MIB, read_text};
+use crate::{
+    i18n::{tf, tr},
+    local_file::{MIB, read_text},
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -26,8 +29,8 @@ impl Files {
     pub(super) fn new(w: &mut Window, cx: &mut Context<Studio>) -> Self {
         Self {
             mode: Mode::Backup,
-            pattern: text_input("匹配键名", "*", w, cx),
-            prefix: text_input("留空使用原名", "restored:", w, cx),
+            pattern: text_input(tr("匹配键名"), "*", w, cx),
+            prefix: text_input(tr("留空使用原名"), "restored:", w, cx),
             snapshot: None,
             confirm: None,
             script: None,
@@ -38,15 +41,15 @@ impl Files {
     }
 }
 fn read_commands(path: &Path) -> anyhow::Result<(String, usize, usize)> {
-    let mut text = read_text(path, 16 * MIB).context("单个命令文件最大 16 MiB")?;
+    let mut text = read_text(path, 16 * MIB).context(tr("单个命令文件最大 16 MiB"))?;
     if text.starts_with('\u{feff}') {
         text.remove(0);
     }
-    let items = crate::db::redis::parse_commands(&text)?;
-    anyhow::ensure!(!items.is_empty(), "未找到可执行命令");
+    let items = crate::engine::redis::driver::parse_commands(&text)?;
+    anyhow::ensure!(!items.is_empty(), tr("未找到可执行命令"));
     let writes = items
         .iter()
-        .filter(|parts| crate::db::redis::is_write_command(parts))
+        .filter(|parts| crate::engine::redis::driver::is_write_command(parts))
         .count();
     Ok((text, items.len(), writes))
 }
@@ -76,14 +79,15 @@ impl Studio {
                     _ => return,
                 };
                 s.run(
-                    "备份 Redis 键",
+                    tr("备份 Redis 键"),
                     move |cancel| async move {
                         let r = archive::backup(&db, &pattern, &path, &cancel).await?;
                         Ok((r, path))
                     },
                     |s, (r, path), _| {
-                        s.message = Some(format!(
+                        s.message = Some(tf!(
                             "已保存 {} 个键 · 跳过 {} 个 · {:.1} KiB · {}",
+                            "{} keys saved · {} skipped · {:.1} KiB · {}",
                             r.keys,
                             r.skipped,
                             r.bytes as f64 / 1024.,
@@ -104,7 +108,7 @@ impl Studio {
         self.redis.files.script = None;
         if mode == Mode::Restore {
             self.run(
-                "正在校验完整备份",
+                tr("正在校验完整备份"),
                 move |cancel| async move {
                     tokio::task::spawn_blocking(move || Snapshot::read(&path, &cancel)).await?
                 },
@@ -112,7 +116,7 @@ impl Studio {
                 cx,
             )
         } else {
-            self.run("读取命令文件",move |_|async move{tokio::task::spawn_blocking(move||read_commands(&path)).await?},
+            self.run(tr("读取命令文件"),move |_|async move{tokio::task::spawn_blocking(move||read_commands(&path)).await?},
              |s,(text,n,writes),_|{let f=&mut s.redis.files;f.script=Some(text);f.commands=n;f.writes=writes;},cx)
         }
     }
@@ -124,9 +128,9 @@ impl Studio {
             multiple: false,
             prompt: Some(
                 if mode == Mode::Restore {
-                    "打开 Redis 备份"
+                    tr("打开 Redis 备份")
                 } else {
-                    "打开 UTF-8 命令文件"
+                    tr("打开 UTF-8 命令文件")
                 }
                 .into(),
             ),
@@ -171,12 +175,15 @@ impl Studio {
         f.confirm = None;
         self.writing = true;
         self.run(
-            "逐键恢复",
+            tr("逐键恢复"),
             move |_| async move { snapshot.restore(&db, &prefix, false).await },
             |s, report, cx| {
-                s.message = Some(format!(
+                s.message = Some(tf!(
                     "已恢复 {} 个键，含 {} 个限时键 · 跳过 {} 个同名或过期键",
-                    report.keys, report.expiring, report.skipped
+                    "{} keys restored, {} with an expiry · {} existing or expired keys skipped",
+                    report.keys,
+                    report.expiring,
+                    report.skipped
                 ));
                 s.redis.scan = None;
                 s.redis.current = None;
@@ -196,9 +203,9 @@ impl Studio {
         let busy = self.busy.is_some();
         let mut bar = toolbar();
         for (i, (mode, name)) in [
-            (Mode::Backup, "备份键"),
-            (Mode::Restore, "从备份恢复"),
-            (Mode::Script, "命令文件"),
+            (Mode::Backup, tr("备份键")),
+            (Mode::Restore, tr("从备份恢复")),
+            (Mode::Script, tr("命令文件")),
         ]
         .into_iter()
         .enumerate()
@@ -220,7 +227,7 @@ impl Studio {
         }
         bar = bar.child(div().flex_1()).when(f.mode != Mode::Backup, |b| {
             b.child(
-                tool("choose-redis", I::FolderOpen, "选择文件")
+                tool("choose-redis", I::FolderOpen, tr("选择文件"))
                     .disabled(busy)
                     .on_click(cx.listener(|s, _, _, cx| s.choose_redis(cx))),
             )
@@ -234,25 +241,31 @@ impl Studio {
                             .gap_3()
                             .child(heading(
                                 I::DatabaseBackup,
-                                format!("数据库 {} · 键级备份", self.ns()),
+                                tf!(
+                                    "数据库 {} · 键级备份",
+                                    "Database {} · key-level backup",
+                                    self.ns()
+                                ),
                             ))
-                            .child(row().gap_2().child(cell(86., "匹配模式")).child(field(
+                            .child(row().gap_2().child(cell(86., tr("匹配模式"))).child(field(
                                 &f.pattern,
-                                "匹配键名",
+                                tr("匹配键名"),
                                 0.,
                             )))
-                            .child(caption(
-                                "使用 SCAN 扫描匹配的键，逐键保存 DUMP 数据和绝对过期时间。",
-                            ))
-                            .child(caption("星号匹配全部键。备份期间发生的修改可能影响结果。"))
-                            .child(caption("文件包含明文业务数据，请存放在安全的目录。")),
+                            .child(caption(tr(
+                                "使用 SCAN 扫描匹配的键，逐键保存 DUMP 数据和绝对过期时间。"
+                            )))
+                            .child(caption(tr(
+                                "星号匹配全部键。备份期间发生的修改可能影响结果。",
+                            )))
+                            .child(caption(tr("文件包含明文业务数据，请存放在安全的目录。"))),
                     )
                     .child(div().flex_1())
                     .child(
                         footer()
-                            .child(cell(0., "Tabula Redis 备份 · .tredis").text_color(muted()))
+                            .child(cell(0., tr("Tabula Redis 备份 · .tredis")).text_color(muted()))
                             .child(
-                                action_btn("dump-redis", I::Download, "创建备份")
+                                action_btn("dump-redis", I::Download, tr("创建备份"))
                                     .disabled(busy)
                                     .on_click(cx.listener(|s, _, _, cx| s.save_redis(cx))),
                             ),
@@ -262,8 +275,8 @@ impl Studio {
                 let Some(snapshot) = &f.snapshot else {
                     return content.child(blank(
                         I::DatabaseBackup,
-                        "选择可信的 .tredis 文件",
-                        "先校验完整文件，再确认恢复范围与前缀。",
+                        tr("选择可信的 .tredis 文件"),
+                        tr("先校验完整文件，再确认恢复范围与前缀。"),
                     ));
                 };
                 let p = value(&f.prefix, cx);
@@ -274,15 +287,22 @@ impl Studio {
                         table_row()
                             .child(cell(0., format!("{p}{name}")))
                             .child(cell(98., format!("{size} B")))
-                            .child(cell(110., if *expire { "原到期时间" } else { "永久" })),
+                            .child(cell(
+                                110.,
+                                if *expire {
+                                    tr("原到期时间")
+                                } else {
+                                    tr("永久")
+                                },
+                            )),
                     )
                 }
                 let r = &snapshot.report;
                 content = content
                     .child(
                         toolbar()
-                            .child(caption("目标前缀"))
-                            .child(field(&f.prefix, "恢复键名前缀", 0.))
+                            .child(caption(tr("目标前缀")))
+                            .child(field(&f.prefix, tr("恢复键名前缀"), 0.))
                             .child(
                                 cell(if compact { 170. } else { 280. }, f.name.clone())
                                     .text_xs()
@@ -291,9 +311,11 @@ impl Studio {
                     )
                     .child(table_header().child(cell(
                         0.,
-                        format!(
+                        tf!(
                             "共 {} 个键 · {} 个有过期时间 · 预览前 100 个键",
-                            r.keys, r.expiring
+                            "{} keys · {} with an expiry time · showing the first 100",
+                            r.keys,
+                            r.expiring
                         ),
                     )))
                     .child(scroll_body(rows))
@@ -303,9 +325,9 @@ impl Studio {
                                 cell(
                                     0.,
                                     if pending {
-                                        "已写入的键不会自动回滚，确认继续？"
+                                        tr("已写入的键不会自动回滚，确认继续？")
                                     } else {
-                                        "跳过过期键和已有键，保留原到期时间。"
+                                        tr("跳过过期键和已有键，保留原到期时间。")
                                     },
                                 )
                                 .text_xs()
@@ -315,7 +337,11 @@ impl Studio {
                                 action_btn(
                                     "restore-redis",
                                     I::DatabaseBackup,
-                                    if pending { "确认恢复" } else { "恢复键" },
+                                    if pending {
+                                        tr("确认恢复")
+                                    } else {
+                                        tr("恢复键")
+                                    },
                                 )
                                 .disabled(busy || self.active.config.read_only)
                                 .on_click(cx.listener(|s, _, _, cx| s.apply_redis_restore(cx))),
@@ -326,8 +352,8 @@ impl Studio {
                 let Some(sql) = &f.script else {
                     return content.child(blank(
                         I::FilePlay,
-                        "打开 Redis 命令文件",
-                        "每行一条命令，支持引号、空参数和 # 注释。",
+                        tr("打开 Redis 命令文件"),
+                        tr("每行一条命令，支持引号、空参数和 # 注释。"),
                     ));
                 };
                 let mut rows = column();
@@ -342,16 +368,18 @@ impl Studio {
                 content = content
                     .child(table_header().child(cell(
                         0.,
-                        format!(
+                        tf!(
                             "{} 条命令 · {} 条可能写入 · 预览前 150 行",
-                            f.commands, f.writes
+                            "{} commands · {} may write · showing the first 150 lines",
+                            f.commands,
+                            f.writes
                         ),
                     )))
                     .child(scroll_body(rows))
                     .child(
                         footer()
                             .child(
-                                cell(0., "在查询窗口核对后点击「运行全部」")
+                                cell(0., tr("在查询窗口核对后点击「运行全部」"))
                                     .text_xs()
                                     .text_color(muted()),
                             )
@@ -359,7 +387,7 @@ impl Studio {
                                 action_btn(
                                     "transfer-redis-script",
                                     I::SquareTerminal,
-                                    "在查询中打开",
+                                    tr("在查询中打开"),
                                 )
                                 .disabled(busy)
                                 .on_click(cx.listener(

@@ -1,7 +1,7 @@
 use std::{
     collections::BTreeSet,
     fs,
-    io::Write,
+    io::{BufWriter, Write},
     path::PathBuf,
     sync::{
         Arc,
@@ -16,9 +16,11 @@ use crate::{
     config::connection::DatabaseKind,
     db::{
         DatabaseDriver, PageQueryRequest, QueryResultSet,
-        schema::{ForeignKeySchema, TableSchema},
+        schema::{ForeignKeySchema, TableColumn, TableSchema},
         value::DbValue,
     },
+    engine::{IdentityInsert, TableName},
+    i18n::tr,
 };
 
 /// Place the temporary file next to its destination so publication is
@@ -149,84 +151,45 @@ fn to_sql_insert_into_schema_with_identity_override(
     table: &str,
     override_identity: bool,
 ) -> Result<String> {
-    if matches!(kind, DatabaseKind::MongoDb | DatabaseKind::Redis) {
+    if !kind.is_sql() {
         anyhow::bail!("MongoDB and Redis results cannot be exported as SQL INSERT statements");
     }
     if result.columns.is_empty() {
         anyhow::bail!("SQL INSERT export requires a result set with columns");
     }
-    let quote = |identifier: &str| match kind {
-        DatabaseKind::Mysql => format!("`{}`", identifier.replace('`', "``")),
-        DatabaseKind::SqlServer => identifier
-            .split('.')
-            .map(|part| format!("[{}]", part.replace(']', "]]")))
-            .collect::<Vec<_>>()
-            .join("."),
-        _ => format!("\"{}\"", identifier.replace('"', "\"\"")),
-    };
+    let data = kind.data()?;
+    let quote = |name: &str| crate::db::quote_identifier(kind, name);
     let columns = result
         .columns
         .iter()
         .map(|column| quote(&column.name))
         .collect::<Vec<_>>()
         .join(", ");
-    let table_identifier = schema.map_or_else(
-        || quote(table),
-        |schema| format!("{}.{}", quote(schema), quote(table)),
-    );
+    let table_identifier = dump_table_name(kind, schema, table);
+    let identity_clause = match data.rules().identity {
+        IdentityInsert::Clause(clause) if override_identity => format!(" {clause}"),
+        _ => String::new(),
+    };
     let mut sql = String::new();
     for row in result.rows.iter() {
         let values = row
             .iter()
             .map(|value| -> Result<String> {
                 Ok(match value {
-                    DbValue::Null => "NULL".to_string(),
-                    DbValue::Bool(value) => match kind {
-                        DatabaseKind::Mysql | DatabaseKind::SqlServer => {
-                            if *value { "1" } else { "0" }.to_string()
-                        }
-                        _ => value.to_string(),
-                    },
-                    DbValue::Int(value) => value.to_string(),
-                    DbValue::Float(value) if value.is_finite() => value.to_string(),
-                    DbValue::Float(_) => anyhow::bail!(
+                    DbValue::Float(value) if !value.is_finite() => anyhow::bail!(
                         "SQL INSERT export cannot represent a non-finite floating-point value for \
                          {kind:?}"
                     ),
-                    DbValue::Bytes(bytes) => {
-                        let hex = crate::db::value::hex_bytes(bytes);
-                        match kind {
-                            DatabaseKind::Postgres => format!("decode('{hex}', 'hex')"),
-                            DatabaseKind::SqlServer => format!("0x{hex}"),
-                            _ => format!("X'{hex}'"),
-                        }
-                    }
-                    DbValue::Text(value) | DbValue::Json(value) | DbValue::DateTime(value) => {
-                        if *kind == DatabaseKind::Mysql {
-                            let hex = crate::db::value::hex_bytes(value.as_bytes());
-                            format!("CONVERT(X'{hex}' USING utf8mb4)")
-                        } else if *kind == DatabaseKind::Sqlite && value.contains('\0') {
-                            let hex = crate::db::value::hex_bytes(value.as_bytes());
-                            format!("CAST(X'{hex}' AS TEXT)")
-                        } else if *kind == DatabaseKind::SqlServer {
-                            format!("N'{}'", value.replace('\'', "''"))
-                        } else {
-                            format!("'{}'", value.replace('\'', "''"))
-                        }
-                    }
+                    value => data.stored_literal(value),
                 })
             })
             .collect::<Result<Vec<_>>>()?
             .join(", ");
-        sql.push_str(&format!(
-            "INSERT INTO {} ({columns}){} VALUES ({values});\n",
-            table_identifier,
-            if *kind == DatabaseKind::Postgres && override_identity {
-                " OVERRIDING SYSTEM VALUE"
-            } else {
-                ""
-            }
-        ));
+        let statement = format!(
+            "INSERT INTO {} ({columns}){} VALUES ({values})",
+            table_identifier, identity_clause
+        );
+        sql.push_str(&data.terminated(&data.declared(statement)));
     }
     Ok(sql)
 }
@@ -255,37 +218,34 @@ pub fn to_sql_insert_for_schema(
     if !has_rows {
         return Ok(String::new());
     }
-    let identity_column_selected = schema.columns.iter().any(|metadata| {
-        metadata.extra.to_ascii_uppercase().starts_with("IDENTITY(")
-            && result
-                .columns
-                .iter()
-                .any(|column| column.name == metadata.name)
-    });
-    let sqlserver_identity_insert = *kind == DatabaseKind::SqlServer && identity_column_selected;
-    let postgres_override_identity = *kind == DatabaseKind::Postgres
-        && schema.columns.iter().any(|metadata| {
-            metadata
-                .extra
-                .to_ascii_uppercase()
-                .contains("GENERATED ALWAYS AS IDENTITY")
-                && result
-                    .columns
-                    .iter()
-                    .any(|column| column.name == metadata.name)
-        });
+    let data = kind.data()?;
+    let selected = TableSchema {
+        columns: schema
+            .columns
+            .iter()
+            .filter(|column| result.columns.iter().any(|c| c.name == column.name))
+            .cloned()
+            .collect(),
+        ..schema.clone()
+    };
+    let override_identity = has_fixed_identity(&selected);
+    // A result is no dump, so it does not change the table.
+    let switches = data.rules().identity == IdentityInsert::Session;
+    let identity = |accept: bool| {
+        if switches {
+            data.identity_statements(table, &selected, accept)
+        } else {
+            Vec::new()
+        }
+    };
     let mut output = String::new();
-    if sqlserver_identity_insert {
-        let identifier = table
-            .split('.')
-            .map(|part| format!("[{}]", part.replace(']', "]]")))
-            .collect::<Vec<_>>()
-            .join(".");
-        output.push_str(&format!("SET IDENTITY_INSERT {identifier} ON;\n"));
+    for statement in identity(true) {
+        output.push_str(&statement);
+        output.push('\n');
     }
     if insert_columns.is_empty() {
         for _ in result.rows.iter() {
-            output.push_str(&default_insert_statement(kind, namespace, table)?);
+            output.push_str(&default_insert_statement(kind, namespace, table, schema)?);
         }
     } else {
         let filtered = QueryResultSet {
@@ -312,32 +272,29 @@ pub fn to_sql_insert_for_schema(
             kind,
             namespace,
             table,
-            postgres_override_identity,
+            override_identity,
         )?);
     }
-    if sqlserver_identity_insert {
-        let identifier = table
-            .split('.')
-            .map(|part| format!("[{}]", part.replace(']', "]]")))
-            .collect::<Vec<_>>()
-            .join(".");
-        output.push_str(&format!("SET IDENTITY_INSERT {identifier} OFF;\n"));
+    for statement in identity(false) {
+        output.push_str(&statement);
+        output.push('\n');
     }
     Ok(output)
 }
 
 mod binary;
 mod formats;
-pub use formats::StreamFormat;
+pub use formats::{CsvOptions, StreamFormat};
 
 pub struct ExportStream {
+    csv: CsvOptions,
     binary: Option<binary::Binary>,
     #[expect(
         clippy::disallowed_types,
         reason = "The streaming encoders require a synchronous Write handle from \
                   NamedTempFile::into_parts"
     )]
-    file: Option<fs::File>,
+    file: Option<BufWriter<fs::File>>,
     path: PathBuf,
     temporary_path: tempfile::TempPath,
     format: StreamFormat,
@@ -416,45 +373,43 @@ fn foreign_key_target_index(
     foreign_key: &ForeignKeySchema,
     kind: &DatabaseKind,
 ) -> Option<usize> {
-    tables.iter().position(|table| match kind {
-        DatabaseKind::Postgres => foreign_key
-            .referenced_schema
-            .as_deref()
-            .is_none_or(|schema| {
-                table.namespace == schema && table.name == foreign_key.referenced_table
-            }),
-        DatabaseKind::Mysql => foreign_key
-            .referenced_schema
-            .as_deref()
-            .is_none_or(|schema| {
-                table.namespace == schema && table.name == foreign_key.referenced_table
-            }),
-        DatabaseKind::SqlServer => table.name == foreign_key.referenced_table,
-        _ => table.name == foreign_key.referenced_table,
+    // Only an engine whose statements name a namespace reports one for a key.
+    let qualified = kind.rules().text.qualified;
+    tables.iter().position(|table| {
+        table.name == foreign_key.referenced_table
+            && (!qualified
+                || foreign_key
+                    .referenced_schema
+                    .as_ref()
+                    .is_none_or(|schema| table.namespace == *schema))
     })
 }
 
-fn generated_for_insert(kind: &DatabaseKind, column: &crate::db::schema::TableColumn) -> bool {
-    let extra = column.extra.to_ascii_uppercase();
-    match kind {
-        DatabaseKind::Sqlite => {
-            extra == "HIDDEN"
-                || extra.starts_with("GENERATED VIRTUAL")
-                || extra.starts_with("GENERATED STORED")
+fn generated_for_insert(kind: &DatabaseKind, column: &TableColumn) -> bool {
+    kind.engine()
+        .data()
+        .is_some_and(|data| data.is_computed(column))
+}
+
+/// Whether a column rejects values unless the statement overrides that.
+fn has_fixed_identity(schema: &TableSchema) -> bool {
+    schema.columns.iter().any(|column| {
+        column
+            .extra
+            .to_ascii_uppercase()
+            .contains("GENERATED ALWAYS AS IDENTITY")
+    })
+}
+
+fn dump_table_name(kind: &DatabaseKind, schema: Option<&str>, table: &str) -> String {
+    let rules = kind.rules();
+    match schema {
+        Some(schema) if !matches!(rules.text.table_name, TableName::WithSchema(_)) => {
+            format!("{}.{}", rules.quote(schema), rules.quote(table))
         }
-        DatabaseKind::Postgres => {
-            !extra.contains("AS IDENTITY") && extra.starts_with("GENERATED ALWAYS")
-        }
-        DatabaseKind::Mysql => extra.contains("GENERATED") && !extra.contains("DEFAULT_GENERATED"),
-        DatabaseKind::SqlServer => {
-            extra.starts_with("COMPUTED AS")
-                || matches!(
-                    column.data_type.to_ascii_lowercase().as_str(),
-                    "timestamp" | "rowversion"
-                )
-        }
-        DatabaseKind::Clickhouse => extra.contains("MATERIALIZED") || extra == "ALIAS",
-        DatabaseKind::Odbc | DatabaseKind::Redis | DatabaseKind::MongoDb => false,
+        // A dump can be loaded into another schema, so it does not name the current one.
+        None if !matches!(rules.text.table_name, TableName::WithSchema(_)) => rules.quote(table),
+        _ => rules.table(table),
     }
 }
 
@@ -462,29 +417,20 @@ fn default_insert_statement(
     kind: &DatabaseKind,
     schema: Option<&str>,
     table: &str,
+    table_schema: &TableSchema,
 ) -> Result<String> {
-    let quote = |identifier: &str| match kind {
-        DatabaseKind::Mysql => format!("`{}`", identifier.replace('`', "``")),
-        DatabaseKind::SqlServer => format!("[{}]", identifier.replace(']', "]]")),
-        _ => format!("\"{}\"", identifier.replace('"', "\"\"")),
-    };
-    let table_identifier = if *kind == DatabaseKind::SqlServer {
-        table.split('.').map(quote).collect::<Vec<_>>().join(".")
-    } else if let Some(schema) = schema {
-        format!("{}.{}", quote(schema), quote(table))
-    } else {
-        quote(table)
-    };
-    match kind {
-        DatabaseKind::Mysql => Ok(format!("INSERT INTO {table_identifier} () VALUES ();\n")),
-        DatabaseKind::Sqlite | DatabaseKind::Postgres | DatabaseKind::SqlServer => {
-            Ok(format!("INSERT INTO {table_identifier} DEFAULT VALUES;\n"))
-        }
-        _ => anyhow::bail!(
-            "SQL dump cannot insert rows into a table with only generated columns for this data \
-             source"
-        ),
-    }
+    let target = dump_table_name(kind, schema, table);
+    let data = kind.data()?;
+    Ok(data.terminated(&data.empty_row(&target, table_schema)?))
+}
+
+/// Whether loading exported rows needs the identity columns to accept explicit values first.
+pub fn needs_identity_insert(kind: &DatabaseKind, schema: &TableSchema) -> bool {
+    kind.engine().data().is_some_and(|data| {
+        !data
+            .identity_statements(&schema.name, schema, true)
+            .is_empty()
+    })
 }
 
 pub struct SqlDumpStream {
@@ -493,7 +439,7 @@ pub struct SqlDumpStream {
         reason = "The streaming encoders require a synchronous Write handle from \
                   NamedTempFile::into_parts"
     )]
-    file: Option<fs::File>,
+    file: Option<BufWriter<fs::File>>,
     path: PathBuf,
     temporary_path: tempfile::TempPath,
     kind: DatabaseKind,
@@ -643,7 +589,8 @@ impl SqlDumpStream {
         schema: Option<&crate::db::schema::TableSchema>,
         path: PathBuf,
     ) -> Result<Self> {
-        let (mut file, temporary_path) = export_scratch(&path)?.into_parts();
+        let (file, temporary_path) = export_scratch(&path)?.into_parts();
+        let mut file = BufWriter::new(file);
         if let Some(schema) = schema.filter(|_| {
             matches!(
                 mode,
@@ -683,19 +630,17 @@ impl SqlDumpStream {
         write_sql_statement(self.file_mut()?, statement)
     }
 
-    pub fn set_identity_insert(&mut self, table: &str, enabled: bool) -> Result<()> {
-        if self.kind != DatabaseKind::SqlServer {
-            return Ok(());
+    pub fn set_identity_insert(
+        &mut self,
+        table: &str,
+        schema: &TableSchema,
+        enabled: bool,
+    ) -> Result<()> {
+        let data = self.kind.data()?;
+        for statement in data.identity_statements(table, schema, enabled) {
+            self.write_statement(&statement)?;
         }
-        let identifier = table
-            .split('.')
-            .map(|part| format!("[{}]", part.replace(']', "]]")))
-            .collect::<Vec<_>>()
-            .join(".");
-        self.write_statement(&format!(
-            "SET IDENTITY_INSERT {identifier} {};",
-            if enabled { "ON" } else { "OFF" }
-        ))
+        Ok(())
     }
 
     pub fn write_table_page_with_schema_cancellable(
@@ -719,17 +664,16 @@ impl SqlDumpStream {
                 (!generated).then_some(index)
             })
             .collect::<Vec<_>>();
-        let override_identity = self.kind == DatabaseKind::Postgres
-            && table_schema.columns.iter().any(|column| {
-                column
-                    .extra
-                    .to_ascii_uppercase()
-                    .contains("GENERATED ALWAYS AS IDENTITY")
-            });
+        let override_identity = has_fixed_identity(table_schema);
         for row in result.rows.iter() {
             export_checkpoint(cancel, None)?;
             if insert_columns.is_empty() {
-                self.write_statement(&default_insert_statement(&self.kind, schema, table)?)?;
+                self.write_statement(&default_insert_statement(
+                    &self.kind,
+                    schema,
+                    table,
+                    table_schema,
+                )?)?;
                 continue;
             }
             let row_result = QueryResultSet {
@@ -769,7 +713,7 @@ impl SqlDumpStream {
         clippy::disallowed_types,
         reason = "The codecs share the synchronous output handle until the final flush"
     )]
-    fn file_mut(&mut self) -> Result<&mut fs::File> {
+    fn file_mut(&mut self) -> Result<&mut BufWriter<fs::File>> {
         self.file
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("SQL dump is already finalized"))
@@ -785,8 +729,9 @@ pub async fn dump_database_sql(
     cancel: tokio_util::sync::CancellationToken,
     progress: Arc<AtomicU64>,
 ) -> Result<(PathBuf, usize, u64)> {
-    let postgres = kind == DatabaseKind::Postgres;
-    let namespaces = if postgres {
+    // A dump holds every schema of a database that can switch between them.
+    let schemas = kind.spans_schemas();
+    let namespaces = if schemas {
         driver.list_schemas().await?
     } else {
         vec![database.to_owned()]
@@ -846,22 +791,16 @@ pub async fn dump_database_sql(
         };
         table_orders.push(table_export_order(&schema));
         table_foreign_keys.push(schema.foreign_keys.clone());
-        table_has_identity.push(
-            kind == DatabaseKind::SqlServer
-                && schema
-                    .columns
-                    .iter()
-                    .any(|column| column.extra.starts_with("IDENTITY(")),
-        );
+        table_has_identity.push(needs_identity_insert(&kind, &schema));
         table_schemas.push(schema);
     }
     let dependency_order = database_table_order(&tables, &table_foreign_keys, &kind);
     if include_structure {
-        if postgres {
+        if schemas {
             for namespace in namespaces {
                 stream.write_statement(&format!(
-                    "CREATE SCHEMA IF NOT EXISTS \"{}\";",
-                    namespace.replace('"', "\"\"")
+                    "CREATE SCHEMA IF NOT EXISTS {};",
+                    kind.rules().quote(&namespace)
                 ))?;
             }
         }
@@ -890,7 +829,7 @@ pub async fn dump_database_sql(
             continue;
         }
         if table_has_identity[index] {
-            stream.set_identity_insert(&table.name, true)?;
+            stream.set_identity_insert(&table.name, &table_schemas[index], true)?;
         }
         let mut offset = 0_u64;
         let page_size = 1000_u32;
@@ -902,7 +841,7 @@ pub async fn dump_database_sql(
                 driver,
                 PageQueryRequest {
                     table: table.name.clone(),
-                    schema: (postgres).then(|| table.namespace.clone()),
+                    schema: schemas.then(|| table.namespace.clone()),
                     limit: page_size,
                     offset,
                     order_by: order_by.clone(),
@@ -914,7 +853,7 @@ pub async fn dump_database_sql(
             let rows = page.rows.len();
             stream.write_table_page_with_schema_cancellable(
                 &table.name,
-                postgres.then_some(table.namespace.as_str()),
+                schemas.then_some(table.namespace.as_str()),
                 &page,
                 &table_schemas[index],
                 Some(&cancel),
@@ -927,19 +866,15 @@ pub async fn dump_database_sql(
             offset = offset.saturating_add(rows as u64);
         }
         if table_has_identity[index] {
-            stream.set_identity_insert(&table.name, false)?;
+            stream.set_identity_insert(&table.name, &table_schemas[index], false)?;
         }
     }
     // Triggers belong after the data. Replaying them during restore could
     // duplicate derived rows or reject a valid historical row.
     let mut trigger_count = 0;
-    if kind == DatabaseKind::Sqlite && include_structure {
-        let sets = driver
-            .execute_object_sql(
-                "SELECT sql FROM main.sqlite_master WHERE type='trigger' AND sql IS NOT NULL \
-                 ORDER BY rowid",
-            )
-            .await?;
+    let triggers = kind.engine().data().and_then(|data| data.rules().triggers);
+    if let Some(query) = triggers.filter(|_| include_structure) {
+        let sets = driver.execute_object_sql(query).await?;
         for set in sets {
             for row in set.rows.iter() {
                 export_checkpoint(Some(&cancel), None)?;
@@ -974,9 +909,27 @@ impl ExportStream {
         table: &str,
         path: PathBuf,
     ) -> Result<Self> {
+        Self::with_options(format, kind, table, path, None)
+    }
+
+    pub fn with_options(
+        format: StreamFormat,
+        kind: DatabaseKind,
+        table: &str,
+        path: PathBuf,
+        options: Option<CsvOptions>,
+    ) -> Result<Self> {
+        let csv = options.unwrap_or_else(|| {
+            if matches!(format, StreamFormat::Tsv | StreamFormat::Text) {
+                CsvOptions::tsv()
+            } else {
+                CsvOptions::default()
+            }
+        });
         let (file, temporary_path) = export_scratch(&path)?.into_parts();
         Ok(Self {
-            file: Some(file),
+            csv,
+            file: Some(BufWriter::new(file)),
             path,
             temporary_path,
             binary: None,
@@ -1005,7 +958,7 @@ impl ExportStream {
             .collect::<Vec<_>>();
         anyhow::ensure!(
             result.rows.iter().all(|row| row.len() == columns.len()),
-            "行宽与列数不一致"
+            tr("行宽与列数不一致")
         );
         if let Some(previous) = &self.columns {
             if previous != &columns {
@@ -1017,8 +970,12 @@ impl ExportStream {
                 let file = self
                     .file
                     .take()
-                    .ok_or_else(|| anyhow::anyhow!("输出文件已关闭"))?;
-                self.binary = Some(binary::Binary::new(self.format, file, result)?);
+                    .ok_or_else(|| anyhow::anyhow!(tr("输出文件已关闭")))?;
+                self.binary = Some(binary::Binary::new(
+                    self.format,
+                    file.into_inner()?,
+                    result,
+                )?);
             } else {
                 let title = self.table.clone();
                 self.format.header(self.file_mut()?, &title, &columns)?;
@@ -1030,7 +987,7 @@ impl ExportStream {
             StreamFormat::Dbf | StreamFormat::Parquet => {
                 self.binary
                     .as_mut()
-                    .ok_or_else(|| anyhow::anyhow!("输出文件已关闭"))?
+                    .ok_or_else(|| anyhow::anyhow!(tr("输出文件已关闭")))?
                     .page(result, cancel, progress)?;
             }
             StreamFormat::Xml | StreamFormat::Html | StreamFormat::Markdown => {
@@ -1038,21 +995,33 @@ impl ExportStream {
                     .report(self.file_mut()?, result, cancel, progress)?;
             }
             StreamFormat::Csv | StreamFormat::Tsv | StreamFormat::Text => {
+                let opts = self.csv.clone();
                 let write_header = !self.wrote_rows;
+                if write_header && opts.utf8_bom {
+                    self.file_mut()?.write_all(b"\xef\xbb\xbf")?;
+                }
                 let mut writer = csv::WriterBuilder::new()
-                    .delimiter(if self.format == StreamFormat::Csv {
-                        b','
+                    .delimiter(opts.delimiter)
+                    .quote(opts.quote)
+                    .terminator(if opts.crlf {
+                        csv::Terminator::CRLF
                     } else {
-                        b'\t'
+                        csv::Terminator::Any(b'\n')
                     })
                     .has_headers(false)
                     .from_writer(self.file_mut()?);
-                if write_header {
+                if write_header && !opts.no_header {
                     writer
                         .write_record(result.columns.iter().map(|column| column.name.as_str()))?;
                 }
                 for row in result.rows.iter() {
-                    writer.write_record(row.iter().map(DbValue::display))?;
+                    writer.write_record(row.iter().map(|v| {
+                        if matches!(v, DbValue::Null) {
+                            opts.null_text.clone()
+                        } else {
+                            v.display()
+                        }
+                    }))?;
                     export_checkpoint(cancel, progress)?;
                 }
                 writer.flush()?;
@@ -1086,16 +1055,15 @@ impl ExportStream {
                 }
             }
             StreamFormat::Sql => {
-                for row in result.rows.iter() {
-                    let row_result = QueryResultSet {
-                        columns: result.columns.clone(),
-                        rows: Arc::new(vec![row.clone()]),
-                        affected_rows: 0,
-                    };
-                    let sql = to_sql_insert_into(&row_result, &self.kind, &self.table)?;
-                    self.file_mut()?.write_all(sql.as_bytes())?;
-                    export_checkpoint(cancel, progress)?;
-                }
+                let sql = formats::format_multi_row_inserts(
+                    &self.kind,
+                    &self.table,
+                    &result.columns,
+                    &result.rows,
+                    100,
+                )?;
+                self.file_mut()?.write_all(sql.as_bytes())?;
+                export_checkpoint(cancel, progress)?;
                 self.wrote_rows |= !result.rows.is_empty();
             }
         }
@@ -1123,7 +1091,7 @@ impl ExportStream {
         clippy::disallowed_types,
         reason = "The codecs share the synchronous output handle until the final flush"
     )]
-    fn file_mut(&mut self) -> Result<&mut fs::File> {
+    fn file_mut(&mut self) -> Result<&mut BufWriter<fs::File>> {
         self.file
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("Export stream is already finalized"))
@@ -1244,6 +1212,16 @@ mod tests {
                 vec![DbValue::Text(String::new()), DbValue::Null],
             ]),
             affected_rows: 0,
+        }
+    }
+
+    #[test]
+    fn test_should_escape_backslashes_in_sql_exports() {
+        let mut result = sample_result();
+        result.rows = vec![vec![DbValue::Text(r"\'); --".into()), DbValue::Null]].into();
+        for kind in [DatabaseKind::Clickhouse, DatabaseKind::Snowflake] {
+            let sql = to_sql_insert_into(&result, &kind, "people").expect("SQL export");
+            assert!(sql.contains(r"VALUES ('\\''); --', NULL);"), "{sql}");
         }
     }
 

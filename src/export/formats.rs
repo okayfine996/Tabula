@@ -6,6 +6,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use tokio_util::sync::CancellationToken;
 
 use super::{DbValue, QueryResultSet, export_checkpoint};
+use crate::i18n::{tf, tr};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum StreamFormat {
@@ -39,13 +40,13 @@ impl StreamFormat {
         match self {
             Self::Csv => "CSV",
             Self::Tsv => "TSV",
-            Self::Text => "TXT · 制表符",
+            Self::Text => tr("TXT · 制表符"),
             Self::Xml => "XML",
             Self::Json => "JSON",
             Self::Ndjson => "NDJSON",
             Self::Parquet => "Parquet",
             Self::Dbf => "DBF · UTF-8",
-            Self::Html => "HTML 报表",
+            Self::Html => tr("HTML 报表"),
             Self::Markdown => "Markdown",
             Self::Sql => "SQL INSERT",
         }
@@ -69,7 +70,9 @@ impl StreamFormat {
         Self::ALL
             .into_iter()
             .find(|f| f.extension() == ext)
-            .ok_or_else(|| anyhow::anyhow!("未知的导出格式 {ext}"))
+            .ok_or_else(|| {
+                anyhow::anyhow!(tf!("未知的导出格式 {ext}", "Unknown export format {ext}"))
+            })
     }
     pub(super) fn validate(self, columns: &[String]) -> Result<()> {
         if matches!(
@@ -85,8 +88,12 @@ impl StreamFormat {
                 };
                 ensure!(
                     !col.is_empty() && seen.insert(key),
-                    "{} 要求非空、唯一的列名，请为重复的列设置别名 · {col}",
-                    self.label()
+                    tf!(
+                        "{} 要求非空、唯一的列名，请为重复的列设置别名 · {col}",
+                        "{} needs unique, non-empty column names. Set an alias for duplicate \
+                         columns · {col}",
+                        self.label()
+                    )
                 );
             }
         }
@@ -103,7 +110,7 @@ impl StreamFormat {
             Self::Xml => {
                 ensure!(
                     columns.iter().all(|s| s.chars().all(xml_char)),
-                    "XML 列名不能包含控制字符，请先设置列别名"
+                    tr("XML 列名不能包含控制字符，请先设置列别名")
                 );
                 writeln!(
                     output,
@@ -128,7 +135,7 @@ tbody tr:nth-child(even){{background:#f8fafa}}
 tbody tr:hover{{background:#e7f5f3}}
 td.n{{text-align:right}}td.empty{{color:#70898e;font-style:italic}}
 @media print{{body{{margin:0;font-size:10px}}th{{position:static}}tr{{break-inside:avoid}}}}
-</style></head><body><h1>{name}</h1><table><thead><tr>"#
+</style></head><body><h1>{name}</h1><table data-tabula-preserve="true"><thead><tr>"#
                 )?;
                 for field in columns {
                     write!(output, "<th scope=\"col\">{}</th>", escape(field))?
@@ -148,12 +155,11 @@ td.n{{text-align:right}}td.empty{{color:#70898e;font-style:italic}}
     }
     pub(super) fn report(
         self,
-        file: &mut impl Write,
+        out: &mut impl Write,
         result: &QueryResultSet,
         cancel: Option<&CancellationToken>,
         progress: Option<&AtomicU64>,
     ) -> Result<()> {
-        let mut out = std::io::BufWriter::new(file);
         for row in result.rows.iter() {
             match self {
                 Self::Xml => {
@@ -191,7 +197,7 @@ td.n{{text-align:right}}td.empty{{color:#70898e;font-style:italic}}
                     for v in row {
                         let class = match v {
                             DbValue::Int(_) | DbValue::Float(_) => " class=\"n\"",
-                            DbValue::Null => " class=\"empty\"",
+                            DbValue::Null => " class=\"empty\" data-tabula-null=\"true\"",
                             _ => "",
                         };
                         write!(out, "<td{class}>{}</td>", escape(&v.display()))?;
@@ -212,9 +218,8 @@ td.n{{text-align:right}}td.empty{{color:#70898e;font-style:italic}}
                 }
                 _ => unreachable!(),
             }
-            export_checkpoint(cancel, progress)?
+            export_checkpoint(cancel, progress)?;
         }
-        out.flush()?;
         Ok(())
     }
     pub(super) fn footer(self) -> &'static [u8] {
@@ -237,6 +242,84 @@ fn escape(s: &str) -> String {
 fn xml_char(c: char) -> bool {
     matches!(c,'\t'|'\r'|'\n'|'\u{20}'..='\u{d7ff}'|'\u{e000}'..='\u{fffd}'|'\u{10000}'..='\u{10ffff}')
 }
+/// Configurable options for CSV / delimited text exports.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CsvOptions {
+    pub no_header: bool,
+    pub delimiter: u8,
+    pub quote: u8,
+    pub null_text: String,
+    pub utf8_bom: bool,
+    pub crlf: bool,
+}
+
+impl Default for CsvOptions {
+    fn default() -> Self {
+        Self {
+            no_header: false,
+            delimiter: b',',
+            quote: b'"',
+            null_text: "NULL".into(),
+            utf8_bom: false,
+            crlf: false,
+        }
+    }
+}
+
+impl CsvOptions {
+    pub fn tsv() -> Self {
+        Self {
+            delimiter: b'\t',
+            ..Self::default()
+        }
+    }
+}
+
+/// Format rows into batched multi-row SQL `INSERT INTO ... VALUES (...), (...);` statements.
+/// Writes one row per statement for an engine whose `VALUES` takes only one.
+pub fn format_multi_row_inserts(
+    kind: &crate::config::connection::DatabaseKind,
+    table: &str,
+    columns: &[crate::db::Column],
+    rows: &[Vec<DbValue>],
+    batch_size: usize,
+) -> Result<String> {
+    if rows.is_empty() || columns.is_empty() {
+        return Ok(String::new());
+    }
+    let data = kind.data()?;
+    let effective_batch = if data.rules().multiple_rows {
+        batch_size.clamp(1, 500)
+    } else {
+        1
+    };
+    let target = crate::db::table_identifier(kind, table);
+    let col_list = columns
+        .iter()
+        .map(|c| crate::db::quote_identifier(kind, &c.name))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut out = String::new();
+    for chunk in rows.chunks(effective_batch) {
+        let mut statement = format!("INSERT INTO {target} ({col_list}) VALUES ");
+        for (i, row) in chunk.iter().enumerate() {
+            if i > 0 {
+                statement.push_str(", ");
+            }
+            let vals = row
+                .iter()
+                .map(|v| data.stored_literal(v))
+                .collect::<Vec<_>>()
+                .join(", ");
+            statement.push('(');
+            statement.push_str(&vals);
+            statement.push(')');
+        }
+        out.push_str(&data.terminated(&data.declared(statement)));
+    }
+    Ok(out)
+}
+
 fn markdown(s: &str) -> String {
     let mut result = String::new();
     for c in s.chars() {
@@ -254,4 +337,34 @@ fn markdown(s: &str) -> String {
         }
     }
     result
+}
+
+#[cfg(test)]
+mod format_option_tests {
+    use super::*;
+    use crate::{config::connection::DatabaseKind, db::Column};
+
+    #[test]
+    fn test_should_batch_multi_row_inserts_and_respect_oracle_single_row() -> Result<()> {
+        let cols = vec![
+            Column { name: "id".into() },
+            Column {
+                name: "name".into(),
+            },
+        ];
+        let rows = vec![
+            vec![DbValue::Int(1), DbValue::Text("a".into())],
+            vec![DbValue::Int(2), DbValue::Text("b".into())],
+            vec![DbValue::Int(3), DbValue::Null],
+        ];
+        let pg = format_multi_row_inserts(&DatabaseKind::Postgres, "items", &cols, &rows, 2)?;
+        let stmts: Vec<&str> = pg.lines().collect();
+        assert_eq!(stmts.len(), 2);
+        assert!(stmts[0].contains("(1, 'a'), (2, 'b');"));
+        assert!(stmts[1].contains("(3, NULL);"));
+
+        let ora = format_multi_row_inserts(&DatabaseKind::Oracle, "items", &cols, &rows, 10)?;
+        assert_eq!(ora.lines().count(), 3);
+        Ok(())
+    }
 }

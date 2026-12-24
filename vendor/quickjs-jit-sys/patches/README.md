@@ -3,8 +3,10 @@
 Patches in this directory are applied in lexical order to the public QuickJS
 submodule baseline after its sources are copied into Cargo's `OUT_DIR`.
 
-The baseline is quickjs-ng `0fdea21` (v0.16.2 plus 26 commits), the revision
-rquickjs 0.14.0 pins. The patches were written against v0.15.1 (`fd0a021`) and
+The baseline is quickjs-ng `d7215b0` (v0.18.0). It was `0fdea21` (v0.16.2 plus
+26 commits, the revision rquickjs 0.14.0 pins) until the patches were rebased
+onto v0.18.0; that rebase applied textually and only 0029 needed a change
+(0.18 passes `JSContext *` to `JSInterruptHandler`). The patches were written against v0.15.1 (`fd0a021`) and
 rebased onto it one by one; `0033-quickjs-ng-0.16.patch` holds what 0.16 needs
 beyond the textual rebase (see below). Regenerate this directory and the
 fingerprints in `build_support/patch.rs` from a branch of `sys/quickjs` with
@@ -224,3 +226,31 @@ whose `length` grew (the same fix `0032` carried).
 `0034-portable-slot-none.patch` spells `JS_JIT_SLOT_NONE` as the literal
 `0xFFFFFFFFu`: MSVC's `UINT32_MAX` (`0xffffffffui32`) is not an expression
 bindgen evaluates, so bindings generated on Windows lost the constant.
+
+`0035-array-find-interrupt.patch` backports quickjs-ng #1826 (`e22ce4d`):
+`js_array_find` (`find`, `findIndex`, `findLast`, `findLastIndex`) released
+each iteration's element without clearing `val`, so an interrupt at the next
+iteration's `js_poll_interrupts` released that element a second time. An
+element only arrays held was then freed while they still held it, and the
+runtime crashed later. Drop the patch when the baseline moves to a quickjs-ng
+revision that contains #1826.
+
+`0036-array-sort-merge.patch` replaces the 3-way quicksort in
+`Array.prototype.sort` with a stable bottom-up merge sort (insertion sort on
+runs of 8, then merges that are skipped when the two runs are already in
+order). With a user comparator every comparison is a JavaScript call, so the
+comparison count decides the cost: sorting 1,000,000 shuffled indices with a
+comparator takes 1,508 ms instead of 1,707 ms, already sorted input 56 ms
+instead of 258 ms (n - 1 comparisons), reversed input 218 ms instead of
+266 ms. The merge buffer adds one temporary slot array of the element count.
+Typed arrays keep using `rqsort`.
+
+`0037-local-date-offset.patch` makes a local `Date` built from fields
+(`new Date(y, m, d, ...)`, `setHours` and the other local setters) use the time
+zone offset in force at the resulting instant, as ECMA-262 `UTC(t)` asks.
+`set_date_fields` used the offset at the local fields read as UTC, so on DST
+change days the result was off by the change (Sydney `new Date(2026, 3, 5)` at
+01:00). It now takes the offsets a day before and after, keeps the candidate
+instants whose own offset agrees, the earlier one for a repeated time, and the
+offset before the transition for a skipped time. Drop the patch when quickjs-ng
+fixes `set_date_fields` upstream.

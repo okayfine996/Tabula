@@ -1,6 +1,7 @@
 use data::Matches;
 
 use super::*;
+use crate::i18n::{tf, tr};
 
 pub(super) struct Find {
     pub open: bool,
@@ -9,12 +10,13 @@ pub(super) struct Find {
     selected: Option<usize>,
     sensitive: bool,
     exact: bool,
+    regex: bool,
     pub hits: Option<Matches>,
 }
 impl Find {
     pub fn new(open: bool, w: &mut Window, cx: &mut Context<Records>) -> Self {
-        let query = input("查找当前页中的值", w, cx);
-        let replacement = input("替换为，留空即删除匹配文本", w, cx);
+        let query = input(tr("查找当前页中的值"), w, cx);
+        let replacement = input(tr("替换为，留空即删除匹配文本"), w, cx);
         cx.subscribe(&query, |s, _, e: &InputEvent, cx| match e {
             InputEvent::PressEnter { .. } => s.search(cx),
             InputEvent::Change => {
@@ -33,6 +35,7 @@ impl Find {
             selected: None,
             sensitive: false,
             exact: false,
+            regex: false,
             hits: None,
         }
     }
@@ -49,7 +52,12 @@ impl Records {
         let page = self.page.clone();
         let pending = self.changes.clone();
         let needle = self.find.query.read(cx).value().to_string();
-        let (column, exact, case) = (self.find.selected, self.find.exact, self.find.sensitive);
+        let (column, exact, case, use_regex) = (
+            self.find.selected,
+            self.find.exact,
+            self.find.sensitive,
+            self.find.regex,
+        );
         let runtime = self.runtime.clone();
         self.busy = true;
         self.find.hits = None;
@@ -58,7 +66,11 @@ impl Records {
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = runtime
-                .run_blocking(move || Matches::find(&page, &pending, &needle, column, exact, case))
+                .run_blocking(move || {
+                    Matches::find_with_mode(
+                        &page, &pending, &needle, column, exact, case, use_regex,
+                    )
+                })
                 .await;
             let _ = this.update(cx, |s, cx| {
                 s.busy = false;
@@ -86,7 +98,10 @@ impl Records {
                 self.find.hits = None;
                 self.discard = false;
                 self.error = None;
-                self.status = Some(format!("已替换 {n} 个字段，暂存后可在表格中撤销。"));
+                self.status = Some(tf!(
+                    "已替换 {n} 个字段，暂存后可在表格中撤销。",
+                    "{n} fields replaced. You can undo in the table after staging."
+                ));
                 self.load_fields(w, cx);
             }
             Err(e) => self.error = Some(e.to_string()),
@@ -106,7 +121,7 @@ impl Records {
             .label(
                 scope_index
                     .map(|i| names[i].clone())
-                    .unwrap_or_else(|| "全部可见列".into()),
+                    .unwrap_or_else(|| tr("全部可见列").into()),
             )
             .dropdown_caret(true)
             .disabled(self.busy)
@@ -115,7 +130,7 @@ impl Records {
                     let owner = owner.clone();
                     let title = col
                         .map(|c| names[c].clone())
-                        .unwrap_or_else(|| "全部可见列".into());
+                        .unwrap_or_else(|| tr("全部可见列").into());
                     menu = menu.item(
                         PopupMenuItem::new(title)
                             .checked(col == scope_index)
@@ -137,13 +152,13 @@ impl Records {
                 .child(
                     div().flex_1().child(
                         Input::new(&f.query)
-                            .aria_label("查找值")
+                            .aria_label(tr("查找值"))
                             .disabled(self.busy),
                     ),
                 )
                 .child(
                     chip("find-case")
-                        .child("区分大小写")
+                        .child(tr("区分大小写"))
                         .when(f.sensitive, |r| r.bg(selected()).text_color(accent()))
                         .on_click(cx.listener(|s, _, _, cx| {
                             if !s.busy {
@@ -155,7 +170,7 @@ impl Records {
                 )
                 .child(
                     chip("find-exact")
-                        .child("完全匹配")
+                        .child(tr("完全匹配"))
                         .when(f.exact, |r| r.bg(selected()).text_color(accent()))
                         .on_click(cx.listener(|s, _, _, cx| {
                             if !s.busy {
@@ -166,7 +181,19 @@ impl Records {
                         })),
                 )
                 .child(
-                    action_btn("search-records", I::Search, "查找")
+                    chip("find-regex")
+                        .child(tr("正则"))
+                        .when(f.regex, |r| r.bg(selected()).text_color(accent()))
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            if !s.busy {
+                                s.find.regex = !s.find.regex;
+                                s.find.hits = None;
+                                cx.notify()
+                            }
+                        })),
+                )
+                .child(
+                    action_btn("search-records", I::Search, tr("查找"))
                         .disabled(self.busy)
                         .on_click(cx.listener(|s, _, _, cx| s.search(cx))),
                 ),
@@ -182,14 +209,14 @@ impl Records {
                     .child(
                         div()
                             .flex_1()
-                            .child(Input::new(&f.replacement).aria_label("替换为")),
+                            .child(Input::new(&f.replacement).aria_label(tr("替换为"))),
                     )
-                    .child(note("仅替换表单中尚未修改的文本值"))
+                    .child(note(tr("支持文本、数值、日期与 JSON 字段")))
                     .child(
                         tool(
                             "replace-all-records",
                             I::ReplaceAll,
-                            format!("全部替换 ({can_edit})"),
+                            tf!("全部替换 ({can_edit})", "Replace all ({can_edit})"),
                         )
                         .disabled(can_edit == 0 || f.hits.as_ref().is_some_and(|m| m.truncated))
                         .on_click(cx.listener(|s, _, w, cx| s.replace(None, w, cx))),
@@ -198,10 +225,12 @@ impl Records {
         }
         let Some(result) = &f.hits else {
             return body.child(div().p_4().child(note(if self.busy {
-                "正在查找…".into()
+                tr("正在查找…").into()
             } else {
-                format!(
+                tf!(
                     "查找已加载的 {} 条记录，不含标记删除的行和二进制字段。",
+                    "Searches the {} loaded records, without rows marked for deletion and binary \
+                     columns.",
                     self.page.len()
                 )
             })));
@@ -223,7 +252,8 @@ impl Records {
                         bar()
                             .h(px(41.))
                             .child(
-                                note(format!("第 {} 行", s.page.offset + row_idx + 1)).w(px(75.)),
+                                note(tf!("第 {} 行", "Row {}", s.page.offset + row_idx + 1))
+                                    .w(px(75.)),
                             )
                             .child(
                                 div()
@@ -233,13 +263,13 @@ impl Records {
                             )
                             .child(div().truncate().flex_1().child(h.label.clone()))
                             .when(h.replaceable, |r| {
-                                r.child(tool(("replace-hit", i), I::Replace, "替换").on_click(
+                                r.child(tool(("replace-hit", i), I::Replace, tr("替换")).on_click(
                                     move |_, w, app| {
                                         replace.update(app, |s, cx| s.replace(Some(i), w, cx))
                                     },
                                 ))
                             })
-                            .child(tool(("reveal-hit", i), I::ArrowRight, "查看").on_click(
+                            .child(tool(("reveal-hit", i), I::ArrowRight, tr("查看")).on_click(
                                 move |_, w, app| {
                                     reveal.update(app, |s, cx| {
                                         s.find.open = false;
@@ -258,9 +288,9 @@ impl Records {
                 .h(px(35.))
                 .bg(panel())
                 .child(note(if result.truncated {
-                    "仅显示前 10,000 项，请缩小查找范围".into()
+                    tr("仅显示前 10,000 项，请缩小查找范围").into()
                 } else {
-                    format!("匹配 {count} 个字段")
+                    tf!("匹配 {count} 个字段", "{count} matching fields")
                 })),
         )
         .child(div().flex_1().overflow_hidden().child(list))

@@ -28,11 +28,10 @@ impl Numeric {
     /// Creates a new Numeric value.
     ///
     /// # Panic
-    /// It will panic if the scale exceed 37.
+    /// It will panic if the scale exceed 38.
     pub fn new_with_scale(value: i128, scale: u8) -> Self {
-        // scale cannot exceed 37 since a
-        // max precision of 38 is possible here.
-        assert!(scale < 38);
+        // `numeric(38,38)` is valid and 10^38 fits in an i128.
+        assert!(scale <= 38);
 
         Numeric { value, scale }
     }
@@ -95,6 +94,23 @@ impl Numeric {
     where
         R: SqlReadBytes + Unpin,
     {
+        let len = src.read_u8().await?;
+        Self::decode_sized(src, len, scale).await
+    }
+
+    /// Decode a value whose length, including the sign, is already known.
+    pub(crate) async fn decode_sized<R>(
+        src: &mut R,
+        len: u8,
+        scale: u8,
+    ) -> crate::Result<Option<Self>>
+    where
+        R: SqlReadBytes + Unpin,
+    {
+        if scale > 38 {
+            return Err(Error::Protocol("decimal: invalid scale".into()));
+        }
+
         fn decode_d128(buf: &[u8]) -> u128 {
             let low_part = LittleEndian::read_u64(&buf[0..]) as u128;
 
@@ -115,8 +131,6 @@ impl Numeric {
             let high_part = high_part * (u128::from(u64::MAX) + 1);
             low_part + high_part
         }
-
-        let len = src.read_u8().await?;
 
         if len == 0 {
             Ok(None)
@@ -184,11 +198,19 @@ impl Encode<BytesMut> for Numeric {
 
 impl Debug for Numeric {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result<(), fmt::Error> {
+        // The sign belongs to the whole number: -0.5 has no negative integer part.
+        let sign = if self.value < 0 { "-" } else { "" };
+        let value = self.value.unsigned_abs();
+        if self.scale == 0 {
+            return write!(f, "{}{}", sign, value);
+        }
+        let scale = 10u128.pow(self.scale as u32);
         write!(
             f,
-            "{}.{:0pad$}",
-            self.int_part(),
-            self.dec_part(),
+            "{}{}.{:0pad$}",
+            sign,
+            value / scale,
+            value % scale,
             pad = self.scale as usize
         )
     }

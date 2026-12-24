@@ -17,6 +17,8 @@ ClientEncoding=UTF8
 ByteaAsLongVarBinary=1
 ```
 
+不少驱动按进程的语言环境转换文本。读取中文时报 `invalid string conversion`，说明进程没有 UTF-8 语言环境。安装包里的 macOS 应用已自动设置。从终端或 Linux 服务启动时，请设置 `LC_CTYPE`，macOS 用 `UTF-8`，Linux 用 `C.UTF-8`。
+
 ## 打开连接
 
 1. 在“新建连接”里选择 ODBC。用下拉菜单选择 DSN，也可手动输入名称。刷新按钮会重新读取系统数据源。
@@ -40,7 +42,6 @@ ByteaAsLongVarBinary=1
 python3 scripts/docker-tests.py --odbc-postgres-driver /opt/homebrew/opt/psqlodbc/lib/psqlodbcw.so
 ```
 
-已在 Apple Silicon 上通过 PostgreSQL 17 和 psqlODBC Unicode 驱动检查。Oracle、Snowflake、Access 等数据源需要其对应驱动，尚未逐个完成兼容性测试。
+已在 Linux arm64（Debian 的 `odbc-postgresql`）上通过 PostgreSQL 17 和 psqlODBC Unicode 驱动检查。Oracle、Snowflake、Access 等数据源需要其对应驱动，尚未逐个完成兼容性测试。
 
 非 Windows 构建使用 `unix-odbc 0.1.4` 中的 unixODBC 2.3.14 驱动管理器。可查看 [库的源代码](https://crates.io/crates/unix-odbc/0.1.4) 和 [LGPL 2.1 许可文本](licenses/unixODBC-LGPL-2.1.txt)。如需替换该库，请在 Cargo 的本地依赖覆盖中指定对应源码路径，重新构建 Tabula。
-

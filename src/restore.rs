@@ -17,10 +17,66 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     config::connection::DatabaseKind,
     db::{DatabaseDriver, sql_splitter},
+    i18n::{tf, tr},
 };
 
 const MAX_PENDING: usize = 64 * 1024 * 1024;
+const MAX_GUNZIP_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const BATCH: usize = 64 * 1024;
+
+/// Byte-counting reader wrapper preventing decompression bombs on `.sql.gz` inputs.
+struct CappedReader<R: Read> {
+    inner: R,
+    remaining: u64,
+}
+
+impl<R: Read> CappedReader<R> {
+    fn new(inner: R, limit: u64) -> Self {
+        Self {
+            inner,
+            remaining: limit,
+        }
+    }
+}
+
+impl<R: Read> Read for CappedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.remaining == 0 {
+            let mut probe = [0u8; 1];
+            let extra = self.inner.read(&mut probe)?;
+            if extra > 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    tr("解压后的 SQL 文件超出大小上限"),
+                ));
+            }
+            return Ok(0);
+        }
+        let allowed = (buf.len() as u64).min(self.remaining) as usize;
+        let read = self.inner.read(&mut buf[..allowed])?;
+        self.remaining = self.remaining.saturating_sub(read as u64);
+        Ok(read)
+    }
+}
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "Only called from blocking restore worker scan_dump to sniff gzip magic header"
+)]
+fn is_gzip_file(path: &Path) -> bool {
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("gz"))
+    {
+        return true;
+    }
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 2];
+    file.read_exact(&mut magic).is_ok() && magic == [0x1f, 0x8b]
+}
 
 #[expect(
     clippy::disallowed_types,
@@ -33,9 +89,15 @@ fn scan_dump(
     cancel: &CancellationToken,
     visit: impl FnMut(String) -> Result<bool>,
 ) -> Result<bool> {
-    ensure!(path.metadata()?.is_file(), "请选择普通 SQL 文件");
-    let file = File::open(path).context("无法打开 SQL 文件")?;
-    scan(BufReader::new(file), kind, cancel, MAX_PENDING, visit)
+    ensure!(path.metadata()?.is_file(), tr("请选择普通 SQL 文件"));
+    let file = File::open(path).context(tr("无法打开 SQL 文件"))?;
+    if is_gzip_file(path) {
+        let decoder = flate2::read::MultiGzDecoder::new(file);
+        let capped = CappedReader::new(decoder, MAX_GUNZIP_BYTES);
+        scan(BufReader::new(capped), kind, cancel, MAX_PENDING, visit)
+    } else {
+        scan(BufReader::new(file), kind, cancel, MAX_PENDING, visit)
+    }
 }
 
 fn scan(
@@ -57,8 +119,12 @@ fn scan(
             .read_until(b';', &mut pending)?;
         ensure!(
             pending.len() <= limit,
-            "未分隔的 SQL 超过 {} 字节，请拆分语句或缩小转储批次",
-            limit
+            tf!(
+                "未分隔的 SQL 超过 {} 字节，请拆分语句或缩小转储批次",
+                "SQL without a separator exceeds {} bytes. Split the statement or use smaller \
+                 dump batches",
+                limit
+            )
         );
         // Scan at delimiter boundaries, never part way through a UTF-8 scalar.
         // Doubling avoids quadratic rescans of quoted strings full of semicolons.
@@ -72,7 +138,7 @@ fn scan(
         let text = std::str::from_utf8(&pending).context("SQL dump is not valid UTF-8")?;
         let (statements, consumed) = if read == 0 {
             (
-                sql_splitter::split_sql_with_kind(text, Some(kind)),
+                sql_splitter::split_sql_rest_with_kind(text, kind),
                 pending.len(),
             )
         } else {
@@ -80,6 +146,10 @@ fn scan(
         };
         for sql in statements {
             ensure!(!cancel.is_cancelled(), "SQL restore cancelled");
+            ensure!(
+                !sql_splitter::is_batch_repeat(&sql, kind),
+                tr("SQL 文件中的 GO 带有重复次数，请在 SQL 编辑器中执行该文件")
+            );
             if visit(sql)? {
                 return Ok(true);
             }
@@ -87,7 +157,7 @@ fn scan(
         if read == 0 {
             return Ok(false);
         }
-        ensure!(consumed <= pending.len(), "无法确定 SQL 语句边界");
+        ensure!(consumed <= pending.len(), tr("无法确定 SQL 语句边界"));
         pending.drain(..consumed);
         target = pending.len().saturating_mul(2).max(BATCH).min(limit);
     }
@@ -174,7 +244,9 @@ async fn execute(
                 bail!("SQL restore cancelled");
             },
         };
-        let number = executed.checked_add(1).context("恢复语句计数超出范围")?;
+        let number = executed
+            .checked_add(1)
+            .context(tr("恢复语句计数超出范围"))?;
         execution.with_context(|| format!("SQL restore failed at statement {number}"))?;
         executed = number;
         progress.send_replace(executed);
@@ -228,7 +300,10 @@ mod tests {
         assert_eq!(count, 2);
         Ok(())
     }
-    use crate::db::{DatabaseDriver, PageQueryRequest, sqlite::SqliteDriver};
+    use crate::{
+        db::{DatabaseDriver, PageQueryRequest},
+        engine::sqlite::driver::SqliteDriver,
+    };
 
     #[tokio::test]
     async fn restore_streams_statements_and_counts_progress() {
@@ -318,5 +393,29 @@ mod tests {
                 .expect("count target"),
             1
         );
+    }
+
+    #[test]
+    fn test_should_stream_gzip_sql_and_reject_decompression_over_limit() {
+        use std::io::Write;
+        let payload = b"INSERT INTO items VALUES (1); DROP TABLE items;";
+        let mut dump = tempfile::Builder::new()
+            .suffix(".sql.gz")
+            .tempfile()
+            .expect("temp gzip dump");
+        {
+            let mut encoder =
+                flate2::write::GzEncoder::new(dump.as_file_mut(), flate2::Compression::fast());
+            encoder.write_all(payload).expect("compress sql");
+            encoder.finish().expect("finish gzip stream");
+        }
+        assert!(
+            file_contains_unsafe_statement(dump.path(), &DatabaseKind::Sqlite)
+                .expect("scan gzip dump")
+        );
+
+        let mut limited = CappedReader::new(std::io::Cursor::new(vec![b'a'; 32]), 16);
+        let mut buf = Vec::new();
+        assert!(limited.read_to_end(&mut buf).is_err());
     }
 }

@@ -125,7 +125,7 @@ Measurements below were collected on 2026-12-13 from the macOS ARM64 release bui
 
 ## SQL Server live check
 
-- `sqlserver_driver_live_connection_query_and_paging_smoke` is available as an opt-in test and covers connection/ping, table catalog listing, filtered paging, Unicode text and integer decoding, and filtered row counting. It was not run here because starting the available official SQL Server container requires accepting Microsoft's container EULA.
+- The driver and the shared feature tests run against SQL Server 2022 with `ACCEPT_EULA=Y python3 scripts/docker-tests.py sqlserver`. `ACCEPT_EULA=Y` accepts Microsoft's license terms for the container image, so the default run leaves this engine out.
 
 ## File import coverage
 
@@ -206,7 +206,7 @@ Measurements below were collected on 2026-12-13 from the macOS ARM64 release bui
 
 ```sh
 cargo test --locked --all-targets sqlite_materializes_ten_thousand_by_twenty_query_results -- --nocapture
-/usr/bin/time -l target/debug/deps/tabula-<test-hash> db::sqlite::tests::sqlite_materializes_ten_thousand_by_twenty_query_results --exact --nocapture
+/usr/bin/time -l target/debug/deps/tabula-<test-hash> engine::sqlite::driver::tests::sqlite_materializes_ten_thousand_by_twenty_query_results --exact --nocapture
 xcrun xctrace record --template 'App Launch' --output /tmp/tabula-app-launch.trace --time-limit 5s --no-prompt --launch -- target/release/tabula
 xcrun xctrace record --template 'Metal System Trace' --output /tmp/tabula-scroll-present.trace --time-limit 20s --no-prompt --attach <tabula-pid>
 xcrun xctrace export --input /tmp/tabula-scroll-present.trace --xpath '/trace-toc/run/data/table[@schema="displayed-surfaces-per-second"]' --output /tmp/tabula-presented-fps.xml

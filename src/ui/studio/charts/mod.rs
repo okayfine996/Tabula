@@ -1,16 +1,24 @@
 use data::Picker;
 use dbtools::{
     Sample,
-    charts::{Bucket, Graph, Kind, Metric, Order, Spec, board::Board},
-    decimal,
+    charts::{Bucket, Graph, Kind, Metric, Order, Origin, Spec, board::Board},
     library::{Library, Snapshot},
 };
+use gpui_kit::component::checkbox::Checkbox;
 
 use super::*;
+use crate::i18n::tr;
 mod board;
 mod controls;
 use controls::Controls;
+mod formula;
+mod note;
+mod options;
+mod output;
+use output::Output;
 mod plot;
+mod query;
+mod slicer;
 pub(super) struct Charts {
     picker: Picker,
     sample: Option<Sample>,
@@ -18,6 +26,9 @@ pub(super) struct Charts {
     graph: Option<Graph>,
     title: Entity<InputState>,
     filter: Entity<InputState>,
+    formula: Option<formula::Draft>,
+    /// The open editor of the custom query.
+    query: Option<query::Draft>,
     edited: bool,
     data_only: bool,
     board: Option<Snapshot<Board>>,
@@ -33,8 +44,8 @@ pub(super) struct Charts {
 }
 impl Charts {
     pub fn new(w: &mut Window, cx: &mut Context<Studio>) -> Self {
-        let title = text_input("图表标题（可选）", "", w, cx);
-        let filter = text_input("筛选分组值", "", w, cx);
+        let title = text_input(tr("图表标题（可选）"), "", w, cx);
+        let filter = text_input(tr("筛选分组值"), "", w, cx);
         for input in [&filter, &title] {
             cx.subscribe(input, |s, _, e: &InputEvent, cx| match e {
                 InputEvent::PressEnter { .. } if s.page == Page::Charts => s.draw_graph(cx),
@@ -52,13 +63,15 @@ impl Charts {
             spec: None,
             graph: None,
             filter,
+            formula: None,
+            query: None,
             title,
             edited: false,
             data_only: false,
             board: None,
             controls: Controls::default(),
             page: 0,
-            page_name: text_input("输入看板名称", "", w, cx),
+            page_name: text_input(tr("输入看板名称"), "", w, cx),
             adding: false,
             zoom: None,
             deleting: None,
@@ -69,6 +82,26 @@ impl Charts {
     }
 }
 impl Studio {
+    pub(in crate::ui::studio) fn dismiss_chart_editor(
+        &mut self,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.page == Page::Charts && self.charts.formula.is_some() {
+            self.leave_formula(w, cx);
+            return true;
+        }
+        if self.page == Page::Charts && self.charts.query.is_some() {
+            self.leave_chart_query(w, cx);
+            return true;
+        }
+        if self.page == Page::Dashboard && self.charts.controls.note.is_some() {
+            self.close_board_note(w, cx);
+            return true;
+        }
+        false
+    }
+
     pub(super) fn init_charts(&mut self, cx: &mut Context<Self>) {
         if self.charts.sample.is_none() {
             self.load_chart(cx)
@@ -78,17 +111,18 @@ impl Studio {
         if self.busy.is_some() {
             return;
         }
+        self.charts.formula = None;
         let req = self.charts.picker.request(self);
         let saved = self.charts.spec.take();
         let previous = self.charts.sample.take();
         self.charts.graph = None;
         self.charts.adding = false;
         self.run(
-            "读取图表数据",
+            tr("读取图表数据"),
             move |cancel| async move {
                 let sample = req.load().await?;
                 dbtools::check_cancel(&cancel)?;
-                anyhow::ensure!(!sample.set.columns.is_empty(), "数据源没有字段");
+                anyhow::ensure!(!sample.set.columns.is_empty(), tr("数据源没有字段"));
                 let keep = previous.is_some_and(|s| {
                     s.label == sample.label
                         && s.set.columns.iter().map(|c| &c.name).eq(sample
@@ -114,7 +148,7 @@ impl Studio {
         if self.busy.is_some() {
             return;
         }
-        let table = self.charts.picker.table(self);
+        let origin = self.charts.picker.origin(self);
         let c = &mut self.charts;
         let (Some(sample), Some(spec)) = (c.sample.clone(), c.spec.as_mut()) else {
             return;
@@ -127,12 +161,11 @@ impl Studio {
         c.edited = false;
         c.adding = false;
         self.run(
-            "汇总分组",
+            tr("汇总分组"),
             move |cancel| async move {
-                let graph = tokio::task::spawn_blocking(move || {
-                    spec.plot(&sample, (!table.is_empty()).then_some(table), limit, &title)
-                })
-                .await??;
+                let graph =
+                    tokio::task::spawn_blocking(move || spec.plot(&sample, origin, limit, &title))
+                        .await??;
                 dbtools::check_cancel(&cancel)?;
                 Ok(graph)
             },
@@ -149,177 +182,67 @@ impl Studio {
             self.draw_graph(cx);
         }
     }
-    fn chart_controls(
-        &self,
-        spec: &Spec,
-        sample: &Sample,
-        compact: bool,
-        cx: &Context<Self>,
-    ) -> Div {
-        let c = &self.charts;
-        let fields = sample
-            .set
-            .columns
-            .iter()
-            .map(|c| c.name.clone())
-            .collect::<Vec<_>>();
-        let width = if compact { 130. } else { 175. };
-        let by = toolbar()
-            .h(px(46.))
-            .child(choice(
-                "chart-kind",
-                110.,
-                spec.kind.label(),
-                Kind::labels(),
-                cx,
-                |s, i, _, cx| {
-                    s.update_graph(cx, |p| {
-                        p.kind = Kind::ALL[i];
-                        if p.kind == Kind::Pareto {
-                            p.order = Order::Desc
-                        }
-                    })
-                },
-            ))
-            .child(caption("分组"))
-            .child(choice(
-                "chart-dim",
-                width,
-                fields[spec.group].clone(),
-                fields.clone(),
-                cx,
-                |s, i, _, cx| {
-                    s.update_graph(cx, |p| {
-                        p.group = i;
-                        p.bucket = Bucket::Category;
-                    })
-                },
-            ))
-            .child(choice(
-                "chart-bucket",
-                92.,
-                spec.bucket.label(),
-                Bucket::labels(),
-                cx,
-                |s, i, _, cx| {
-                    s.update_graph(cx, |p| {
-                        p.bucket = Bucket::ALL[i];
-                        if p.bucket != Bucket::Category && p.kind != Kind::Pareto {
-                            p.order = Order::Label
-                        }
-                    })
-                },
-            ))
-            .when(!compact, |r| r.child(separator()).child(caption("指标")))
-            .child(choice(
-                "chart-agg",
-                108.,
-                spec.metric.label(),
-                Metric::labels(),
-                cx,
-                |s, i, _, cx| s.update_graph(cx, |p| p.metric = Metric::ALL[i]),
-            ))
-            .when(spec.metric != Metric::Count, |r| {
-                r.child(choice(
-                    "chart-value",
-                    width,
-                    fields[spec.measure].clone(),
-                    fields,
-                    cx,
-                    |s, i, _, cx| s.update_graph(cx, |p| p.measure = i),
-                ))
-            });
-        const LIMITS: [usize; 7] = [3, 5, 10, 12, 20, 50, 100];
-        let busy = self.busy.is_some();
-        let sort = toolbar()
-            .h(px(46.))
-            .child(choice(
-                "chart-order",
-                110.,
-                spec.order.label(),
-                if spec.kind == Kind::Pareto {
-                    Vec::new()
-                } else {
-                    Order::labels()
-                },
-                cx,
-                |s, i, _, cx| s.update_graph(cx, |p| p.order = Order::ALL[i]),
-            ))
-            .child(choice(
-                "chart-n",
-                92.,
-                format!("前 {} 组", spec.limit),
-                LIMITS.iter().map(|n| format!("前 {n} 组")).collect(),
-                cx,
-                |s, i, _, cx| s.update_graph(cx, |p| p.limit = LIMITS[i]),
-            ))
-            .child(
-                switch("chart-null", "忽略空组", spec.exclude_null).on_click(cx.listener(
-                    |s, _, _, cx| s.update_graph(cx, |p| p.exclude_null = !p.exclude_null),
-                )),
-            )
-            .child(
-                div().flex_1().child(
-                    Input::new(&c.filter)
-                        .small()
-                        .disabled(busy)
-                        .aria_label("筛选分组值"),
-                ),
-            )
-            .child(
-                div().flex_1().child(
-                    Input::new(&c.title)
-                        .small()
-                        .disabled(busy)
-                        .aria_label("图表标题"),
-                ),
-            )
-            .child(
-                tool("update-chart", I::Check, "更新")
-                    .disabled(busy)
-                    .on_click(cx.listener(|s, _, _, cx| s.draw_graph(cx))),
-            );
-        column().flex_shrink_0().child(by).child(sort)
-    }
-
     pub(super) fn charts_body(&self, compact: bool, height: f32, cx: &Context<Self>) -> Div {
         let c = &self.charts;
         let busy = self.busy.is_some();
         let controls = c
             .picker
-            .controls(self, compact, cx, |s, pick, cx| {
+            .controls(self, compact, false, cx, |s, pick, cx| {
                 s.charts.picker = pick;
                 s.load_chart(cx)
             })
+            .child(self.chart_query_button(compact, cx))
             .child(div().flex_1())
+            .child(self.formula_button(compact, cx))
             .child(
-                switch("chart-data", "汇总表", c.data_only).on_click(cx.listener(|s, _, _, cx| {
-                    s.charts.data_only = !s.charts.data_only;
-                    cx.notify()
-                })),
+                Checkbox::new("chart-data")
+                    .small()
+                    .label(tr("汇总表"))
+                    .checked(c.data_only)
+                    .on_change(cx.listener(|s, checked, _, cx| {
+                        s.charts.data_only = *checked;
+                        cx.notify()
+                    })),
             )
             .child(
-                tool("chart-refresh", I::RefreshCw, "重读")
+                tool("chart-refresh", I::RefreshCw, tr("重读"))
                     .disabled(busy)
                     .on_click(cx.listener(|s, _, _, cx| s.load_chart(cx))),
             );
-        let mut root = column().flex_1().overflow_hidden().child(controls);
+        let mut root = column()
+            .flex_1()
+            .overflow_hidden()
+            .child(controls)
+            .children(c.query.as_ref().map(|d| self.chart_query_editor(d, cx)));
         if let (Some(sample), Some(spec)) = (&c.sample, &c.spec) {
-            root = root.child(self.chart_controls(spec, sample, compact, cx));
+            root = if let Some(draft) = &c.formula {
+                root.child(self.formula_controls(draft, spec, cx))
+            } else {
+                root.child(self.chart_controls(spec, sample, compact, cx))
+            };
         }
         let Some(g) = &c.graph else {
             return root.child(blank(
                 I::ChartColumn,
                 if busy {
-                    "正在绘制图表"
+                    tr("正在绘制图表")
                 } else {
-                    "等待可用数据"
+                    tr("等待可用数据")
                 },
-                "请选择数据源、分组字段和统计方式。",
+                tr("请选择数据源、分组字段和统计方式。"),
             ));
         };
         let mut body = column().pb_2();
-        if !c.data_only && g.spec.kind != Kind::Table {
+        if !c.data_only && !matches!(g.spec.kind, Kind::Table | Kind::Pivot) {
+            // Reserve the actual control rows, title and footer before sizing the canvas.
+            let extra = if g.spec.kind.uses_series()
+                || matches!(g.spec.kind, Kind::DualAxis | Kind::Candlestick)
+            {
+                44.
+            } else {
+                0.
+            };
+            let plot_height = (height - 308. - extra).clamp(170., 378.);
             body = body.child(
                 column()
                     .p_4()
@@ -336,8 +259,8 @@ impl Studio {
                     .child(
                         div()
                             .w_full()
-                            .max_w(px(((height - 306.) * 640. / 300.).clamp(390., 760.)))
-                            .child(plot::plot(g)),
+                            .max_w(rems(54.))
+                            .child(plot::plot(g, Some(plot_height))),
                     ),
             );
         }
@@ -346,35 +269,18 @@ impl Studio {
             self.add_chart_controls(compact, cx)
         } else {
             footer()
-                .child(
-                    tool("chart-svg", I::Download, "SVG")
-                        .disabled(busy || c.edited)
-                        .on_click(cx.listener(|s, _, _, cx| {
-                            if let Some(g) = &s.charts.graph {
-                                s.save_text("chart.svg", g.svg(), cx)
-                            }
-                        })),
-                )
-                .child(
-                    tool("chart-csv", I::FileSpreadsheet, "CSV")
-                        .disabled(busy || c.edited)
-                        .on_click(cx.listener(|s, _, _, cx| {
-                            if let Some(g) = &s.charts.graph {
-                                s.chart_csv(g.csv(), cx)
-                            }
-                        })),
-                )
+                .child(Output::Editor.menu(self, cx))
                 .child(div().flex_1())
                 .child(caption(if c.edited {
-                    "调整后请更新图表"
-                } else if g.table.is_none() {
-                    "当前结果保存为快照"
+                    tr("调整后请更新图表")
+                } else if g.live() {
+                    tr("图表会从数据库刷新")
                 } else {
-                    "表数据可刷新"
+                    tr("当前结果保存为快照")
                 }))
                 .child(
-                    action_btn("add-chart", I::Plus, "加入看板")
-                        .disabled(busy || c.edited)
+                    action_btn("add-chart", I::Plus, tr("加入看板"))
+                        .disabled(busy || c.edited || c.formula.is_some())
                         .on_click(cx.listener(|s, _, _, cx| {
                             s.charts.adding = true;
                             s.init_dashboard(cx);
@@ -383,14 +289,5 @@ impl Studio {
                 )
         };
         root.child(scroll_body(body)).child(footer)
-    }
-    fn chart_csv(&mut self, data: anyhow::Result<String>, cx: &mut Context<Self>) {
-        match data {
-            Ok(data) => self.save_text("chart.csv", data, cx),
-            Err(e) => {
-                self.error = Some(e.to_string());
-                cx.notify()
-            }
-        }
     }
 }

@@ -6,6 +6,7 @@ use super::{
     mongo::{field, value},
     *,
 };
+use crate::i18n::{tf, tr};
 
 pub(super) struct MongoBackup {
     name: String,
@@ -27,9 +28,9 @@ impl MongoBackup {
             name: String::new(),
             import: false,
             format: Format::Archive,
-            filter: text_input("筛选 JSON，留空导出整个集合", "", w, cx),
-            target: text_input("新集合名称", "", w, cx),
-            prefix: text_input("目标名称前缀，可留空", "restored_", w, cx),
+            filter: text_input(tr("筛选 JSON，留空导出整个集合"), "", w, cx),
+            target: text_input(tr("新集合名称"), "", w, cx),
+            prefix: text_input(tr("目标名称前缀，可留空"), "restored_", w, cx),
             indexes: true,
             ttl: false,
             preview: None,
@@ -76,8 +77,9 @@ impl Studio {
         let count = report.collections.len();
         self.mongo_backup.notes = report.notes;
         if let Some(path) = path {
-            self.message = Some(format!(
+            self.message = Some(tf!(
                 "已导出 {count} 个集合 · {} 条文档 · {path}",
+                "Exported {count} collections · {} documents · {path}",
                 report.documents
             ));
         } else {
@@ -93,8 +95,9 @@ impl Studio {
                 self.data_changed(name, cx);
                 self.mongo_backup.name = name.clone();
             }
-            self.message = Some(format!(
+            self.message = Some(tf!(
                 "已新建 {count} 个集合 · 写入 {} 条文档",
+                "Created {count} collections · {} documents written",
                 report.documents
             ));
         }
@@ -133,7 +136,7 @@ impl Studio {
                     return;
                 }
                 s.run(
-                    "导出文档",
+                    tr("导出文档"),
                     move |cancel| async move {
                         let status =
                             archive::export(&db, names, &filter, fmt, &dest, &cancel).await?;
@@ -155,7 +158,7 @@ impl Studio {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some(format!("选择{}", fmt.label()).into()),
+            prompt: Some(tf!("选择{}", "Select {}", fmt.label()).into()),
         });
         cx.spawn(async move |this, cx| {
             let result = choose.await;
@@ -187,7 +190,7 @@ impl Studio {
         let fmt = self.mongo_backup.format;
         self.mongo_backup.set_format(fmt, true);
         self.run(
-            "校验集合文件",
+            tr("校验集合文件"),
             move |token| async move {
                 let filename = path.display().to_string();
                 let preview =
@@ -220,7 +223,7 @@ impl Studio {
         m.confirm = None;
         self.writing = true;
         self.run(
-            "按集合恢复到新名称",
+            tr("按集合恢复到新名称"),
             move |_| async move { plan.restore(&db, &target, indexes, ttl, false).await },
             |s, result, cx| s.archive_done(result, None, cx),
             cx,
@@ -231,34 +234,36 @@ impl Studio {
         let Some(p) = &m.preview else {
             return blank(
                 I::FileUp,
-                "选择集合文件",
-                "将先校验完整文件并显示目标集合。仅写入新集合。",
+                tr("选择集合文件"),
+                tr("将先校验完整文件并显示目标集合。仅写入新集合。"),
             );
         };
         let mut bar = toolbar()
             .child(caption(if p.archive {
-                "目标前缀"
+                tr("目标前缀")
             } else {
-                "集合名称"
+                tr("集合名称")
             }))
             .child(field(
                 if p.archive { &m.prefix } else { &m.target },
-                "目标集合",
+                tr("目标集合"),
                 0.,
             ));
         if p.archive {
-            bar = bar.child(switch("restore-indexes", "恢复索引", m.indexes).on_click(
-                cx.listener(|s, _, _, cx| {
-                    let b = &mut s.mongo_backup;
-                    b.indexes = !b.indexes;
-                    b.ttl = false;
-                    b.confirm = None;
-                    cx.notify()
-                }),
-            ));
+            bar = bar.child(
+                switch("restore-indexes", tr("恢复索引"), m.indexes).on_click(cx.listener(
+                    |s, _, _, cx| {
+                        let b = &mut s.mongo_backup;
+                        b.indexes = !b.indexes;
+                        b.ttl = false;
+                        b.confirm = None;
+                        cx.notify()
+                    },
+                )),
+            );
             if p.ttl() && m.indexes {
                 bar = bar.child(
-                    switch("restore-ttl", "包含 TTL", m.ttl).on_click(cx.listener(
+                    switch("restore-ttl", tr("包含 TTL"), m.ttl).on_click(cx.listener(
                         |s, _, _, cx| {
                             let b = &mut s.mongo_backup;
                             b.ttl = !b.ttl;
@@ -274,10 +279,9 @@ impl Studio {
         let mut blocked = targets.is_err() || self.busy.is_some() || self.active.config.read_only;
         let mut table = column();
         if settings.2 {
-            table =
-                table.child(table_row().child(
-                    caption("恢复 TTL 索引后，过期文档可能立即被删除。").text_color(warning()),
-                ))
+            table = table.child(table_row().child(
+                caption(tr("恢复 TTL 索引后，过期文档可能立即被删除。")).text_color(warning()),
+            ))
         }
         for (i, entry) in p.entries.iter().enumerate() {
             let target = targets
@@ -303,16 +307,21 @@ impl Studio {
                                 cell(
                                     0.,
                                     if target.is_empty() {
-                                        "请指定新集合名称".into()
+                                        tr("请指定新集合名称").into()
                                     } else {
                                         target
                                     },
                                 )
                                 .font_semibold(),
                             )
-                            .when(exists, |r| r.child(caption("已存在").text_color(warning())))
-                            .child(cell(104., format!("{} 条文档", entry.count)))
-                            .child(cell(84., format!("{} 个索引", entry.indexes.len()))),
+                            .when(exists, |r| {
+                                r.child(caption(tr("已存在")).text_color(warning()))
+                            })
+                            .child(cell(104., tf!("{} 条文档", "{} documents", entry.count)))
+                            .child(cell(
+                                84.,
+                                tf!("{} 个索引", "{} indexes", entry.indexes.len()),
+                            )),
                     )
                     .child(caption(entry.example.clone()).truncate()),
             )
@@ -325,8 +334,9 @@ impl Studio {
             .child(
                 table_header()
                     .child(cell(0., m.file.clone()))
-                    .child(caption(format!(
+                    .child(caption(tf!(
                         "{} 条 · {:.1} KiB",
+                        "{} documents · {:.1} KiB",
                         p.documents(),
                         p.size as f64 / 1024.
                     ))),
@@ -338,9 +348,9 @@ impl Studio {
                         cell(
                             0.,
                             if confirm {
-                                "将逐个创建集合，失败时保留已完成的集合。"
+                                tr("将逐个创建集合，失败时保留已完成的集合。")
                             } else {
-                                "只创建新集合，不覆盖现有数据。"
+                                tr("只创建新集合，不覆盖现有数据。")
                             },
                         )
                         .text_color(muted())
@@ -351,9 +361,9 @@ impl Studio {
                             "write-archive",
                             I::DatabaseBackup,
                             if confirm {
-                                "确认写入"
+                                tr("确认写入")
                             } else {
-                                "恢复至新集合"
+                                tr("恢复至新集合")
                             },
                         )
                         .disabled(blocked)
@@ -364,7 +374,7 @@ impl Studio {
     pub(super) fn mongo_backup_body(&self, compact: bool, cx: &Context<Self>) -> Div {
         let m = &self.mongo_backup;
         let mut bar = toolbar();
-        for (i, label) in ["导出与备份", "导入与恢复"].into_iter().enumerate() {
+        for (i, label) in [tr("导出与备份"), tr("导入与恢复")].into_iter().enumerate() {
             bar = bar.child(
                 chip(("archive-mode", i))
                     .when(m.import == (i == 1), |r| {
@@ -399,7 +409,7 @@ impl Studio {
             .child(div().flex_1())
             .when(m.import, |b| {
                 b.child(
-                    tool("mongo-file", I::FolderOpen, "选择文件")
+                    tool("mongo-file", I::FolderOpen, tr("选择文件"))
                         .on_click(cx.listener(|s, _, _, cx| s.choose_mongo_import(cx))),
                 )
             });
@@ -408,11 +418,19 @@ impl Studio {
             out = out.child(
                 table_header()
                     .child(
-                        cell(0., format!("{} 条提示 · {}", m.notes.len(), m.notes[0]))
-                            .text_color(warning()),
+                        cell(
+                            0.,
+                            tf!(
+                                "{} 条提示 · {}",
+                                "{} notices · {}",
+                                m.notes.len(),
+                                m.notes[0]
+                            ),
+                        )
+                        .text_color(warning()),
                     )
                     .child(
-                        icon_btn("save-mongo-notes", I::Download, "保存全部提示").on_click(
+                        icon_btn("save-mongo-notes", I::Download, tr("保存全部提示")).on_click(
                             cx.listener(|s, _, _, cx| {
                                 s.save_text("mongo-notes.txt", s.mongo_backup.notes.join("\n"), cx)
                             }),
@@ -431,8 +449,8 @@ impl Studio {
                 .child(
                     section()
                         .gap_3()
-                        .child(heading(I::Layers, "导出集合"))
-                        .child(row().gap_2().child(cell(65., "集合")).child(choice(
+                        .child(heading(I::Layers, tr("导出集合")))
+                        .child(row().gap_2().child(cell(65., tr("集合"))).child(choice(
                             "archive-one",
                             255.,
                             m.name.clone(),
@@ -440,16 +458,18 @@ impl Studio {
                             cx,
                             |s, i, _, _| s.mongo_backup.name = s.objects[i].clone(),
                         )))
-                        .child(row().gap_2().child(cell(65., "筛选条件")).child(field(
+                        .child(row().gap_2().child(cell(65., tr("筛选条件"))).child(field(
                             &m.filter,
-                            "筛选 JSON",
+                            tr("筛选 JSON"),
                             0.,
                         )))
                         .child(caption(match m.format {
                             Format::Bson => {
-                                "连续 BSON 文档，可用于单集合数据交换。索引请使用集合备份。"
+                                tr("连续 BSON 文档，可用于单集合数据交换。索引请使用集合备份。")
                             }
-                            _ => "规范扩展 JSON 会保留日期、ObjectId、Decimal128 与二进制类型。",
+                            _ => {
+                                tr("规范扩展 JSON 会保留日期、ObjectId、Decimal128 与二进制类型。")
+                            }
                         })),
                 )
                 .child(div().flex_1())
@@ -460,9 +480,9 @@ impl Studio {
                     cell(
                         0.,
                         if backup {
-                            "包含 BSON 数据和普通索引，不含账号、视图及集合配置。"
+                            tr("包含 BSON 数据和普通索引，不含账号、视图及集合配置。")
                         } else {
-                            "仅读取匹配的文档。"
+                            tr("仅读取匹配的文档。")
                         },
                     )
                     .text_xs()
@@ -473,9 +493,9 @@ impl Studio {
                         "export-archive",
                         I::Download,
                         if backup {
-                            "创建备份"
+                            tr("创建备份")
                         } else {
-                            "导出数据"
+                            tr("导出数据")
                         },
                     )
                     .disabled(

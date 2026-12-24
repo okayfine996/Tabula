@@ -6,26 +6,11 @@ use std::ops::Range;
 
 use anyhow::{Context, Result, ensure};
 use sqlparser::{
-    dialect::{
-        ClickHouseDialect, Dialect, GenericDialect, MsSqlDialect, MySqlDialect, PostgreSqlDialect,
-        SQLiteDialect,
-    },
     parser::Parser,
     tokenizer::{Location, Token, Tokenizer, Whitespace},
 };
 
-use crate::config::connection::DatabaseKind as Db;
-
-pub(super) fn dialect(kind: &Db) -> &'static dyn Dialect {
-    match kind {
-        Db::Sqlite => &SQLiteDialect {},
-        Db::Postgres => &PostgreSqlDialect {},
-        Db::Mysql => &MySqlDialect {},
-        Db::SqlServer => &MsSqlDialect {},
-        Db::Clickhouse => &ClickHouseDialect {},
-        _ => &GenericDialect {},
-    }
-}
+use crate::{config::connection::DatabaseKind as Db, i18n::tr};
 
 struct Lexeme {
     token: Token,
@@ -45,13 +30,13 @@ fn scan(sql: &str, kind: &Db) -> Result<Vec<Lexeme>> {
     // Neutralize that marker in the scanner only, retaining the original
     // bytes for exact output (including markers inside strings).
     let mask;
-    let input = if *kind == Db::Mysql && sql.contains("/*!") {
+    let input = if kind.rules().lexical.executable_comments && sql.contains("/*!") {
         mask = sql.replace("/*!", "/*?");
         &mask
     } else {
         sql
     };
-    let tokens = Tokenizer::new(dialect(kind), input).tokenize_with_location()?;
+    let tokens = Tokenizer::new(kind.engine().parser(), input).tokenize_with_location()?;
     let mut line = 1;
     let mut column = 1;
     let mut bytes = 0;
@@ -59,11 +44,14 @@ fn scan(sql: &str, kind: &Db) -> Result<Vec<Lexeme>> {
     for item in tokens {
         ensure!(
             !matches!(item.token, Token::CopyData { .. }),
-            "请单独处理 COPY 的数据区"
+            tr("请单独处理 COPY 的数据区")
         );
         let start = item.span.start;
         while (line, column) < (start.line, start.column) {
-            let c = sql[bytes..].chars().next().context("无法定位 SQL 词元")?;
+            let c = sql[bytes..]
+                .chars()
+                .next()
+                .context(tr("无法定位 SQL 词元"))?;
             bytes += c.len_utf8();
             if c == '\n' {
                 line += 1;
@@ -74,7 +62,7 @@ fn scan(sql: &str, kind: &Db) -> Result<Vec<Lexeme>> {
         }
         ensure!(
             (line, column) == (start.line, start.column),
-            "SQL 文本位置无法匹配"
+            tr("SQL 文本位置无法匹配")
         );
         if let Some(previous) = items.last_mut() {
             previous.bytes.end = bytes;
@@ -160,8 +148,8 @@ fn signature<'a>(items: &[Lexeme], source: &'a str) -> Vec<&'a str> {
 /// Remove ordinary comments and redundant spaces. Never join adjacent tokens
 /// that might become a comment, a string introducer or a different operator.
 pub fn minify(sql: &str, kind: &Db) -> Result<String> {
-    ensure!(!matches!(kind, Db::MongoDb | Db::Redis), "仅支持 SQL 查询");
-    ensure!(sql.len() <= 256 * 1024, "请选取不超过 256 KiB 的 SQL");
+    ensure!(kind.is_sql(), tr("仅支持 SQL 查询"));
+    ensure!(sql.len() <= 256 * 1024, tr("请选取不超过 256 KiB 的 SQL"));
     for line in sql.lines() {
         let text = line.trim();
         ensure!(
@@ -171,7 +159,7 @@ pub fn minify(sql: &str, kind: &Db) -> Result<String> {
                     .split_whitespace()
                     .next()
                     .is_some_and(|a| a.eq_ignore_ascii_case("DELIMITER")),
-            "包含按行执行的命令，请单独选择 SQL 语句"
+            tr("包含按行执行的命令，请单独选择 SQL 语句")
         );
     }
     let items = scan(sql, kind)?;
@@ -182,14 +170,14 @@ pub fn minify(sql: &str, kind: &Db) -> Result<String> {
     for item in &items {
         let raw = &sql[item.bytes.clone()];
         if item.trivia() && !meaningful_comment(raw) {
-            if *kind == Db::Mysql
+            if kind.rules().lexical.executable_comments
                 && raw.starts_with("--")
                 && raw
                     .as_bytes()
                     .get(2)
                     .is_some_and(|b| !b.is_ascii_whitespace())
             {
-                anyhow::bail!("存在有歧义的 MySQL 双减号，请先核对语句");
+                anyhow::bail!(tr("存在有歧义的 MySQL 双减号，请先核对语句"));
             }
             gap = true;
             newline |= raw.contains(['\n', '\r']);
@@ -220,11 +208,11 @@ pub fn minify(sql: &str, kind: &Db) -> Result<String> {
         gap = false;
         newline = false;
     }
-    ensure!(!buf.trim().is_empty(), "选区中没有 SQL");
+    ensure!(!buf.trim().is_empty(), tr("选区中没有 SQL"));
     let check = scan(&buf, kind)?;
     ensure!(
         signature(&items, sql) == signature(&check, &buf),
-        "压缩会改变 SQL 词元，已保留原文"
+        tr("压缩会改变 SQL 词元，已保留原文")
     );
     Ok(buf)
 }

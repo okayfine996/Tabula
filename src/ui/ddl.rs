@@ -1,5 +1,127 @@
 //! Build, preview and execute schema changes.
 use super::*;
+use crate::{
+    db::ddl::{NewForeignKey, TableOptions},
+    i18n::{tf, tr},
+};
+
+pub(super) const FK_ACTIONS: [&str; 5] = [
+    "NO ACTION",
+    "RESTRICT",
+    "CASCADE",
+    "SET NULL",
+    "SET DEFAULT",
+];
+
+/// Additional inputs backing the 6-tab Table Designer without bloating `Fields`.
+pub(super) struct DdlDesignerForm {
+    pub auto_increment: bool,
+    pub col_comment: Entity<InputState>,
+    pub fk_name: Entity<InputState>,
+    pub fk_col: Entity<InputState>,
+    pub fk_ref_table: Entity<InputState>,
+    pub fk_ref_col: Entity<InputState>,
+    pub fk_on_update: usize,
+    pub fk_on_delete: usize,
+    pub check_name: Entity<InputState>,
+    pub check_expr: Entity<InputState>,
+    pub table_comment: Entity<InputState>,
+    pub table_engine: Entity<InputState>,
+    pub table_charset: Entity<InputState>,
+    pub table_collation: Entity<InputState>,
+    pub suggest: Suggest,
+}
+
+/// Progress of asking the model for column comments.
+#[derive(Default)]
+pub(super) enum Suggest {
+    #[default]
+    Idle,
+    /// The next click sends the table structure.
+    Confirm,
+    /// Dropping the guard stops the request.
+    Waiting {
+        _cancel: tokio_util::sync::DropGuard,
+    },
+}
+
+impl DdlDesignerForm {
+    pub(super) fn new(w: &mut Window, cx: &mut App) -> Self {
+        let mk = |hint: &'static str, w: &mut Window, cx: &mut App| {
+            cx.new(|cx| InputState::new(w, cx).placeholder(hint))
+        };
+        Self {
+            auto_increment: false,
+            col_comment: mk(tr("字段注释（可选）"), w, cx),
+            fk_name: mk(tr("外键名称（如 fk_orders_user）"), w, cx),
+            fk_col: mk(tr("当前表字段（逗号分隔）"), w, cx),
+            fk_ref_table: mk(tr("引用目标表"), w, cx),
+            fk_ref_col: mk(tr("目标表字段（逗号分隔）"), w, cx),
+            fk_on_update: 0,
+            fk_on_delete: 0,
+            check_name: mk(tr("约束名（如 chk_amount）"), w, cx),
+            check_expr: mk(tr("表达式（如 amount >= 0）"), w, cx),
+            table_comment: mk(tr("表注释（可选）"), w, cx),
+            table_engine: mk(tr("引擎（如 InnoDB / MergeTree）"), w, cx),
+            table_charset: mk(tr("字符集（如 utf8mb4）"), w, cx),
+            table_collation: mk(tr("排序规则（如 utf8mb4_unicode_ci）"), w, cx),
+            suggest: Suggest::Idle,
+        }
+    }
+
+    pub(super) fn reset(&mut self, w: &mut Window, cx: &mut Context<Workspace>) {
+        self.auto_increment = false;
+        self.suggest = Suggest::Idle;
+        self.fk_on_update = 0;
+        self.fk_on_delete = 0;
+        for field in [
+            &self.col_comment,
+            &self.fk_name,
+            &self.fk_col,
+            &self.fk_ref_table,
+            &self.fk_ref_col,
+            &self.check_name,
+            &self.check_expr,
+            &self.table_comment,
+            &self.table_engine,
+            &self.table_charset,
+            &self.table_collation,
+        ] {
+            field.update(cx, |i, cx| i.set_value(String::new(), w, cx));
+        }
+    }
+
+    pub(super) fn options(&self, cx: &App) -> TableOptions {
+        let opt = |f: &Entity<InputState>| {
+            let s = f.read(cx).value().trim().to_owned();
+            (!s.is_empty()).then_some(s)
+        };
+        TableOptions {
+            comment: opt(&self.table_comment),
+            engine: opt(&self.table_engine),
+            charset: opt(&self.table_charset),
+            collation: opt(&self.table_collation),
+        }
+    }
+}
+
+/// Generate a safe SQL draft to duplicate a table (structure only or with data).
+pub(super) fn duplicate_table_sql(
+    kind: &DatabaseKind,
+    namespace: &str,
+    source: &str,
+    target: &str,
+    with_data: bool,
+) -> anyhow::Result<String> {
+    anyhow::ensure!(
+        !source.trim().is_empty() && !target.trim().is_empty(),
+        tr("请提供源表名和目标表名")
+    );
+    let src = crate::studio::object_name(kind, namespace, source);
+    let dst = crate::studio::object_name(kind, namespace, target);
+    let sql = kind.design()?.duplicate(&src, &dst, with_data);
+    Ok(sql)
+}
 
 impl Workspace {
     pub(super) fn execute_table_action(&mut self, drop_table: bool, cx: &mut Context<Self>) {
@@ -28,7 +150,7 @@ impl Workspace {
             || self.is_importing
             || self.export_cancel.is_some()
         {
-            *self.notice.lock() = "请先完成当前操作，或处理暂存的修改".into();
+            *self.notice.lock() = tr("请先完成当前操作，或处理暂存的修改").into();
             cx.notify();
             return;
         }
@@ -36,29 +158,20 @@ impl Workspace {
             return;
         };
         if active.config.read_only {
-            *self.notice.lock() = "当前连接为只读，无法写入".into();
+            *self.notice.lock() = tr("当前连接为只读，无法写入").into();
             cx.notify();
             return;
         }
-        if !matches!(
-            active.config.kind,
-            DatabaseKind::Sqlite
-                | DatabaseKind::Postgres
-                | DatabaseKind::Mysql
-                | DatabaseKind::Clickhouse
-                | DatabaseKind::SqlServer
-        ) {
-            *self.notice.lock() = "该数据源不支持删除或清空表".into();
+        let Some(design) = active.config.kind.engine().design() else {
+            *self.notice.lock() = tr("该数据源不支持删除或清空表").into();
             cx.notify();
             return;
-        }
+        };
         let table_identifier = crate::db::table_identifier(&active.config.kind, &table);
         let sql = if drop_table {
             format!("DROP TABLE {table_identifier};")
-        } else if active.config.kind == DatabaseKind::Sqlite {
-            format!("DELETE FROM {table_identifier};")
         } else {
-            format!("TRUNCATE TABLE {table_identifier};")
+            format!("{} {table_identifier};", design.rules().clear_table)
         };
         // Object-menu destructive commands always need a dedicated confirmation.
         self.pending_sql = Some((
@@ -93,7 +206,7 @@ impl Workspace {
             || self.is_importing
             || self.active.as_ref().is_none_or(|a| a.config.read_only)
         {
-            *self.notice.lock() = "请连接可写数据库并先处理当前修改".into();
+            *self.notice.lock() = tr("请连接可写数据库并先处理当前修改").into();
             cx.notify();
             return;
         }
@@ -103,18 +216,19 @@ impl Workspace {
         self.ddl_field_edit = None;
         self.ddl_index_columns.clear();
         self.ddl_index_unique = false;
+        self.ddl_form.reset(window, cx);
         self.fields.ddl_type.update(cx, |i, cx| {
-            let ty = match self.active.as_ref().map(|a| &a.config.kind) {
-                Some(DatabaseKind::Clickhouse) => "String",
-                Some(DatabaseKind::SqlServer) => "NVARCHAR(255)",
-                _ => "TEXT",
-            };
+            let design = self
+                .active
+                .as_ref()
+                .and_then(|a| a.config.kind.engine().design());
+            let ty = design.map_or("TEXT", |design| design.rules().text_type);
             i.set_value(ty, window, cx)
         });
         self.fields
             .ddl_default
             .update(cx, |i, cx| i.set_value("", window, cx));
-        *self.notice.lock() = "修改仅保存在草稿中，预览 SQL 后可执行。".into();
+        *self.notice.lock() = tr("修改仅保存在草稿中，预览 SQL 后可执行。").into();
         self.ddl_new_table = new_table;
         self.ddl_draft_open = true;
         self.ddl_draft = TableDraft::default();
@@ -149,7 +263,7 @@ impl Workspace {
 
     pub(super) fn apply_ddl_draft(&mut self, cx: &mut Context<Self>) {
         if self.is_running || self.is_importing || self.export_cancel.is_some() {
-            *self.notice.lock() = "请等待当前操作完成".into();
+            *self.notice.lock() = tr("请等待当前操作完成").into();
             cx.notify();
             return;
         }
@@ -162,6 +276,7 @@ impl Workspace {
             }
         };
         self.ddl_draft_open = false;
+        self.ddl_form.suggest = Suggest::Idle;
         self.overlay_feedback = None;
         let name = self.fields.ddl_table.read(cx).value();
         let name = if self.ddl_new_table {
@@ -190,12 +305,12 @@ impl Workspace {
             .as_ref()
             .filter(|s| s.name == table.as_str())
             .cloned()
-            .context("尚未加载目标表的结构，请先刷新")?;
+            .context(tr("尚未加载目标表的结构，请先刷新"))?;
         Ok(Some(schema))
     }
 
     pub(super) fn ddl_preview(&self, cx: &App) -> anyhow::Result<String> {
-        let conn = &self.active.as_ref().context("请先连接数据库")?.config;
+        let conn = &self.active.as_ref().context(tr("请先连接数据库"))?.config;
         let table = self.fields.ddl_table.read(cx).value();
         let schema = self.design_schema(cx)?;
         self.ddl_draft.sql(
@@ -212,21 +327,31 @@ impl Workspace {
 
     pub(super) fn stage_field(&mut self, cx: &App) -> anyhow::Result<String> {
         let schema = self.design_schema(cx)?;
-        let kind = &self.active.as_ref().context("请先连接数据库")?.config.kind;
+        let kind = &self
+            .active
+            .as_ref()
+            .context(tr("请先连接数据库"))?
+            .config
+            .kind;
         let name = self.fields.ddl_column.read(cx).value().trim().to_owned();
         if let Some((source, action)) = &self.ddl_field_edit {
             self.ddl_draft.stage_change(
                 kind,
-                schema.as_ref().context("请选择已有表")?,
+                schema.as_ref().context(tr("请选择已有表"))?,
                 source,
                 *action,
                 &name,
             )?;
-            Ok(format!("已暂存字段 {source} 的变更"))
+            Ok(tf!(
+                "已暂存字段 {source} 的变更",
+                "Change to column {source} staged"
+            ))
         } else {
             let ty = self.fields.ddl_type.read(cx).value();
             let default = self.fields.ddl_default.read(cx).value();
+            let comment = self.ddl_form.col_comment.read(cx).value().trim().to_owned();
             let [not_null, primary, unique] = self.ddl_flags;
+            let auto_increment = self.ddl_form.auto_increment;
             self.ddl_draft.add_column(
                 kind,
                 schema.as_ref(),
@@ -237,9 +362,12 @@ impl Workspace {
                     not_null,
                     primary,
                     unique,
+                    auto_increment,
+                    comment: &comment,
                 },
             )?;
-            Ok(format!("已添加字段 {name}"))
+            self.ddl_form.auto_increment = false;
+            Ok(tf!("已添加字段 {name}", "Column {name} added"))
         }
     }
 
@@ -255,6 +383,77 @@ impl Workspace {
         self.ddl_index_unique = false;
         self.ddl_index_columns.clear();
         self.overlay_feedback = None;
+        Ok(())
+    }
+
+    pub(super) fn add_ddl_foreign_key(&mut self, cx: &App) -> anyhow::Result<()> {
+        let schema = self.design_schema(cx)?;
+        let split_cols = |f: &Entity<InputState>| {
+            f.read(cx)
+                .value()
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        let fk = NewForeignKey {
+            name: self.ddl_form.fk_name.read(cx).value().trim().to_owned(),
+            columns: split_cols(&self.ddl_form.fk_col),
+            referenced_table: self
+                .ddl_form
+                .fk_ref_table
+                .read(cx)
+                .value()
+                .trim()
+                .to_owned(),
+            referenced_columns: split_cols(&self.ddl_form.fk_ref_col),
+            on_update: FK_ACTIONS[self.ddl_form.fk_on_update % FK_ACTIONS.len()].to_owned(),
+            on_delete: FK_ACTIONS[self.ddl_form.fk_on_delete % FK_ACTIONS.len()].to_owned(),
+        };
+        self.ddl_draft.add_foreign_key(schema.as_ref(), fk)?;
+        self.overlay_feedback = None;
+        Ok(())
+    }
+
+    pub(super) fn add_ddl_check(&mut self, cx: &App) -> anyhow::Result<()> {
+        let name = self.ddl_form.check_name.read(cx).value();
+        let expr = self.ddl_form.check_expr.read(cx).value();
+        self.ddl_draft.add_check(&name, &expr)?;
+        self.overlay_feedback = None;
+        Ok(())
+    }
+
+    pub(super) fn sync_ddl_options(&mut self, cx: &App) {
+        self.ddl_draft.options = self.ddl_form.options(cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::duplicate_table_sql;
+    use crate::config::connection::DatabaseKind;
+
+    #[test]
+    fn test_should_generate_dialect_duplicate_sql() -> anyhow::Result<()> {
+        assert_eq!(
+            duplicate_table_sql(&DatabaseKind::Mysql, "shop", "orders", "orders_copy", false)?,
+            "CREATE TABLE `shop`.`orders_copy` LIKE `shop`.`orders`;"
+        );
+        assert!(
+            duplicate_table_sql(
+                &DatabaseKind::MariaDb,
+                "shop",
+                "orders",
+                "orders_copy",
+                true
+            )?
+            .contains("INSERT INTO `shop`.`orders_copy` SELECT * FROM `shop`.`orders`;")
+        );
+        assert_eq!(
+            duplicate_table_sql(&DatabaseKind::Sqlite, "main", "orders", "orders_bak", false)?,
+            "CREATE TABLE main.\"orders_bak\" AS SELECT * FROM main.\"orders\" WHERE 1 = 0;"
+        );
         Ok(())
     }
 }

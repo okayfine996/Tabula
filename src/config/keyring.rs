@@ -2,6 +2,7 @@ use std::sync::OnceLock;
 
 use anyhow::Result;
 use parking_lot::{Mutex, MutexGuard};
+use secrecy::SecretString;
 use zeroize::Zeroizing;
 
 static CREDENTIAL_WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -41,6 +42,60 @@ pub fn get_ssh_secret_if_present(id: &str, secret_name: &str) -> Result<Option<S
 }
 pub fn delete_ssh_secret(id: &str, secret_name: &str) -> Result<()> {
     match keyring::Entry::new("Tabula SSH", &format!("{id}:{secret_name}"))?.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub fn set_tunnel_secret(id: &str, secret: &str) -> Result<()> {
+    keyring::Entry::new("Tabula Tunnel", id)?.set_password(secret)?;
+    Ok(())
+}
+pub fn get_tunnel_secret_if_present(id: &str) -> Result<Option<String>> {
+    match keyring::Entry::new("Tabula Tunnel", id)?.get_password() {
+        Ok(secret) => Ok(Some(secret)),
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+pub fn delete_tunnel_secret(id: &str) -> Result<()> {
+    match keyring::Entry::new("Tabula Tunnel", id)?.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub fn set_proxy_password(id: &str, password: &str) -> Result<()> {
+    keyring::Entry::new("Tabula Proxy", id)?.set_password(password)?;
+    Ok(())
+}
+pub fn get_proxy_password_if_present(id: &str) -> Result<Option<String>> {
+    match keyring::Entry::new("Tabula Proxy", id)?.get_password() {
+        Ok(password) => Ok(Some(password)),
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+pub fn delete_proxy_password(id: &str) -> Result<()> {
+    match keyring::Entry::new("Tabula Proxy", id)?.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub fn set_mail_password(account: &str, password: &str) -> Result<()> {
+    keyring::Entry::new("Tabula Mail", account)?.set_password(password)?;
+    Ok(())
+}
+pub fn get_mail_password(account: &str) -> Result<Option<SecretString>> {
+    match keyring::Entry::new("Tabula Mail", account)?.get_password() {
+        Ok(password) => Ok(Some(SecretString::from(password))),
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+pub fn delete_mail_password(account: &str) -> Result<()> {
+    match keyring::Entry::new("Tabula Mail", account)?.delete_credential() {
         Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
         Err(error) => Err(error.into()),
     }

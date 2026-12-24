@@ -3,7 +3,10 @@
 use data::{Changes, Page};
 
 use super::*;
-use crate::studio::Source;
+use crate::{
+    i18n::{tf, tr},
+    studio::Source,
+};
 mod data;
 mod find;
 mod lookup;
@@ -35,7 +38,7 @@ impl Workspace {
             || self.export_cancel.is_some()
             || self.editing_cell.is_some()
         {
-            *self.notice.lock() = "请先完成当前操作".into();
+            *self.notice.lock() = tr("请先完成当前操作").into();
             cx.notify();
             return;
         }
@@ -47,7 +50,7 @@ impl Workspace {
         };
         let order = results::column_order(&set.columns, &self.hidden_columns, &self.frozen_columns);
         if order.is_empty() || set.rows.is_empty() && self.staged_row_inserts.is_empty() {
-            *self.notice.lock() = "当前没有可查看的记录".into();
+            *self.notice.lock() = tr("当前没有可查看的记录").into();
             cx.notify();
             return;
         }
@@ -74,10 +77,7 @@ impl Workspace {
             },
             drafts: self.grid_snapshot(),
             writable,
-            kind: source
-                .as_ref()
-                .map(|a| a.kind.clone())
-                .unwrap_or(DatabaseKind::Sqlite),
+            kind: source.as_ref().map(|a| a.kind.clone()).unwrap_or_default(),
         });
         let row = self
             .selected_cell
@@ -160,7 +160,7 @@ impl Records {
             }
             let value = &self.page.values(row)[col];
             if matches!(value, DbValue::Bytes(_))
-                || matches!(value,DbValue::Text(s)|DbValue::Json(s)|DbValue::DateTime(s) if s.len()>16_384||s.contains(['\r','\n']))
+                || matches!(value, DbValue::Text(s) | DbValue::Json(s) | DbValue::DateTime(s) if s.len() > 65_536)
             {
                 continue;
             }
@@ -208,6 +208,46 @@ impl Records {
         cx.notify()
     }
 
+    fn insert_new_row(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.busy || !self.page.writable {
+            return;
+        }
+        let owner = self.owner.clone();
+        let ok = owner.update(cx, |ws, cx| {
+            ws.duplicate_grid_row(w, cx);
+            ws.grid_snapshot()
+        });
+        if let Ok(drafts) = ok {
+            let mut next_page = (*self.page).clone_meta(drafts);
+            let target = next_page.len().saturating_sub(1);
+            next_page.order = self.page.order.clone();
+            self.page = Arc::new(next_page);
+            self.move_to(target, w, cx);
+            self.status = Some(tr("已新增空白记录草稿").into());
+        }
+        cx.notify();
+    }
+
+    fn delete_current_row(&mut self, cx: &mut Context<Self>) {
+        if self.busy || !self.page.writable {
+            return;
+        }
+        let target_global = self.page.offset + self.row;
+        let owner = self.owner.clone();
+        let res = owner.update(cx, |ws, cx| {
+            if let Some(pick) = &mut ws.selected_cell {
+                pick.row = target_global;
+            }
+            ws.stage_grid_row_delete(cx);
+            ws.grid_snapshot()
+        });
+        if let Ok(drafts) = res {
+            self.page = Arc::new(self.page.clone_meta(drafts));
+            self.status = Some(tr("已切换当前记录的删除标记").into());
+        }
+        cx.notify();
+    }
+
     fn accept(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.busy || self.discard {
             return;
@@ -216,7 +256,7 @@ impl Records {
             match self.page.stage(&self.changes) {
                 Ok(drafts) => Some(drafts),
                 Err(e) => {
-                    self.error = Some(format!("{e:#}"));
+                    self.error = Some(error_text(&e));
                     cx.notify();
                     return;
                 }
@@ -251,7 +291,11 @@ impl Records {
                     s.staged_row_inserts = drafts.inserts;
                     s.staged_row_deletions = drafts.deletions;
                     s.grid_sql_preview = None;
-                    *s.notice.lock() = format!("已暂存 {} 个字段 · 尚未提交", self.changes.len());
+                    *s.notice.lock() = tf!(
+                        "已暂存 {} 个字段 · 尚未提交",
+                        "{} fields staged · not committed yet",
+                        self.changes.len()
+                    );
                 }
                 let values = if let Some(i) = local.checked_sub(self.page.set.rows.len()) {
                     GridRowSelection::Owned(s.staged_row_inserts[i].values.clone())
@@ -285,7 +329,7 @@ impl Records {
             })
             .unwrap_or_default();
         if !published {
-            self.error = Some("当前数据源已更改，请重新打开表单".into());
+            self.error = Some(tr("当前数据源已更改，请重新打开表单").into());
             cx.notify();
         }
     }

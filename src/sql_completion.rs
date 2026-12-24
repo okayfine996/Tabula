@@ -17,6 +17,7 @@ use crate::{
         schema::{TableColumn, TableSchema},
         sql_tools::insight,
     },
+    i18n::{tf, tr},
 };
 
 pub struct SqlCompletionProvider {
@@ -30,7 +31,7 @@ impl SqlCompletionProvider {
         Self {
             tables,
             schemas: RefCell::default(),
-            kind: RefCell::new(DatabaseKind::Sqlite),
+            kind: RefCell::default(),
         }
     }
 
@@ -113,11 +114,16 @@ impl CompletionProvider for SqlCompletionProvider {
         // Resolve aliases against the whole current statement, while keeping keyword
         // and table-position detection local to the text before the cursor.
         let refs = table_references(&sql_tokens(statement));
+        let ctes = extract_ctes(statement);
         let mut choices = BTreeMap::new();
         let mut detail = BTreeMap::new();
         if table_context {
             for table in self.tables.lock().iter() {
                 choices.insert(table.clone(), CompletionItemKind::CLASS);
+            }
+            for cte_name in ctes.keys() {
+                choices.insert(cte_name.clone(), CompletionItemKind::STRUCT);
+                detail.insert(cte_name.clone(), "CTE".to_owned());
             }
         } else {
             let schemas = self.schemas.borrow();
@@ -134,17 +140,23 @@ impl CompletionProvider for SqlCompletionProvider {
                     .collect::<Vec<_>>()
             };
             if qualifier.is_none() {
-                for keyword in KEYWORDS
-                    .iter()
-                    .chain(dialect_keywords(&self.kind.borrow()).iter())
-                {
+                let editor = self.kind.borrow().engine().editor();
+                for keyword in KEYWORDS.iter().chain(editor.keywords) {
                     choices.insert((*keyword).to_string(), CompletionItemKind::KEYWORD);
                 }
-                for function in FUNCTIONS
-                    .iter()
-                    .chain(dialect_functions(&self.kind.borrow()).iter())
-                {
+                for function in FUNCTIONS.iter().chain(editor.functions) {
                     choices.insert((*function).to_string(), CompletionItemKind::FUNCTION);
+                }
+            }
+            for (cte_name, cols) in &ctes {
+                let matched = qualifier
+                    .as_ref()
+                    .is_none_or(|q| q.eq_ignore_ascii_case(cte_name));
+                if matched {
+                    for col in cols {
+                        choices.insert(col.clone(), CompletionItemKind::FIELD);
+                        detail.insert(col.clone(), format!("CTE {cte_name}"));
+                    }
                 }
             }
             for table in matched_tables {
@@ -182,15 +194,18 @@ impl CompletionProvider for SqlCompletionProvider {
             Position::new(line, start_character),
             Position::new(end_line, end_character),
         );
-        let items = choices
+        let mut ranked = choices
             .into_iter()
-            .filter(|(label, _)| {
-                label
-                    .to_ascii_lowercase()
-                    .starts_with(&prefix.to_ascii_lowercase())
+            .filter_map(|(label, kind)| {
+                let score = fuzzy_score(&label, &prefix)?;
+                Some((score, label, kind))
             })
+            .collect::<Vec<_>>();
+        ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let items = ranked
+            .into_iter()
             .take(100)
-            .map(|(label, kind)| CompletionItem {
+            .map(|(_, label, kind)| CompletionItem {
                 label: label.clone(),
                 kind: Some(kind),
                 detail: detail.remove(&label),
@@ -645,66 +660,6 @@ const FUNCTIONS: &[&str] = &[
     "CURRENT_TIMESTAMP",
 ];
 
-fn dialect_keywords(kind: &DatabaseKind) -> &'static [&'static str] {
-    match kind {
-        DatabaseKind::Mysql => &[
-            "REPLACE INTO",
-            "SHOW TABLES",
-            "SHOW DATABASES",
-            "DESCRIBE",
-            "AUTO_INCREMENT",
-            "STRAIGHT_JOIN",
-            "ON DUPLICATE KEY UPDATE",
-            "UNSIGNED",
-        ],
-        DatabaseKind::Postgres => &[
-            "ILIKE",
-            "RETURNING",
-            "SERIAL",
-            "BIGSERIAL",
-            "JSONB",
-            "LATERAL",
-            "FILTER",
-            "ON CONFLICT",
-            "DO NOTHING",
-            "DO UPDATE",
-            "GENERATED ALWAYS AS IDENTITY",
-        ],
-        DatabaseKind::Sqlite => &[
-            "PRAGMA",
-            "GLOB",
-            "WITHOUT ROWID",
-            "AUTOINCREMENT",
-            "RETURNING",
-            "ON CONFLICT",
-            "DO NOTHING",
-            "DO UPDATE",
-        ],
-        _ => &[],
-    }
-}
-
-fn dialect_functions(kind: &DatabaseKind) -> &'static [&'static str] {
-    match kind {
-        DatabaseKind::Mysql => &[
-            "IFNULL",
-            "DATE_FORMAT",
-            "GROUP_CONCAT",
-            "CONCAT",
-            "DATEDIFF",
-        ],
-        DatabaseKind::Postgres => &[
-            "STRING_AGG",
-            "ARRAY_AGG",
-            "JSONB_BUILD_OBJECT",
-            "DATE_TRUNC",
-            "GENERATE_SERIES",
-        ],
-        DatabaseKind::Sqlite => &["IFNULL", "GROUP_CONCAT", "JSON_EXTRACT", "JULIANDAY"],
-        _ => &[],
-    }
-}
-
 impl SqlCompletionProvider {
     fn describe(&self, info: &insight::Symbol) -> String {
         let schemas = self.schemas.borrow();
@@ -720,21 +675,22 @@ impl SqlCompletionProvider {
         if let Some(c) = field {
             let mut notes = vec![c.data_type.clone()];
             if c.primary_key {
-                notes.push("主键".into());
+                notes.push(tr("主键").into());
             }
             notes.push(
                 if c.nullable && !c.primary_key {
-                    "可空"
+                    tr("可空")
                 } else {
-                    "非空"
+                    tr("非空")
                 }
                 .into(),
             );
             if let Some(comment) = &c.comment {
                 notes.push(comment.chars().take(140).collect());
             }
-            format!(
+            tf!(
                 "{}.{} · {} · {} 处引用",
+                "{}.{} · {} · {} references",
                 info.table,
                 c.name,
                 notes.join(" · "),
@@ -745,13 +701,17 @@ impl SqlCompletionProvider {
                 Some(field) => format!("{}.{}", info.table, field),
                 None => info.alias.as_ref().map_or_else(
                     || info.table.clone(),
-                    |alias| format!("{}  ·  别名 {alias}", info.table),
+                    |alias| tf!("{}  ·  别名 {alias}", "{}  ·  alias {alias}", info.table),
                 ),
             };
             let fields = schema
-                .map(|s| format!("{} 个字段 · ", s.len()))
+                .map(|s| tf!("{} 个字段 · ", "{} columns · ", s.len()))
                 .unwrap_or_default();
-            format!("{title} · {fields}出现 {} 次", info.occurrences.len())
+            tf!(
+                "{title} · {fields}出现 {} 次",
+                "{title} · {fields}{} occurrences",
+                info.occurrences.len()
+            )
         }
     }
 }
@@ -806,9 +766,112 @@ impl DefinitionProvider for SqlCompletionProvider {
     }
 }
 
+fn fuzzy_score(candidate: &str, query: &str) -> Option<i32> {
+    if query.is_empty() {
+        return Some(0);
+    }
+    let cand_lower = candidate.to_ascii_lowercase();
+    let query_lower = query.to_ascii_lowercase();
+    if cand_lower == query_lower {
+        return Some(1000);
+    }
+    if cand_lower.starts_with(&query_lower) {
+        return Some(500 - (cand_lower.len() as i32 - query_lower.len() as i32));
+    }
+    if cand_lower.contains(&query_lower) {
+        return Some(250 - (cand_lower.len() as i32 - query_lower.len() as i32));
+    }
+    let mut score = 0i32;
+    let mut last_match = None;
+    let mut q_chars = query_lower.chars().peekable();
+    for (idx, ch) in cand_lower.chars().enumerate() {
+        if let Some(&target) = q_chars.peek()
+            && ch == target
+        {
+            q_chars.next();
+            let boundary_bonus = if idx == 0
+                || cand_lower
+                    .as_bytes()
+                    .get(idx - 1)
+                    .is_some_and(|b| matches!(b, b'_' | b'.' | b' '))
+            {
+                15
+            } else {
+                0
+            };
+            let consecutive_bonus = if last_match == Some(idx.saturating_sub(1)) {
+                10
+            } else {
+                1
+            };
+            score += boundary_bonus + consecutive_bonus;
+            last_match = Some(idx);
+        }
+    }
+    q_chars.peek().is_none().then_some(score)
+}
+
+fn extract_ctes(statement: &str) -> BTreeMap<String, Vec<String>> {
+    use sqlparser::{
+        ast::{SelectItem, SetExpr, Statement},
+        dialect::GenericDialect,
+        parser::Parser,
+    };
+    let mut out = BTreeMap::new();
+    if !statement
+        .trim_start()
+        .get(..4)
+        .is_some_and(|p| p.eq_ignore_ascii_case("WITH"))
+    {
+        return out;
+    }
+    let Ok(stmts) = Parser::new(&GenericDialect {})
+        .with_recursion_limit(32)
+        .try_with_sql(statement)
+        .and_then(|mut p| p.parse_statements())
+    else {
+        return out;
+    };
+    let Some(Statement::Query(query)) = stmts.first() else {
+        return out;
+    };
+    let Some(with) = &query.with else {
+        return out;
+    };
+    for cte in &with.cte_tables {
+        let name = cte.alias.name.value.clone();
+        let cols = if !cte.alias.columns.is_empty() {
+            cte.alias
+                .columns
+                .iter()
+                .map(|c| c.name.value.clone())
+                .collect()
+        } else if let SetExpr::Select(select) = cte.query.body.as_ref() {
+            select
+                .projection
+                .iter()
+                .filter_map(|item| match item {
+                    SelectItem::ExprWithAlias { alias, .. } => Some(alias.value.clone()),
+                    SelectItem::UnnamedExpr(sqlparser::ast::Expr::Identifier(id)) => {
+                        Some(id.value.clone())
+                    }
+                    SelectItem::UnnamedExpr(sqlparser::ast::Expr::CompoundIdentifier(parts)) => {
+                        parts.last().map(|id| id.value.clone())
+                    }
+                    _ => None,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        out.insert(name, cols);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{sql_tokens, table_references};
+    use super::{extract_ctes, fuzzy_score, sql_tokens, table_references};
 
     #[test]
     fn table_aliases_resolve_to_their_source_tables() {
@@ -822,6 +885,24 @@ mod tests {
                 ("u".to_string(), "users".to_string()),
                 ("p".to_string(), "profiles".to_string()),
             ]
+        );
+    }
+
+    #[test]
+    fn test_should_rank_fuzzy_matches_and_extract_cte_columns() {
+        let exact = fuzzy_score("order_items", "order_items").unwrap_or_default();
+        let prefix = fuzzy_score("order_items", "order").unwrap_or_default();
+        let subseq = fuzzy_score("order_items", "o_i").unwrap_or_default();
+        assert!(exact > prefix && prefix > subseq);
+        assert!(fuzzy_score("users", "xyz").is_none());
+
+        let ctes = extract_ctes(
+            "WITH active_users AS (SELECT u.id, u.email AS mail FROM users u) SELECT * FROM \
+             active_users",
+        );
+        assert_eq!(
+            ctes.get("active_users").map(Vec::as_slice),
+            Some(&["id".to_string(), "mail".to_string()][..])
         );
     }
 }

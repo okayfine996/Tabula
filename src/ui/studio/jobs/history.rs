@@ -1,11 +1,14 @@
 use super::*;
+use crate::i18n::{tf, tr};
 impl Studio {
     pub(super) fn stop_button(&self, id: &str, cx: &Context<Self>) -> Button {
         let id = id.to_owned();
-        tool("stop-batch", I::CircleStop, "停止任务").on_click(cx.listener(move |s, _, _, cx| {
-            s.jobs.hub.stop(&id);
-            cx.notify();
-        }))
+        tool("stop-batch", I::CircleStop, tr("停止任务")).on_click(cx.listener(
+            move |s, _, _, cx| {
+                s.jobs.hub.stop(&id);
+                cx.notify();
+            },
+        ))
     }
     pub(super) fn job_log(&self, job: &Job, status: &Status, cx: &Context<Self>) -> Div {
         let mut body = column().flex_1().overflow_hidden();
@@ -27,10 +30,12 @@ impl Studio {
             .min(status.history.len().saturating_sub(1));
         let mut foot = footer()
             .child(
-                tool("back-job", I::ArrowLeft, "任务设置").on_click(cx.listener(|s, _, _, cx| {
-                    s.jobs.screen = Screen::Setup;
-                    cx.notify()
-                })),
+                tool("back-job", I::ArrowLeft, tr("任务设置")).on_click(cx.listener(
+                    |s, _, _, cx| {
+                        s.jobs.screen = Screen::Setup;
+                        cx.notify()
+                    },
+                )),
             )
             .child(div().flex_1());
         if let Some(run) = status.history.get(pos) {
@@ -85,6 +90,9 @@ impl Studio {
                             danger()
                         })),
                 )
+                .when_some(run.notice.clone(), |b, notice| {
+                    b.child(section().child(caption(notice)))
+                })
                 .child(scroll_body(list));
             foot = foot
                 .child(
@@ -98,18 +106,18 @@ impl Studio {
                     .truncate(),
                 )
                 .child(
-                    tool("show-run", I::FolderOpen, "显示文件")
+                    tool("show-run", I::FolderOpen, tr("显示文件"))
                         .on_click(move |_, _, cx| cx.reveal_path(&dir)),
                 );
         } else {
             body = body.child(blank(
                 I::Clock,
                 if status.active {
-                    "等待本次运行完成"
+                    tr("等待本次运行完成")
                 } else {
-                    "本次会话暂无运行记录"
+                    tr("本次会话暂无运行记录")
                 },
-                "最近 40 次记录保留在本次会话中，每次运行的摘要会保存到对应输出目录。",
+                tr("最近 40 次记录保留在本次会话中，每次运行的摘要会保存到对应输出目录。"),
             ))
         }
         body.child(foot)
@@ -125,7 +133,7 @@ impl Workspace {
                     .h(px(22.))
                     .text_color(accent())
                     .child(glyph(I::Clock, 13.))
-                    .child(format!("任务 {count}"))
+                    .child(tf!("任务 {count}", "Jobs {count}"))
                     .on_click(cx.listener(|s, _, w, cx| s.show_tool(Page::Jobs, None, w, cx))),
             )
         })

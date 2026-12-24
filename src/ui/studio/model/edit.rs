@@ -1,4 +1,5 @@
 use super::*;
+use crate::i18n::tr;
 
 impl Studio {
     fn change_column(&mut self, cx: &mut Context<Self>) {
@@ -10,9 +11,11 @@ impl Studio {
             m.primary,
             m.nullable,
         );
+        let default_raw = m.column_default.read(cx).value().trim().to_owned();
+        let comment_raw = m.column_comment.read(cx).value().trim().to_owned();
+        field.default_value = (!default_raw.is_empty()).then_some(default_raw);
+        field.comment = (!comment_raw.is_empty()).then_some(comment_raw);
         if let Some(prev) = col.and_then(|j| m.doc.entities.get(i)?.table.columns.get(j)) {
-            field.default_value = prev.default_value.clone();
-            field.comment = prev.comment.clone();
             field.extra = prev.extra.clone();
         }
         if self.revise(|d| d.field(i, col, field).map(|_| ()), cx) {
@@ -41,13 +44,13 @@ impl Studio {
         let top = toolbar()
             .child(self.model_table_choice(if compact { 123. } else { 174. }, cx))
             .child(
-                tool("add-entity", I::Plus, "新表")
+                tool("add-entity", I::Plus, tr("新表"))
                     .on_click(cx.listener(|s, _, _, cx| s.create_entity(cx))),
             )
             .child(separator())
-            .child(input(&m.table_name, "表名", 0.))
+            .child(input(&m.table_name, tr("表名"), 0.))
             .child(
-                tool("apply-name", I::Check, "应用表名")
+                tool("apply-name", I::Check, tr("应用表名"))
                     .disabled(m.doc.entities.is_empty())
                     .on_click(cx.listener(|s, _, _, cx| s.change_entity(cx))),
             )
@@ -55,7 +58,7 @@ impl Studio {
                 icon_btn(
                     "delete-entity",
                     I::Trash,
-                    "从模型移除实体及相关外键，可撤销",
+                    tr("从模型移除实体及相关外键，可撤销"),
                 )
                 .disabled(m.doc.entities.is_empty())
                 .on_click(cx.listener(move |s, _, _, cx| {
@@ -66,15 +69,19 @@ impl Studio {
             );
         let out = column().flex_1().min_h_0().child(top);
         let Some(entity) = m.doc.entities.get(i) else {
-            return out.child(blank(I::Table2, "模型暂无实体", "点击新表，添加表和字段。"));
+            return out.child(blank(
+                I::Table2,
+                tr("模型暂无实体"),
+                tr("点击新表，添加表和字段。"),
+            ));
         };
         let mut lines = column().child(
             table_header()
-                .child(cell(34., "键"))
-                .child(cell(0., "字段名"))
-                .child(cell(0., "数据类型"))
-                .child(cell(70., "可空"))
-                .child(cell(125., "操作")),
+                .child(cell(34., tr("键")))
+                .child(cell(0., tr("字段名")))
+                .child(cell(0., tr("数据类型")))
+                .child(cell(70., tr("可空")))
+                .child(cell(125., tr("操作"))),
         );
         for (j, c) in entity.table.columns.iter().enumerate() {
             let key = if c.primary_key {
@@ -90,7 +97,7 @@ impl Studio {
                     icon_btn(
                         (if up { "col-up" } else { "col-down" }, j),
                         icon,
-                        if up { "上移" } else { "下移" },
+                        if up { tr("上移") } else { tr("下移") },
                     )
                     .disabled(if up {
                         j == 0
@@ -113,19 +120,19 @@ impl Studio {
             }
             actions = actions
                 .child(
-                    icon_btn(("edit-model-field", j), I::Pencil, "编辑字段").on_click(cx.listener(
-                        move |s, _, _, cx| {
+                    icon_btn(("edit-model-field", j), I::Pencil, tr("编辑字段")).on_click(
+                        cx.listener(move |s, _, _, cx| {
                             s.model.editing = Some(j);
                             s.model.pending_reset = true;
                             cx.notify()
-                        },
-                    )),
+                        }),
+                    ),
                 )
                 .child(
                     icon_btn(
                         ("remove-model-field", j),
                         I::Trash,
-                        "移除字段及依赖此字段的索引和外键，可撤销",
+                        tr("移除字段及依赖此字段的索引和外键，可撤销"),
                     )
                     .on_click(cx.listener(move |s, _, _, cx| {
                         if s.revise(|d| d.remove_field(i, j), cx) {
@@ -142,9 +149,9 @@ impl Studio {
                     .child(cell(
                         70.,
                         if c.nullable && !c.primary_key {
-                            "是"
+                            tr("是")
                         } else {
-                            "否"
+                            tr("否")
                         },
                     ))
                     .child(actions),
@@ -158,20 +165,20 @@ impl Studio {
                 row()
                     .gap_2()
                     .child(caption(if m.editing.is_some() {
-                        "修改字段"
+                        tr("修改字段")
                     } else {
-                        "新增字段"
+                        tr("新增字段")
                     }))
-                    .child(input(&m.column_name, "字段名称", 0.))
+                    .child(input(&m.column_name, tr("字段名称"), 0.))
                     .child(input(
                         &m.column_type,
-                        "字段类型",
+                        tr("字段类型"),
                         if compact { 118. } else { 150. },
                     ))
                     .child(choice(
                         "model-type",
                         78.,
-                        "类型",
+                        tr("类型"),
                         TYPES.iter().map(|s| s.to_string()).collect(),
                         cx,
                         |s, i, w, cx| {
@@ -180,17 +187,19 @@ impl Studio {
                                 .update(cx, |t, cx| t.set_value(TYPES[i], w, cx))
                         },
                     ))
-                    .child(switch("model-pk", "主键", m.primary).on_click(cx.listener(
-                        |s, _, _, cx| {
-                            s.model.primary = !s.model.primary;
-                            if s.model.primary {
-                                s.model.nullable = false
-                            };
-                            cx.notify()
-                        },
-                    )))
                     .child(
-                        switch("model-null", "可空", m.nullable).on_click(cx.listener(
+                        switch("model-pk", tr("主键"), m.primary).on_click(cx.listener(
+                            |s, _, _, cx| {
+                                s.model.primary = !s.model.primary;
+                                if s.model.primary {
+                                    s.model.nullable = false
+                                };
+                                cx.notify()
+                            },
+                        )),
+                    )
+                    .child(
+                        switch("model-null", tr("可空"), m.nullable).on_click(cx.listener(
                             |s, _, _, cx| {
                                 if !s.model.primary {
                                     s.model.nullable = !s.model.nullable;
@@ -203,10 +212,16 @@ impl Studio {
             .child(
                 row()
                     .gap_2()
-                    .child(caption("修改仅作用于本地模型").truncate())
+                    .child(input(&m.column_default, tr("默认值（可留空）"), 0.))
+                    .child(input(&m.column_comment, tr("列注释（可留空）"), 0.)),
+            )
+            .child(
+                row()
+                    .gap_2()
+                    .child(caption(tr("修改仅作用于本地模型")).truncate())
                     .child(div().flex_1())
                     .when(m.editing.is_some(), |r| {
-                        r.child(tool("cancel-field", I::X, "取消").on_click(cx.listener(
+                        r.child(tool("cancel-field", I::X, tr("取消")).on_click(cx.listener(
                             move |s, _, _, cx| {
                                 s.model.select(i);
                                 cx.notify()
@@ -218,9 +233,9 @@ impl Studio {
                             "apply-field",
                             I::Check,
                             if m.editing.is_some() {
-                                "应用修改"
+                                tr("应用修改")
                             } else {
-                                "添加字段"
+                                tr("添加字段")
                             },
                         )
                         .disabled(m.column_name.read(cx).value().trim().is_empty())
@@ -234,16 +249,20 @@ impl Studio {
         let i = m.current;
         let out = column().flex_1().min_h_0().child(
             toolbar()
-                .child(caption("当前表"))
+                .child(caption(tr("当前表")))
                 .child(self.model_table_choice(172., cx))
                 .child(div().flex_1())
                 .child(
-                    tool("model-edit-fields", I::Pencil, "编辑字段")
+                    tool("model-edit-fields", I::Pencil, tr("编辑字段"))
                         .on_click(cx.listener(|s, _, _, cx| s.model_stage(Stage::Fields, cx))),
                 ),
         );
         let Some(e) = m.doc.entities.get(i) else {
-            return out.child(blank(I::Link, "请先新建表", "选择字段页，添加实体和主键。"));
+            return out.child(blank(
+                I::Link,
+                tr("请先新建表"),
+                tr("选择字段页，添加实体和主键。"),
+            ));
         };
         let fields = e
             .table
@@ -269,12 +288,14 @@ impl Studio {
             values
                 .get(index)
                 .cloned()
-                .unwrap_or_else(|| "选择字段".into())
+                .unwrap_or_else(|| tr("选择字段").into())
         };
         let mut body = column().child(
             section()
-                .child(heading(I::Link2, "外键关系"))
-                .child(caption("依次选择本表字段、引用表、目标键与父记录删除规则"))
+                .child(heading(I::Link2, tr("外键关系")))
+                .child(caption(tr(
+                    "依次选择本表字段、引用表、目标键与父记录删除规则"
+                )))
                 .child(
                     row()
                         .gap_2()
@@ -316,7 +337,7 @@ impl Studio {
                         ))
                         .child(div().flex_1())
                         .child(
-                            action_btn("model-add-fk", I::Plus, "关联")
+                            action_btn("model-add-fk", I::Plus, tr("关联"))
                                 .disabled(fields.is_empty() || other.is_empty())
                                 .on_click(cx.listener(move |s, _, _, cx| {
                                     let m = &s.model;
@@ -342,8 +363,8 @@ impl Studio {
                     ))
                     .child(cell(120., f.on_delete.clone()).text_color(muted()))
                     .child(
-                        icon_btn(("remove-link", j), I::Trash, "移除该外键").on_click(cx.listener(
-                            move |s, _, _, cx| {
+                        icon_btn(("remove-link", j), I::Trash, tr("移除该外键")).on_click(
+                            cx.listener(move |s, _, _, cx| {
                                 s.revise(
                                     |doc| {
                                         doc.entities[i]
@@ -354,8 +375,8 @@ impl Studio {
                                     },
                                     cx,
                                 );
-                            },
-                        )),
+                            }),
+                        ),
                     ),
             );
         }
@@ -380,49 +401,52 @@ impl Studio {
                 )),
             )
         }
-        body = body.child(
-            section()
-                .child(heading(I::Columns3, "索引"))
-                .child(keys)
-                .child(
-                    row()
-                        .gap_2()
-                        .child(input(&m.index, "索引名称", 0.))
-                        .child(
-                            switch("model-unique", "唯一", m.unique).on_click(cx.listener(
-                                |s, _, _, cx| {
+        body =
+            body.child(
+                section()
+                    .child(heading(I::Columns3, tr("索引")))
+                    .child(keys)
+                    .child(
+                        row()
+                            .gap_2()
+                            .child(input(&m.index, tr("索引名称"), 0.))
+                            .child(switch("model-unique", tr("唯一"), m.unique).on_click(
+                                cx.listener(|s, _, _, cx| {
                                     s.model.unique = !s.model.unique;
                                     cx.notify()
-                                },
-                            )),
-                        )
-                        .child(
-                            action_btn("model-add-index", I::Plus, "添加索引")
-                                .disabled(m.index_fields.is_empty())
-                                .on_click(cx.listener(move |s, _, _, cx| {
-                                    let cols = s
-                                        .model
-                                        .index_fields
-                                        .iter()
-                                        .filter_map(|&i| fields.get(i).cloned())
-                                        .collect();
-                                    let name = s.model.index.read(cx).value().trim().to_owned();
-                                    let unique = s.model.unique;
-                                    if s.revise(|d| d.add_index(i, cols, name, unique), cx) {
-                                        s.model.select(i)
-                                    }
-                                })),
-                        ),
-                ),
-        );
+                                }),
+                            ))
+                            .child(
+                                action_btn("model-add-index", I::Plus, tr("添加索引"))
+                                    .disabled(m.index_fields.is_empty())
+                                    .on_click(cx.listener(move |s, _, _, cx| {
+                                        let cols = s
+                                            .model
+                                            .index_fields
+                                            .iter()
+                                            .filter_map(|&i| fields.get(i).cloned())
+                                            .collect();
+                                        let name = s.model.index.read(cx).value().trim().to_owned();
+                                        let unique = s.model.unique;
+                                        if s.revise(|d| d.add_index(i, cols, name, unique), cx) {
+                                            s.model.select(i)
+                                        }
+                                    })),
+                            ),
+                    ),
+            );
         for (j, ix) in e.table.indexes.iter().enumerate() {
             body = body.child(
                 table_row()
                     .child(cell(0., ix.name.clone()))
                     .child(cell(0., ix.columns.join(", ")))
-                    .child(caption(if ix.unique { "唯一" } else { "普通" }))
+                    .child(caption(if ix.unique {
+                        tr("唯一")
+                    } else {
+                        tr("普通")
+                    }))
                     .child(
-                        icon_btn(("remove-model-index", j), I::Trash, "移除索引").on_click(
+                        icon_btn(("remove-model-index", j), I::Trash, tr("移除索引")).on_click(
                             cx.listener(move |s, _, _, cx| {
                                 s.revise(
                                     |d| {
@@ -443,43 +467,77 @@ impl Studio {
         let i = m.current;
         let mut body = column().child(
             section()
-                .child(heading(I::Network, "本地模型"))
+                .child(heading(I::Network, tr("本地模型")))
                 .child(
                     row()
                         .gap_2()
-                        .child(input(&m.title, "模型名称", 0.))
-                        .child(caption("转换类型"))
+                        .child(input(&m.title, tr("模型名称"), 0.))
+                        .child(caption(tr("转换类型")))
                         .child(choice(
                             "convert-model",
                             146.,
-                            engine_name(&m.doc.engine),
-                            engine_list()
-                                .iter()
-                                .map(|k| engine_name(k).into())
-                                .collect(),
+                            m.doc.engine.info().name,
+                            engine_list().iter().map(|k| k.info().name.into()).collect(),
                             cx,
                             |s, i, _, cx| {
                                 let kind = engine_list()[i].clone();
-                                if s.model.doc.engine != kind
-                                    && s.revise(
-                                        |d| {
-                                            d.convert(kind);
-                                            Ok(())
-                                        },
-                                        cx,
-                                    )
-                                {
+                                if s.model.doc.engine != kind && s.revise(|d| d.convert(kind), cx) {
                                     s.model.pending_reset = true
                                 }
                             },
                         )),
                 )
-                .child(caption("更改名称后点击保存，会在当前连接下新建本地副本。")),
+                .child(caption(tr(
+                    "更改名称后点击保存，会在当前连接下新建本地副本。",
+                ))),
         );
         if let Some(e) = m.doc.entities.get(i) {
-            body =
-                body.child(
-                    section().child(heading(I::Boxes, "实体分类与备注")).child(
+            let swatches = [
+                "#0D9488", "#2563EB", "#D97706", "#DC2626", "#7C3AED", "#475569",
+            ];
+            let mut color_row = row().gap_2().child(caption(tr("卡片颜色")));
+            for hex in swatches {
+                let selected_swatch = e.color.as_deref() == Some(hex);
+                let fill_color = crate::ui::style::parse_hex_color(hex).unwrap_or_else(accent);
+                let hex_owned = hex.to_owned();
+                color_row = color_row.child(
+                    div()
+                        .id(SharedString::from(format!("entity-color-{hex}")))
+                        .size(px(18.))
+                        .rounded_full()
+                        .bg(fill_color)
+                        .cursor_pointer()
+                        .when(selected_swatch, |d| d.border_2().border_color(ink()))
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            let val = hex_owned.clone();
+                            s.revise(
+                                |d| {
+                                    d.entities[i].color = Some(val);
+                                    Ok(())
+                                },
+                                cx,
+                            );
+                        })),
+                );
+            }
+            color_row = color_row.child(
+                chip("entity-color-clear")
+                    .child(tr("默认"))
+                    .when(e.color.is_none(), |c| c.bg(selected()).text_color(accent()))
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.revise(
+                            |d| {
+                                d.entities[i].color = None;
+                                Ok(())
+                            },
+                            cx,
+                        );
+                    })),
+            );
+            body = body.child(
+                section()
+                    .child(heading(I::Boxes, tr("实体分类与备注")))
+                    .child(
                         row()
                             .gap_2()
                             .child(self.model_table_choice(145., cx))
@@ -499,8 +557,8 @@ impl Studio {
                                     );
                                 },
                             ))
-                            .child(input(&m.note, "实体说明", 0.))
-                            .child(tool("save-model-note", I::Check, "应用").on_click(
+                            .child(input(&m.note, tr("实体说明"), 0.))
+                            .child(tool("save-model-note", I::Check, tr("应用")).on_click(
                                 cx.listener(move |s, _, _, cx| {
                                     let note = s.model.note.read(cx).value().trim().to_owned();
                                     s.revise(
@@ -512,12 +570,13 @@ impl Studio {
                                     );
                                 }),
                             )),
-                    ),
-                );
+                    )
+                    .child(color_row),
+            );
         }
         body = body.child(
             section()
-                .child(heading(I::TableProperties, "批量命名"))
+                .child(heading(I::TableProperties, tr("批量命名")))
                 .child(
                     row()
                         .gap_2()
@@ -529,9 +588,9 @@ impl Studio {
                             cx,
                             |s, i, _, _| s.model.naming = Naming::ALL[i],
                         ))
-                        .child(input(&m.prefix, "表名前缀", 0.))
+                        .child(input(&m.prefix, tr("表名前缀"), 0.))
                         .child(
-                            tool("apply-names", I::Check, "应用到全部表和字段").on_click(
+                            tool("apply-names", I::Check, tr("应用到全部表和字段")).on_click(
                                 cx.listener(|s, _, _, cx| {
                                     let prefix = s.model.prefix.read(cx).value().trim().to_owned();
                                     let naming = s.model.naming;
@@ -543,56 +602,58 @@ impl Studio {
                         ),
                 ),
         );
-        body =
-            body.child(
-                section()
-                    .child(heading(I::BookOpen, "术语表"))
-                    .child(caption("逻辑视图会显示业务名称，物理列名保持原样。"))
-                    .child(
-                        row()
-                            .gap_2()
-                            .child(input(&m.term, "物理名称", 0.))
-                            .child(glyph(I::ArrowRight, 15.))
-                            .child(input(&m.meaning, "逻辑名称", 0.))
-                            .child(tool("add-model-term", I::Plus, "保存术语").on_click(
-                                cx.listener(|s, _, w, cx| {
-                                    let k = s.model.term.read(cx).value().trim().to_owned();
-                                    let v = s.model.meaning.read(cx).value().trim().to_owned();
-                                    if s.revise(
-                                        |d| {
-                                            anyhow::ensure!(
-                                                !k.is_empty() && !v.is_empty(),
-                                                "请填写物理名称和逻辑名称"
-                                            );
-                                            d.glossary.insert(k, v);
-                                            Ok(())
-                                        },
-                                        cx,
-                                    ) {
-                                        s.model.term.update(cx, |f, cx| f.set_value("", w, cx));
-                                        s.model.meaning.update(cx, |f, cx| f.set_value("", w, cx));
-                                    }
-                                }),
-                            )),
-                    ),
-            );
+        body = body.child(self.model_bulk_fields(cx));
+        body = body.child(
+            section()
+                .child(heading(I::BookOpen, tr("术语表")))
+                .child(caption(tr("逻辑视图会显示业务名称，物理列名保持原样。")))
+                .child(
+                    row()
+                        .gap_2()
+                        .child(input(&m.term, tr("物理名称"), 0.))
+                        .child(glyph(I::ArrowRight, 15.))
+                        .child(input(&m.meaning, tr("逻辑名称"), 0.))
+                        .child(tool("add-model-term", I::Plus, tr("保存术语")).on_click(
+                            cx.listener(|s, _, w, cx| {
+                                let k = s.model.term.read(cx).value().trim().to_owned();
+                                let v = s.model.meaning.read(cx).value().trim().to_owned();
+                                if s.revise(
+                                    |d| {
+                                        anyhow::ensure!(
+                                            !k.is_empty() && !v.is_empty(),
+                                            tr("请填写物理名称和逻辑名称")
+                                        );
+                                        d.glossary.insert(k, v);
+                                        Ok(())
+                                    },
+                                    cx,
+                                ) {
+                                    s.model.term.update(cx, |f, cx| f.set_value("", w, cx));
+                                    s.model.meaning.update(cx, |f, cx| f.set_value("", w, cx));
+                                }
+                            }),
+                        )),
+                ),
+        );
         for (j, (k, v)) in m.doc.glossary.iter().enumerate() {
             let key = k.clone();
             body = body.child(
                 table_row()
                     .child(cell(0., k.clone()))
                     .child(cell(0., v.clone()))
-                    .child(icon_btn(("remove-term", j), I::Trash, "删除术语").on_click(
-                        cx.listener(move |s, _, _, cx| {
-                            s.revise(
-                                |d| {
-                                    d.glossary.remove(&key);
-                                    Ok(())
-                                },
-                                cx,
-                            );
-                        }),
-                    )),
+                    .child(
+                        icon_btn(("remove-term", j), I::Trash, tr("删除术语")).on_click(
+                            cx.listener(move |s, _, _, cx| {
+                                s.revise(
+                                    |d| {
+                                        d.glossary.remove(&key);
+                                        Ok(())
+                                    },
+                                    cx,
+                                );
+                            }),
+                        ),
+                    ),
             );
         }
         scroll_body(body)

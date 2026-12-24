@@ -15,15 +15,21 @@ Tabula is a fast, native, cross-platform database client built with Rust and GPU
 | Data Source | Capabilities |
 | --- | --- |
 | **SQLite** | Local files and `:memory:` databases; data grid, schema, inline editing, import/export |
-| **PostgreSQL** | Database and schema switching, SQL execution, data editing, structure, explain plans, and [debugger docs](docs/postgres-debugger.md) |
-| **MySQL / MariaDB** | Native MySQL protocol, schema browsing, SQL workspace, and transactional table editing |
-| **SQL Server** | TDS protocol queries, pagination, and schema browsing |
+| **PostgreSQL** | Database and schema switching, SQL execution, data editing, structure, explain plans, and [debugger docs](docs/postgres-debugger.md); LDAP, PAM and [Kerberos](docs/kerberos.md) sign-in |
+| **MySQL / MariaDB** | Native MySQL protocol, schema browsing, SQL workspace, and transactional table editing. TiDB works as MySQL, without the objects it does not have, such as triggers and routines |
+| **Oracle** | Native connection without a client library, plus ORDS HTTPS and ODBC; data editing, table design, import/export, Data Pump, and a PL/SQL debugger ([docs](docs/oracle-debugger.md)) |
+| **Snowflake** | Pure-Rust SQL REST API v2 (`/api/v2/statements`) driver with TLS, polling, and typed result mapping; tested against a mock server only |
+| **SQL Server** | SQL logins over TDS; `GO` batches, data editing, table and object design, structure and data sync, import/export, server backup, explain plans, and monitoring |
 | **ClickHouse** | HTTP interface queries and object browsing |
-| **Redis** | Key browser and Redis command execution |
-| **MongoDB** | Collection browsing and JSON command document queries |
+| **Redis** | Key browser and Redis command execution. Valkey works as Redis |
+| **MongoDB** | Collection browsing and JSON command document queries; [Kerberos](docs/kerberos.md) sign-in |
 | **ODBC** | Generic ODBC connections (see [ODBC guide](docs/odbc.md)) |
 
 > Object types, explain plans, DDL, transactions, and dump capabilities depend on the data source. Interactive SQL on PostgreSQL and MySQL-family connections uses a dedicated session separate from grid browsing and imports.
+
+## Install
+
+Download a package for macOS, Windows or Linux from [Releases](https://github.com/okayfine996/Tabula/releases). The [user guide](docs/user-guide.md) covers installation, first steps, limits, privacy and troubleshooting. If there is no release for your system yet, [build from source](#building-from-source).
 
 ## Quick Start with the Built-in Demo Store
 
@@ -57,10 +63,13 @@ On first launch (with no saved connections, drafts, or workspace), Tabula opens 
 
 ### Data Grid, Inspector & Import/Export
 
-- **Data Grid**: Pagination, raw `WHERE` and visual filters, multi-column sorting, pinned/hidden columns, and resizable column widths. Copy rows as TSV, CSV, JSON, Markdown, or `INSERT` statements.
+- **Data Grid**: Pagination, raw `WHERE` and visual filters, multi-column sorting, pinned/hidden columns, and resizable column widths. Save filter, order and columns as a profile of the table. Copy rows as TSV, CSV, JSON, Markdown, or `INSERT` statements.
 - **Batch Paste & Write-back**: Rectangular paste aligned to visible columns (with `NULL` / `\NULL` handling and hex editing for binary values). Updates and deletes target original primary keys and abort the batch if a single-row mutation matches zero or multiple rows.
 - **Cell Inspector**: Collapsible JSON viewer, timestamp & hex inspection, inline image preview, paginated long-text reading, and save-to-file.
-- **Import & Export**: Import CSV and JSON (UTF-8 / GBK) with column mapping, type inference (for table creation), and conflict handling. Export results, pages, or full tables to CSV, JSON, NDJSON, SQL, and XLSX, plus logical schema/data dumps.
+- **Import & Export**: Import CSV and JSON (UTF-8 / GBK) with column mapping, type inference (for table creation), and conflict handling. Export results, pages, or full tables to CSV, JSON, NDJSON, SQL, and XLSX, plus logical schema/data dumps and streaming `.sql.gz` restore.
+- **Connections & Tunnels**: Nested `/` connection folders with drag-and-drop and color tags, several profiles for one connection, HTTP `CONNECT` / SOCKS5 proxies and HTTP tunnels (TLS via `rustls` + `aws-lc-rs`), and Navicat `.ncx` XML import/export without plaintext secrets.
+- **Interface**: Chinese and English, switched in Settings without a restart.
+- **Modeling, BI & Automation**: Data Modeler supporting Crow's Foot / IDEF1X / UML / Simple notations, notes, and bidirectional DDL sync; interactive cross-filtered BI charts; Data Dictionary export (Markdown, HTML, PDF); profiling & cross-engine search; cron-scheduled batch jobs with headless CLI (`tabula list-jobs` / `tabula run-job`).
 
 ## Keyboard Shortcuts
 
@@ -87,7 +96,7 @@ Replace `⌘` with `Ctrl` on Windows and Linux. Customize workspace shortcuts in
 - Connection profiles, layout, SQL drafts, and history are stored in the OS application data directory.
 - Remembered passwords are stored in the native OS credential store (macOS Keychain, Windows Credential Manager, Linux Secret Service), or you can prompt on every connect.
 - For production databases, prefer read-only database accounts alongside Tabula's read-only mode, safe mode, and production environment badge.
-- Connection sync, AI assistant, and plugins are strictly opt-in.
+- Connection sync, AI assistant, plugins, and the update check at launch are strictly opt-in. There is no telemetry; see [Privacy](docs/user-guide.md#privacy).
 
 ## Building from Source
 
@@ -112,12 +121,12 @@ cargo build --locked --release
 
 ```sh
 cargo install cargo-packager --version 0.11.8 --locked
-CI=true cargo packager --release --config Packager.toml --formats app,dmg
+make package FORMATS=app,dmg
 codesign --verify --deep --strict dist/Tabula.app
 hdiutil verify dist/Tabula_*.dmg
 ```
 
-> Local builds use ad hoc signing without Developer ID notarization. External database integration tests are skipped by default; see [docs/performance-validation.md](docs/performance-validation.md) for validation details.
+> Local builds use ad hoc signing without Developer ID notarization. See [Releasing](docs/releasing.md) for signed builds. External database integration tests are skipped by default; see [docs/performance-validation.md](docs/performance-validation.md) for validation details.
 
 ## Contributing
 

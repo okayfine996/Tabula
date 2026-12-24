@@ -14,14 +14,22 @@ use tempfile::Builder;
 use tokio::{fs::File, io::AsyncReadExt, task::spawn_blocking, time::timeout};
 use zeroize::Zeroizing;
 
+use crate::i18n::{tf, tr};
+
 pub(crate) const MIB: u64 = 1024 * 1024;
 const MAX_PEM: u64 = 4 * MIB;
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(crate) fn validate_input(path: &Path, limit: u64) -> Result<()> {
-    let info = path.metadata().context("无法查看所选文件")?;
-    ensure!(info.is_file(), "请选择普通文件");
-    ensure!(info.len() <= limit, "文件超过 {limit} 字节的读取上限");
+    let info = path.metadata().context(tr("无法查看所选文件"))?;
+    ensure!(info.is_file(), tr("请选择普通文件"));
+    ensure!(
+        info.len() <= limit,
+        tf!(
+            "文件超过 {limit} 字节的读取上限",
+            "The file exceeds the read limit of {limit} bytes"
+        )
+    );
     Ok(())
 }
 
@@ -31,24 +39,40 @@ pub(crate) fn validate_input(path: &Path, limit: u64) -> Result<()> {
 )]
 pub(crate) fn read_limited(path: &Path, limit: u64) -> Result<Vec<u8>> {
     validate_input(path, limit)?;
-    let file = fs::File::open(path).context("无法打开所选文件")?;
+    let file = fs::File::open(path).context(tr("无法打开所选文件"))?;
     let metadata = file.metadata()?;
     ensure!(
         metadata.is_file() && metadata.len() <= limit,
-        "文件类型或大小已改变"
+        tr("文件类型或大小已改变")
     );
     let mut bytes = Vec::with_capacity(usize::try_from(metadata.len())?);
     // Bound the actual stream even if another process appends after metadata().
     file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
     ensure!(
         u64::try_from(bytes.len())? <= limit,
-        "文件超过 {limit} 字节的读取上限"
+        tf!(
+            "文件超过 {limit} 字节的读取上限",
+            "The file exceeds the read limit of {limit} bytes"
+        )
     );
     Ok(bytes)
 }
 
+#[expect(
+    clippy::disallowed_types,
+    reason = "The preview reads only a prefix from a local file on a blocking worker"
+)]
+pub(crate) fn read_prefix(path: &Path, limit: u64) -> Result<Vec<u8>> {
+    validate_input(path, 256 * MIB)?;
+    let file = fs::File::open(path).context(tr("无法打开所选文件"))?;
+    ensure!(file.metadata()?.is_file(), tr("请选择普通文件"));
+    let mut data = Vec::new();
+    file.take(limit).read_to_end(&mut data)?;
+    Ok(data)
+}
+
 pub(crate) fn read_text(path: &Path, limit: u64) -> Result<String> {
-    String::from_utf8(read_limited(path, limit)?).context("文件不是有效的 UTF-8 文本")
+    String::from_utf8(read_limited(path, limit)?).context(tr("文件不是有效的 UTF-8 文本"))
 }
 
 #[expect(
@@ -57,7 +81,7 @@ pub(crate) fn read_text(path: &Path, limit: u64) -> Result<String> {
               the final close callback"
 )]
 pub(crate) fn ensure_folder(path: &Path) -> Result<()> {
-    fs::create_dir_all(path).context("无法创建本地数据目录")
+    fs::create_dir_all(path).context(tr("无法创建本地数据目录"))
 }
 
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -65,12 +89,12 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    ensure!(path.file_name().is_some(), "无效的目标文件名");
+    ensure!(path.file_name().is_some(), tr("无效的目标文件名"));
     ensure_folder(parent)?;
     if path.try_exists()? {
         ensure!(
             path.symlink_metadata()?.is_file(),
-            "请选择普通文件作为保存目标"
+            tr("请选择普通文件作为保存目标")
         );
     }
     // Keep the staging file private and on the same volume. A failed commit
@@ -79,14 +103,17 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     file.write_all(bytes)?;
     file.as_file().sync_all()?;
     file.persist(path)
-        .context("无法提交文件，原有内容未被替换")?;
+        .context(tr("无法提交文件，原有内容未被替换"))?;
     Ok(())
 }
 
 pub(crate) fn write_limited(path: &Path, bytes: &[u8], limit: u64) -> Result<()> {
     ensure!(
         u64::try_from(bytes.len())? <= limit,
-        "内容超过 {limit} 字节，已保留原文件"
+        tf!(
+            "内容超过 {limit} 字节，已保留原文件",
+            "The content exceeds {limit} bytes. The original file was kept"
+        )
     );
     write_atomic(path, bytes)
 }
@@ -97,19 +124,19 @@ pub(crate) async fn read_pem(path: &str) -> Result<Zeroizing<Vec<u8>>> {
         let meta = tokio::fs::metadata(path).await?;
         ensure!(
             meta.is_file() && (1..=MAX_PEM).contains(&meta.len()),
-            "证书或密钥需要为 4 MiB 以内的普通文件"
+            tr("证书或密钥需要为 4 MiB 以内的普通文件")
         );
         let file = File::open(path).await?;
         let mut data = Zeroizing::new(Vec::with_capacity(usize::try_from(meta.len())?));
         file.take(MAX_PEM + 1).read_to_end(&mut data).await?;
         ensure!(
             !data.is_empty() && u64::try_from(data.len())? <= MAX_PEM,
-            "证书或密钥内容为空或过大"
+            tr("证书或密钥内容为空或过大")
         );
         Ok(data)
     })
     .await
-    .context("读取证书或密钥超时")?
+    .context(tr("读取证书或密钥超时"))?
 }
 
 /// Non-blocking cross-process exclusion on a lock file next to the data.
@@ -128,10 +155,10 @@ impl FileLease {
                   writing local state"
     )]
     pub(crate) fn acquire(path: &Path) -> Result<Self> {
-        let dir = path.parent().context("找不到锁文件目录")?;
+        let dir = path.parent().context(tr("找不到锁文件目录"))?;
         ensure_folder(dir)?;
         if path.try_exists()? {
-            ensure!(path.symlink_metadata()?.is_file(), "请检查锁文件路径");
+            ensure!(path.symlink_metadata()?.is_file(), tr("请检查锁文件路径"));
         }
         let file = fs::File::options()
             .create(true)
@@ -139,7 +166,7 @@ impl FileLease {
             .read(true)
             .write(true)
             .open(path)?;
-        file.try_lock().context("另一窗口正在使用此文件")?;
+        file.try_lock().context(tr("另一窗口正在使用此文件"))?;
         Ok(Self(file))
     }
 }
@@ -161,8 +188,8 @@ pub(crate) async fn publish(
         spawn_blocking(move || write_atomic(&path, bytes.as_ref())),
     )
     .await
-    .context("写入任务文件超时")?
-    .context("写入任务文件中断")?
+    .context(tr("写入任务文件超时"))?
+    .context(tr("写入任务文件中断"))?
 }
 
 #[cfg(test)]

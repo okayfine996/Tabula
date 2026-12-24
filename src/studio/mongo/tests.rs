@@ -24,8 +24,8 @@ fn editor_preserves_bson_and_counts_document_coverage_once() -> Result<()> {
         assert_eq!(bson::to_vec(&copy)?, bson::to_vec(&d)?);
         profile.add(&d)?;
         let tree = tree(&d, &BTreeSet::from(["customer".into()]));
-        assert!(!tree.iter().any(|n| n.path == "customer.city"));
-        assert!(tree.iter().any(|n| n.path == "items.0.amount"));
+        assert!(!tree.rows.iter().any(|n| n.path == "customer.city"));
+        assert!(tree.rows.iter().any(|n| n.path == "items.0.amount"));
     }
     let f = &profile.fields["items[].amount"];
     assert_eq!(f.present, 8);
@@ -106,6 +106,35 @@ async fn live_mongodb_queries_documents_and_concurrent_changes() -> Result<()> {
         }];
         q.limit = 10;
         let grouped = db.rows(&q.json()?).await?;
+        let reduced = db
+            .rows(&format!(
+                r#"{{"mapReduce":"{name}","map":"function(){{emit(this.customer.city,1)}}","reduce":"function(k,v){{return Array.sum(v)}}","out":{{"inline":1}}}}"#
+            ))
+            .await?;
+        assert_eq!(reduced.rows.len(), grouped.rows.len());
+        assert_eq!(reduced.columns[1].name, "value");
+        q.stages.push(Stage {
+            op: "$limit".into(),
+            expression: "1".into(),
+            enabled: false,
+        });
+        q.stages.push(Stage {
+            op: "$count".into(),
+            expression: r#""cities""#.into(),
+            enabled: true,
+        });
+        let first = sample_pipeline(&db, &name, q.stages_through(0)?, &cancel).await?;
+        ensure!(first.count == 2 && !first.more);
+        ensure!(q.stages_through(1).is_err());
+        let full = sample_pipeline(&db, &name, q.enabled_pipeline()?, &cancel).await?;
+        ensure!(full.count == 1 && full.json.contains(r#""cities": 2"#));
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        ensure!(
+            sample_pipeline(&db, &name, vec![], &cancelled)
+                .await
+                .is_err()
+        );
         assert_eq!(grouped.rows.len(), 2);
         ensure!(grouped.rows.iter().all(|r| r.contains(&DbValue::Int(4))));
         let profile = analyze(&db, &name, "", 100, &cancel).await?;
@@ -138,6 +167,51 @@ async fn live_mongodb_queries_documents_and_concurrent_changes() -> Result<()> {
             .await?
             .unwrap();
         ensure!(bson::to_vec(&check)? == bson::to_vec(old)?);
+        let mut special = old.clone();
+        special.insert("_id", bson::oid::ObjectId::new());
+        special.insert("seq", 12345);
+        special.insert("customer.city", "单个键");
+        coll.insert_one(&special).await?;
+        let nested = tree(&special, &BTreeSet::new())
+            .rows
+            .into_iter()
+            .find(|node| node.path == "customer.city")
+            .context("missing city")?;
+        let nested_edit =
+            nested
+                .selector
+                .prepare(&name, &special, FieldChange::Set(r#""广州""#))?;
+        let literal = FieldPath::root("customer.city");
+        let literal_edit = literal.prepare(&name, &special, FieldChange::Remove)?;
+        ensure!(nested_edit.apply(&db, true).await.is_err());
+        nested_edit.apply(&db, false).await?;
+        ensure!(literal_edit.apply(&db, false).await.is_err());
+        let updated = coll
+            .find_one(doc! {"_id":special.get("_id").unwrap()})
+            .await?
+            .context("lost row")?;
+        ensure!(updated.get_str("customer.city")? == "单个键");
+        ensure!(updated.get_document("customer")?.get_str("city")? == "广州");
+        let stale_type = literal.prepare(&name, &updated, FieldChange::Remove)?;
+        coll.update_one(
+            doc! {"_id":special.get("_id").unwrap()},
+            doc! {"$set":{"seq":12345_i64}},
+        )
+        .await?;
+        ensure!(stale_type.apply(&db, false).await.is_err());
+        let updated = coll
+            .find_one(doc! {"_id":special.get("_id").unwrap()})
+            .await?
+            .context("lost row")?;
+        ensure!(updated.get_i64("seq")? == 12345);
+        let removal = literal.prepare(&name, &updated, FieldChange::Remove)?;
+        removal.apply(&db, false).await?;
+        let actual = coll
+            .find_one_and_delete(doc! {"_id":special.get("_id").unwrap()})
+            .await?
+            .context("lost updated row")?;
+        ensure!(!actual.contains_key("customer.city"));
+        ensure!(bson::to_vec(&actual)? == bson::to_vec(&removal.document)?);
         let create = index_command(&name, r#"{"seq":1}"#, "seq_unique", true, false, "")?;
         db.rows(&create).await?;
         let dup = editor_json(&doc! {"insert":&name,"documents":[{"seq":0}]})?;
