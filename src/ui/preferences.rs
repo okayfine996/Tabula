@@ -224,7 +224,7 @@ impl Workspace {
                                     s.text_color(accent()).bg(selected()).border_color(accent())
                                 })
                                 .child(choice.label())
-                                .on_click(cx.listener(move |s, _, _, cx| {
+                                .on_click(cx.listener(move |s, _, window, cx| {
                                     s.settings_snapshot.locale = choice;
                                     crate::i18n::set_current(choice);
                                     #[cfg(target_os = "macos")]
@@ -234,6 +234,7 @@ impl Workspace {
                                         tr("无法保存语言设置"),
                                         cx,
                                     );
+                                    s.translate_demo(window, cx);
                                     cx.refresh_windows();
                                 }))
                         },

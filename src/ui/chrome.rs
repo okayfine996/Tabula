@@ -209,7 +209,7 @@ impl Workspace {
         if let Some(index) = self
             .query_tabs
             .iter()
-            .position(|tab| tab.state.read(cx).value() == crate::db::demo::STARTER_SQL)
+            .position(|tab| crate::db::demo::is_starter_sql(&tab.state.read(cx).value()))
         {
             self.select_tab(index, window, cx);
         } else {
@@ -218,24 +218,75 @@ impl Workspace {
                 return;
             };
             input.update(cx, |state, cx| {
-                state.set_value(crate::db::demo::STARTER_SQL, window, cx)
+                state.set_value(crate::db::demo::starter_sql(), window, cx)
             });
             self.persist_query_drafts(cx);
         }
         if self
             .active
             .as_ref()
-            .is_some_and(|active| active.config.is_demo)
+            .is_some_and(|active| active.config.is_current_demo())
         {
             self.run_query(
                 cx,
-                crate::db::demo::STARTER_SQL.to_owned(),
+                crate::db::demo::starter_sql().to_owned(),
                 QueryIntent::Editor,
                 false,
             );
         } else {
             self.connect(0, cx);
         }
+    }
+
+    /// Shows the sample store in the language that was just chosen. A store that the user has
+    /// written to stays open, because opening it again would discard the changes.
+    pub(super) fn translate_demo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for config in self.configs.iter_mut().filter(|config| config.is_demo) {
+            config.name = ConnectionConfig::demo().name;
+        }
+        for tab in &self.query_tabs {
+            if crate::db::demo::is_starter_sql(&tab.state.read(cx).value()) {
+                tab.state.update(cx, |state, cx| {
+                    state.set_value(crate::db::demo::starter_sql(), window, cx)
+                });
+            }
+        }
+        self.persist_query_drafts(cx);
+        let Some(driver) = self
+            .active
+            .as_ref()
+            .filter(|active| active.config.is_demo)
+            .map(|active| active.driver.clone())
+        else {
+            return;
+        };
+        let runtime = self.runtime.clone();
+        cx.spawn(async move |this, cx| {
+            let untouched = runtime
+                .run(async move {
+                    // A query or a transaction in progress may still write.
+                    driver.ensure_can_reopen()?;
+                    crate::db::demo::is_untouched(driver.as_ref()).await
+                })
+                .await
+                .and_then(|result| result)
+                .unwrap_or(false);
+            let _ = this.update(cx, |workspace, cx| {
+                let outdated = workspace.active.as_ref().is_some_and(|active| {
+                    active.config.is_demo && !active.config.is_current_demo()
+                });
+                if !outdated {
+                    return;
+                }
+                if untouched {
+                    workspace.connect(0, cx);
+                } else {
+                    *workspace.notice.lock() = tr("示例商店有修改，重新打开后才会切换语言").into();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn titlebar(&self, window: &Window, cx: &mut Context<Self>) -> TitleBar {
