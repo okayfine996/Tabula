@@ -33,6 +33,8 @@ pub struct NameRules {
     pub word_arguments: &'static [(&'static str, usize)],
     /// The name of a table stands for its whole row, such as in `to_json(users)`.
     pub whole_rows: bool,
+    /// The result of an expression such as `count(*)` has a short name that `ORDER BY` can use.
+    pub implicit_names: bool,
     /// A name in double quotes that is no column is read as text.
     pub quoted_text: bool,
     /// Tables can differ only in the case of their name.

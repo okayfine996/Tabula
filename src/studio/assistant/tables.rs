@@ -259,13 +259,19 @@ impl Selection {
         Some(self.suggested.referenced).filter(|count| *count > MAX_TABLES)
     }
 
+    /// Whether the user has chosen as many tables as one question can have. Suggestions make
+    /// room for them.
+    pub fn is_full(&self) -> bool {
+        self.added.len() >= MAX_TABLES
+    }
+
     /// The user chose or dropped tables. Nothing is added when the question is full.
     pub fn edit(&mut self, tables: &[String], chosen: bool) {
         for table in tables {
             if !chosen {
                 self.added.remove(table);
                 self.removed.insert(table.clone());
-            } else if self.tables().len() < MAX_TABLES {
+            } else if !self.is_full() {
                 self.removed.remove(table);
                 self.added.insert(table.clone());
             }
@@ -494,7 +500,14 @@ mod tests {
         assert_eq!((chosen.len(), chosen[0].as_str()), (MAX_TABLES, "mine"));
         assert_eq!(selection.too_many(), Some(27));
         selection.edit(&names(&["t26"]), true);
-        assert!(!selection.tables().contains(&"t26".to_owned()));
+        let chosen = selection.tables();
+        assert_eq!((chosen.len(), chosen[1].as_str()), (MAX_TABLES, "t26"));
+        let more = (0..30).map(|n| format!("x{n:02}")).collect::<Vec<_>>();
+        selection.edit(&more, true);
+        assert!(selection.is_full());
+        let chosen = selection.tables();
+        assert_eq!(chosen.len(), MAX_TABLES);
+        assert!(chosen.contains(&"mine".into()) && !chosen.contains(&"x18".into()));
         selection.clear();
         assert!(selection.tables().is_empty());
     }

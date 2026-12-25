@@ -717,6 +717,46 @@ impl Studio {
             )
     }
 
+    /// What the page shows before the first question.
+    fn assistant_welcome(&self, cx: &Context<Self>) -> Div {
+        let busy = self.busy.is_some();
+        let mut quick = row().gap_2();
+        for (i, label) in ["解释语句", "优化查询", "设计表结构"]
+            .iter()
+            .copied()
+            .enumerate()
+        {
+            quick = quick.child(
+                Button::new(("ai-question", i))
+                    .label(tr(label))
+                    .small()
+                    .disabled(busy)
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.assistant.action = label.to_owned();
+                        s.assistant.with_sql = i < 2 && s.assistant.editor.is_some();
+                        cx.notify()
+                    })),
+            );
+        }
+        column()
+            .flex_1()
+            .min_h_0()
+            .justify_center()
+            .items_center()
+            .gap_3()
+            .child(glyph(I::Sparkles, 24.).text_color(accent()))
+            .child(
+                div()
+                    .font_semibold()
+                    .text_size(px(16.))
+                    .child(tr("想了解这个数据库的什么内容？")),
+            )
+            .child(quick)
+            .child(caption(
+                tr("每次发送前都可核对内容。对话只保留到断开连接。"),
+            ))
+    }
+
     fn assistant_chat(
         &mut self,
         room: &Room,
@@ -726,41 +766,7 @@ impl Studio {
     ) -> Div {
         let busy = self.busy.is_some();
         if room.turns.is_empty() {
-            let mut quick = row().gap_2();
-            for (i, label) in ["解释语句", "优化查询", "设计表结构"]
-                .iter()
-                .copied()
-                .enumerate()
-            {
-                quick = quick.child(
-                    Button::new(("ai-question", i))
-                        .label(tr(label))
-                        .small()
-                        .disabled(busy)
-                        .on_click(cx.listener(move |s, _, _, cx| {
-                            s.assistant.action = label.to_owned();
-                            s.assistant.with_sql = i < 2 && s.assistant.editor.is_some();
-                            cx.notify()
-                        })),
-                );
-            }
-            return column()
-                .flex_1()
-                .min_h_0()
-                .justify_center()
-                .items_center()
-                .gap_3()
-                .child(glyph(I::Sparkles, 24.).text_color(accent()))
-                .child(
-                    div()
-                        .font_semibold()
-                        .text_size(px(16.))
-                        .child(tr("想了解这个数据库的什么内容？")),
-                )
-                .child(quick)
-                .child(caption(
-                    tr("每次发送前都可核对内容。对话只保留到断开连接。"),
-                ));
+            return self.assistant_welcome(cx);
         }
         let i = self.assistant.turn.min(room.turns.len() - 1);
         let entry = &room.turns[i];

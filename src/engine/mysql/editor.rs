@@ -58,8 +58,11 @@ pub(super) static RULES: EditorRules = EditorRules {
 /// MariaDB and MySQL. `ROW_START` and `ROW_END` belong to the versioned tables of MariaDB.
 static NAMES: NameRules = NameRules {
     hidden_columns: &["_rowid", "row_start", "row_end"],
-    system_tables: &["dual"],
+    // MariaDB has a table for every range, such as `seq_1_to_10`.
+    system_tables: &["dual", "seq_"],
     words: &[
+        "current_role",
+        "current_user",
         "localtime",
         "localtimestamp",
         "utc_date",
@@ -68,6 +71,7 @@ static NAMES: NameRules = NameRules {
     ],
     word_arguments: &[("timestampdiff", 0), ("timestampadd", 0), ("get_format", 0)],
     whole_rows: false,
+    implicit_names: false,
     quoted_text: false,
     table_case: true,
     unlisted: Some(unlisted),

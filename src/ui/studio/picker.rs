@@ -117,10 +117,15 @@ impl Studio {
             .cloned()
             .collect::<Vec<_>>();
         let full = !visible.is_empty() && visible.iter().all(|v| p.selected.contains(v));
+        let no_room = if self.page == Page::Assistant {
+            self.assistant.tables.is_full()
+        } else {
+            p.selected.len() >= p.cap
+        };
         let mut body = column().w_full();
         for (i, name) in visible.iter().enumerate() {
             let on = p.selected.contains(name);
-            let enabled = on || p.selected.len() < p.cap;
+            let enabled = on || !no_room;
             let name = name.clone();
             body =
                 body.child(

@@ -3971,6 +3971,7 @@
  "编辑内容超过 8 MiB，请使用文件导入": "The content exceeds 8 MiB. Import it from a file",
  "编辑单元格": "Edit cell",
  "编辑原始值": "Edit original value",
+ "编辑器会话使用了临时表或其他架构": "the editor uses temporary tables or another schema",
  "编辑器字号": "Editor font size",
  "编辑器设置": "Editor settings",
  "编辑图表的自定义查询": "Edit custom query of chart",

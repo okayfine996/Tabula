@@ -21,10 +21,11 @@ pub(super) static RULES: EditorRules = EditorRules {
 
 static NAMES: NameRules = NameRules {
     hidden_columns: &["rowid", "oid", "_rowid_"],
-    system_tables: &["sqlite_"],
+    system_tables: &["sqlite_", "pragma_"],
     words: &[],
     word_arguments: &[],
     whole_rows: false,
+    implicit_names: false,
     quoted_text: true,
     table_case: false,
     unlisted: Some(unlisted),

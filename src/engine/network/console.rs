@@ -10,7 +10,7 @@ use tokio::runtime::Handle;
 
 use super::*;
 use crate::{
-    db::{ResultTooLarge, ensure_result_fits},
+    db::{ResultTooLarge, ensure_result_fits, transaction::changes_visible_tables},
     i18n::{tf, tr},
 };
 
@@ -130,6 +130,9 @@ impl NetworkDriver {
                 }
             }
             *pending = true;
+            if matches!(target, Target::Editor) && changes_visible_tables(&statement) {
+                context.own_tables.store(true, Ordering::SeqCst);
+            }
             // Stopping a statement can abort the transaction of the user.
             let drain = matches!(target, Target::Editor) && context.transaction.lock().is_open();
             let result = console.execute(&statement, drain).await;

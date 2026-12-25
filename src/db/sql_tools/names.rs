@@ -62,10 +62,11 @@ impl Name {
 
     /// The form in which two names of this engine are the same if they are equal.
     pub fn folded(&self, kind: &Db) -> String {
-        if self.quoted && kind.rules().lexical.quoted_case {
-            self.text.clone()
-        } else {
-            self.text.to_lowercase()
+        match (kind.rules().lexical.quoted_case, self.quoted) {
+            (true, true) => self.text.clone(),
+            // These engines leave other letters as they are.
+            (true, false) => self.text.to_ascii_lowercase(),
+            (false, _) => self.text.to_lowercase(),
         }
     }
 
@@ -107,11 +108,17 @@ pub struct Names {
     pub skipped: usize,
 }
 
-/// Reads the names in one or more statements.
+/// Reads the names in one or more statements. `schema` is the one that a name without a schema
+/// means.
 ///
 /// # Errors
 /// Returns why the text cannot be read.
-pub fn resolve(sql: &str, kind: &Db, rules: &'static NameRules) -> Result<Names, Doubt> {
+pub fn resolve(
+    sql: &str,
+    kind: &Db,
+    rules: &'static NameRules,
+    schema: &str,
+) -> Result<Names, Doubt> {
     if sql.len() > MAX_BYTES {
         return Err(Doubt::TooLong);
     }
@@ -131,7 +138,7 @@ pub fn resolve(sql: &str, kind: &Db, rules: &'static NameRules) -> Result<Names,
         .try_with_sql(sql)
         .and_then(|mut parser| parser.parse_statements())
         .map_err(|_| Doubt::Syntax)?;
-    let mut resolver = Resolver::new(kind, rules);
+    let mut resolver = Resolver::new(kind, rules, schema);
     for statement in &statements {
         resolver.statement(statement);
     }
@@ -192,6 +199,8 @@ enum Columns {
     Created(Vec<Name>),
     /// Only these are certain.
     Partial(Vec<Name>),
+    /// The columns of `USING (…) AS alias`. They need the alias.
+    Joined(Vec<Name>),
 }
 
 #[derive(Clone, Debug)]
@@ -205,6 +214,8 @@ struct Origin {
 struct Scope {
     origins: Vec<Origin>,
     aliases: Vec<Name>,
+    /// The `SELECT` has expressions without an alias, which the engine names itself.
+    unnamed: bool,
     /// Where an alias of the `SELECT` can be used.
     alias_places: HashSet<Location>,
     aliases_everywhere: bool,
@@ -227,14 +238,26 @@ enum Frame {
     Scope(Scope),
 }
 
+/// A table that this SQL creates.
+#[derive(Debug)]
+struct New {
+    /// `None` stands for the schema that needs no name.
+    schema: Option<Name>,
+    name: Name,
+    columns: Vec<Name>,
+    /// It has no other columns.
+    complete: bool,
+}
+
 struct Resolver<'a> {
     kind: &'a Db,
     rules: &'static NameRules,
+    schema: &'a str,
     frames: Vec<Frame>,
     tables: Vec<(Location, TableRef)>,
     columns: Vec<(Location, ColumnRef)>,
     skipped: usize,
-    created: Vec<(Name, Option<Vec<Name>>)>,
+    created: Vec<New>,
     /// Relations that were read together with their scope.
     seen: HashSet<Location>,
     /// Words that look like columns and are none.
@@ -250,6 +273,25 @@ struct Resolver<'a> {
 fn idents(name: &ObjectName) -> Option<Vec<&Ident>> {
     let parts = name.0.iter().map(|part| part.as_ident());
     parts.collect::<Option<Vec<_>>>().filter(|p| !p.is_empty())
+}
+
+fn listed(words: &[&str], name: &Name) -> bool {
+    let mut words = words.iter();
+    words.any(|word| name.text.eq_ignore_ascii_case(word))
+}
+
+fn constraint(operator: &JoinOperator) -> Option<&JoinConstraint> {
+    match operator {
+        JoinOperator::Join(constraint)
+        | JoinOperator::Inner(constraint)
+        | JoinOperator::Left(constraint)
+        | JoinOperator::LeftOuter(constraint)
+        | JoinOperator::Right(constraint)
+        | JoinOperator::RightOuter(constraint)
+        | JoinOperator::FullOuter(constraint)
+        | JoinOperator::CrossJoin(constraint) => Some(constraint),
+        _ => None,
+    }
 }
 
 fn alias_columns(alias: &TableAlias) -> Vec<Name> {
@@ -272,10 +314,11 @@ impl Visitor for Places {
 }
 
 impl<'a> Resolver<'a> {
-    fn new(kind: &'a Db, rules: &'static NameRules) -> Self {
+    fn new(kind: &'a Db, rules: &'static NameRules, schema: &'a str) -> Self {
         Self {
             kind,
             rules,
+            schema,
             frames: Vec::new(),
             tables: Vec::new(),
             columns: Vec::new(),
@@ -344,19 +387,56 @@ impl<'a> Resolver<'a> {
         if let Some(query) = &table.query {
             let _ = query.visit(self);
         }
-        let Some(name) = idents(&table.name).and_then(|parts| parts.last().copied()) else {
-            self.changed = true;
-            return;
-        };
-        let complete = table.query.is_none()
+        // A table that was there before can have other columns.
+        let complete = !table.if_not_exists
+            && table.query.is_none()
             && table.like.is_none()
             && table.clone.is_none()
             && table.inherits.is_none()
             && table.partition_of.is_none()
             && !table.columns.is_empty();
         let columns = table.columns.iter().map(|c| Name::new(&c.name)).collect();
-        self.created
-            .push((Name::new(name), complete.then_some(columns)));
+        match idents(&table.name).as_deref() {
+            Some(parts) => self.add(parts, columns, complete),
+            None => self.changed = true,
+        }
+    }
+
+    fn add(&mut self, parts: &[&Ident], columns: Vec<Name>, complete: bool) {
+        let (schema, name) = match parts {
+            [name] => (None, name),
+            [schema, name] => (self.other_schema(&Name::new(schema)), name),
+            _ => {
+                self.changed = true;
+                return;
+            }
+        };
+        self.created.push(New {
+            schema,
+            name: Name::new(name),
+            columns,
+            complete,
+        });
+    }
+
+    /// The schema, unless a name without a schema means the same. Temporary tables need none.
+    fn other_schema(&self, schema: &Name) -> Option<Name> {
+        let folded = schema.folded(self.kind);
+        let own = schema.means(self.schema, self.kind) || folded == "temp" || folded == "pg_temp";
+        (!own).then(|| schema.clone())
+    }
+
+    /// The table of this SQL that a name means.
+    fn new_table(&self, schema: Option<&Name>, name: &Name) -> Option<&New> {
+        let schema = schema.and_then(|schema| self.other_schema(schema));
+        self.created.iter().rev().find(|new| {
+            let same = match (&new.schema, &schema) {
+                (None, None) => true,
+                (Some(a), Some(b)) => self.same(a, b),
+                _ => false,
+            };
+            same && self.same(&new.name, name)
+        })
     }
 
     fn same(&self, a: &Name, b: &Name) -> bool {
@@ -407,10 +487,13 @@ impl<'a> Resolver<'a> {
         let name = Name::new(ident);
         let mut doubt = self.doubt();
         let mut tables = Vec::new();
+        let mut any = false;
         let scopes = self.visible();
         let origins = scopes.iter().flat_map(|scope| &scope.origins);
         for origin in origins {
+            any |= matches!(origin.columns, Columns::Table(_) | Columns::Created(_));
             match &origin.columns {
+                Columns::Joined(_) => {}
                 Columns::Table(table) => tables.push(*table),
                 Columns::Created(columns) | Columns::Partial(columns) => {
                     if columns.iter().any(|column| self.same(column, &name)) {
@@ -435,17 +518,26 @@ impl<'a> Resolver<'a> {
                 }
                 doubt = doubt.or(Some(Doubt::Derived));
             }
+            // PostgreSQL has short names such as `count`. Others use the text of the expression.
+            if scope.unnamed
+                && (name.quoted || self.rules.implicit_names)
+                && (scope.aliases_everywhere || scope.alias_places.contains(&ident.span.start))
+            {
+                doubt = doubt.or(Some(Doubt::Derived));
+            }
         }
-        let known = |list: &[&str]| list.iter().any(|w| name.text.eq_ignore_ascii_case(w));
-        if (!tables.is_empty() && known(self.rules.hidden_columns))
-            || (!name.quoted && known(self.rules.words))
-        {
+        if (any && self.hidden(&name)) || (!name.quoted && listed(self.rules.words, &name)) {
             return;
         }
         if self.rules.quoted_text && ident.quote_style == Some('"') {
             doubt = doubt.or(Some(Doubt::Derived));
         }
         self.push_column(ident, name.text, tables, doubt);
+    }
+
+    /// Whether every table has this column without listing it.
+    fn hidden(&self, name: &Name) -> bool {
+        listed(self.rules.hidden_columns, name)
     }
 
     /// Finds the source that a qualifier means.
@@ -461,22 +553,14 @@ impl<'a> Resolver<'a> {
         let label = format!("{}.{}", owner.text, name.text);
         let columns = self.origin(&owner).map(|origin| origin.columns.clone());
         let (tables, doubt) = match columns {
-            Some(Columns::Table(table)) => {
-                let hidden = self.rules.hidden_columns.iter();
-                if hidden
-                    .into_iter()
-                    .any(|c| name.text.eq_ignore_ascii_case(c))
-                {
-                    return;
-                }
-                (vec![table], None)
-            }
-            Some(Columns::Created(columns) | Columns::Partial(columns))
-                if columns.iter().any(|column| self.same(column, &name)) =>
-            {
+            Some(Columns::Table(_) | Columns::Created(_)) if self.hidden(&name) => return,
+            Some(Columns::Table(table)) => (vec![table], None),
+            Some(
+                Columns::Created(columns) | Columns::Partial(columns) | Columns::Joined(columns),
+            ) if columns.iter().any(|column| self.same(column, &name)) => {
                 return;
             }
-            Some(Columns::Created(_)) => (Vec::new(), None),
+            Some(Columns::Created(_) | Columns::Joined(_)) => (Vec::new(), None),
             Some(Columns::Partial(_)) => (Vec::new(), Some(Doubt::Derived)),
             None => (Vec::new(), self.unknown_qualifier(&owner)),
         };
@@ -527,10 +611,14 @@ impl<'a> Resolver<'a> {
             wanted.is_none_or(|qualifier| self.same(&origin.alias, qualifier))
         });
         let name = Name::new(ident);
+        if self.hidden(&name) {
+            return;
+        }
         let (mut tables, mut doubt, mut any) = (Vec::new(), None, false);
         for owner in owners {
             any = true;
             match &owner.columns {
+                Columns::Joined(_) => {}
                 Columns::Table(table) => tables.push(*table),
                 Columns::Created(columns) | Columns::Partial(columns) => {
                     if columns.iter().any(|column| self.same(column, &name)) {
@@ -622,19 +710,25 @@ impl<'a> Resolver<'a> {
                     };
                 }
                 doubt = Some(Doubt::Derived);
-            } else if let Some((_, columns)) =
-                self.created.iter().rev().find(|(n, _)| self.same(n, &own))
-            {
-                let columns = match columns {
-                    Some(columns) if !self.changed && renamed.is_empty() => {
-                        Columns::Created(columns.clone())
-                    }
-                    _ => Columns::Partial(renamed),
+            }
+        }
+        if parts.len() <= 2 && doubt != Some(Doubt::Derived) {
+            if let Some(new) = self.new_table(schema.as_ref(), &own) {
+                let columns = if self.changed || !renamed.is_empty() {
+                    Columns::Partial(renamed)
+                } else if new.complete {
+                    Columns::Created(new.columns.clone())
+                } else {
+                    Columns::Partial(new.columns.clone())
                 };
                 return Origin {
                     alias: shown,
                     columns,
                 };
+            }
+            // The search path can lead to it.
+            if schema.is_none() && self.created.iter().any(|new| self.same(&new.name, &own)) {
+                doubt = Some(Doubt::Statement);
             }
         }
         let index = self.tables.len();
@@ -714,24 +808,23 @@ impl<'a> Resolver<'a> {
         self.factor(&tables.relation, scope);
         for join in &tables.joins {
             self.factor(&join.relation, scope);
+            if let Some(JoinConstraint::UsingAlias(names, alias)) = constraint(&join.join_operator)
+            {
+                let names = names.iter().filter_map(idents);
+                let names = names.filter_map(|parts| parts.last().map(|name| Name::new(name)));
+                scope.origins.push(Origin {
+                    alias: Name::new(alias),
+                    columns: Columns::Joined(names.collect()),
+                });
+            }
         }
     }
 
     /// Reads the columns in `USING`. The scope has to be in place.
     fn using(&mut self, tables: &[TableWithJoins]) {
         for join in tables.iter().flat_map(|tables| &tables.joins) {
-            let (JoinOperator::Join(constraint)
-            | JoinOperator::Inner(constraint)
-            | JoinOperator::Left(constraint)
-            | JoinOperator::LeftOuter(constraint)
-            | JoinOperator::Right(constraint)
-            | JoinOperator::RightOuter(constraint)
-            | JoinOperator::FullOuter(constraint)
-            | JoinOperator::CrossJoin(constraint)) = &join.join_operator
-            else {
-                continue;
-            };
-            if let JoinConstraint::Using(names) | JoinConstraint::UsingAlias(names, _) = constraint
+            if let Some(JoinConstraint::Using(names) | JoinConstraint::UsingAlias(names, _)) =
+                constraint(&join.join_operator)
             {
                 for name in names {
                     self.listed(name);
@@ -986,10 +1079,15 @@ impl Visitor for Resolver<'_> {
         }
         for target in select.into.iter().flat_map(|into| &into.targets) {
             // A new table, or a variable.
-            if let Expr::Identifier(ident) = target {
-                self.ignored.insert(ident.span.start);
-                self.created.push((Name::new(ident), None));
+            let parts = match target {
+                Expr::Identifier(ident) => vec![ident],
+                Expr::CompoundIdentifier(parts) => parts.iter().collect(),
+                _ => continue,
+            };
+            if let Some(first) = parts.first() {
+                self.ignored.insert(first.span.start);
             }
+            self.add(&parts, Vec::new(), false);
         }
         let mut places = Places::default();
         let _ = select.distinct.visit(&mut places);
@@ -1002,6 +1100,16 @@ impl Visitor for Resolver<'_> {
                 SelectItem::ExprWithAlias { alias, .. } => scope.aliases.push(Name::new(alias)),
                 SelectItem::ExprWithAliases { aliases, .. } => {
                     scope.aliases.extend(aliases.iter().map(Name::new));
+                }
+                SelectItem::UnnamedExpr(Expr::Function(function)) if self.rules.implicit_names => {
+                    let parts = idents(&function.name).unwrap_or_default();
+                    scope
+                        .aliases
+                        .extend(parts.last().map(|name| Name::new(name)));
+                }
+                SelectItem::UnnamedExpr(expr) => {
+                    scope.unnamed |=
+                        !matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_));
                 }
                 _ => {}
             }
@@ -1038,6 +1146,7 @@ impl Visitor for Resolver<'_> {
             for scope in tail {
                 merged.origins.extend(scope.origins.iter().cloned());
                 merged.aliases.extend(scope.aliases.iter().cloned());
+                merged.unnamed |= scope.unnamed;
                 merged.doubt = merged.doubt.or(scope.doubt);
             }
             if tail.is_empty() {
@@ -1077,7 +1186,9 @@ impl Visitor for Resolver<'_> {
                 self.column(ident);
             }
             Expr::CompoundIdentifier(parts) => match parts.as_slice() {
-                [first, ..] if first.value.starts_with('@') => {}
+                [first, ..]
+                    if first.value.starts_with('@') || self.ignored.contains(&first.span.start) => {
+                }
                 [qualifier, ident] => self.qualified(qualifier, ident),
                 [.., ident] => {
                     let label = parts.iter().map(|part| part.value.as_str());
@@ -1107,7 +1218,7 @@ mod tests {
 
     fn read(sql: &str, kind: &Db) -> Result<Names, Doubt> {
         let rules = kind.engine().editor().names.ok_or(Doubt::Statement)?;
-        resolve(sql, kind, rules)
+        resolve(sql, kind, rules, "public")
     }
 
     /// Every column with the tables that it can belong to. `?` marks a doubt.
@@ -1221,6 +1332,38 @@ mod tests {
                 "select a from t; alter table t add b int; select b from t",
                 "a=t b=t?",
             ),
+            // The schema can be left out or not.
+            (
+                "create table public.n (a int); insert into n (a, b) select a, c from public.n",
+                "b= c=",
+            ),
+            (
+                "create table x.t (a int); insert into x.t select a from t where b > 1",
+                "a=t b=t",
+            ),
+            (
+                "create table if not exists t (a int); select a, b from t",
+                "b=?",
+            ),
+            (
+                "create table n (a int); update n set a = 1 where ctid = n.ctid",
+                "",
+            ),
+            (
+                "select a into public.n from t; select b from public.n",
+                "a=t b=?",
+            ),
+            // Names that the engine chooses.
+            (
+                "select a, count(*) from t group by a order by count, b",
+                "a=t a=t b=t",
+            ),
+            ("select sum(b)::int from t order by sum", "b=t sum=t?"),
+            ("select sum(b)::int from t where sum > 1", "b=t sum=t"),
+            (
+                "select j.id, j.a from t join s using (id) as j",
+                "id=t+s j.a=",
+            ),
             ("select from where", "Syntax"),
         ];
         for (sql, expected) in cases {
@@ -1248,6 +1391,8 @@ mod tests {
             ("create table n as select * from a; select * from n", "a"),
             ("drop table a; select * from a", "a?"),
             ("begin; delete from a; commit", "a"),
+            ("create table x.a (b int); select * from x.a, a", "a?"),
+            ("create temp table a (b int); select * from pg_temp.a", ""),
         ];
         for (sql, expected) in cases {
             assert_eq!(tables(sql, &Db::Postgres), expected, "{sql}");
@@ -1286,6 +1431,21 @@ mod tests {
             (Db::Mysql, "select /*! a */ b from t", "Syntax"),
             (Db::Mysql, "select `a b` from t", "a b=t"),
             (
+                Db::Mysql,
+                "select a from t where b = current_user",
+                "a=t b=t",
+            ),
+            (
+                Db::Mysql,
+                "select count(*) from t order by `count(*)`, count",
+                "count(*)=t? count=t",
+            ),
+            (
+                Db::Sqlite,
+                "create table n (a int); insert into n (rowid) select max(n.rowid) from n",
+                "",
+            ),
+            (
                 Db::Sqlite,
                 "select rowid, \"text\", a from t",
                 "a=t text=t?",
@@ -1310,6 +1470,7 @@ mod tests {
         assert!(name("Users", true).means("Users", &Db::Postgres));
         assert!(!name("Users", true).means("users", &Db::Postgres));
         assert!(name("Users", true).means("users", &Db::Sqlite));
+        assert!(name("ÄPFEL", false).means("Äpfel", &Db::Postgres));
     }
 
     #[test]

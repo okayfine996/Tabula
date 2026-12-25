@@ -73,6 +73,7 @@ static NAMES: NameRules = NameRules {
     ],
     word_arguments: &[("normalize", 1)],
     whole_rows: true,
+    implicit_names: true,
     quoted_text: false,
     table_case: false,
     unlisted: Some(unlisted),

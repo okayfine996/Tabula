@@ -211,6 +211,10 @@ pub trait DatabaseDriver: Send + Sync {
     fn editor_transaction(&self) -> Transaction {
         Transaction::Idle
     }
+    /// Whether the editor can see other tables than [`Self::list_tables`], such as temporary ones.
+    fn editor_has_own_tables(&self) -> bool {
+        false
+    }
     /// Guard against losing work on disconnect, reconnect or catalog changes.
     fn ensure_can_reopen(&self) -> Result<()> {
         anyhow::ensure!(
@@ -393,6 +397,9 @@ impl DatabaseDriver for DriverWithTransport {
     }
     fn editor_transaction(&self) -> Transaction {
         self.inner.editor_transaction()
+    }
+    fn editor_has_own_tables(&self) -> bool {
+        self.inner.editor_has_own_tables()
     }
     fn ensure_can_reopen(&self) -> Result<()> {
         self.inner.ensure_can_reopen()

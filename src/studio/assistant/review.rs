@@ -47,6 +47,8 @@ pub enum Reason {
     /// A transaction is open, so nothing was read.
     Busy,
     Unreadable,
+    /// The editor has temporary tables or uses another schema.
+    Session,
     TooMany,
 }
 
@@ -64,6 +66,7 @@ impl Reason {
             Self::Case => tr("表名大小写不同"),
             Self::Busy => tr("有未结束的事务"),
             Self::Unreadable => tr("无法读取结构"),
+            Self::Session => tr("编辑器会话使用了临时表或其他架构"),
             Self::TooMany => tr("引用的表过多"),
         }
     }
@@ -183,8 +186,9 @@ impl Checker {
             return snippets.into_iter().map(unsupported).collect();
         };
         let kind = self.source.kind.clone();
+        let schema = own_schema(&self.source).to_owned();
         let read = tokio::task::spawn_blocking(move || {
-            let read = |sql: &String| resolve(sql, &kind, rules);
+            let read = |sql: &String| resolve(sql, &kind, rules, &schema);
             snippets.iter().map(read).collect::<Vec<_>>()
         });
         let Ok(read) = read.await else {
@@ -345,6 +349,13 @@ impl Checker {
                 status,
             });
         }
+        if self.source.driver.editor_has_own_tables() {
+            for found in &mut findings {
+                if found.status == Status::Missing {
+                    found.status = Status::Unverified(Reason::Session);
+                }
+            }
+        }
         Review {
             findings,
             skipped: (names.skipped > 0).then_some(Reason::Doubt(Doubt::Statement)),
@@ -357,6 +368,15 @@ fn has_column(schema: &TableSchema, name: &Name, kind: &DatabaseKind) -> bool {
     columns.any(|column| name.means(&column.name, kind))
 }
 
+/// The schema that a name without a schema means.
+fn own_schema(source: &Source) -> &str {
+    if source.namespace.is_empty() {
+        source.kind.info().default_schema.unwrap_or_default()
+    } else {
+        &source.namespace
+    }
+}
+
 fn find_table(
     table: &TableRef,
     source: &Source,
@@ -364,15 +384,10 @@ fn find_table(
     rules: &NameRules,
 ) -> Result<String, Status> {
     let kind = &source.kind;
-    if let Some(schema) = &table.schema {
-        let own = if source.namespace.is_empty() {
-            kind.info().default_schema.unwrap_or_default()
-        } else {
-            &source.namespace
-        };
-        if !schema.means(own, kind) {
-            return Err(Status::Unverified(Reason::OtherSchema));
-        }
+    if let Some(schema) = &table.schema
+        && !schema.means(own_schema(source), kind)
+    {
+        return Err(Status::Unverified(Reason::OtherSchema));
     }
     let mut same = catalog
         .iter()
@@ -500,6 +515,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_should_not_call_a_name_missing_without_a_look_at_the_database() -> Result<()> {
+        let db = crate::studio::demo().await?;
+        // The list still has a table that is gone.
+        let reviews = check(&db, &["gone"], &["SELECT id FROM gone"]).await;
+        let shown = reviews.first().and_then(Review::summary);
+        let expected = "1 个名称无法核对 · 无法读取结构".to_owned();
+        assert_eq!(shown, Some((Verdict::Unverified, expected)));
+
+        db.driver.execute_sql("BEGIN").await?;
+        for sql in ["SELECT id FROM ordr", "SELECT idd FROM orders"] {
+            let reviews = check(&db, &["orders"], &[sql]).await;
+            let (verdict, text) = reviews
+                .first()
+                .and_then(Review::summary)
+                .context("no result")?;
+            assert_eq!(verdict, Verdict::Unverified, "{sql}");
+            assert!(text.ends_with("有未结束的事务"), "{sql}: {text}");
+        }
+        db.driver.execute_sql("ROLLBACK").await?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_should_not_claim_anything_for_engines_without_rules() -> Result<()> {
         let mut db = crate::studio::demo().await?;
         db.kind = DatabaseKind::Oracle;
@@ -596,6 +634,8 @@ mod tests {
                 "DELETE FROM people USING names n WHERE people.id = n.id AND n.id < 0",
                 "SELECT normalize(name, NFC), extract(year FROM now()) FROM people",
                 "SELECT DISTINCT ON (label) name AS label FROM people ORDER BY label",
+                "SELECT name, count(*) FROM people GROUP BY name ORDER BY count DESC",
+                "SELECT j.id FROM people JOIN names USING (id) AS j",
             ],
             &[
                 ("SELECT nmae FROM people", "nmae"),
@@ -618,12 +658,25 @@ mod tests {
             "SELECT last_value FROM numbers",
             "SELECT id FROM other_place.hidden",
             "SELECT relname FROM pg_class",
+            "SELECT sum(id)::int FROM people ORDER BY sum",
+            "CREATE TABLE public.audit (id int); INSERT INTO public.audit (id) VALUES (1); SELECT \
+             id, ctid FROM audit",
+            "CREATE TABLE IF NOT EXISTS people (id int); SELECT name FROM people",
+            "CREATE TABLE other_place.people (id int); INSERT INTO other_place.people SELECT id \
+             FROM people WHERE name <> ''",
+            "SELECT * INTO public.copied FROM people",
         ] {
             db.driver.execute_sql(sql).await?;
             let shown = line(db, sql).await;
             assert!(!shown.contains("没有找到"), "{sql}: {shown}");
         }
+        db.driver
+            .execute_sql("CREATE TEMP TABLE staging (n int)")
+            .await?;
+        let shown = line(db, "SELECT n FROM staging").await;
+        assert!(shown.starts_with("Unverified"), "{shown}");
         for sql in [
+            "DROP TABLE staging, audit, copied",
             "DROP SCHEMA other_place CASCADE",
             "DROP EXTENSION file_fdw CASCADE",
             "DROP SEQUENCE numbers",
@@ -658,6 +711,7 @@ mod tests {
                 "UPDATE people p JOIN names n ON p.id = n.id SET p.name = n.name WHERE n.id < 0",
                 "DELETE p FROM people p JOIN names n ON p.id = n.id WHERE n.id < 0",
                 "SELECT id FROM people WHERE MATCH(`full name`) AGAINST ('x')",
+                "SELECT id FROM people WHERE name = CURRENT_USER",
             ],
             &[
                 ("SELECT nmae FROM people", "nmae"),
@@ -680,9 +734,26 @@ mod tests {
             assert!(shown.starts_with("Unverified"), "{sql}: {shown}");
         }
         if db.kind == DatabaseKind::MariaDb {
+            for sql in [
+                "SELECT seq FROM seq_1_to_10",
+                "SELECT id FROM people WHERE name = CURRENT_ROLE",
+            ] {
+                db.driver.execute_sql(sql).await?;
+                let shown = line(db, sql).await;
+                assert!(!shown.contains("没有找到"), "{sql}: {shown}");
+            }
             db.driver.execute_sql("CREATE SEQUENCE numbers").await?;
             compare_all(db, &["SELECT next_not_cached_value FROM numbers"], &[]).await?;
             db.driver.execute_sql("DROP SEQUENCE numbers").await?;
+        }
+        for sql in [
+            "SELECT count(*) FROM people ORDER BY `count(*)`",
+            "CREATE TEMPORARY TABLE staging (n int)",
+            "SELECT n FROM staging",
+        ] {
+            db.driver.execute_sql(sql).await?;
+            let shown = line(db, sql).await;
+            assert!(!shown.contains("没有找到"), "{sql}: {shown}");
         }
         db.driver.execute_sql("DROP VIEW names").await?;
         db.driver.execute_sql("DROP TABLE people").await?;

@@ -609,7 +609,11 @@ impl Request {
         updates: mpsc::Sender<Update>,
         token: &CancellationToken,
     ) -> Result<Finish> {
-        let service = service(target).await?;
+        // The system can ask the user to unlock the keychain first.
+        let service = tokio::select! {
+            () = token.cancelled() => return Ok(Finish::Stopped),
+            service = service(target) => service?,
+        };
         let (events, mut received) = mpsc::channel(EVENT_BUFFER);
         let started = Instant::now();
         let relay = async move {

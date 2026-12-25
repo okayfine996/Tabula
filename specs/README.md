@@ -7,3 +7,4 @@
 - [AI Assistant and Agent PRD](ai-modes-prd.md) (Chinese) — The two AI modes: what each one is for, requirements, the Agent's permission levels (schema only, read, read & write), privacy and milestones. Draft, waiting for review.
 - [AI Foundation Design](ai-foundation-design.md) (Chinese) — Design of AI milestone M1: streaming replies, saved model configurations, automatic table selection, the credential check and the check of table and column names. Draft, waiting for review.
 - [AI Foundation Implementation Plan](ai-foundation-impl-plan.md) (Chinese) — Build order, tasks and exit criteria for AI milestone M1.
+- [AI Foundation Review](ai-foundation-review.md) (Chinese) — Findings of the M1 review, the backlog and what still has to be checked with real services.

@@ -268,7 +268,7 @@ pub fn suggest(kind: &DatabaseKind, namespace: &str, catalog: &[String],
 
 - 三个集合分开保存，所以重新计算不会覆盖用户的修改。“清空”把当前建议全部记为移除。
 - 从表菜单打开助手时，那张表算用户添加的。
-- 用户添加的优先占用 20 张名额，其次是 SQL 引用的，最后是问题匹配的。SQL 引用超过名额时，界面显示“SQL 引用了 27 张表，已选前 20 张”，不静默截断。
+- 用户添加的优先占用 20 张名额，其次是 SQL 引用的，最后是问题匹配的。用户仍可继续添加，直到自己的表占满名额；建议的表相应让位。SQL 引用超过名额时，界面显示“SQL 引用了 27 张表，已选前 20 张”，不静默截断。
 - 新对话和发送成功后，三个集合都清空。
 - `TablePicker` 由多个工具共用。自动选择放在 `Assistant` 中，选择器只报告用户的操作。
 
@@ -370,6 +370,8 @@ pub struct NameRules {
     /// 表名可能只有大小写不同（MySQL、MariaDB）。只有大小写不同时“无法核对”。
     pub table_case: bool,
     /// 查询表和视图清单中没有的关系。`None` 表示清单已经完整。
+    /// `ORDER BY` 可以使用 `count(*)` 等表达式的简短结果名。
+    pub implicit_names: bool,
     pub unlisted: Option<fn(namespace: &str) -> String>,
 }
 ```
@@ -381,7 +383,7 @@ pub struct NameRules {
 
 ### 读取表结构
 
-发送前已读取的结构随请求保留，优先使用。其余的通过现有 `Source::schema` 读取，每次回复最多 20 张，每张 10 秒。先调用 `ensure_can_reopen`，有未结束的事务时不读取。
+发送前已读取的结构随请求保留，优先使用。其余的通过现有 `Source::schema` 读取，每次回复最多 20 张，每张 10 秒。先调用 `ensure_can_reopen`，有未结束的事务时不读取。编辑器会话建过临时表或改过搜索路径时（`editor_has_own_tables`），其他会话看不到同样的表，因此没有找到的名称一律显示为“无法核对”。
 
 ### 显示
 

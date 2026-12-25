@@ -11,7 +11,7 @@ use std::{
     collections::BTreeMap,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -141,6 +141,8 @@ pub enum NetworkDriver {
 pub struct DriverContext {
     dialect: DatabaseKind,
     transaction: Mutex<crate::db::Transaction>,
+    /// The editor can see other tables than the rest of the app.
+    own_tables: AtomicBool,
     console: tokio::sync::Mutex<console::Session>,
     browser: tokio::sync::Mutex<console::Session>,
     _tunnel: Option<Arc<crate::db::ssh_tunnel::SshTunnel>>,
@@ -270,6 +272,7 @@ impl NetworkDriver {
                     DriverContext {
                         dialect: config.kind.clone(),
                         transaction: Default::default(),
+                        own_tables: Default::default(),
                         console: Default::default(),
                         browser: Default::default(),
                         _tunnel: ssh_tunnel,
@@ -335,6 +338,7 @@ impl NetworkDriver {
                     DriverContext {
                         dialect: config.kind.clone(),
                         transaction: Default::default(),
+                        own_tables: Default::default(),
                         console: Default::default(),
                         browser: Default::default(),
                         _tunnel: ssh_tunnel,
@@ -589,6 +593,9 @@ impl DatabaseDriver for NetworkDriver {
     }
     fn editor_transaction(&self) -> crate::db::Transaction {
         *self.context().transaction.lock()
+    }
+    fn editor_has_own_tables(&self) -> bool {
+        self.context().own_tables.load(Ordering::SeqCst)
     }
     async fn ping(&self) -> Result<ServerInfo> {
         let started = std::time::Instant::now();
