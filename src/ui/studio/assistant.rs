@@ -18,7 +18,8 @@ use crate::{
 };
 
 mod live;
-use live::{Live, answer_problem, answer_tabs, name_checks, receivers};
+use live::{Live, answer_problem, answer_tabs, receivers};
+pub(in crate::ui) use live::{answer_problem as reply_problem, name_checks};
 
 /// How long the user has to pause before tables are suggested again.
 const SUGGEST_AFTER: Duration = Duration::from_millis(250);
@@ -31,17 +32,7 @@ enum View {
     ConfirmDelete,
 }
 
-/// What to fill in when the assistant opens for an object or a failed query. Nothing is sent
-/// until the user has reviewed it.
-pub(in crate::ui) struct Preset {
-    pub action: BuiltIn,
-    pub tables: Vec<String>,
-    pub question: String,
-    pub with_sql: bool,
-}
-
 pub(super) struct Assistant {
-    preset: Option<Preset>,
     book: Shared,
     models: AiSettings,
     /// The first model, or the default one if this one is gone.
@@ -159,7 +150,6 @@ impl Assistant {
             TextareaState::new(w, cx).placeholder(tr("写下每次使用这个操作时需要发送的指令…"))
         });
         Self {
-            preset: None,
             book,
             models,
             first: None,
@@ -251,6 +241,7 @@ impl Assistant {
             tables,
             sql,
             history,
+            material: vec![],
         })
     }
 
@@ -311,44 +302,15 @@ impl Workspace {
                 cx.notify();
             });
         }
-    }
-
-    pub(in crate::ui) fn ask_assistant(
-        &mut self,
-        preset: Preset,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.show_tool(Page::Assistant, None, w, cx);
-        if let Some(studio) = self.studio.clone() {
-            studio.update(cx, |s, cx| {
-                if s.page != Page::Assistant {
-                    return;
-                }
-                let question = preset.question.clone();
-                s.assistant
-                    .question
-                    .update(cx, |input, cx| input.set_value(question, w, cx));
-                s.assistant.preset = Some(preset);
-                if s.busy.is_none() {
-                    s.apply_preset(cx);
-                }
+        for panel in self.query_tabs.iter().filter_map(|t| t.ai.panel.as_ref()) {
+            panel.update(cx, |panel, cx| {
+                panel.offer_models(self.settings_snapshot.ai.clone(), cx);
             });
         }
     }
 }
 
 impl Studio {
-    fn apply_preset(&mut self, cx: &mut Context<Self>) {
-        let Some(preset) = self.assistant.preset.take() else {
-            return;
-        };
-        self.assistant.action = preset.action.name().into();
-        self.assistant.with_sql = preset.with_sql && self.assistant.editor.is_some();
-        self.start_tables(preset.tables, cx);
-        cx.notify();
-    }
-
     /// Starts the next question with these tables and new suggestions.
     fn start_tables(&mut self, chosen: Vec<String>, cx: &mut Context<Self>) {
         let known = |table: &String| self.objects.contains(table);
@@ -409,8 +371,7 @@ impl Studio {
         self.run(
             tr("正在读取本地操作"),
             move |_| async move { Library::local("ai-actions.json")?.load::<Actions>() },
-            |s, actions, cx| {
-                s.apply_preset(cx);
+            |s, actions, _| {
                 if actions.data.instruction(&s.assistant.action).is_err() {
                     s.assistant.action = BuiltIn::Ask.name().into();
                 }

@@ -24,6 +24,7 @@ fn draft(endpoint: &str) -> Draft {
         tables: vec!["orders".into()],
         sql: Some("SELECT customer_id, count(*) FROM orders GROUP BY customer_id".into()),
         history: vec![],
+        material: vec![],
     }
 }
 

@@ -23,6 +23,7 @@ parking_lot = "0.13.0"
 tracing = "0.1.44"
 sys-locale = "0.3.2"
 tracing-subscriber = { version = "0.3.24", default-features = false, features = ["fmt", "std", "json"] }
+similar = "2.7"
 serde = { version = "1", features = ["derive", "rc"] }
 sha2 = "0.11"
 serde_json = { version = "1", features = ["arbitrary_precision", "preserve_order"] }

@@ -26,6 +26,7 @@ use tempfile::TempDir;
 use tokio::sync::Mutex;
 
 mod assistant;
+mod inline;
 
 use super::{ShowAbout, Workspace, initialize_theme, plugins::PLUGIN_PANEL};
 use crate::{
@@ -37,6 +38,7 @@ use crate::{
     },
     i18n::{Locale, set_current},
     runtime::AppRuntime,
+    shortcuts::{Overrides, install},
     update::Finding,
 };
 
@@ -59,6 +61,9 @@ impl App {
         let runtime = AppRuntime::new()?;
         let opening = cx.update(|cx| {
             gpui_kit::init(cx);
+            if let Err(error) = install(&Overrides::default(), cx) {
+                tracing::error!(%error, "the shortcuts are missing");
+            }
             let mut settings = AppSettings::default();
             initialize_theme(cx.window_appearance(), &mut settings, cx);
             bind_workspace_keys(cx);
@@ -814,13 +819,12 @@ async fn test_should_choose_the_assistant_action_of_the_table_menu_in_english(
                 window.pointer_move(place, None, cx);
             })?;
             app.point_at(item, cx, click_position)?;
-            // An action that does not resolve is replaced once the stored actions are read.
             app.wait(action, cx, |window, _| {
                 window
-                    .try_find("ai-options")
+                    .try_find("inline-task")
                     .is_some_and(|chosen| chosen.label() == Some(action))
             })?;
-            app.click("close-studio", cx)?;
+            app.click("inline-close", cx)?;
         }
         Ok(())
     })

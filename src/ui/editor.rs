@@ -2,6 +2,7 @@ use super::*;
 use crate::{
     db::explain::can_profile,
     i18n::{tf, tr},
+    studio::assistant::inline::Task,
 };
 
 impl Workspace {
@@ -223,6 +224,12 @@ impl Workspace {
                 .when(sql_editor, |m| {
                     m.item(item(
                         &owner,
+                        tr("用 AI 解释语句"),
+                        I::Sparkles,
+                        |s, w, cx| s.ai_task(Task::Explain, w, cx),
+                    ))
+                    .item(item(
+                        &owner,
                         tr("SQL 助手…"),
                         I::Sparkles,
                         |s, w, cx| s.show_tool(studio::Page::Assistant, None, w, cx),
@@ -327,6 +334,17 @@ impl Workspace {
                 } else {
                     bar.child(self.transaction_menu("editor-transaction", cx))
                 }
+            })
+            .when(width > 430. && self.offers_ai(), |bar| {
+                bar.child(
+                    tool("edit-with-ai", I::Sparkles, "AI")
+                        .tooltip(tf!(
+                            "用 AI 编写或修改 SQL  {}",
+                            "Write or change SQL with AI  {}",
+                            self.shortcut_hint("edit_with_ai", cx)
+                        ))
+                        .on_click(cx.listener(|s, _, w, cx| s.edit_with_ai(w, cx))),
+                )
             })
             .child(div().flex_1())
             .when(self.vim_mode_enabled, |bar| {
@@ -435,7 +453,14 @@ impl Workspace {
             .when(find_open, |body| {
                 body.child(self.render_find_replace_dock(cx))
             })
+            .children(tab.ai.panel.clone())
             .child({
+                let diff = tab
+                    .ai
+                    .panel
+                    .as_ref()
+                    .and_then(|panel| panel.read(cx).diff(cx));
+                let reviewing = diff.is_some();
                 let vim_owner = owner.clone();
                 let bracket_owner = owner.clone();
                 let bracket_mouse_owner = owner.clone();
@@ -450,7 +475,7 @@ impl Workspace {
                     .overflow_hidden()
                     .capture_key_down(
                         move |event: &KeyDownEvent, window: &mut Window, app: &mut App| {
-                            if !vim_enabled {
+                            if !vim_enabled || reviewing {
                                 return;
                             }
                             let raw_key = event.keystroke.key.as_str();
@@ -620,9 +645,14 @@ impl Workspace {
                         },
                     )
                     .child(
-                        Editor::new(&editor)
+                        Editor::new(diff.as_ref().unwrap_or(&editor))
+                            .readonly(reviewing)
                             .h(relative(1.))
-                            .aria_label(tr("SQL 编辑器"))
+                            .aria_label(if reviewing {
+                                tr("SQL 修改建议")
+                            } else {
+                                tr("SQL 编辑器")
+                            })
                             .bordered(false)
                             .appearance(false)
                             .when(self.editor_font_family != "monospace", |editor| {

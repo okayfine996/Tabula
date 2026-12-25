@@ -48,6 +48,7 @@ use crate::{
     runtime::AppRuntime,
     sql_completion::SqlCompletionProvider,
     state::{AppState, HistoryEntry, SqlSnippet},
+    studio::assistant::BuiltIn,
 };
 
 mod lifecycle;
@@ -73,6 +74,7 @@ mod field_editor;
 mod fields;
 mod grid;
 mod imports;
+mod inline;
 mod inspector;
 mod links;
 mod metadata;
@@ -125,6 +127,7 @@ gpui_kit::actions!([
     ToggleInspector,
     ExecuteQuery,
     ExecuteAllQuery,
+    EditWithAi,
     CommitGridChanges,
     FindInGrid,
     EditNextCell,
@@ -208,6 +211,7 @@ struct QueryTab {
     output: Arc<Mutex<String>>,
     execution_plan: plan::Shared,
     selected_result: usize,
+    ai: inline::Slot,
 }
 
 impl QueryTab {

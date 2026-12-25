@@ -2,7 +2,7 @@
 //!
 //! Keys are not part of the settings. The keychain holds one key for each service address, so two
 //! configurations with the same address share it.
-use std::fmt;
+use std::{collections::BTreeSet, fmt};
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -16,6 +16,7 @@ use crate::{
 
 const MAX_PROFILES: usize = 20;
 const MAX_NAME_CHARS: usize = 40;
+const MAX_ALLOWED: usize = 1_000;
 /// The address that older versions filled in before the user had chosen a service.
 const LEGACY_ENDPOINT: &str = "https://api.openai.com/v1";
 
@@ -94,6 +95,20 @@ pub struct AiSettings {
     #[serde(rename = "default", skip_serializing_if = "Option::is_none")]
     chosen: Option<ProfileId>,
     profiles: Vec<Profile>,
+    /// Whether to show every request before it is sent. It is missing until the user decides.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    preview: Option<bool>,
+    /// The connections and services for which the user has agreed to what is sent.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    allowed: BTreeSet<Consent>,
+}
+
+/// The agreement to send the structure of one connection to one service.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Consent {
+    pub connection: String,
+    pub service: String,
 }
 
 impl AiSettings {
@@ -111,6 +126,16 @@ impl AiSettings {
             .as_ref()
             .and_then(|id| self.get(id))
             .or(self.profiles.first())
+    }
+
+    /// Whether to show every request before it is sent. Versions before this choice always did, so
+    /// it stays that way for their users.
+    pub fn previews(&self) -> bool {
+        self.preview.unwrap_or(!self.profiles.is_empty())
+    }
+
+    pub fn allows(&self, consent: &Consent) -> bool {
+        self.allowed.contains(consent)
     }
 
     /// Whether removing this configuration leaves its key without a use.
@@ -149,6 +174,9 @@ impl AiSettings {
                 self.profiles.len() < MAX_PROFILES,
                 tr("最多保存 20 套模型配置")
             );
+            if self.profiles.is_empty() {
+                self.preview.get_or_insert(false);
+            }
             self.profiles.push(profile);
         }
         Ok(())
@@ -208,6 +236,7 @@ impl From<LegacyAi> for AiSettings {
                 model: old.ai_model,
                 keyless: old.ai_keyless,
             }],
+            ..Self::default()
         }
     }
 }
@@ -337,6 +366,31 @@ pub fn choose_default(id: &ProfileId) -> Result<AiSettings> {
     settings::update_ai(&mut |ai| ai.choose(id))
 }
 
+/// Chooses whether to show every request before it is sent. This blocks.
+///
+/// # Errors
+/// Returns an error if the settings cannot be written.
+pub fn set_preview(preview: bool) -> Result<AiSettings> {
+    settings::update_ai(&mut |ai| {
+        ai.preview = Some(preview);
+        Ok(())
+    })
+}
+
+/// Keeps the agreement to send the structure of a connection to a service. This blocks.
+///
+/// # Errors
+/// Returns an error if the settings cannot be written.
+pub fn allow(consent: &Consent) -> Result<AiSettings> {
+    settings::update_ai(&mut |ai| {
+        if ai.allowed.len() >= MAX_ALLOWED {
+            ai.allowed.clear();
+        }
+        ai.allowed.insert(consent.clone());
+        Ok(())
+    })
+}
+
 #[cfg(test)]
 pub mod testing {
     use super::*;
@@ -354,8 +408,27 @@ pub mod testing {
 
     pub fn settings(profiles: Vec<Profile>) -> AiSettings {
         AiSettings {
-            chosen: None,
             profiles,
+            ..AiSettings::default()
+        }
+    }
+
+    impl AiSettings {
+        /// With the agreement to send the structure of a connection to a service.
+        pub fn agreed(mut self, connection: &str, service: &str) -> Self {
+            self.allowed.insert(Consent {
+                connection: connection.to_owned(),
+                service: service.to_owned(),
+            });
+            self
+        }
+    }
+
+    /// The same models, without a question before each request.
+    pub fn quiet(profiles: Vec<Profile>) -> AiSettings {
+        AiSettings {
+            preview: Some(false),
+            ..settings(profiles)
         }
     }
 }
@@ -481,6 +554,21 @@ mod tests {
         moved.keyless = true;
         assert!(moved.target()?.account.is_some());
         assert!(save_with(&keys, &write, moved, "").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_should_preview_requests_only_for_users_of_older_versions() -> Result<()> {
+        let service = local("a", "http://localhost/v1", "m");
+        let mut new = AiSettings::default();
+        assert!(!new.previews());
+        new.put(service.clone())?;
+        assert!(!new.previews());
+        let mut old: AiSettings =
+            serde_json::from_value(serde_json::json!({ "profiles": [service] }))?;
+        assert!(old.previews());
+        old.put(local("b", "http://localhost/v1", "m"))?;
+        assert!(old.previews());
         Ok(())
     }
 

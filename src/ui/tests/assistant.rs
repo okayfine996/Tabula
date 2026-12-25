@@ -21,12 +21,16 @@ use crate::{
 
 impl App {
     /// Starts a service that answers one request per script.
-    fn service(&self, scripts: Vec<Vec<Step>>, cx: &TestAppContext) -> anyhow::Result<String> {
+    pub(super) fn service(
+        &self,
+        scripts: Vec<Vec<Step>>,
+        cx: &TestAppContext,
+    ) -> anyhow::Result<String> {
         let runtime = self.workspace.read_with(cx, |s, _| s.runtime.clone());
         Ok(runtime.block_on(serve(scripts))?.0)
     }
 
-    fn keys(&self, keys: &[&str], cx: &mut TestAppContext) -> anyhow::Result<()> {
+    pub(super) fn keys(&self, keys: &[&str], cx: &mut TestAppContext) -> anyhow::Result<()> {
         for key in keys {
             self.act(cx, |window, cx| window.press(key, cx))?;
         }
@@ -87,12 +91,16 @@ impl App {
         anyhow::bail!("Tab does not reach {id}")
     }
 
-    fn wait_for(&self, label: &'static str, cx: &mut TestAppContext) -> anyhow::Result<()> {
+    pub(super) fn wait_for(
+        &self,
+        label: &'static str,
+        cx: &mut TestAppContext,
+    ) -> anyhow::Result<()> {
         self.wait(label, cx, |window, _| shows(window, label))
     }
 }
 
-fn shows(window: &gpui_kit::Window, text: &str) -> bool {
+pub(super) fn shows(window: &gpui_kit::Window, text: &str) -> bool {
     window
         .elements()
         .iter()

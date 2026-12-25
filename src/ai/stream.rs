@@ -14,6 +14,7 @@ use zeroize::Zeroizing;
 
 use super::{
     endpoint::{Endpoint, ModelName, Provider},
+    journal::{Entry, Usage},
     outbound::Outbound,
     sse::Decoder,
 };
@@ -27,6 +28,8 @@ const MAX_TEXT_BYTES: usize = 1024 * 1024;
 const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 /// How many events wait for the reader before the connection does.
 pub const EVENT_BUFFER: usize = 64;
+/// How long to wait for the count of the service once the text is complete.
+const USAGE_LIMIT: Duration = Duration::from_secs(1);
 const CONNECT_LIMIT: Duration = Duration::from_secs(10);
 
 /// How long to wait for the service.
@@ -148,6 +151,7 @@ pub async fn stream(
     .await
 }
 
+/// Sends the request and keeps a record of it.
 async fn stream_within(
     limits: Limits,
     service: &Service,
@@ -155,7 +159,25 @@ async fn stream_within(
     events: mpsc::Sender<Event>,
     stop: &CancellationToken,
 ) -> Result<Finish> {
+    if stop.is_cancelled() {
+        return Ok(Finish::Stopped);
+    }
+    let entry = Entry::begin(service.endpoint.label(), service.model.as_str(), outbound);
+    let result = exchange(limits, service, outbound, events, stop, &entry).await;
+    entry.end(&result);
+    result
+}
+
+async fn exchange(
+    limits: Limits,
+    service: &Service,
+    outbound: &Outbound,
+    events: mpsc::Sender<Event>,
+    stop: &CancellationToken,
+    entry: &Entry,
+) -> Result<Finish> {
     let mut sink = Sink {
+        entry,
         events,
         started: Instant::now(),
         bytes: 0,
@@ -209,16 +231,20 @@ pub async fn complete(
 }
 
 /// Counts the text and hands it to the reader.
-struct Sink {
+struct Sink<'a> {
+    entry: &'a Entry,
     events: mpsc::Sender<Event>,
     started: Instant,
     bytes: usize,
     has_text: bool,
 }
 
-impl Sink {
+impl Sink<'_> {
     /// Returns how the reply ends early, if it does.
     async fn take(&mut self, piece: Piece) -> Result<Option<Finish>> {
+        if !piece.usage.is_empty() {
+            self.entry.usage(piece.usage);
+        }
         let event = match piece.text {
             Some(text) => {
                 self.bytes = self.bytes.saturating_add(text.len());
@@ -243,13 +269,14 @@ impl Sink {
 struct Piece {
     text: Option<String>,
     finish: Option<Finish>,
+    usage: Usage,
 }
 
 async fn receive(
     limits: Limits,
     service: &Service,
     outbound: &Outbound,
-    sink: &mut Sink,
+    sink: &mut Sink<'_>,
 ) -> Result<Finish> {
     let mut response = timeout(limits.idle, request(service, outbound)?.send())
         .await
@@ -283,6 +310,11 @@ async fn receive(
             .map_err(|_| anyhow!(tr("模型回复过大")))?;
         for data in decoded {
             if let Some(finish) = sink.take(event(provider, &data)?).await? {
+                if service.endpoint.reports_usage_on_request() {
+                    let rest = late_usage(&mut response, &mut decoder, sink.entry);
+                    // The reply is complete without it.
+                    let _ = timeout(USAGE_LIMIT, rest).await;
+                }
                 return Ok(finish);
             }
         }
@@ -293,6 +325,22 @@ async fn receive(
         return Ok(finish);
     }
     Ok(Finish::Interrupted(tr("连接提前结束").to_owned()))
+}
+
+/// Reads the event with the usage, which comes after the one that ends the text.
+async fn late_usage(response: &mut Response, decoder: &mut Decoder, entry: &Entry) {
+    while let Ok(Some(chunk)) = response.chunk().await {
+        let Ok(events) = decoder.push(&chunk) else {
+            return;
+        };
+        for data in events {
+            match event(Provider::ChatCompletions, &data) {
+                Ok(piece) if !piece.usage.is_empty() => return entry.usage(piece.usage),
+                Ok(Piece { finish: None, .. }) => {}
+                _ => return,
+            }
+        }
+    }
 }
 
 async fn next(
@@ -353,7 +401,12 @@ fn request(service: &Service, outbound: &Outbound) -> Result<reqwest::RequestBui
         Provider::ChatCompletions => {
             let mut messages = vec![json!({"role": "system", "content": outbound.system()})];
             messages.extend(outbound.messages().iter().map(|message| json!(message)));
-            json!({"model": model, "stream": true, "messages": messages})
+            let mut body = json!({"model": model, "stream": true, "messages": messages});
+            // Other services can refuse a request with a field that they do not know.
+            if endpoint.reports_usage_on_request() {
+                body["stream_options"] = json!({"include_usage": true});
+            }
+            body
         }
         Provider::Anthropic => json!({
             "model": model,
@@ -370,8 +423,8 @@ fn request(service: &Service, outbound: &Outbound) -> Result<reqwest::RequestBui
 fn event(provider: Provider, data: &str) -> Result<Piece> {
     if provider == Provider::ChatCompletions && data.trim() == "[DONE]" {
         return Ok(Piece {
-            text: None,
             finish: Some(Finish::Complete),
+            ..Piece::default()
         });
     }
     if data.trim().is_empty() {
@@ -383,6 +436,7 @@ fn event(provider: Provider, data: &str) -> Result<Piece> {
         Provider::ChatCompletions => Piece {
             text: text_at(&value, "/choices/0/delta/content"),
             finish: chat_finish(&value),
+            usage: chat_usage(&value),
         },
         Provider::Anthropic => anthropic_event(&value),
     })
@@ -407,6 +461,33 @@ fn anthropic_event(value: &Value) -> Piece {
             .pointer("/delta/stop_reason")
             .and_then(Value::as_str)
             .map(anthropic_finish),
+        // The first event counts the input, the last one the output.
+        usage: value
+            .pointer("/message/usage")
+            .or_else(|| value.get("usage"))
+            .map(anthropic_usage)
+            .unwrap_or_default(),
+    }
+}
+
+fn chat_usage(value: &Value) -> Usage {
+    let count = |name: &str| value.get("usage")?.get(name)?.as_u64();
+    Usage {
+        input: count("prompt_tokens"),
+        output: count("completion_tokens"),
+    }
+}
+
+/// Text that comes from the cache of the service is counted apart, but it was sent too.
+fn anthropic_usage(usage: &Value) -> Usage {
+    let count = |name: &str| usage.get(name).and_then(Value::as_u64);
+    let cached = ["cache_read_input_tokens", "cache_creation_input_tokens"]
+        .iter()
+        .filter_map(|name| count(name))
+        .fold(0_u64, u64::saturating_add);
+    Usage {
+        input: count("input_tokens").map(|input| input.saturating_add(cached)),
+        output: count("output_tokens"),
     }
 }
 
@@ -414,10 +495,11 @@ fn anthropic_event(value: &Value) -> Piece {
 fn whole_reply(provider: Provider, body: &[u8]) -> Result<Piece> {
     let value: Value = serde_json::from_slice(body).context(tr("AI 服务返回的 JSON 无效"))?;
     check_error(&value)?;
-    let (text, finish) = match provider {
+    let (text, finish, usage) = match provider {
         Provider::ChatCompletions => (
             text_at(&value, "/choices/0/message/content"),
             chat_finish(&value),
+            chat_usage(&value),
         ),
         Provider::Anthropic => (
             value
@@ -434,9 +516,14 @@ fn whole_reply(provider: Provider, body: &[u8]) -> Result<Piece> {
                 .get("stop_reason")
                 .and_then(Value::as_str)
                 .map(anthropic_finish),
+            value.get("usage").map(anthropic_usage).unwrap_or_default(),
         ),
     };
-    Ok(Piece { text, finish })
+    Ok(Piece {
+        text,
+        finish,
+        usage,
+    })
 }
 
 fn text_at(value: &Value, pointer: &str) -> Option<String> {

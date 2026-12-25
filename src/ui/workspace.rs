@@ -97,6 +97,7 @@ impl Render for Workspace {
                     output,
                     execution_plan,
                     selected_result: 0,
+                    ai: Default::default(),
                 });
             }
             for (title, mut grid_context, mut structure_context) in saved_objects {
@@ -144,6 +145,7 @@ impl Render for Workspace {
                     output: Arc::new(Mutex::new(String::new())),
                     execution_plan: Arc::new(Mutex::new(None)),
                     selected_result: 0,
+                    ai: Default::default(),
                 });
             }
             self.next_tab_number = if welcome {
@@ -728,6 +730,7 @@ impl Render for Workspace {
         root = root.on_action(
             cx.listener(|this, _: &ExecuteQuery, window, cx| this.run_current_query(window, cx)),
         );
+        root = root.on_action(cx.listener(|s, _: &EditWithAi, w, cx| s.edit_with_ai(w, cx)));
         root = root
             .on_action(cx.listener(|this, _: &ExecuteAllQuery, w, cx| this.run_all_query(w, cx)));
         root = root.on_action(cx.listener(|this, _: &CommitGridChanges, _, cx| {

@@ -463,6 +463,7 @@ impl Workspace {
             output,
             execution_plan,
             selected_result: 0,
+            ai: Default::default(),
         });
         if let Some(area) = self.dock_area.clone() {
             area.update(cx, |area, cx| {
@@ -556,6 +557,7 @@ impl Workspace {
             output: Arc::new(Mutex::new(String::new())),
             execution_plan: Arc::new(Mutex::new(None)),
             selected_result: 0,
+            ai: Default::default(),
         });
         if let Some(area) = self.dock_area.clone() {
             area.update(cx, |area, cx| {
@@ -620,6 +622,7 @@ impl Workspace {
             output: output.clone(),
             execution_plan: execution_plan.clone(),
             selected_result: 0,
+            ai: Default::default(),
         });
         if let Some(dock_area) = self.dock_area.clone() {
             dock_area.update(cx, |area, cx| {

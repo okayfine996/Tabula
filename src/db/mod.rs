@@ -82,15 +82,30 @@ pub(crate) fn ensure_result_fits(rows: usize, columns: usize) -> Result<(), Resu
     }
 }
 
+/// Which statement of a script failed. It is part of the error, so that the statement can be found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FailedStatement {
+    /// Counted from 0.
+    pub index: usize,
+    pub total: usize,
+}
+
+impl fmt::Display for FailedStatement {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { index, total } = self;
+        f.write_str(&tf!(
+            "第 {} 条语句执行失败（共 {total} 条），先前的语句可能已生效",
+            "Statement {} failed (of {total}). Earlier statements may have taken effect",
+            index + 1
+        ))
+    }
+}
+
+impl Error for FailedStatement {}
+
 pub(crate) fn batch_step<T>(result: Result<T>, index: usize, total: usize) -> Result<T> {
     if total > 1 {
-        result.map_err(|error| {
-            error.context(tf!(
-                "第 {} 条语句执行失败（共 {total} 条），先前的语句可能已生效",
-                "Statement {} failed (of {total}). Earlier statements may have taken effect",
-                index + 1
-            ))
-        })
+        result.map_err(|error| error.context(FailedStatement { index, total }))
     } else {
         result
     }

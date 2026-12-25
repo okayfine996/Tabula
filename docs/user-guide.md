@@ -33,6 +33,17 @@ To update, install the new version over the old one. Connections, drafts and set
 
 The assistant is off until you add one or more models in **Settings → AI assistant**. It works with Anthropic and with services that follow the OpenAI format, including Ollama on your computer. Keys are in the credential store of the system. Remote services need HTTPS.
 
+Press `⌘ I` (`Ctrl I`) in the editor, or choose **AI**, and say what you want. Tabula works on the selection, or on the statement at the cursor. The proposal appears as a comparison in the editor. Accept it, discard it or ask for more changes. One undo restores your text.
+
+- **Fix with AI** appears next to an error, and **Optimize with AI** next to an explain plan.
+- **Explain statement with AI** is in the menu of the editor.
+- In a table, the button beside the filter turns a description into a condition. It is applied when you choose **Filter**.
+- The menu of a table writes comments, sample data and suggestions for its structure in a new query.
+
+The first request for a connection asks whether its structure may be sent to the service. **Settings → AI assistant** has **Preview every request**, and a log of everything that was sent since the app started.
+
+For a longer conversation, use the assistant page:
+
 1. Open **SQL assistant** from the toolbar or the command palette, and write a question. You can ask two models at once.
 2. Tabula selects the tables that the current SQL and the question name, up to 20. You can change the selection, and your changes stay until the question is sent.
 3. Choose **Preview request** or press `⌘ Enter` (`Ctrl Enter`), check the content and confirm. It holds the instructions, the question, names, types and keys of tables and columns, and the SQL and earlier messages that you attach. Rows, defaults and comments are not sent. Content that looks like it holds a key is refused, and Tabula says where it is.
@@ -81,7 +92,7 @@ To remove everything, uninstall the program, delete these folders, and delete th
 Tabula has no account, no telemetry and no server of its own. It connects only to:
 
 - the databases, proxies and tunnels that you set up;
-- the AI service that you set up, when you send a question, ask for suggested comments or load its list of models. You can check a question before it is sent, and loading the list sends only the key;
+- the AI service that you set up, when you send a request, ask for suggested comments or load its list of models. A request holds your words, the SQL that you work on, and the names, types and keys of related tables. Fixing and optimizing also send the error message or the explain plan, which can contain values from your data. Query results are never sent. The send log in the settings shows the full text of each request, and is kept in memory only. Loading the list sends only the key;
 - the mail server and web addresses that you put into a job;
 - `api.github.com`, when you check for updates. The automatic check is off until you turn it on. The request holds the name `Tabula` and nothing else about you. GitHub sees your IP address, as with any request.
 

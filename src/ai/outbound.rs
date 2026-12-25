@@ -49,6 +49,10 @@ pub enum PartSource {
     Sql,
     /// The structure of the named table.
     Table(String),
+    /// What the database said when a query failed.
+    Failure,
+    /// An explain plan.
+    Plan,
     /// The message with this number, counted from 1.
     History(usize),
 }
@@ -68,6 +72,8 @@ impl fmt::Display for PartSource {
             Self::Instruction => f.write_str(tr("操作指令")),
             Self::Question => f.write_str(tr("问题")),
             Self::Sql => f.write_str("SQL"),
+            Self::Failure => f.write_str(tr("错误信息")),
+            Self::Plan => f.write_str(tr("执行计划")),
             Self::Table(name) => f.write_str(&tf!("表 {name} 的结构", "The structure of {name}")),
             Self::History(n) => f.write_str(&tf!("对话历史第 {n} 条", "History message {n}")),
         }
@@ -89,6 +95,10 @@ impl Part {
             heading: "",
             text: text.into(),
         }
+    }
+
+    pub fn source(&self) -> &PartSource {
+        &self.source
     }
 
     /// Puts `heading` before the text. It does not count for the line numbers in errors.
@@ -122,6 +132,8 @@ pub enum OutboundError {
 pub struct Outbound {
     system: String,
     messages: Vec<Message>,
+    /// Where the parts come from.
+    sources: Vec<PartSource>,
 }
 
 impl Outbound {
@@ -140,6 +152,11 @@ impl Outbound {
                 });
             }
         }
+        let sources = messages
+            .iter()
+            .flat_map(|(_, parts)| parts)
+            .map(|part| part.source.clone())
+            .collect();
         let messages = messages
             .into_iter()
             .map(|(role, parts)| Message {
@@ -164,7 +181,44 @@ impl Outbound {
         Ok(Self {
             system: system.text,
             messages,
+            sources,
         })
+    }
+
+    /// Everything that is sent, for the user to read.
+    pub fn transcript(&self) -> String {
+        let mut text = tf!("系统指令\n{}", "System instructions\n{}", self.system);
+        for message in &self.messages {
+            text.push_str(match message.role {
+                Role::User => tr("\n\n用户\n"),
+                Role::Assistant => tr("\n\n助手\n"),
+            });
+            text.push_str(&message.content);
+        }
+        text
+    }
+
+    /// The categories of the content in the order in which they are sent, such as the question or
+    /// the structure of a table. Instructions that come with the app are left out.
+    pub fn contents(&self) -> Vec<String> {
+        let mut contents = Vec::new();
+        let mut history = 0_usize;
+        for source in &self.sources {
+            match source {
+                PartSource::System | PartSource::Instruction => {}
+                PartSource::History(_) => history += 1,
+                source => contents.push(source.to_string()),
+            }
+        }
+        if history > 0 {
+            contents.push(tf!("{history} 条对话历史", "History messages ({history})"));
+        }
+        contents
+    }
+
+    pub(super) fn chars(&self) -> usize {
+        let messages = self.messages.iter().map(|m| m.content.chars().count());
+        messages.sum::<usize>() + self.system.chars().count()
     }
 
     pub fn system(&self) -> &str {

@@ -3,6 +3,7 @@
 //! Every request goes through [`stream()`], which only accepts an [`Outbound`]: text that has
 //! passed the credential check. This module knows nothing about databases or the interface.
 mod endpoint;
+pub mod journal;
 mod models;
 mod outbound;
 mod sse;

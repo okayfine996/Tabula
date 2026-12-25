@@ -6,7 +6,11 @@ use gpui_kit::{EventEmitter, component::Selectable as _};
 
 use super::{connections::field, *};
 use crate::{
-    ai::{Endpoint, ModelName, list},
+    ai::{
+        Endpoint, ModelName,
+        journal::{self, Outcome, Record},
+        list,
+    },
     config::{
         ai::{self, AiSettings, Profile, ProfileId},
         settings,
@@ -17,6 +21,7 @@ use crate::{
 const NEW_ENDPOINT: &str = "https://api.openai.com/v1";
 /// A longer list is narrowed by typing.
 const SHOWN_MODELS: usize = 50;
+const SHOWN_RECORDS: usize = 100;
 
 /// The saved models changed.
 pub(super) struct Changed(pub(super) AiSettings);
@@ -58,6 +63,8 @@ pub(super) struct AiPanel {
     writing: bool,
     confirm_remove: bool,
     focus: FocusHandle,
+    /// The record of the log that is open, with its text.
+    opened: Option<(u64, Entity<EditorState>)>,
 }
 
 impl EventEmitter<Changed> for AiPanel {}
@@ -110,7 +117,14 @@ impl AiPanel {
             writing: false,
             confirm_remove: false,
             focus: cx.focus_handle(),
+            opened: None,
         }
+    }
+
+    /// Takes over settings that were saved elsewhere.
+    pub(super) fn reload(&mut self, saved: AiSettings, cx: &mut Context<Self>) {
+        self.saved = saved;
+        cx.notify();
     }
 
     /// Goes back to the list and forgets what was typed.
@@ -380,8 +394,7 @@ impl AiPanel {
                 div()
                     .text_size(px(13.))
                     .text_color(subtext())
-                    .child(tr("支持本机服务、兼容 OpenAI 的接口和 \
-                               Anthropic。发送前可核对问题、SQL、表结构与历史消息。")),
+                    .child(tr("支持本机服务、兼容 OpenAI 的接口和 Anthropic。")),
             )
             .when(self.saved.profiles().is_empty(), |page| {
                 page.child(div().text_color(muted()).child(tr("还没有模型配置。")))
@@ -395,6 +408,144 @@ impl AiPanel {
                         .on_click(cx.listener(|s, _, w, cx| s.open(None, w, cx))),
                 ),
             )
+            .child(self.preview_choice(cx))
+            .child(self.journal(cx))
+    }
+
+    fn preview_choice(&self, cx: &Context<Self>) -> Div {
+        let on = self.saved.previews();
+        column()
+            .gap_1()
+            .child(
+                check_chip("ai-preview", tr("每次发送前预览"), on)
+                    .test_support()
+                    .on_click(cx.listener(move |s, _, w, cx| {
+                        s.write(move || ai::set_preview(!on), w, cx);
+                    })),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(muted())
+                    .child(tr("显示将要发送的全文，确认后才发送。")),
+            )
+    }
+
+    fn open_record(&mut self, record: &Record, w: &mut Window, cx: &mut Context<Self>) {
+        let was_open = self.opened.take().is_some_and(|(id, _)| id == record.id);
+        if let Some(sent) = record.sent.as_ref().filter(|_| !was_open) {
+            let text = sent.transcript();
+            let reader = cx.new(|cx| {
+                EditorState::new(w, cx)
+                    .line_number(false)
+                    .default_value(text)
+                    .searchable(true)
+            });
+            self.opened = Some((record.id, reader));
+        }
+        cx.notify();
+    }
+
+    /// What was sent since the app started.
+    fn journal(&self, cx: &Context<Self>) -> Div {
+        let records = journal::records();
+        let empty = records.is_empty();
+        let rows = records.into_iter().take(SHOWN_RECORDS).map(|record| {
+            let outcome = match &record.outcome {
+                Outcome::Running => tr("进行中").to_owned(),
+                Outcome::Ended(finish) => finish.problem().unwrap_or(tr("完成")).to_owned(),
+                Outcome::Failed(reason) => tf!("失败 · {reason}", "Failed · {reason}"),
+            };
+            let title = format!(
+                "{} · {} · {} · {outcome}",
+                record.at.format("%H:%M:%S"),
+                record.host,
+                record.model
+            );
+            let mut detail = record.contents.join(tr("、"));
+            if let Some(input) = record.usage.input {
+                detail.push_str(&tf!(" · 输入 {input} token", " · {input} input tokens"));
+            }
+            if let Some(output) = record.usage.output {
+                detail.push_str(&tf!(" · 输出 {output} token", " · {output} output tokens"));
+            }
+            if record.sent.is_none() {
+                detail.push_str(tr(" · 全文已从内存中清除"));
+            }
+            let opened = self.opened.as_ref().filter(|(id, _)| *id == record.id);
+            let expanded = opened.is_some();
+            column()
+                .py_2()
+                .gap_1()
+                .border_b_1()
+                .border_color(hairline())
+                .child(
+                    row()
+                        .id(("ai-record", record.id))
+                        .test_support()
+                        .role(Role::Group)
+                        .aria_label(format!("{title} · {detail}"))
+                        .gap_2()
+                        .child(
+                            column()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .child(title)
+                                .child(div().text_color(muted()).child(detail)),
+                        )
+                        .child(
+                            icon_btn(
+                                ("ai-record-text", record.id),
+                                if expanded {
+                                    I::ChevronUp
+                                } else {
+                                    I::ChevronDown
+                                },
+                                if expanded {
+                                    tr("收起全文")
+                                } else {
+                                    tr("展开全文")
+                                },
+                            )
+                            .disabled(record.sent.is_none())
+                            .on_click(cx.listener(
+                                move |s, _, w, cx| {
+                                    s.open_record(&record, w, cx);
+                                },
+                            )),
+                        ),
+                )
+                .children(opened.map(|(_, text)| {
+                    div().h(rems(12.)).child(
+                        Editor::new(text)
+                            .readonly(true)
+                            .h(relative(1.))
+                            .aria_label(tr("已发送的全文"))
+                            .text_size(px(12.)),
+                    )
+                }))
+        });
+        column()
+            .gap_1()
+            .child(div().font_medium().child(tr("发送记录")))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(muted())
+                    .child(tr(
+                        "本次运行期间发给 AI 服务的内容。只保存在内存中，退出后清除。"
+                    )),
+            )
+            .when(empty, |list| {
+                list.child(
+                    div()
+                        .text_xs()
+                        .text_color(muted())
+                        .child(tr("还没有发送过内容。")),
+                )
+            })
+            .children(rows)
     }
 
     fn model_list(&self, cx: &Context<Self>) -> Option<AnyElement> {

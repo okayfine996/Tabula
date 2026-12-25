@@ -361,7 +361,7 @@ pub(super) fn answer_tabs(
 }
 
 /// Says why a reply is missing or incomplete.
-pub(super) fn answer_problem(answer: &Answer) -> Option<AnyElement> {
+pub(in crate::ui) fn answer_problem(answer: &Answer) -> Option<AnyElement> {
     let text = answer.problem()?;
     let color = match answer.state {
         AnswerState::Failed(_) => danger(),
@@ -387,7 +387,7 @@ pub(super) fn answer_problem(answer: &Answer) -> Option<AnyElement> {
 
 /// Says whether the names in the SQL of a reply exist, with one line for each piece of SQL.
 /// The wrong names come first, and a long list scrolls so that the reply keeps its room.
-pub(super) fn name_checks(turn: &Turn, shown: usize) -> Option<impl IntoElement> {
+pub(in crate::ui) fn name_checks(turn: &Turn, shown: usize) -> Option<impl IntoElement> {
     let reviews = turn.reviews.get(shown).and_then(OnceLock::get)?;
     let many = reviews.len() > 1;
     let mut results = reviews

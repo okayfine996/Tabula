@@ -285,7 +285,8 @@ async fn test_should_accept_a_service_that_does_not_stream() -> Result<()> {
         whole_reply(Provider::Anthropic, body)?,
         Piece {
             text: Some("a\nb".into()),
-            finish: Some(Finish::Limit)
+            finish: Some(Finish::Limit),
+            ..Piece::default()
         }
     );
     Ok(())
@@ -370,4 +371,25 @@ fn test_should_require_a_key_for_a_remote_service() {
     assert!(service("https://example.org/v1", None).is_err());
     assert!(service("https://example.org/v1", Some("  ")).is_err());
     assert!(service("https://example.org/v1", Some("key")).is_ok());
+}
+
+#[test]
+fn test_should_read_the_usage_that_a_service_reports() -> Result<()> {
+    let chat = event(
+        Provider::ChatCompletions,
+        r#"{"choices":[],"usage":{"prompt_tokens":7,"completion_tokens":3}}"#,
+    )?;
+    let (input, output) = (Some(7), Some(3));
+    assert_eq!(chat.usage, Usage { input, output });
+    let mut usage = Usage::default();
+    for data in [
+        r#"{"type":"message_start","message":{"usage":{"input_tokens":5,"cache_read_input_tokens":2,"output_tokens":1}}}"#,
+        r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}"#,
+    ] {
+        usage.update(event(Provider::Anthropic, data)?.usage);
+    }
+    assert_eq!(usage, Usage { input, output });
+    let none = event(Provider::ChatCompletions, r#"{"choices":[],"usage":null}"#)?;
+    assert!(none.usage.is_empty());
+    Ok(())
 }

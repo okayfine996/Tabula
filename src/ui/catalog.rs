@@ -36,6 +36,8 @@ impl Workspace {
                 grid.session.loaded = false;
             }
             tab.presentation.schema = None;
+            // An open assistant belongs to the old connection.
+            tab.ai = Default::default();
             tab.edit_history.clear();
             tab.state.update(cx, |editor, cx| {
                 editor.set_highlighter("sql", cx);

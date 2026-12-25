@@ -111,6 +111,13 @@ pub const SHORTCUTS: &[Shortcut] = &[
         "ctrl-shift-enter"
     ),
     binding!(
+        "edit_with_ai",
+        "用 AI 编写或修改 SQL",
+        EditWithAi,
+        "cmd-i",
+        "ctrl-i"
+    ),
+    binding!(
         "commit_grid",
         "保存脚本或预览修改",
         CommitGridChanges,
@@ -309,7 +316,7 @@ mod tests {
             let map = Overrides::from([("new_query".into(), candidate.into())]);
             assert!(validate(&map).is_err(), "{candidate}");
         }
-        assert_eq!(SHORTCUTS.len(), 17);
+        assert_eq!(SHORTCUTS.len(), 18);
     }
     #[test]
     fn never_capture_plain_typing_or_invalid_bindings() {

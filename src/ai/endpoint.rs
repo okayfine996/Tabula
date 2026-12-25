@@ -40,6 +40,11 @@ impl Endpoint {
         }
     }
 
+    /// Whether the service counts the text of a streamed reply only when it is asked to.
+    pub(super) fn reports_usage_on_request(&self) -> bool {
+        self.url.host_str() == Some("api.openai.com")
+    }
+
     /// The name that the key of this address is stored under.
     pub fn account(&self) -> String {
         format!(

@@ -491,6 +491,13 @@ impl Workspace {
                                 cx.notify();
                             }))
                     }))
+                    .when(sql && self.offers_ai(), |r| {
+                        r.child(
+                            icon_btn("filter-with-ai", I::Sparkles, tr("用 AI 编写条件"))
+                                .disabled(locked)
+                                .on_click(cx.listener(|s, _, w, cx| s.filter_with_ai(w, cx))),
+                        )
+                    })
                     .child(self.saved_filter_menu(cx)),
             );
         if expanded {
@@ -930,6 +937,7 @@ impl Workspace {
             .overflow_hidden()
             .child(self.grid_actions(width, cx))
             .children(self.grid_filters(width, cx))
+            .children(self.query_tabs[self.active_tab_index].ai.panel.clone())
             .child(
                 div()
                     .flex_1()

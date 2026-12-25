@@ -577,22 +577,34 @@ pub fn statement_at_cursor_with_kind(
     statement_range(sql, cursor, kind).map(|range| sql[range].to_owned())
 }
 
+/// Where each statement of a script is.
+pub fn statement_ranges(sql: &str, kind: Option<&DatabaseKind>) -> Vec<std::ops::Range<usize>> {
+    let statements = if rules(kind).lexical.script == ScriptStyle::Batches {
+        sqlserver::split(sql, true, sqlserver::Repeats::Ignore).0
+    } else {
+        split_sql_with_kind(sql, kind)
+    };
+    let mut from = 0;
+    let mut ranges = Vec::with_capacity(statements.len());
+    for statement in statements {
+        let Some(start) = sql.get(from..).and_then(|rest| rest.find(&statement)) else {
+            break;
+        };
+        let start = from + start;
+        from = start + statement.len();
+        ranges.push(start..from);
+    }
+    ranges
+}
+
 pub fn statement_range(
     sql: &str,
     cursor: usize,
     kind: Option<&DatabaseKind>,
 ) -> Option<std::ops::Range<usize>> {
     let cursor = cursor.min(sql.len());
-    let mut from = 0;
     let mut following_terminator = None;
-    let statements = if rules(kind).lexical.script == ScriptStyle::Batches {
-        sqlserver::split(sql, true, sqlserver::Repeats::Ignore).0
-    } else {
-        split_sql_with_kind(sql, kind)
-    };
-    for statement in statements {
-        let start = from + sql.get(from..)?.find(&statement)?;
-        let end = start + statement.len();
+    for std::ops::Range { start, end } in statement_ranges(sql, kind) {
         if (start..=end).contains(&cursor) {
             return Some(start..end);
         }
@@ -612,7 +624,6 @@ pub fn statement_range(
         {
             following_terminator = Some(start..end);
         }
-        from = end;
     }
     following_terminator
 }

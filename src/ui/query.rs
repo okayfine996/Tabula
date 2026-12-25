@@ -3,6 +3,7 @@ use super::*;
 use crate::{
     i18n::{tf, tr},
     state::QueryOutcome,
+    studio::assistant::inline::Scope,
 };
 
 impl Workspace {
@@ -155,6 +156,12 @@ impl Workspace {
         } else {
             sql
         };
+        self.remember_run(
+            query_editor_id,
+            (!private_batch).then_some(&sql),
+            &plan_kind,
+            cx,
+        );
         let query_kind = plan_kind.clone();
         let cancel = tokio_util::sync::CancellationToken::new();
         self.query_cancel = Some(cancel.clone());
@@ -218,6 +225,7 @@ impl Workspace {
                 .unwrap_or_else(|error| Some(Err(error)));
             let query_succeeded = matches!(&result, Some(Ok(_)));
             let mut completed_results = None;
+            let mut failure = None;
             match result {
                 None => {
                     let _ = state
@@ -272,6 +280,7 @@ impl Workspace {
                         .await;
                     *output.lock() = error_text(&e);
                     *notice.lock() = tr("查询失败").into();
+                    failure = Some(e);
                 }
             }
             let _ = this.update(cx, |s, cx| {
@@ -291,6 +300,9 @@ impl Workspace {
                         .iter()
                         .position(|tab| tab.state.entity_id() == editor_id)
                 }) {
+                    if let Some((run, error)) = s.query_tabs[index].ai.run.as_mut().zip(failure) {
+                        run.failed(&error);
+                    }
                     let results = completed_results.take().unwrap_or_default();
                     let batch = batch::BatchReport::new(&statements, &results).map(Rc::new);
                     let first = batch.as_ref().and_then(|b| b.first_table());
@@ -378,7 +390,33 @@ impl Workspace {
         .detach();
     }
 
+    /// Keeps where the SQL of a run is in its editor. SQL with a secret is not kept.
+    fn remember_run(
+        &mut self,
+        editor: Option<EntityId>,
+        sql: Option<&String>,
+        kind: &DatabaseKind,
+        cx: &App,
+    ) {
+        let mut tabs = self.query_tabs.iter_mut();
+        let Some(tab) = tabs.find(|tab| Some(tab.state.entity_id()) == editor) else {
+            return;
+        };
+        tab.ai.run = sql.map(|sql| {
+            let state = tab.state.read(cx);
+            let (selection, cursor) = (state.selected_range(), state.cursor());
+            let text = state.value().to_string();
+            inline::LastRun {
+                scope: Scope::of_run(text, selection, cursor, sql, kind),
+                failure: None,
+            }
+        });
+    }
+
     pub(super) fn run_current_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.awaits_review(cx) {
+            return;
+        }
         if !self
             .query_tabs
             .get(self.active_tab_index)
@@ -421,6 +459,9 @@ impl Workspace {
     }
 
     pub(super) fn run_all_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.awaits_review(cx) {
+            return;
+        }
         if !self
             .query_tabs
             .get(self.active_tab_index)
@@ -454,6 +495,9 @@ impl Workspace {
         if self.is_running || self.is_importing || self.export_cancel.is_some() {
             *self.notice.lock() = tr("请等待当前操作完成").into();
             cx.notify();
+            return;
+        }
+        if self.awaits_review(cx) {
             return;
         }
         let Some(active) = self.active.as_ref() else {

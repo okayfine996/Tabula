@@ -32,6 +32,7 @@ use crate::{
 };
 
 pub mod fill;
+pub mod inline;
 pub mod review;
 pub mod tables;
 
@@ -402,6 +403,8 @@ pub struct Draft {
     pub tables: Vec<String>,
     pub sql: Option<String>,
     pub history: Vec<Message>,
+    /// More material: an error or an explain plan, each with its source.
+    pub material: Vec<Part>,
 }
 
 /// A checked draft. Exactly this text is sent, to exactly these services.
@@ -501,7 +504,10 @@ impl Draft {
             ensure!(!self.question.trim().is_empty(), tr("请填写问题"));
         } else {
             ensure!(
-                !self.question.trim().is_empty() || !self.tables.is_empty() || self.sql.is_some(),
+                !self.question.trim().is_empty()
+                    || !self.tables.is_empty()
+                    || !self.material.is_empty()
+                    || self.sql.is_some(),
                 tr("请填写需求、选择表或附加 SQL")
             );
         }
@@ -526,6 +532,7 @@ impl Draft {
             );
             parts.push(Part::new(PartSource::Sql, sql).after(tr("\n\n附加 SQL\n")));
         }
+        parts.extend(self.material);
         // The order stays the same, so the preview does not change between two attempts.
         let schemas = stream::iter(self.tables)
             .map(|table| async move {
@@ -572,17 +579,7 @@ impl Draft {
 
 impl Request {
     pub fn preview(&self) -> String {
-        let system = self.outbound.system();
-        let mut text = tf!("系统指令\n{}", "System instructions\n{}", system);
-        for m in self.outbound.messages() {
-            text.push_str(if m.role == Role::User {
-                tr("\n\n用户\n")
-            } else {
-                tr("\n\n助手\n")
-            });
-            text.push_str(&m.content);
-        }
-        text
+        self.outbound.transcript()
     }
     pub fn message_count(&self) -> usize {
         self.outbound.messages().len() + 1
