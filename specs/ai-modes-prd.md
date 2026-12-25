@@ -5,7 +5,7 @@
 | **状态** | 草稿，等待评审 |
 | **日期** | 2026-12-25 |
 | **依据** | [两种模式的产品调研](../docs/research/survey-ai-product-modes.md)、[DBX 研究](../docs/research/study-dbx-database-and-ai.md) |
-| **范围** | 产品需求。架构、接口和实施计划另行编写 |
+| **范围** | 产品需求。M1 的架构和步骤见[设计](ai-foundation-design.md)和[实施计划](ai-foundation-impl-plan.md)，其余里程碑另行编写 |
 
 标有 **[目标值]** 的数字是初始目标，用第一次基线测试的结果校准。
 

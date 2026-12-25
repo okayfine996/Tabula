@@ -5,3 +5,5 @@
 - [Database Engine Architecture](database-engine-design.md) — One directory per database engine, the `Engine` and `Dialect` contracts, and the migration away from matching on `DatabaseKind`.
 - [Product Release](product-release-prd.md) — Requirements for a public release, the release gate, and the steps only the owner can take.
 - [AI Assistant and Agent PRD](ai-modes-prd.md) (Chinese) — The two AI modes: what each one is for, requirements, the Agent's permission levels (schema only, read, read & write), privacy and milestones. Draft, waiting for review.
+- [AI Foundation Design](ai-foundation-design.md) (Chinese) — Design of AI milestone M1: streaming replies, saved model configurations, automatic table selection, the credential check and the check of table and column names. Draft, waiting for review.
+- [AI Foundation Implementation Plan](ai-foundation-impl-plan.md) (Chinese) — Build order, tasks and exit criteria for AI milestone M1.
