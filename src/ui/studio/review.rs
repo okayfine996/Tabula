@@ -51,6 +51,30 @@ impl Studio {
             .is_some_and(|r| r.stream.is_some() && r.finished)
     }
 
+    /// Withdraws the last confirmation, then returns to the settings, one step for each Escape.
+    pub(super) fn dismiss_review(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.busy.is_none()
+            && let Some(review) = self.review.as_mut().filter(|review| review.confirm)
+        {
+            review.confirm = false;
+            cx.notify();
+            return true;
+        }
+        self.back_from_review(w, cx)
+    }
+
+    /// Returns to the settings that made the plan.
+    fn back_from_review(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.busy.is_some() || self.review.take().is_none() {
+            return false;
+        }
+        self.message = None;
+        self.error = None;
+        w.focus(&self.focus, cx);
+        cx.notify();
+        true
+    }
+
     fn confirm_plan(&mut self, cx: &mut Context<Self>) {
         if self.busy.is_some() {
             return;
@@ -185,11 +209,8 @@ impl Studio {
                 .child(
                     tool("back-plan", I::ArrowLeft, tr("返回设置"))
                         .disabled(self.busy.is_some())
-                        .on_click(cx.listener(|s, _, _, cx| {
-                            s.review = None;
-                            s.message = None;
-                            s.error = None;
-                            cx.notify();
+                        .on_click(cx.listener(|s, _, w, cx| {
+                            s.back_from_review(w, cx);
                         })),
                 )
                 .child(separator())

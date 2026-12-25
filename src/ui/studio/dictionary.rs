@@ -352,7 +352,8 @@ impl Studio {
                 section = section.child(
                     row()
                         .gap_2()
-                        .child(cell(name_width, ix.name.clone()).font_medium())
+                        // As wide as the name and the type of a column above.
+                        .child(cell(name_width + type_width + 8., ix.name.clone()).font_medium())
                         .child(
                             caption(format!(
                                 "{}{}  ({})",

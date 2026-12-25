@@ -694,9 +694,11 @@ impl Studio {
     }
     pub(super) fn dismiss_detail(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
         self.busy.is_none()
-            && (self.dismiss_model_inspector(w, cx)
+            && (self.dismiss_review(w, cx)
+                || self.dismiss_model_inspector(w, cx)
                 || self.dismiss_chart_editor(w, cx)
                 || (self.page == Page::Access && self.dismiss_account(w, cx))
+                || (self.page == Page::Debugger && self.dismiss_debug_step(w, cx))
                 || (self.page == Page::Redis && self.dismiss_redis_detail(w, cx))
                 || (self.page == Page::GridFs && self.cancel_file_change(w, cx))
                 || (self.page == Page::Documents && self.cancel_field(w, cx))

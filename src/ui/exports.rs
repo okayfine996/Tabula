@@ -449,7 +449,7 @@ impl Workspace {
             return;
         };
         if active.config.read_only {
-            *self.notice.lock() = tr("只读连接无法恢复 SQL 文件").into();
+            *self.notice.lock() = tr("只读连接无法运行 SQL 文件").into();
             return;
         }
         if self.session.is_running || self.is_importing || self.session.export_cancel.is_some() {
@@ -481,8 +481,8 @@ impl Workspace {
                             state.pending_restore_path = Some(path.clone());
                             state.pending_sql = None;
                             *notice.lock() = tf!(
-                                "文件包含高风险语句，请核对后再恢复 · {}",
-                                "The file has risky statements. Check them before you restore · {}",
+                                "文件包含高风险语句，请核对后再运行 · {}",
+                                "The file has risky statements. Check them before you run it · {}",
                                 path.display()
                             );
                         }
@@ -519,7 +519,7 @@ impl Workspace {
             return;
         };
         if active.config.read_only {
-            *self.notice.lock() = tr("只读连接无法恢复 SQL 文件").into();
+            *self.notice.lock() = tr("只读连接无法运行 SQL 文件").into();
             return;
         }
         if self.session.is_running || self.is_importing || self.session.export_cancel.is_some() {

@@ -102,9 +102,10 @@ impl Workspace {
             });
         }
         if let Some(path) = &self.pending_restore_path {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
             return Some(Question {
-                title: tr("运行 SQL 文件？").into(),
-                action: tr("确认执行"),
+                title: tf!("运行“{name}”？", "Run “{name}”?").into(),
+                action: tr("运行文件"),
                 effect: Some(tr("文件中有高风险语句，可能覆盖或删除现有数据。")),
                 code: Some(Code::File(path.display().to_string())),
                 destructive: true,
