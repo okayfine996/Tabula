@@ -1,5 +1,8 @@
 //! Conversations with the agent, against a local service and a real SQLite file.
-use gpui_kit::{Entity, TestAppContext, test::TestWindowExt as _};
+use gpui_kit::{
+    Entity, InputEvent as _, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, TestAppContext,
+    test::TestWindowExt as _,
+};
 use serde_json::json;
 use tokio::sync::oneshot;
 
@@ -398,6 +401,28 @@ async fn test_should_write_after_the_user_has_confirmed(cx: &mut TestAppContext)
         app.wait("the effect", cx, |w, _| {
             w.try_find("agent-write-effect").is_some()
         })?;
+        // The second half of a double click belongs to the card before this one.
+        app.act(cx, |w, cx| {
+            let position = w.find("agent-write-run").bounds().center();
+            let (button, modifiers) = (MouseButton::Left, Modifiers::default());
+            let down = MouseDownEvent {
+                button,
+                position,
+                modifiers,
+                click_count: 2,
+                first_mouse: false,
+            };
+            w.dispatch_event(down.to_platform_input(), cx);
+            let up = MouseUpEvent {
+                button,
+                position,
+                modifiers,
+                click_count: 2,
+            };
+            w.dispatch_event(up.to_platform_input(), cx);
+        })?;
+        cx.run_until_parked();
+        assert!(app.act(cx, |w, _| w.try_find("agent-write-run").is_some())?);
         app.click("agent-write-run", cx)?;
         app.wait_for("改好了。", cx)?;
         app.point_at(

@@ -1201,6 +1201,13 @@ pub(crate) fn words(sql: &str) -> Vec<String> {
         .map(|(word, _)| word)
         .collect()
 }
+/// Like [`words`], with the quotes of the engine, so that no string can hide a word.
+pub(crate) fn words_with_kind(sql: &str, kind: &DatabaseKind) -> Vec<String> {
+    tokens_with_depth(sql, Some(kind))
+        .into_iter()
+        .map(|(word, _)| word)
+        .collect()
+}
 pub(crate) fn top_level_words_with_kind(sql: &str, kind: &DatabaseKind) -> Vec<String> {
     tokens_with_depth(sql, Some(kind))
         .into_iter()

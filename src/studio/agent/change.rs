@@ -14,7 +14,7 @@ use crate::{
     config::connection::DatabaseKind,
     db::{
         reading::read_statement,
-        sql_splitter::{is_unsafe_statement_with_kind, split_sql_with_kind, words},
+        sql_splitter::{is_unsafe_statement_with_kind, split_sql_with_kind, words_with_kind},
         sql_tools::parse::parse,
     },
     i18n::tr,
@@ -93,7 +93,9 @@ const REFUSED_OBJECTS: &[&str] = &[
     "LANGUAGE",
     "LOGFILE",
     "LOGIN",
+    "OWNED",
     "POLICY",
+    "PROCEDURAL",
     "PUBLICATION",
     "RESOURCE",
     "ROLE",
@@ -101,6 +103,7 @@ const REFUSED_OBJECTS: &[&str] = &[
     "SUBSCRIPTION",
     "SYSTEM",
     "TABLESPACE",
+    "TRUSTED",
     "USER",
 ];
 
@@ -175,7 +178,7 @@ impl Change {
         let mut statements = split_sql_with_kind(sql, Some(kind));
         ensure!(statements.len() == 1, tr("一次只能运行一条语句"));
         let sql = statements.remove(0);
-        let words = words(&sql);
+        let words = words_with_kind(&sql, kind);
         let first = words.first().map(String::as_str).unwrap_or_default();
         ensure!(!first.is_empty(), tr("一次只能运行一条语句"));
         ensure!(
@@ -187,6 +190,7 @@ impl Change {
             !is_refused(&words)
                 // MySQL and MariaDB run these comments, which nobody expects to be read.
                 && !["/*!", "/*M!"].iter().any(|comment| sql.contains(comment))
+                && !sql.contains(turns_text)
                 && !words
                     .iter()
                     .any(|word| guard.anywhere.contains(&word.as_str())),
@@ -199,6 +203,14 @@ impl Change {
             Ok([statement]) => described(statement),
             _ => Known::default(),
         };
+        if engine.rules().lexical.backslash_strings && sql.contains('\\') {
+            // The parser does not write such strings back as they were, so a query with the
+            // condition could show other rows.
+            if matches!(change.expected, Expected::Count(_)) {
+                change.expected = Expected::Unknown;
+            }
+            (change.rows, change.check) = (None, None);
+        }
         if guard.ddl_commits && !change.data {
             change.transaction = false;
         }
@@ -229,6 +241,14 @@ impl Change {
     }
 }
 
+/// Characters that show a text in another order than it has. The user has to see what runs.
+pub(super) fn turns_text(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
 fn is_refused(words: &[String]) -> bool {
     let Some((first, rest)) = words.split_first() else {
         return true;
@@ -256,12 +276,13 @@ fn is_refused(words: &[String]) -> bool {
         refused
             .split_once(' ')
             .map_or(*refused == kind, |(a, b)| a == kind && b == next)
-    }) || first == "ALTER"
-        && (kind == "DATABASE"
-            || REFUSED_PARTS.iter().any(|part| {
-                rest.windows(part.len())
-                    .any(|found| found.iter().zip(*part).all(|(a, b)| a == b))
-            }))
+    }) || kind == "SCHEMA" && rest.iter().any(|word| word == "GRANT")
+        || first == "ALTER"
+            && (kind == "DATABASE"
+                || REFUSED_PARTS.iter().any(|part| {
+                    rest.windows(part.len())
+                        .any(|found| found.iter().zip(*part).all(|(a, b)| a == b))
+                }))
 }
 
 /// What the parsed statement tells. The default is a statement that nobody understands.
@@ -632,5 +653,56 @@ mod tests {
         assert!(index.structure && !index.data);
         let empty = read(&Postgres, "TRUNCATE t");
         assert!(!empty.structure && !empty.data && empty.risky);
+    }
+
+    /// The count and the rows are for the same condition, or they are not shown.
+    #[test]
+    fn test_should_not_show_other_rows_for_escaped_text() {
+        for kind in [Mysql, MariaDb] {
+            for sql in [
+                r"DELETE FROM t WHERE a = 'x\\'",
+                r"DELETE FROM t WHERE a = 'it\'s' OR b = 1",
+                r"DELETE FROM t WHERE a = '\n'",
+            ] {
+                let change = read(&kind, sql);
+                assert_eq!(change.expected, Expected::Unknown, "{sql}");
+                assert!(change.rows.is_none() && change.check.is_none(), "{sql}");
+            }
+        }
+        let change = read(&Postgres, r"DELETE FROM t WHERE a ~ '\d'");
+        assert!(change.rows.is_some_and(|rows| rows.contains(r"'\d'")));
+    }
+
+    #[test]
+    fn test_should_notice_a_write_inside_of_an_insert() {
+        for sql in [
+            "INSERT INTO log WITH gone AS (DELETE FROM big RETURNING *) SELECT * FROM gone",
+            "INSERT INTO log SELECT * FROM (WITH d AS (UPDATE big SET a = 1 RETURNING *) SELECT * \
+             FROM d) AS x",
+        ] {
+            let change = read(&Postgres, sql);
+            assert!(change.risky && change.data, "{sql}");
+        }
+        assert!(!read(&Postgres, "INSERT INTO log SELECT * FROM big").risky);
+    }
+
+    #[test]
+    fn test_should_not_overlook_refused_words() {
+        for (kind, sql) in [
+            (Mysql, r"INSERT INTO t SELECT '\'' INTO OUTFILE '/tmp/x'"),
+            (
+                Postgres,
+                r"UPDATE t SET a = E'\'', b = pg_terminate_backend(1) WHERE c = 'x'",
+            ),
+            (
+                Postgres,
+                "CREATE SCHEMA s CREATE TABLE t (a int) GRANT SELECT ON t TO PUBLIC",
+            ),
+            (Postgres, "DROP OWNED BY x"),
+            (Postgres, "CREATE TRUSTED LANGUAGE plperl"),
+            (Postgres, "DELETE FROM t WHERE a = '\u{202e}x'"),
+        ] {
+            assert!(Change::read(&kind, sql).is_err(), "{kind:?}: {sql}");
+        }
     }
 }

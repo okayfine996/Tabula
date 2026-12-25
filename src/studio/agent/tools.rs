@@ -5,7 +5,11 @@ use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use super::{change::Change, permission::Operation, session::Open};
+use super::{
+    change::{Change, turns_text},
+    permission::Operation,
+    session::Open,
+};
 use crate::{
     ai::{Call, Tool},
     config::connection::DatabaseKind,
@@ -189,7 +193,7 @@ impl Request {
             "run_write" => {
                 let Writing { sql, purpose } = arguments_of(arguments)?;
                 ensure!(sql.len() <= MAX_SQL, tr("SQL 过长"));
-                let purpose = purpose.replace(char::is_control, " ");
+                let purpose = purpose.replace(|c: char| c.is_control() || turns_text(c), " ");
                 Ok(Self::Write {
                     change: Change::read(kind, &sql)?,
                     purpose: shorten(purpose.trim(), MAX_PURPOSE),

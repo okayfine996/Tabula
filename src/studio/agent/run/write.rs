@@ -88,6 +88,7 @@ impl Run {
         purpose: &str,
         step: &Step,
     ) -> (StepState, String) {
+        self.touched = false;
         if self.unclear {
             let text = tr("未执行：此问题中有一条写入的结果未知。请先让用户核对。");
             return (StepState::Refused, text.to_owned());
@@ -259,6 +260,9 @@ impl Run {
         let (ended, cut) = self.supervise(proposal, judge, work, &driver).await;
         self.ended &= ended.is_some();
         let (state, text, outcome) = report(proposal, ended, cut);
+        // A statement that failed in a transaction has left nothing to check.
+        self.touched =
+            !matches!(state, StepState::Failed | StepState::Stopped) || !proposal.can_roll_back;
         self.unclear |= state == StepState::Unknown;
         (state, text, outcome)
     }

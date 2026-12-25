@@ -1887,6 +1887,7 @@
  "已停止读取行安全策略": "Stopped reading row security policies",
  "已停止读取键值": "Stopped reading the key value",
  "已停止，但无法确认数据库中的操作是否已经结束": "Stopped, but it is not known whether the operation in the database has ended",
+ "已停止，语句没有执行": "Stopped before the statement ran",
  "已停用": "Disabled",
  "已关闭安全模式，高风险 SQL 将直接执行": "Safe mode is off. Risky SQL runs directly",
  "已关闭文件选项": "File options closed",

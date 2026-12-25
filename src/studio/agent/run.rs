@@ -351,6 +351,7 @@ pub async fn run(
         ended: true,
         halted: false,
         unclear: false,
+        touched: false,
     };
     run.conversation
         .begin(&question, run.setting.level.get(), &run.setting.service);
@@ -374,6 +375,8 @@ struct Run {
     halted: bool,
     /// The result of a write is unknown, so nothing else is written for this question.
     unclear: bool,
+    /// The last write may have changed something.
+    touched: bool,
 }
 
 impl Run {
@@ -584,13 +587,7 @@ impl Run {
                 (step.state, step.result) = match &request {
                     Request::Write { change, purpose } => {
                         let done = self.write(change, purpose, &step).await;
-                        // Something may have changed only if the statement has run.
-                        let is_worth_a_check = match done.0 {
-                            StepState::Done | StepState::RolledBack | StepState::Unknown => true,
-                            StepState::Failed | StepState::Stopped => !change.transaction,
-                            _ => false,
-                        };
-                        step.check = change.check.clone().filter(|_| is_worth_a_check);
+                        step.check = change.check.clone().filter(|_| self.touched);
                         done
                     }
                     request => self.carry_out(request, &step).await,
@@ -604,7 +601,10 @@ impl Run {
         // One result with a credential must not end the conversation, and must not be sent.
         let part = Part::new(PartSource::Step(String::new()), step.result.clone());
         if part.credential_line().is_some() {
-            step.state = StepState::Failed;
+            // The user still has to know that nobody knows the result of a write.
+            if step.state != StepState::Unknown {
+                step.state = StepState::Failed;
+            }
             step.result = tr("结果中有疑似凭据的内容，因此没有发送").to_owned();
         }
         self.tell(News::Step(step.clone())).await;

@@ -9,7 +9,10 @@
 //! ```
 //!
 //! A driver never repeats the statement. If it cannot know what has become of it, it says so.
-use tokio::sync::oneshot;
+use anyhow::{Result, ensure};
+use tokio::sync::oneshot::{self, error::TryRecvError};
+
+use crate::i18n::tr;
 
 /// A statement and how to run it.
 #[derive(Clone, Debug)]
@@ -66,6 +69,17 @@ pub fn decision() -> (Decision, Judge) {
 }
 
 impl Decision {
+    /// A driver calls this right before it runs the statement, because the caller can give up
+    /// while it still connects.
+    ///
+    /// # Errors
+    /// Returns an error if the caller has given up.
+    pub(crate) fn ensure_wanted(&mut self) -> Result<()> {
+        let is_wanted = !matches!(self.keep.try_recv(), Err(TryRecvError::Closed));
+        ensure!(is_wanted, tr("已停止，语句没有执行"));
+        Ok(())
+    }
+
     /// Whether to keep the change.
     pub(crate) async fn wait(self, affected: u64) -> bool {
         self.affected.send(affected).is_ok() && self.keep.await.unwrap_or(false)

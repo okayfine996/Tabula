@@ -62,7 +62,8 @@ impl SqliteDriver {
 }
 /// Runs one statement and keeps the change if `decision` wants that. Every statement of SQLite
 /// either happens as a whole or not at all, also outside of a transaction.
-fn write_one(c: &Connection, write: &Write, decision: Decision) -> Result<Written> {
+fn write_one(c: &Connection, write: &Write, mut decision: Decision) -> Result<Written> {
+    decision.ensure_wanted()?;
     anyhow::ensure!(c.is_autocommit(), tr("请先提交或回滚当前 SQL 事务"));
     if !write.transaction {
         let affected = affected_rows(c, &write.sql)?;
@@ -734,6 +735,17 @@ mod tests {
         let (written, _) = write(&driver, "DELETE FROM t WHERE id > 1", Some(true)).await?;
         assert!(matches!(written, Written::Committed { affected: 2 }));
         assert_eq!(count().await?, "1");
+        // The caller gave up while the driver was busy, so nothing runs, in a transaction or not.
+        for transaction in [true, false] {
+            let (decided, judge) = decision();
+            drop(judge);
+            let write = Write {
+                sql: "DELETE FROM t".into(),
+                transaction,
+            };
+            assert!(driver.write_statement(write, decided).await.is_err());
+            assert_eq!(count().await?, "1");
+        }
         // A transaction of the user is neither used nor ended.
         driver
             .execute_sql("BEGIN; INSERT INTO t VALUES (5)")

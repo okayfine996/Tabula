@@ -37,17 +37,40 @@ impl Draft {
     }
 }
 
-fn statement(sql: &str) -> impl IntoElement + use<> {
-    div()
-        .id("agent-write-sql")
-        .test_support()
-        .role(Role::Paragraph)
-        .aria_label(sql.to_owned())
-        .max_h(rems(12.))
-        .overflow_y_scroll()
-        .font_family(mono_font())
-        .text_size(px(12.))
-        .child(lines(sql))
+/// The room for a statement in a card. More has to be scrolled into view.
+const SHOWN_LINES: usize = 9;
+const SHOWN_CHARS: usize = 600;
+
+/// The whole statement. The scrollbar hides itself, so a long one also says that it goes on.
+fn statement(sql: &str) -> Div {
+    let (count, chars) = (sql.lines().count(), sql.chars().count());
+    column()
+        .gap_1()
+        .child(
+            div()
+                .id("agent-write-sql")
+                .test_support()
+                .role(Role::Paragraph)
+                .aria_label(sql.to_owned())
+                .max_h(rems(12.))
+                .font_family(mono_font())
+                .text_size(px(12.))
+                .child(lines(sql))
+                .overflow_y_scrollbar(),
+        )
+        .when(count > SHOWN_LINES || chars > SHOWN_CHARS, |body| {
+            let text = tf!(
+                "语句较长，共 {count} 行、{chars} 个字符。请滚动看完再决定。",
+                "This statement is long: {count} lines, {chars} characters. Scroll through all of \
+                 it before you decide."
+            );
+            body.child(status(
+                "agent-write-long",
+                I::TriangleAlert,
+                warning(),
+                text,
+            ))
+        })
 }
 
 fn rows_text(expected: Option<u64>) -> String {
@@ -58,6 +81,14 @@ fn rows_text(expected: Option<u64>) -> String {
 }
 
 impl Agent {
+    /// The next card can take the place of this one at once. The second half of a double click must
+    /// not approve what the user has not read.
+    fn approve(&mut self, click: &ClickEvent, w: &mut Window, cx: &mut Context<Self>) {
+        if click.click_count() <= 1 {
+            self.decide(Verdict::Once, w, cx);
+        }
+    }
+
     pub(super) fn write_card(&self, draft: &Draft, cx: &Context<Self>) -> Div {
         let config = self.access.config();
         let proposal = &draft.proposal;
@@ -143,7 +174,7 @@ impl Agent {
                     .flex_wrap()
                     .child(
                         run.disabled(!draft.is_ready(cx))
-                            .on_click(cx.listener(|s, _, w, cx| s.decide(Verdict::Once, w, cx))),
+                            .on_click(cx.listener(Self::approve)),
                     )
                     .child(
                         tool("agent-write-open", I::SquareTerminal, tr("在查询中打开")).on_click(
@@ -193,7 +224,7 @@ impl Agent {
                             I::Check,
                             tf!("提交 {affected} 行", "Commit {affected} rows"),
                         )
-                        .on_click(cx.listener(|s, _, w, cx| s.decide(Verdict::Once, w, cx))),
+                        .on_click(cx.listener(Self::approve)),
                     ),
             )
     }

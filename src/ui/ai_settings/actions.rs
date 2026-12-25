@@ -73,7 +73,13 @@ impl ActionsPanel {
             let found = runtime.run_blocking(read).await;
             let _ = this.update(cx, |s, cx| {
                 match found {
-                    Ok(saved) => s.saved = Some(saved),
+                    // The user may have saved while the file was read.
+                    Ok(found) => {
+                        let known = s.saved.as_ref().map_or(0, Snapshot::revision);
+                        if found.revision() >= known {
+                            s.saved = Some(found);
+                        }
+                    }
                     Err(error) => {
                         s.saved = None;
                         s.problem = Some(error_text(&error));

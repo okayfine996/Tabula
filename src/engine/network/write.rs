@@ -45,7 +45,7 @@ impl Console {
     async fn write(
         &mut self,
         write: &Write,
-        decision: Decision,
+        mut decision: Decision,
         active: &AtomicU64,
     ) -> Result<Written> {
         let (begin, id) = match self {
@@ -58,6 +58,7 @@ impl Console {
             // The server or the first SQL of the connection may have turned it off.
             self.command("SET autocommit = 1").await?;
         }
+        decision.ensure_wanted()?;
         active.store(id, Ordering::SeqCst);
         let ran = self.run(&write.sql).await;
         active.store(0, Ordering::SeqCst);
