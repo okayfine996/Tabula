@@ -103,9 +103,9 @@ impl Comparison {
             Self::Contains => tr("包含"),
             Self::NotLike => tr("不包含"),
             Self::Starts => tr("开头为"),
-            Self::In => tr("IN 列表"),
-            Self::NotIn => tr("NOT IN 列表"),
-            Self::Between => tr("区间 BETWEEN"),
+            Self::In => tr("在列表"),
+            Self::NotIn => tr("不在列表"),
+            Self::Between => tr("区间"),
             Self::IsNull => tr("为空值"),
             Self::NotNull => tr("非空值"),
         }

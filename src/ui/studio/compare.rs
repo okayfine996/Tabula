@@ -182,7 +182,7 @@ impl Studio {
             && self.busy.is_none();
         let top = wrapping_toolbar()
             .child(
-                switch("compare-all", tr("全部对象"), d.all).on_click(cx.listener(
+                leading_switch("compare-all", tr("全部对象"), d.all).on_click(cx.listener(
                     |s, _, _, cx| {
                         if s.busy.is_none() && s.compare.snapshot.is_none() {
                             s.compare.all = !s.compare.all;
@@ -192,22 +192,6 @@ impl Studio {
                     },
                 )),
             )
-            .child(
-                compact_tool("choose-snapshot", I::FileUp, tr("打开 JSON 快照"), compact)
-                    .disabled(self.busy.is_some())
-                    .on_click(cx.listener(|s, _, _, cx| s.choose_snapshot(cx))),
-            )
-            .when(external, |r| {
-                r.child(
-                    compact_tool("clear-snapshot", I::X, tr("移除快照"), compact)
-                        .disabled(self.busy.is_some())
-                        .on_click(cx.listener(|s, _, _, cx| {
-                            s.compare.snapshot = None;
-                            s.compare.reset();
-                            cx.notify()
-                        })),
-                )
-            })
             .child(
                 switch("compare-alter", tr("含改列"), d.allow_alter).on_click(cx.listener(
                     |s, _, _, cx| {
@@ -231,6 +215,22 @@ impl Studio {
                 )),
             )
             .child(div().flex_1())
+            .child(
+                compact_tool("choose-snapshot", I::FileUp, tr("打开 JSON 快照"), compact)
+                    .disabled(self.busy.is_some())
+                    .on_click(cx.listener(|s, _, _, cx| s.choose_snapshot(cx))),
+            )
+            .when(external, |r| {
+                r.child(
+                    compact_tool("clear-snapshot", I::X, tr("移除快照"), compact)
+                        .disabled(self.busy.is_some())
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            s.compare.snapshot = None;
+                            s.compare.reset();
+                            cx.notify()
+                        })),
+                )
+            })
             .child(
                 action_btn("run-comparison", I::TableColumnsSplit, tr("比较结构"))
                     .disabled(!ready)
@@ -311,13 +311,13 @@ impl Studio {
         .child(scroll_body(list))
         .child(
             footer()
-                .child(footer_note(if compact {
+                .child(footer_note(if report.deltas.is_empty() {
+                    ""
+                } else if !any_sql {
+                    tr("没有可自动生成的 SQL，请按报告处理")
+                } else if compact {
                     // The English commands of a comparison with changes leave no room for the note.
-                    if any_sql {
-                        by_locale(tr("请核对生成的 SQL"), "")
-                    } else {
-                        tr("请核对生成的 SQL")
-                    }
+                    by_locale(tr("请核对生成的 SQL"), "")
                 } else {
                     tr("完整迁移 SQL 请按报告复核")
                 }))

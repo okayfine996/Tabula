@@ -1,5 +1,5 @@
 //! Shared scale and categorical geometry for columns, ranges and dual axes.
-use super::{Datum, Graph, Ink, Scene, WIDTH, extent, short, tick};
+use super::{Datum, Graph, Ink, Scene, WIDTH, columns, extent, group_name, short, tick};
 use crate::{
     i18n::{tf, tr},
     studio::charts::{Detail, Kind},
@@ -90,27 +90,32 @@ impl Scale {
 impl Scene {
     pub(super) fn categories(&mut self, data: &[Datum], left: f32, right: f32) -> f32 {
         let step = (right - left) / data.len().max(1) as f32;
-        let stride = data.len().div_ceil(7).max(1);
+        // Short names are all shown. Longer ones are thinned out until about seven are left.
+        let widest = data
+            .iter()
+            .map(|p| columns(group_name(&p.label)))
+            .max()
+            .unwrap_or_default();
+        let room = (widest + 1) as f32 * 7.5;
+        let sparse = data.len().div_ceil(7).max(1);
+        let stride = ((room / step).ceil() as usize).clamp(1, sparse);
         let limit = (step * stride as f32 / 7.5).floor() as usize;
         for (i, p) in data.iter().enumerate().step_by(stride) {
             let x = left + step * (i as f32 + 0.5);
-            let text = if limit < 10
+            let at = (x.clamp(left + 12., WIDTH - 35.), 282.);
+            let max = limit.clamp(4, 20);
+            if limit < 10
                 && p.label.len() == 10
                 && p.label.as_bytes().get(4) == Some(&b'-')
                 && p.label.as_bytes().get(7) == Some(&b'-')
                 && p.label.bytes().all(|b| b.is_ascii_digit() || b == b'-')
             {
-                p.label.get(5..).unwrap_or_default().to_owned()
+                let day = p.label.get(5..).unwrap_or_default();
+                self.label(at, day, 12., Ink::Label, 0.5);
             } else {
-                short(&p.label, limit.clamp(4, 20))
-            };
-            self.label(
-                (x.clamp(left + 12., WIDTH - 35.), 282.),
-                text,
-                12.,
-                Ink::Label,
-                0.5,
-            );
+                let room = (step * stride as f32 - 8.).min(2. * (WIDTH - at.0));
+                self.name(at, &p.label, (max, room), 12., Ink::Label, 0.5);
+            }
         }
         step
     }
@@ -292,6 +297,34 @@ impl Scene {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_should_name_every_category_that_has_room() {
+        let shown = |names: Vec<String>| {
+            let data = names
+                .into_iter()
+                .map(|label| Datum {
+                    label,
+                    value: 1.,
+                    count: 1,
+                    rank: 1,
+                    detail: Detail::Scalar,
+                    cells: Vec::new(),
+                    cell_counts: Vec::new(),
+                })
+                .collect::<Vec<_>>();
+            let mut scene = Scene::default();
+            scene.categories(&data, LEFT, WIDTH - 16.);
+            scene.labels.len()
+        };
+        assert_eq!(shown((1..=12).map(|i| i.to_string()).collect()), 12);
+        assert_eq!(
+            shown((1..=12).map(|i| format!("2026-12-{i:02}")).collect()),
+            6
+        );
+        assert!(shown((1..=100).map(|i| i.to_string()).collect()) >= 7);
+        assert_eq!(shown(Vec::new()), 0);
+    }
 
     #[test]
     fn test_should_cover_data_with_finite_monotone_ticks() {

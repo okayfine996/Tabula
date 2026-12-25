@@ -4,6 +4,12 @@ use crate::i18n::{tf, tr};
 impl Records {
     fn fields_view(&self, cx: &Context<Self>) -> Div {
         let mut list = column();
+        // Only a table with references needs room for the button that picks one.
+        let references = self
+            .page
+            .order
+            .iter()
+            .any(|&col| self.page.fk(col).is_some());
         for &col in self.page.order.iter() {
             let field = self.page.field(col);
             let name = self.page.names[col].clone();
@@ -26,7 +32,14 @@ impl Records {
                     ),
             );
             if let Some(field) = field {
-                label = label.child(note(field.data_type.clone()).truncate())
+                label = label.child(
+                    row()
+                        .gap_1()
+                        .child(note(field.data_type.clone()).truncate())
+                        .when(!dirty && self.page.missing(self.row, col), |r| {
+                            r.child(note(tr("必填")).flex_shrink_0().text_color(warning()))
+                        }),
+                )
             }
             let input = if let Some(input) = editing {
                 div().flex_1().child(
@@ -63,7 +76,7 @@ impl Records {
                     .child(input)
                     .child(
                         row()
-                            .w(px(99.))
+                            .w(px(if references { 99. } else { 64. }))
                             .gap_1()
                             .justify_end()
                             .when(fk && editing.is_some(), |r| {
@@ -134,7 +147,8 @@ impl Records {
             .when(offset > 0, |r| {
                 r.child(note(tf!("第 {} 行", "Row {}", offset + row + 1)))
             });
-        if self.page.drafts.deletions.contains_key(&(offset + row)) {
+        let deleted = self.page.deleted(row);
+        if deleted {
             r = r.child(note(tr("已标记删除")).text_color(danger()));
         } else if row >= self.page.set.rows.len() {
             r = r.child(note(tr("新记录")).text_color(accent()));
@@ -149,9 +163,13 @@ impl Records {
                         .on_click(cx.listener(|s, _, w, cx| s.insert_new_row(w, cx))),
                 )
                 .child(
-                    tool("record-delete-row", I::Trash, tr("删除记录"))
-                        .disabled(self.busy)
-                        .on_click(cx.listener(|s, _, _, cx| s.delete_current_row(cx))),
+                    if deleted {
+                        tool("record-delete-row", I::Undo2, tr("取消删除记录"))
+                    } else {
+                        tool("record-delete-row", I::Trash, tr("删除记录"))
+                    }
+                    .disabled(self.busy)
+                    .on_click(cx.listener(|s, _, w, cx| s.delete_current_row(w, cx))),
                 )
                 .child(separator())
             })
@@ -197,7 +215,11 @@ impl Render for Records {
                         r.child(
                             tool(
                                 "toggle-record-find",
-                                I::Search,
+                                if self.find.open {
+                                    I::ArrowLeft
+                                } else {
+                                    I::Search
+                                },
                                 if self.find.open {
                                     tr("返回表单")
                                 } else {
@@ -226,12 +248,14 @@ impl Render for Records {
         if let Some(error) = &self.error {
             body = body.child(
                 div()
+                    .id("record-error")
+                    .flex_shrink_0()
                     .max_h(px(64.))
                     .bg(faint_danger())
                     .px_4()
                     .py_2()
                     .text_color(danger())
-                    .overflow_y_scrollbar()
+                    .overflow_y_scroll()
                     .child(error.clone()),
             );
         } else if let Some(status) = &self.status {
@@ -283,6 +307,9 @@ impl Render for Records {
                     "Changes: {} · preview and commit them in the table after staging",
                     self.changes.len()
                 )
+            } else if self.find.open {
+                // The hints below are about the fields of the form.
+                String::new()
             } else if self.page.writable {
                 tr(r"输入 NULL 设为空值，输入 \NULL 保存同名文本。").into()
             } else {
@@ -291,22 +318,33 @@ impl Render for Records {
             footer = footer
                 .child(note(text).flex_1().truncate())
                 .child(
-                    tool("cancel-record", I::X, tr("取消"))
-                        .on_click(cx.listener(|s, _, _, cx| s.close(cx))),
-                )
-                .child(
-                    action_btn(
-                        "accept-record",
-                        if self.dirty() { I::Check } else { I::Table2 },
+                    tool(
+                        "cancel-record",
+                        I::X,
                         if self.dirty() {
-                            tr("暂存到表格")
+                            tr("取消")
                         } else {
-                            tr("定位到表格")
+                            tr("关闭")
                         },
                     )
-                    .disabled(self.busy)
-                    .on_click(cx.listener(|s, _, w, cx| s.accept(w, cx))),
-                );
+                    .on_click(cx.listener(|s, _, _, cx| s.close(cx))),
+                )
+                // The search has its own main button until there is something to stage.
+                .when(self.dirty() || !self.find.open, |footer| {
+                    footer.child(
+                        action_btn(
+                            "accept-record",
+                            if self.dirty() { I::Check } else { I::Table2 },
+                            if self.dirty() {
+                                tr("暂存到表格")
+                            } else {
+                                tr("定位到表格")
+                            },
+                        )
+                        .disabled(self.busy)
+                        .on_click(cx.listener(|s, _, w, cx| s.accept(w, cx))),
+                    )
+                });
         }
         body.child(footer)
     }

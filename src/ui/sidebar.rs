@@ -1,15 +1,30 @@
+use std::{path::Path as FilePath, time::Duration};
+
+use chrono::{Local, NaiveDate, NaiveDateTime};
+use gpui_kit::component::tooltip::Tooltip;
+
 use super::*;
 use crate::{
     engine::{DataModel, PLAIN},
-    i18n::{by_locale, tf, tr},
+    i18n::{by_locale, count_text, tf, tr},
+    studio::object::Kind,
 };
+
+/// How long the second click of a double click may take.
+const DOUBLE_CLICK: Duration = Duration::from_millis(500);
 
 impl Render for SidebarDockPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let content = self
             .workspace
             .update(cx, |s, cx| {
-                s.sidebar(&self.object_scroll, &mut self.tree, window, cx)
+                s.sidebar(
+                    &self.object_scroll,
+                    &mut self.connections,
+                    &mut self.tree,
+                    window,
+                    cx,
+                )
             })
             .unwrap_or_else(|_| div().into_any_element());
         motion::panel_enter(
@@ -20,6 +35,68 @@ impl Render for SidebarDockPanel {
             cx,
         )
     }
+}
+
+/// The scroll position of the connections above the object tree.
+#[derive(Debug, Default)]
+pub(super) struct ConnectionList {
+    scroll: ScrollHandle,
+    /// The connection last brought into view, so that only a switch moves the list.
+    revealed: Option<String>,
+}
+
+impl ConnectionList {
+    /// Brings `row` into view when `active` is not the connection shown before.
+    fn reveal(&mut self, active: Option<&str>, row: Option<usize>) {
+        if self.revealed.as_deref() == active {
+            return;
+        }
+        self.revealed = active.map(ToOwned::to_owned);
+        if let Some(row) = row {
+            self.scroll.scroll_to_item(row);
+        }
+    }
+}
+
+/// Splits a stored local time into a day as people name it and the time of that day.
+fn moment(stored: &str, today: NaiveDate) -> (SharedString, String) {
+    let Ok(time) = NaiveDateTime::parse_from_str(stored, "%Y-%m-%d %H:%M:%S") else {
+        return (stored.to_owned().into(), String::new());
+    };
+    let day = time.date();
+    let name = if day == today {
+        tr("今天").into()
+    } else if day.succ_opt() == Some(today) {
+        tr("昨天").into()
+    } else {
+        day.format("%Y-%m-%d").to_string().into()
+    };
+    (name, time.format("%H:%M").to_string())
+}
+
+/// The start of a query, short enough to read in a tooltip.
+fn sql_excerpt(sql: &str) -> String {
+    const LINES: usize = 12;
+    const CHARS: usize = 600;
+    let sql = sql.trim();
+    let lines = sql.lines().take(LINES).collect::<Vec<_>>().join("\n");
+    let mut excerpt = lines.chars().take(CHARS).collect::<String>();
+    if excerpt.len() < lines.len() || sql.lines().count() > LINES {
+        excerpt.push_str(" …");
+    }
+    excerpt
+}
+
+/// Names a section of the history list.
+fn list_heading(label: impl Into<SharedString>) -> Div {
+    div()
+        .flex_shrink_0()
+        .pl_2()
+        .pt_2()
+        .pb_1()
+        .text_xs()
+        .text_color(muted())
+        .child(label.into())
 }
 
 #[derive(Clone, Copy)]
@@ -74,6 +151,20 @@ fn move_cursor(nodes: &[Node], current: Option<usize>, down: bool) -> Option<usi
     }
 }
 
+/// The row to scroll to so that `row` is in view: one further, because the edge of the list fades.
+fn row_past(row: usize, count: usize, scroll: &UniformListScrollHandle) -> usize {
+    let state = scroll.0.borrow();
+    let above = state.last_item_size.is_some_and(|size| {
+        let height = size.contents.height / count.max(1) as f32;
+        height * row as f32 <= -state.base_handle.offset().y
+    });
+    if above {
+        row.saturating_sub(1)
+    } else {
+        (row + 1).min(count.saturating_sub(1))
+    }
+}
+
 // SidebarDockPanel observes the whole workspace, including grid scrolling.
 // Rebuild the projection only if the catalog or the visible groups changed.
 #[derive(PartialEq, Eq)]
@@ -91,9 +182,29 @@ struct TreeKey {
 pub(super) struct TreeCache {
     key: Option<TreeKey>,
     nodes: Rc<Vec<Node>>,
+    /// The table last brought into view, and whether the card below the list was there.
+    revealed: Option<(String, bool)>,
 }
 
 impl TreeCache {
+    /// The row to scroll to when the open table changes, or when the card takes room from the list.
+    fn reveal(
+        &mut self,
+        table: Option<&str>,
+        card: bool,
+        scroll: &UniformListScrollHandle,
+    ) -> Option<usize> {
+        let now = table.map(|table| (table.to_owned(), card));
+        if self.revealed == now {
+            return None;
+        }
+        self.revealed = now;
+        let row = self.nodes.iter().position(|node| {
+            node.can_open() && matches!(node, Node::Object(_, name) if Some(name.as_str()) == table)
+        })?;
+        Some(row_past(row, self.nodes.len(), scroll))
+    }
+
     fn visible(&mut self, workspace: &Workspace, filter: String) -> Rc<Vec<Node>> {
         let key = TreeKey {
             kind: workspace
@@ -209,6 +320,18 @@ impl TreeKey {
     }
 }
 
+/// A command for the table that is named at the bottom of the sidebar.
+fn table_command(id: &'static str, label: &'static str) -> Button {
+    Button::new(id)
+        .ghost()
+        .xsmall()
+        .h(px(22.))
+        .px_1()
+        .text_size(px(11.))
+        .text_color(subtext())
+        .label(label)
+}
+
 impl Workspace {
     pub(super) fn search_objects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.session.active.is_none() {
@@ -239,10 +362,14 @@ impl Workspace {
     fn sidebar(
         &self,
         scroll: &UniformListScrollHandle,
+        shown: &mut ConnectionList,
         tree: &mut TreeCache,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        // In a low window the object tree needs the height more than what surrounds it.
+        let window_height = window.viewport_size().height;
+        let low = window_height < px(700.);
         let history = self.sidebar_history_tab;
         let trailing = if !history {
             icon_btn("refresh-objects", I::RefreshCw, tr("刷新数据库对象"))
@@ -297,8 +424,15 @@ impl Workspace {
         }
         let mut sidebar = column().flex_1().min_h_0().overflow_hidden();
         let active = self.session.active.as_ref().map(|a| &a.config);
-        let mut connections = column().gap_1().py_2().px_2();
+        let mut connections = column().gap_1().px_2();
         let entries = connection_tree(&self.configs, &self.collapsed_connection_folders);
+        let active_row = active.and_then(|active| {
+            entries.iter().position(|entry| {
+                matches!(entry, ConnectionEntry::Item { index, .. }
+                    if self.configs.get(*index).is_some_and(|c| c.id == active.id))
+            })
+        });
+        shown.reveal(active.map(|active| active.id.as_str()), active_row);
         for entry in entries {
             match entry {
                 ConnectionEntry::Folder {
@@ -350,7 +484,7 @@ impl Workspace {
                     let label = if self.is_opening(&c.id) {
                         tr("正在连接…").to_owned()
                     } else if let Some(error) = failure {
-                        tf!("连接失败 · {error}", "Connection failed · {error}")
+                        one_line(&tf!("连接失败 · {error}", "Connection failed · {error}"))
                     } else if session.is_some_and(|session| session.is_running) {
                         tr("正在执行查询…").to_owned()
                     } else if c.is_demo {
@@ -399,13 +533,16 @@ impl Workspace {
                                     .child(
                                         row()
                                             .gap_2()
-                                            .child(
+                                            .child(readable(
                                                 div()
                                                     .truncate()
                                                     .font_semibold()
                                                     .text_size(px(13.))
                                                     .child(c.name.clone()),
-                                            )
+                                                ("connection-name", i.to_string()),
+                                                &c.name,
+                                                140.,
+                                            ))
                                             .when(session.is_some() || c.color.is_some(), |r| {
                                                 r.child(dot(connection_color(c)))
                                             }),
@@ -454,17 +591,47 @@ impl Workspace {
                 }
             }
         }
+        let height = match (active.is_some(), low) {
+            (false, _) => px(364.),
+            (_, true) => px(108.),
+            // A taller window has room for more connections above the object tree.
+            _ => (window_height * 0.26).clamp(px(163.), px(300.)),
+        };
         sidebar = sidebar.child(
             div()
-                .max_h(px(if active.is_some() { 179. } else { 380. }))
+                .relative()
                 .flex_shrink_0()
-                .child(connections.overflow_y_scrollbar()),
+                .py_2()
+                .child(
+                    div()
+                        .relative()
+                        .child(
+                            connections
+                                .id("connection-list")
+                                .max_h(height)
+                                .overflow_y_scroll()
+                                .track_scroll(&shown.scroll),
+                        )
+                        .child(scroll_fade_around(&shown.scroll, active_row, panel())),
+                )
+                .vertical_scrollbar(&shown.scroll),
         );
         sidebar = if let Some(config) = active {
             let input = &self.fields.object_filter;
             let filter = input.read(cx).value().to_string();
             let searching = !filter.trim().is_empty() && input.focus_handle(cx).is_focused(window);
             let nodes = tree.visible(self, filter);
+            let card = self.object_info_strip(low, cx);
+            if let Some(row) = tree.reveal(self.open_object(), card.is_some(), scroll) {
+                let scroll = scroll.clone();
+                // The second click of a double click must not land on another table.
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(DOUBLE_CLICK).await;
+                    scroll.scroll_to_item(row, ScrollStrategy::Nearest);
+                    let _ = this.update(cx, |_, cx| cx.notify());
+                })
+                .detach();
+            }
             let cursor = self
                 .object_cursor
                 .filter(|&i| nodes.get(i).is_some_and(Node::can_open))
@@ -541,7 +708,10 @@ impl Workspace {
                                             return;
                                         };
                                         s.object_cursor = Some(next);
-                                        list_scroll.scroll_to_item(next, ScrollStrategy::Nearest);
+                                        list_scroll.scroll_to_item(
+                                            row_past(next, nodes.len(), &list_scroll),
+                                            ScrollStrategy::Nearest,
+                                        );
                                         cx.notify();
                                     }
                                     "enter" => {
@@ -628,7 +798,7 @@ impl Workspace {
                         ),
                 )
                 .child(list)
-                .when_some(self.object_info_strip(cx), |s, card| s.child(card))
+                .children(card)
         } else {
             sidebar.child(div().flex_1())
         };
@@ -767,15 +937,9 @@ impl Workspace {
         )
     }
 
-    fn object_list(
-        &self,
-        nodes: Rc<Vec<Node>>,
-        cursor: Option<usize>,
-        scroll: &UniformListScrollHandle,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let selected_table = self
-            .query_tabs
+    /// The table or view of the tab in front, when it is in the database of the sidebar.
+    fn open_object(&self) -> Option<&str> {
+        self.query_tabs
             .get(self.active_tab_index)
             .and_then(QueryTab::object)
             .filter(|(source, _)| {
@@ -784,7 +948,17 @@ impl Workspace {
                     .as_ref()
                     .is_some_and(|a| source.matches(&a.config))
             })
-            .map(|(_, table)| table.to_owned());
+            .map(|(_, table)| table)
+    }
+
+    fn object_list(
+        &self,
+        nodes: Rc<Vec<Node>>,
+        cursor: Option<usize>,
+        scroll: &UniformListScrollHandle,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let selected_table = self.open_object().map(ToOwned::to_owned);
         let owner = cx.entity();
         let model = self
             .session
@@ -886,37 +1060,39 @@ impl Workspace {
                                                     s.show_tool_target(
                                                         studio::Page::Objects,
                                                         None,
-                                                        Some((
-                                                            crate::studio::object::Kind::View,
-                                                            String::new(),
-                                                        )),
+                                                        Some(studio::Target::create(Kind::View)),
                                                         w,
                                                         cx,
                                                     )
                                                 },
                                             ));
                                         }
-                                        Group::Index | Group::Function => {
-                                            let target_kind = if matches!(group, Group::Index) {
-                                                crate::studio::object::Kind::Index
-                                            } else {
-                                                crate::studio::object::Kind::Function
-                                            };
-                                            menu = menu.item(item(
+                                        Group::Index => {
+                                            menu = Self::object_group_items(
+                                                menu,
                                                 &header_owner,
-                                                tr("打开对象设计器"),
-                                                I::Boxes,
-                                                move |s, w, cx| {
-                                                    s.show_tool_target(
-                                                        studio::Page::Objects,
-                                                        None,
-                                                        Some((target_kind, String::new())),
-                                                        w,
-                                                        cx,
-                                                    )
-                                                },
-                                            ));
+                                                Kind::Index,
+                                                tr("新建索引"),
+                                                cx,
+                                            );
                                         }
+                                        Group::Function => {
+                                            menu = Self::object_group_items(
+                                                menu,
+                                                &header_owner,
+                                                Kind::Function,
+                                                tr("新建函数"),
+                                                cx,
+                                            );
+                                        }
+                                    }
+                                    if menu.is_empty() {
+                                        return menu.item(item(
+                                            &header_owner,
+                                            tr("刷新对象目录"),
+                                            I::RefreshCw,
+                                            |s, _, cx| s.refresh_objects(cx),
+                                        ));
                                     }
                                     menu.separator().item(item(
                                         &header_owner,
@@ -932,6 +1108,8 @@ impl Workspace {
                         let pointed = cursor == Some(ix);
                         let current = cursor.is_none() && selected_table.as_ref() == Some(name);
                         let is_view = matches!(group, Group::View);
+                        let materialized =
+                            is_view && owner.read(app).session.materialized_views.contains(name);
                         let clickable = matches!(group, Group::Table | Group::View);
                         let name = name.clone();
                         let menu_name = name.clone();
@@ -956,8 +1134,8 @@ impl Workspace {
                             .child(
                                 glyph(
                                     match (model, group) {
-                                        (Some(DataModel::Document), Group::Table) => I::Braces,
-                                        (Some(DataModel::KeyValue), Group::Table) => I::KeyRound,
+                                        (_, Group::Table) => object_icon(model, false),
+                                        (_, Group::View) if materialized => I::Layers,
                                         _ => group.icon(),
                                     },
                                     14.,
@@ -968,7 +1146,12 @@ impl Workspace {
                                     muted()
                                 }),
                             )
-                            .child(div().truncate().flex_1().child(name.clone()))
+                            .child(readable(
+                                div().truncate().flex_1().child(name.clone()),
+                                ("object-name", ix.to_string()),
+                                &name,
+                                155.,
+                            ))
                             .when(
                                 clickable
                                     && owner
@@ -986,15 +1169,16 @@ impl Workspace {
                             });
                         if !clickable {
                             let ty = if matches!(group, Group::Function) {
-                                crate::studio::object::Kind::Function
+                                Kind::Function
                             } else {
-                                crate::studio::object::Kind::Index
+                                Kind::Index
                             };
-                            let supported =
-                                owner.read(app).session.active.as_ref().is_some_and(|a| {
-                                    crate::studio::object::Kind::available(&a.config.kind)
-                                        .contains(&ty)
-                                });
+                            let supported = owner
+                                .read(app)
+                                .session
+                                .active
+                                .as_ref()
+                                .is_some_and(|a| Kind::available(&a.config.kind).contains(&ty));
                             if !supported {
                                 return row.into_any_element();
                             }
@@ -1004,14 +1188,11 @@ impl Workspace {
                                 .hover(|r| r.bg(hover()).text_color(ink()))
                                 .on_click(move |_, w, app| {
                                     owner.update(app, |s, cx| {
-                                        s.show_tool_target(
-                                            studio::Page::Objects,
-                                            None,
-                                            Some((ty, name.clone())),
-                                            w,
-                                            cx,
-                                        )
+                                        s.show_object(studio::Target::show(ty, name.clone()), w, cx)
                                     })
+                                })
+                                .context_menu(move |menu, _, _| {
+                                    Self::object_menu(menu, &menu_owner, ty, &menu_name)
                                 })
                                 .into_any_element();
                         }
@@ -1056,11 +1237,21 @@ impl Workspace {
             .flex_1()
             .min_h_0()
             .overflow_hidden()
+            .relative()
             .px_2()
             .child(list)
+            .child(scroll_fade(&scroll.0.borrow().base_handle, panel()))
     }
 
-    fn object_info_strip(&self, cx: &mut Context<Self>) -> Option<Div> {
+    /// What the active connection keeps: tables, collections or keys.
+    pub(super) fn data_model(&self) -> Option<DataModel> {
+        self.session
+            .active
+            .as_ref()
+            .map(|active| active.config.kind.info().model)
+    }
+
+    fn object_info_strip(&self, low: bool, cx: &mut Context<Self>) -> Option<Div> {
         let schema = self.schema.lock().clone()?;
         let is_view = self.selected_table_is_view;
         let filtered =
@@ -1070,19 +1261,25 @@ impl Workspace {
             .active
             .as_ref()
             .is_some_and(|active| active.config.kind.engine().design().is_some());
+        let model = self.data_model();
         // Each fact stays whole. The ones that do not fit go to the next line.
         let mut facts = Vec::with_capacity(4);
         if let Some(n) = self.grid_total_rows.filter(|_| !filtered) {
-            facts.push(tf!("{n} 行", "Rows: {n}"));
+            facts.push(tf!("{} 行", "Rows: {}", count_text(n)));
         }
-        facts.push(tf!("{} 列", "Columns: {}", schema.columns.len()));
-        if !is_view {
-            facts.push(tf!("{} 索引", "Indexes: {}", schema.indexes.len()));
-            facts.push(tf!(
-                "{} 外键",
-                "Foreign keys: {}",
-                schema.foreign_keys.len()
-            ));
+        // The columns of a key only say how its value is shown.
+        if model != Some(DataModel::KeyValue) {
+            facts.push(tf!("{} 列", "Columns: {}", schema.columns.len()));
+            if !is_view {
+                facts.push(tf!("{} 索引", "Indexes: {}", schema.indexes.len()));
+            }
+            if !is_view && model != Some(DataModel::Document) && self.has_foreign_keys() {
+                facts.push(tf!(
+                    "{} 外键",
+                    "Foreign keys: {}",
+                    schema.foreign_keys.len()
+                ));
+            }
         }
         let table_name = schema.name.clone();
         let struct_name = table_name.clone();
@@ -1099,7 +1296,7 @@ impl Workspace {
                 .child(
                     row()
                         .gap_2()
-                        .child(glyph(table_icon(is_view), 13.).text_color(accent()))
+                        .child(glyph(object_icon(model, is_view), 13.).text_color(accent()))
                         .child(
                             div()
                                 .flex_1()
@@ -1109,390 +1306,33 @@ impl Workspace {
                                 .child(table_name),
                         )
                         .when(!is_view && designable, |r| {
-                            r.child(
-                                chip("info-design")
-                                    .h(px(22.))
-                                    .px_1()
-                                    .text_size(px(11.))
-                                    .child(tr("设计"))
-                                    .on_click(
-                                        cx.listener(|s, _, w, cx| {
-                                            s.open_ddl_designer(false, w, cx)
-                                        }),
-                                    ),
-                            )
+                            r.child(table_command("info-design", tr("设计")).on_click(
+                                cx.listener(|s, _, w, cx| s.open_ddl_designer(false, w, cx)),
+                            ))
                         })
                         .child(
-                            chip("info-struct")
-                                .h(px(22.))
-                                .px_1()
-                                .text_size(px(11.))
-                                .child(tr("结构"))
-                                .on_click(cx.listener(move |s, _, w, cx| {
+                            table_command("info-struct", tr("结构")).on_click(cx.listener(
+                                move |s, _, w, cx| {
                                     s.open_structure_tab(&struct_name, is_view, w, cx)
-                                })),
+                                },
+                            )),
                         ),
                 )
-                .child(
-                    row()
-                        .flex_wrap()
-                        .gap_x_3()
-                        .text_size(px(11.))
-                        .text_color(muted())
-                        .children(
-                            facts
-                                .into_iter()
-                                .map(|fact| div().flex_shrink_0().child(fact)),
-                        ),
-                ),
+                .when(!low, |c| {
+                    c.child(
+                        row()
+                            .flex_wrap()
+                            .gap_x_3()
+                            .text_size(px(11.))
+                            .text_color(muted())
+                            .children(
+                                facts
+                                    .into_iter()
+                                    .map(|fact| div().flex_shrink_0().child(fact)),
+                            ),
+                    )
+                }),
         )
-    }
-
-    pub(super) fn nosql_menu(
-        mut menu: PopupMenu,
-        owner: &Entity<Self>,
-        kind: &DatabaseKind,
-        table: &str,
-        view: bool,
-    ) -> PopupMenu {
-        use studio::Page;
-        let mut pages = vec![
-            Page::Redis,
-            Page::Channels,
-            Page::RedisBackup,
-            Page::RedisDiagnostics,
-            Page::Documents,
-            Page::MongoDesign,
-            Page::GridFs,
-            Page::Mongo,
-            Page::Profile,
-            Page::Charts,
-        ];
-        if !view {
-            pages.push(Page::MongoBackup)
-        }
-        for page in pages.into_iter().filter(|p| p.supported(kind)) {
-            let (label, icon, _) = page.info();
-            let name = table.to_owned();
-            menu = menu.item(item(owner, label, icon, move |s, w, cx| {
-                s.show_tool(page, Some(name.clone()), w, cx)
-            }))
-        }
-        let copy = table.to_owned();
-        menu = menu
-            .separator()
-            .item(item(owner, tr("复制名称"), I::Copy, move |_, _, cx| {
-                cx.write_to_clipboard(copy.clone().into())
-            }));
-        if kind.info().model == DataModel::Document {
-            let name = table.to_owned();
-            menu = menu.item(item(
-                owner,
-                tr("生成删除集合命令…"),
-                I::Trash,
-                move |s, w, cx| {
-                    if let Ok(json) =
-                        serde_json::to_string_pretty(&serde_json::json!({"drop":name}))
-                    {
-                        s.open_sql_copy(&json, w, cx)
-                    }
-                },
-            ))
-        }
-        menu
-    }
-
-    fn paste_table_item(menu: PopupMenu, owner: &Entity<Self>, cx: &App) -> PopupMenu {
-        let Some(copied) = owner.read(cx).pasteable_table() else {
-            return menu;
-        };
-        menu.item(item(
-            owner,
-            tf!("粘贴表 {}…", "Paste table {}…", copied.table),
-            I::ClipboardPaste,
-            |s, w, cx| s.paste_table(w, cx),
-        ))
-    }
-
-    fn table_menu(
-        menu: PopupMenu,
-        owner: &Entity<Self>,
-        table: String,
-        view: bool,
-        w: &mut Window,
-        cx: &mut Context<PopupMenu>,
-    ) -> PopupMenu {
-        if let Some(kind) = owner
-            .read(cx)
-            .session
-            .active
-            .as_ref()
-            .map(|a| a.config.kind.clone())
-            && !kind.is_sql()
-        {
-            let data = table.clone();
-            let menu = menu.min_w(px(200.)).label(table.clone()).item(item(
-                owner,
-                tr("打开数据"),
-                I::Table2,
-                move |s, w, cx| s.open_sidebar_table(&data, w, cx),
-            ));
-            let menu = Self::membership_menu(menu, owner, &table, w, cx);
-            return Self::nosql_menu(menu, owner, &kind, &table, view);
-        }
-        let data = table.clone();
-        let structure = table.clone();
-        let design = table.clone();
-        let dup_struct = table.clone();
-        let dup_data = table.clone();
-        let rename_name = table.clone();
-        let copy = table.clone();
-        let ddl = table.clone();
-        let mut menu = menu
-            .min_w(px(192.))
-            .label(table.clone())
-            .item(item(
-                owner,
-                tr("打开数据"),
-                I::Table2,
-                move |s, w, cx| s.open_sidebar_table(&data, w, cx),
-            ))
-            .when(!view, |m| {
-                m.item(item(owner, tr("设计表"), I::Pencil, move |s, w, cx| {
-                    *s.selected_table.lock() = Some(design.clone());
-                    s.selected_table_is_view = false;
-                    s.open_ddl_designer(false, w, cx);
-                }))
-            })
-            .item(item(
-                owner,
-                tr("查看结构与 DDL"),
-                I::Columns3,
-                move |s, w, cx| s.open_structure_tab(&structure, view, w, cx),
-            ))
-            .when(!view, |m| {
-                let d1 = dup_struct.clone();
-                let d2 = dup_data.clone();
-                let rn = rename_name.clone();
-                let copied = dup_struct.clone();
-                let m =
-                    m.separator()
-                        .item(item(owner, tr("复制表"), I::Copy, move |s, _, cx| {
-                            s.copy_table(copied.clone(), cx)
-                        }));
-                Self::paste_table_item(m, owner, cx)
-                    .item(item(
-                        owner,
-                        tr("生成副本 SQL（仅结构）"),
-                        I::Copy,
-                        move |s, w, cx| {
-                            if let Some(active) = &s.session.active {
-                                let ns = active.config.catalog_namespace().to_owned();
-                                let target = format!("{d1}_copy");
-                                if let Ok(sql) = ddl::duplicate_table_sql(
-                                    &active.config.kind,
-                                    &ns,
-                                    &d1,
-                                    &target,
-                                    false,
-                                ) {
-                                    s.open_sql_copy(&sql, w, cx);
-                                }
-                            }
-                        },
-                    ))
-                    .item(item(
-                        owner,
-                        tr("生成副本 SQL（结构与数据）"),
-                        I::CopyPlus,
-                        move |s, w, cx| {
-                            if let Some(active) = &s.session.active {
-                                let ns = active.config.catalog_namespace().to_owned();
-                                let target = format!("{d2}_copy");
-                                if let Ok(sql) = ddl::duplicate_table_sql(
-                                    &active.config.kind,
-                                    &ns,
-                                    &d2,
-                                    &target,
-                                    true,
-                                ) {
-                                    s.open_sql_copy(&sql, w, cx);
-                                }
-                            }
-                        },
-                    ))
-                    .item(item(
-                        owner,
-                        tr("重命名表…"),
-                        I::PencilLine,
-                        move |s, w, cx| {
-                            s.show_tool_target(
-                                studio::Page::Objects,
-                                Some(rn.clone()),
-                                Some((crate::studio::object::Kind::Table, rn.clone())),
-                                w,
-                                cx,
-                            )
-                        },
-                    ))
-            });
-        menu = Self::membership_menu(menu, owner, &table, w, cx)
-            .submenu_with_icon(
-                Some(glyph(I::LayoutGrid, 15.)),
-                tr("数据库工具"),
-                w,
-                cx,
-                {
-                    let owner = owner.clone();
-                    let name = table.clone();
-                    move |mut submenu, _, cx| {
-                        use studio::Page;
-                        let Some(db) = owner
-                            .read(cx)
-                            .session
-                            .active
-                            .as_ref()
-                            .map(|a| a.config.kind.clone())
-                        else {
-                            return submenu;
-                        };
-                        let mut list = vec![
-                            Page::Mongo,
-                            Page::Documents,
-                            Page::MongoDesign,
-                            Page::GridFs,
-                            Page::Query,
-                            Page::Objects,
-                            Page::Model,
-                            Page::Profile,
-                            Page::Charts,
-                            Page::Search,
-                        ];
-                        if !view {
-                            list.extend([
-                                Page::MongoBackup,
-                                Page::Transfer,
-                                Page::Bulk,
-                                Page::Compare,
-                                Page::Synthesis,
-                                Page::Maintenance,
-                            ]);
-                        }
-                        for page in list.into_iter().filter(|p| p.supported(&db)) {
-                            let (label, icon, _) = page.info();
-                            let name = name.clone();
-                            submenu = submenu.item(item(&owner, label, icon, move |s, w, cx| {
-                                let target = (page == Page::Objects).then(|| {
-                                    use crate::studio::object::Kind;
-                                    (if view { Kind::View } else { Kind::Table }, name.clone())
-                                });
-                                s.show_tool_target(page, Some(name.clone()), target, w, cx)
-                            }));
-                        }
-                        submenu
-                    }
-                },
-            )
-            .submenu_with_icon(Some(glyph(I::Sparkles, 15.)), tr("AI 助手"), w, cx, {
-                let owner = owner.clone();
-                let name = table.clone();
-                move |mut submenu, _, _| {
-                    for (label, action) in [
-                        (tr("补充注释…"), tr("补充注释")),
-                        (tr("生成样例数据…"), tr("生成样例数据")),
-                        (tr("审查表结构…"), tr("设计表结构")),
-                    ] {
-                        let name = name.clone();
-                        submenu =
-                            submenu.item(item(&owner, label, I::Sparkles, move |s, w, cx| {
-                                s.ask_assistant(
-                                    studio::Preset {
-                                        action,
-                                        tables: vec![name.clone()],
-                                        question: String::new(),
-                                        with_sql: false,
-                                    },
-                                    w,
-                                    cx,
-                                )
-                            }));
-                    }
-                    submenu
-                }
-            })
-            .separator()
-            .item(item(owner, tr("复制名称"), I::Copy, move |_, _, cx| {
-                cx.write_to_clipboard(copy.clone().into())
-            }))
-            .item(item(
-                owner,
-                tr("复制 DDL"),
-                I::FileCode,
-                move |s, _, cx| s.copy_definition(ddl.clone(), view, cx),
-            ))
-            .separator();
-        menu = menu.submenu_with_icon(Some(glyph(I::Download, 15.)), tr("导出整表"), w, cx, {
-            let table = table.clone();
-            let owner = owner.clone();
-            move |menu, _, cx| Self::table_export_options(&owner, &table, menu, cx)
-        });
-        if !view {
-            let truncate = table.clone();
-            menu = menu
-                .separator()
-                .item(
-                    item(owner, tr("清空表…"), I::Eraser, move |s, _, cx| {
-                        s.confirm_table_action(truncate.clone(), false, cx)
-                    })
-                    .danger(),
-                )
-                .item(
-                    item(owner, tr("删除表…"), I::Trash, move |s, _, cx| {
-                        s.confirm_table_action(table.clone(), true, cx)
-                    })
-                    .danger(),
-                );
-        }
-        menu
-    }
-
-    fn copy_definition(&self, table: String, view: bool, cx: &mut Context<Self>) {
-        let Some(active) = self.session.active.clone() else {
-            return;
-        };
-        let db = if active.config.kind.info().switches_schema() {
-            active.config.schema.clone().unwrap_or_default()
-        } else {
-            database_name(&active.config).to_owned()
-        };
-        let runtime = self.runtime.clone();
-        cx.spawn(async move |this, cx| {
-            let result = runtime
-                .run(async move {
-                    if view {
-                        active.driver.describe_view(&db, &table).await
-                    } else {
-                        active
-                            .driver
-                            .describe_table(&db, &table)
-                            .await
-                            .map(|s| s.ddl)
-                    }
-                })
-                .await
-                .and_then(|r| r);
-            let _ = this.update(cx, |s, cx| {
-                *s.notice.lock() = match result {
-                    Ok(ddl) => {
-                        cx.write_to_clipboard(ddl.into());
-                        tr("已复制 DDL").into()
-                    }
-                    Err(e) => tf!("无法读取 DDL · {e}", "Cannot read the DDL · {e}"),
-                };
-                cx.notify();
-            });
-        })
-        .detach();
     }
 
     pub(super) fn open_sql_copy(&mut self, sql: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -1547,6 +1387,97 @@ impl Workspace {
             self.open_sql_copy(snippet, w, cx);
         }
     }
+    /// One query that ran, with `time` as the heading above it leaves it.
+    fn history_row(&self, entry: &HistoryEntry, time: String, cx: &Context<Self>) -> Stateful<Div> {
+        let id = entry.id;
+        let marked = entry.favorite;
+        let sql = entry.sql.clone();
+        let (outcome_color, outcome) = outcome_label(&entry.status, entry.rows);
+        let title = sql
+            .lines()
+            .find(|line| !line.trim().starts_with("--") && !line.trim().is_empty())
+            .unwrap_or(&sql)
+            .to_owned();
+        let source = if matches!(entry.database.as_str(), "" | ":memory:") {
+            entry.connection.clone()
+        } else {
+            // A database file is known by its name, not by its folders.
+            let database = FilePath::new(&entry.database)
+                .file_name()
+                .map_or(entry.database.as_str().into(), |name| {
+                    name.to_string_lossy()
+                });
+            format!("{} / {database}", entry.connection)
+        };
+        // What the row cuts stays readable here.
+        let language = self.session.language();
+        let excerpt = SharedString::from(sql_excerpt(&sql));
+        let hint = SharedString::from(format!("{source} · {}", entry.created_at));
+        let facts = format!(
+            "{outcome} · {} · {source}",
+            duration_label(entry.elapsed_ms)
+        );
+        column()
+            .id(format!("history-{id}"))
+            .map(pressable)
+            .flex_shrink_0()
+            .px_2()
+            .py_1p5()
+            .gap(px(2.))
+            .cursor_pointer()
+            .rounded(px(7.))
+            .hover(|s| s.bg(hover()))
+            .tooltip(move |window, cx| {
+                let (hint, excerpt) = (hint.clone(), excerpt.clone());
+                Tooltip::element(move |_, _| {
+                    let sql = SqlText::new(("history-sql", id as u64), language, excerpt.clone());
+                    column()
+                        .max_w(px(460.))
+                        .py_1()
+                        .gap(px(6.))
+                        .child(div().text_size(px(12.)).text_color(ink()).child(sql))
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(muted())
+                                .child(hint.clone()),
+                        )
+                })
+                .build(window, cx)
+            })
+            .child(
+                row()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex_1()
+                            .truncate()
+                            .font_medium()
+                            .text_size(px(13.))
+                            .child(title),
+                    )
+                    .child(
+                        icon_btn(format!("star-{id}"), I::Star, tr("收藏或取消收藏"))
+                            .size(px(22.))
+                            .when(marked, |b| b.text_color(warning()))
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                cx.stop_propagation();
+                                s.edit_history(move |state| state.set_favorite(id, !marked), cx);
+                            })),
+                    ),
+            )
+            .child(
+                row()
+                    .gap(px(5.))
+                    .text_size(px(11.))
+                    .text_color(muted())
+                    .child(dot(outcome_color))
+                    .child(div().flex_1().min_w_0().truncate().child(facts))
+                    .child(div().flex_shrink_0().child(time)),
+            )
+            .on_click(cx.listener(move |s, _, w, cx| s.open_sql_copy(&sql, w, cx)))
+    }
+
     fn history_sidebar(&self, cx: &mut Context<Self>) -> Div {
         let favorites = self.history_favorites_only;
         let entries = if favorites {
@@ -1561,32 +1492,60 @@ impl Workspace {
             .filter(|entry| !favorites || fuzzy_match(&query, &entry.sql))
             .collect::<Vec<_>>();
         let empty = entries.is_empty();
+        let today = Local::now().date_naive();
+        let mut runs = Vec::with_capacity(entries.len());
+        let mut last_day = None;
+        for entry in entries {
+            let (day, time) = moment(&entry.created_at, today);
+            let time = if favorites {
+                // Favorites are few and from any day, so each says its own.
+                day.to_string()
+            } else {
+                if last_day.as_ref() != Some(&day) {
+                    runs.push(list_heading(day.clone()).into_any_element());
+                    last_day = Some(day);
+                }
+                time
+            };
+            runs.push(self.history_row(entry, time, cx).into_any_element());
+        }
         let active_kind = self.session.active.as_ref().map(|a| &a.config.kind);
-        let builtins =
-            builtin_snippets(active_kind)
-                .iter()
-                .enumerate()
-                .map(|(i, &(title, sql))| {
-                    let insert_sql = sql.to_owned();
-                    let open_sql = sql.to_owned();
-                    chip(("builtin-snippet", i))
-                        .w_full()
-                        .h(px(34.))
-                        .child(glyph(I::FileCode, 13.).text_color(muted()))
-                        .child(div().flex_1().min_w_0().truncate().child(tr(title)))
-                        .child(
-                            icon_btn(("open-builtin-snippet", i), I::Plus, tr("在新标签页打开"))
-                                .size(px(21.))
-                                .on_click(cx.listener(move |s, _, w, cx| {
-                                    cx.stop_propagation();
-                                    s.open_sql_copy(&open_sql, w, cx);
-                                })),
-                        )
+        let needle = query.trim().to_lowercase();
+        let wanted = |title: &str, sql: &str| {
+            title.to_lowercase().contains(&needle) || sql.to_lowercase().contains(&needle)
+        };
+        let templates = builtin_snippets(active_kind)
+            .iter()
+            .enumerate()
+            .filter(|(_, (title, sql))| wanted(tr(title), sql))
+            .collect::<Vec<_>>();
+        let saved = self
+            .snippet_entries
+            .iter()
+            .filter(|snippet| wanted(&snippet.name, &snippet.sql))
+            .collect::<Vec<_>>();
+        let (has_templates, has_saved) = (!templates.is_empty(), !saved.is_empty());
+        let builtins = templates.into_iter().map(|(i, &(title, sql))| {
+            let insert_sql = sql.to_owned();
+            let open_sql = sql.to_owned();
+            chip(("builtin-snippet", i))
+                .w_full()
+                .h(px(34.))
+                .child(glyph(I::FileCode, 13.).text_color(muted()))
+                .child(div().flex_1().min_w_0().truncate().child(tr(title)))
+                .child(
+                    icon_btn(("open-builtin-snippet", i), I::Plus, tr("在新标签页打开"))
+                        .size(px(21.))
                         .on_click(cx.listener(move |s, _, w, cx| {
-                            s.insert_snippet_at_cursor(&insert_sql, w, cx);
-                        }))
-                });
-        let snippets = self.snippet_entries.iter().map(|snippet| {
+                            cx.stop_propagation();
+                            s.open_sql_copy(&open_sql, w, cx);
+                        })),
+                )
+                .on_click(cx.listener(move |s, _, w, cx| {
+                    s.insert_snippet_at_cursor(&insert_sql, w, cx);
+                }))
+        });
+        let snippets = saved.into_iter().map(|snippet| {
             let name = snippet.name.clone();
             let insert_sql = snippet.sql.clone();
             let open_sql = snippet.sql.clone();
@@ -1598,13 +1557,21 @@ impl Workspace {
                     column()
                         .flex_1()
                         .min_w_0()
-                        .child(div().truncate().child(name.clone()))
+                        .child(readable(
+                            div().truncate().child(name.clone()),
+                            ("snippet-name", name.clone()),
+                            &name,
+                            125.,
+                        ))
                         .child(
                             div()
                                 .text_color(muted())
                                 .text_size(px(11.))
                                 .truncate()
-                                .child(snippet.updated_at.clone()),
+                                .child({
+                                    let (day, time) = moment(&snippet.updated_at, today);
+                                    format!("{day} {time}")
+                                }),
                         ),
                 )
                 .child(
@@ -1632,119 +1599,35 @@ impl Workspace {
                     s.insert_snippet_at_cursor(&insert_sql, w, cx);
                 }))
         });
-        let list = column()
-            .gap_1()
-            .px_2()
-            .pb_2()
-            .when(!self.snippet_entries.is_empty(), |list| {
-                list.child(
-                    div()
-                        .pl_2()
-                        .py_1()
-                        .text_xs()
-                        .text_color(muted())
-                        .child(tr("SQL 片段")),
-                )
-                .children(snippets)
-            })
-            .child(
-                div()
-                    .pl_2()
-                    .py_1()
-                    .text_xs()
-                    .text_color(muted())
-                    .child(tr("常用模板")),
-            )
-            .children(builtins)
-            .child(
-                div()
-                    .pl_2()
-                    .py_1()
-                    .text_xs()
-                    .text_color(muted())
-                    .child(if favorites {
+        let list =
+            column()
+                .gap_1()
+                .px_2()
+                .pb_2()
+                .when(has_saved, |list| {
+                    list.child(list_heading(tr("SQL 片段"))).children(snippets)
+                })
+                .when(has_templates, |list| {
+                    list.child(list_heading(tr("常用模板")))
+                })
+                .children(builtins)
+                .when(favorites || empty, |list| {
+                    list.child(list_heading(if favorites {
                         tr("已收藏")
                     } else {
                         tr("最近执行")
-                    }),
-            )
-            .when(empty, |list| {
-                list.child(
-                    div()
-                        .p_3()
-                        .text_xs()
-                        .text_color(muted())
-                        .child(tr("没有查询记录")),
-                )
-            })
-            .children(entries.into_iter().map(|entry| {
-                let id = entry.id;
-                let marked = entry.favorite;
-                let sql = entry.sql.clone();
-                let (outcome_color, outcome) = outcome_label(&entry.status, entry.rows);
-                let title = sql
-                    .lines()
-                    .find(|line| !line.trim().starts_with("--") && !line.trim().is_empty())
-                    .unwrap_or(&sql)
-                    .to_owned();
-                column()
-                    .id(format!("history-{id}"))
-                    .map(pressable)
-                    .flex_shrink_0()
-                    .px_2()
-                    .py_2()
-                    .gap_1()
-                    .cursor_pointer()
-                    .rounded(px(7.))
-                    .hover(|s| s.bg(hover()))
-                    .child(
-                        row()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .truncate()
-                                    .font_medium()
-                                    .text_size(px(13.))
-                                    .child(title),
-                            )
-                            .child(
-                                icon_btn(format!("star-{id}"), I::Star, tr("收藏或取消收藏"))
-                                    .size(px(22.))
-                                    .when(marked, |b| b.text_color(warning()))
-                                    .on_click(cx.listener(move |s, _, _, cx| {
-                                        cx.stop_propagation();
-                                        s.edit_history(
-                                            move |state| state.set_favorite(id, !marked),
-                                            cx,
-                                        );
-                                    })),
-                            ),
-                    )
-                    .child(
-                        row()
-                            .gap_1()
-                            .text_size(px(11.))
-                            .text_color(muted())
-                            .child(dot(outcome_color))
-                            .child(div().truncate().flex_1().child(
-                                if matches!(entry.database.as_str(), "" | ":memory:") {
-                                    entry.connection.clone()
-                                } else {
-                                    format!("{} / {}", entry.connection, entry.database)
-                                },
-                            ))
-                            .child(format!("{outcome} · {}", duration_label(entry.elapsed_ms))),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(muted())
-                            .truncate()
-                            .child(entry.created_at.clone()),
-                    )
-                    .on_click(cx.listener(move |s, _, w, cx| s.open_sql_copy(&sql, w, cx)))
-            }));
+                    }))
+                })
+                .when(empty, |list| {
+                    list.child(div().p_3().text_xs().text_color(muted()).child(
+                        if needle.is_empty() {
+                            tr("没有查询记录")
+                        } else {
+                            tr("没有匹配的记录")
+                        },
+                    ))
+                })
+                .children(runs);
         column()
             .flex_1()
             .overflow_hidden()
@@ -1755,7 +1638,7 @@ impl Workspace {
                         .prefix(glyph(I::Search, 14.).text_color(muted())),
                 ),
             )
-            .child(div().min_h_0().flex_1().child(list.overflow_y_scrollbar()))
+            .child(side_list(list, panel()))
             .child(
                 row()
                     .flex_shrink_0()
@@ -1772,7 +1655,7 @@ impl Workspace {
                                     .get(self.active_tab_index)
                                     .is_some_and(QueryTab::is_sql),
                             )
-                            .on_click(cx.listener(|s, _, _, cx| {
+                            .on_click(cx.listener(|s, _, w, cx| {
                                 let name = s.fields.snippet_name.read(cx).value().to_string();
                                 let Some(tab) =
                                     s.query_tabs.get(s.active_tab_index).filter(|t| t.is_sql())
@@ -1780,7 +1663,7 @@ impl Workspace {
                                     return;
                                 };
                                 let sql = tab.state.read(cx).value().to_string();
-                                s.save_named_snippet(name, sql, cx);
+                                s.save_named_snippet(name, sql, w, cx);
                             })),
                     ),
             )
@@ -1793,7 +1676,41 @@ fn builtin_snippets(kind: Option<&DatabaseKind>) -> &'static [(&'static str, &'s
 
 #[cfg(test)]
 mod tests {
-    use super::{BTreeSet, Group, Node, TreeKey, move_cursor};
+    use anyhow::Context as _;
+    use chrono::NaiveDate;
+
+    use super::{BTreeSet, Group, Node, TreeKey, moment, move_cursor, sql_excerpt, tr};
+
+    #[test]
+    fn test_should_cut_only_a_long_query_for_the_tooltip() {
+        assert_eq!(sql_excerpt("\nSELECT 1;\n"), "SELECT 1;");
+        let tall = sql_excerpt(&"SELECT 1;\n".repeat(20));
+        assert_eq!(tall.lines().count(), 12);
+        assert!(tall.ends_with(" …"));
+        let wide = sql_excerpt(&"字".repeat(700));
+        assert_eq!(wide.chars().count(), 602);
+    }
+
+    #[test]
+    fn test_should_name_the_days_close_to_today() -> anyhow::Result<()> {
+        let day = |y, m, d| NaiveDate::from_ymd_opt(y, m, d).context("a valid day");
+        let today = day(2027, 1, 1)?;
+        let name = |stored: &str| moment(stored, today);
+        assert_eq!(
+            name("2027-01-01 08:05:59"),
+            (tr("今天").into(), "08:05".into())
+        );
+        assert_eq!(
+            name("2026-12-31 23:59:00"),
+            (tr("昨天").into(), "23:59".into())
+        );
+        assert_eq!(
+            name("2026-12-30 10:00:00"),
+            ("2026-12-30".into(), "10:00".into())
+        );
+        assert_eq!(name("unknown"), ("unknown".into(), String::new()));
+        Ok(())
+    }
 
     #[test]
     fn keyboard_search_skips_non_row_objects_and_wraps() {

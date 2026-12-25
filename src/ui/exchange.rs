@@ -7,8 +7,8 @@ use super::*;
 use crate::{
     config::exchange::{Binding, Library, Profile},
     export::StreamFormat,
-    i18n::{tf, tr},
-    import::{FileOptions, FileSettings, Format, TextEncoding},
+    i18n::{by_locale, tf, tr},
+    import::{FileOptions, FileSettings, FixedWidths, Format, TextEncoding},
     local_file::read_prefix,
 };
 
@@ -19,7 +19,10 @@ enum Target {
         create: bool,
     },
     Write {
+        /// The table to export as a whole. Otherwise the rows on screen are exported.
         table: Option<String>,
+        /// The table that the rows on screen are a page of.
+        page_of: Option<String>,
         format: StreamFormat,
     },
 }
@@ -45,6 +48,9 @@ impl FileDialog {
             Target::Read { create: true, .. } => tr("从文件创建表"),
             Target::Read { .. } => tr("导入文件"),
             Target::Write { table: Some(_), .. } => tr("导出整张表"),
+            Target::Write {
+                page_of: Some(_), ..
+            } => tr("导出当前页"),
             Target::Write { .. } => tr("导出当前结果"),
         }
     }
@@ -225,8 +231,17 @@ impl Workspace {
             null_text: Some("NULL".into()),
             ..Default::default()
         };
+        let page_of = self
+            .is_grid_tab()
+            .then(|| self.selected_table.lock().clone())
+            .flatten()
+            .filter(|_| table.is_none());
         self.open_file_dialog(
-            Target::Write { table, format },
+            Target::Write {
+                table,
+                page_of,
+                format,
+            },
             Profile {
                 format: Format::Delimited,
                 options,
@@ -264,6 +279,7 @@ impl Workspace {
             confirm: None,
             sample: Vec::new(),
         });
+        self.overlay_feedback = None;
         *self.notice.lock() = tr("正在读取文件选项…").into();
         cx.notify();
         let runtime = self.runtime.clone();
@@ -342,16 +358,41 @@ impl Workspace {
         }
     }
 
-    fn finish_file_dialog(&mut self, cx: &mut Context<Self>) {
-        let result = self.submit_file(cx);
-        if let Err(e) = result {
-            *self.notice.lock() = tf!(
-                "请检查文件选项 · {e}",
-                "Check the file options · {e}",
-                e = error_text(&e)
-            );
+    fn finish_file_dialog(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.overlay_feedback = None;
+        if let Err(error) = self.submit_file(cx) {
+            self.reject_options(error_text(&error), w, cx);
         }
         cx.notify()
+    }
+
+    /// Shows why the options cannot be used and puts the cursor in the field that is wrong.
+    fn reject_options(&mut self, message: String, w: &mut Window, cx: &mut Context<Self>) {
+        let widths = &self.fields.text_widths;
+        let skip = &self.fields.text_skip;
+        let is_fixed = self.file_dialog.as_ref().is_some_and(|form| form.fixed);
+        let skipped = skip.read(cx).value();
+        let wrong = if is_fixed
+            && widths
+                .read(cx)
+                .value()
+                .trim()
+                .parse::<FixedWidths>()
+                .is_err()
+        {
+            Some(widths)
+        } else if !skipped.trim().is_empty() && skipped.trim().parse::<usize>().is_err() {
+            Some(skip)
+        } else {
+            None
+        };
+        self.invalid_field = wrong.map(Entity::entity_id);
+        if let Some(field) = wrong {
+            let focus = field.read(cx).focus_handle(cx);
+            w.focus(&focus, cx);
+        }
+        self.overlay_feedback = Some(message);
+        cx.notify();
     }
 
     fn submit_file(&mut self, cx: &mut Context<Self>) -> Result<()> {
@@ -372,7 +413,7 @@ impl Workspace {
                 path,
                 create: false,
             } => self.map_import(path, None, profile.options, cx),
-            Target::Write { table, format } => {
+            Target::Write { table, format, .. } => {
                 let options = Some(profile.csv()?);
                 self.file_dialog = None;
                 if let Some(name) = table {
@@ -385,7 +426,7 @@ impl Workspace {
         Ok(())
     }
 
-    fn change_profile(&mut self, remove: bool, cx: &mut Context<Self>) {
+    fn change_profile(&mut self, remove: bool, w: &mut Window, cx: &mut Context<Self>) {
         let name = self.fields.profile_name.read(cx).value().trim().to_string();
         let Some(form) = self.file_dialog.as_mut().filter(|d| !d.waiting) else {
             return;
@@ -405,12 +446,12 @@ impl Workspace {
                     Some(p)
                 }
                 Err(e) => {
-                    *self.notice.lock() = tf!(
+                    let message = tf!(
                         "预设未保存 · {e}",
                         "Preset not saved · {e}",
                         e = error_text(&e)
                     );
-                    cx.notify();
+                    self.reject_options(message, w, cx);
                     return;
                 }
             }
@@ -483,7 +524,7 @@ pub(super) fn with_actions(height: f32, body: Div, actions: Div) -> Div {
 fn group(label: &'static str) -> Div {
     row().gap_3().child(
         div()
-            .w(px(74.))
+            .w(px(by_locale(74., 98.)))
             .flex_shrink_0()
             .text_color(subtext())
             .child(label),
@@ -498,6 +539,7 @@ fn edit(state: &mut Workspace, cx: &mut Context<Workspace>, apply: impl FnOnce(&
     {
         form.confirm = None;
         apply(form);
+        state.overlay_feedback = None;
         cx.notify();
     }
 }
@@ -600,7 +642,7 @@ impl Workspace {
                     },
                 )
                 .disabled(disabled || name.is_empty())
-                .on_click(cx.listener(|s, _, _, cx| s.change_profile(false, cx))),
+                .on_click(cx.listener(|s, _, w, cx| s.change_profile(false, w, cx))),
             )
             .child(
                 tool(
@@ -614,7 +656,7 @@ impl Workspace {
                 )
                 .when(confirm == Some(true), |b| b.text_color(danger()))
                 .disabled(disabled || !can_remove)
-                .on_click(cx.listener(|s, _, _, cx| s.change_profile(true, cx))),
+                .on_click(cx.listener(|s, _, w, cx| s.change_profile(true, w, cx))),
             )
     }
 
@@ -669,18 +711,22 @@ impl Workspace {
             );
             let mut bar = group(tr("文本编码")).child(select);
             if form.profile.format == Format::Delimited {
-                bar = bar
-                    .child(separator())
-                    .child(switch(
-                        "file-split",
-                        tr("分隔符"),
-                        !form.fixed,
-                        cx,
-                        |d| d.fixed = false,
-                    ))
-                    .child(switch("file-fixed", tr("定宽"), form.fixed, cx, |d| {
-                        d.fixed = true
-                    }));
+                bar = bar.child(separator()).children(
+                    [
+                        ("file-split", tr("分隔符"), false),
+                        ("file-fixed", tr("定宽"), true),
+                    ]
+                    .map(|(id, label, fixed)| {
+                        choice_chip(id, form.fixed == fixed)
+                            .h(px(30.))
+                            .border_1()
+                            .border_color(line())
+                            .child(label)
+                            .on_click(
+                                cx.listener(move |s, _, _, cx| edit(s, cx, |d| d.fixed = fixed)),
+                            )
+                    }),
+                );
             }
             body = body.child(bar);
         }
@@ -693,7 +739,11 @@ impl Workspace {
         ) {
             let mut bar = group(tr("数据行")).child(switch(
                 "file-header",
-                tr("首行是列名"),
+                if form.writing() {
+                    tr("首行写入列名")
+                } else {
+                    tr("首行是列名")
+                },
                 !opts.no_header,
                 cx,
                 |d| d.profile.options.no_header = !d.profile.options.no_header,
@@ -701,11 +751,10 @@ impl Workspace {
             if !form.writing() {
                 bar = bar
                     .child(div().text_color(muted()).child(tr("跳过前")))
-                    .child(
-                        div()
-                            .w(px(70.))
-                            .child(text_field(&self.fields.text_skip).aria_label(tr("跳过行数"))),
-                    )
+                    .child(div().w(px(70.)).child(rejected(
+                        text_field(&self.fields.text_skip).aria_label(tr("跳过行数")),
+                        self.field_to_mark() == Some(self.fields.text_skip.entity_id()),
+                    )))
                     .child(div().text_color(muted()).child(tr("行")));
             }
             if matches!(form.target, Target::Read { create: false, .. })
@@ -751,11 +800,10 @@ impl Workspace {
     fn delimited_fields(&self, form: &FileDialog, cx: &mut Context<Self>) -> Div {
         if form.fixed {
             return group(tr("每列宽度"))
-                .child(
-                    div()
-                        .flex_1()
-                        .child(text_field(&self.fields.text_widths).aria_label(tr("每列字符数"))),
-                )
+                .child(div().flex_1().child(rejected(
+                    text_field(&self.fields.text_widths).aria_label(tr("每列字符数")),
+                    self.field_to_mark() == Some(self.fields.text_widths.entity_id()),
+                )))
                 .child(
                     div()
                         .text_xs()
@@ -838,7 +886,7 @@ impl Workspace {
             .read(cx)
             .value()
             .trim()
-            .parse::<import::FixedWidths>()
+            .parse::<FixedWidths>()
             .ok();
         for (index, text) in sample
             .trim_start_matches('\u{feff}')
@@ -913,9 +961,16 @@ impl Workspace {
                 .unwrap_or_default()
                 .to_string_lossy()
                 .into_owned(),
-            Target::Write { table, format } => format!(
+            Target::Write {
+                table,
+                page_of,
+                format,
+            } => format!(
                 "{}  ·  {}",
-                table.as_deref().unwrap_or(tr("查询结果")),
+                table
+                    .as_deref()
+                    .or(page_of.as_deref())
+                    .unwrap_or(tr("查询结果")),
                 format.label()
             ),
         };
@@ -960,6 +1015,7 @@ impl Workspace {
                 .child(
                     Button::new("file-back")
                         .small()
+                        .ghost()
                         .label(tr("取消"))
                         .disabled(busy)
                         .on_click(cx.listener(|s, _, w, cx| s.dismiss_overlay(w, cx))),
@@ -967,7 +1023,7 @@ impl Workspace {
                 .child(
                     action_btn("file-continue", I::ArrowRight, primary)
                         .disabled(busy)
-                        .on_click(cx.listener(|s, _, _, cx| s.finish_file_dialog(cx))),
+                        .on_click(cx.listener(|s, _, w, cx| s.finish_file_dialog(w, cx))),
                 ),
         )
     }

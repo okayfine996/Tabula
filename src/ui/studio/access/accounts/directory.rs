@@ -5,7 +5,9 @@ use crate::i18n::{tf, tr};
 impl Studio {
     pub(super) fn accounts_toolbar(&self, compact: bool, cx: &Context<Self>) -> Div {
         let state = &self.access.native;
-        let mut bar = toolbar();
+        let mut bar = self.page_toolbar();
+        // The filter goes below the realm if they do not fit on one line.
+        let filter_width = if self.narrow_pane() { 150. } else { 0. };
         if let (Some(Realm::Mongo(base)), Some(Realm::Mongo(realm))) =
             (&state.connected, &state.realm)
             && base != "admin"
@@ -14,7 +16,13 @@ impl Studio {
             let vals = origins.to_vec();
             bar = bar.child(choice(
                 "users-realm",
-                if compact { 168. } else { 217. },
+                if self.narrow_pane() {
+                    130.
+                } else if compact {
+                    168.
+                } else {
+                    217.
+                },
                 realm.clone(),
                 vals,
                 cx,
@@ -36,16 +44,20 @@ impl Studio {
         } else if let Some(realm) = &state.realm {
             bar = bar.child(heading(I::ShieldCheck, realm.label()));
         }
-        bar.child(field(&self.access.filter, tr("筛选用户"), 0.))
+        bar.child(field(&self.access.filter, tr("筛选用户"), 0.).min_w(px(filter_width)))
             .child(
                 icon_btn("users-reload", I::RefreshCw, tr("刷新账户目录"))
                     .disabled(self.busy.is_some())
                     .on_click(cx.listener(|s, _, _, cx| s.read_users(None, None, cx))),
             )
             .child(
-                action_btn("users-create", I::Plus, tr("新建用户…"))
-                    .disabled(self.account_locked())
-                    .on_click(cx.listener(|s, _, w, cx| s.start_account(Mode::Create, w, cx))),
+                if self.narrow_pane() {
+                    icon_btn("users-create", I::Plus, tr("新建用户…")).primary()
+                } else {
+                    action_btn("users-create", I::Plus, tr("新建用户…"))
+                }
+                .disabled(self.account_locked())
+                .on_click(cx.listener(|s, _, w, cx| s.start_account(Mode::Create, w, cx))),
             )
     }
 
@@ -111,14 +123,9 @@ impl Studio {
                         cx.notify();
                     })),
             );
-        column()
-            .h_full()
-            .w(if compact { rems(11.5) } else { rems(15.) })
-            .flex_shrink_0()
-            .border_r_1()
-            .border_color(line())
+        self.list_pane(if compact { 184. } else { 240. })
             .child(header)
-            .child(scroll_body(list))
+            .child(side_list(list, paper()))
     }
 
     pub(super) fn user_detail(&self, person: &Account, compact: bool, cx: &Context<Self>) -> Div {
@@ -129,9 +136,14 @@ impl Studio {
             .child(cell(0., person.name.clone()).font_semibold())
             .when(person.protected, |b| b.child(caption(tr("受保护"))))
             .child(
-                tool("users-reset", I::KeyRound, tr("重置密码…"))
-                    .disabled(locked)
-                    .on_click(cx.listener(|s, _, w, cx| s.start_account(Mode::Password, w, cx))),
+                compact_tool(
+                    "users-reset",
+                    I::KeyRound,
+                    tr("重置密码…"),
+                    self.half_width(),
+                )
+                .disabled(locked)
+                .on_click(cx.listener(|s, _, w, cx| s.start_account(Mode::Password, w, cx))),
             )
             .child(
                 icon_btn("users-remove", I::Trash, tr("删除用户…"))
@@ -245,7 +257,8 @@ impl Studio {
         }
         column()
             .flex_1()
-            .h_full()
+            .min_w_0()
+            .min_h_0()
             .child(header)
             .child(scroll_body(body))
     }

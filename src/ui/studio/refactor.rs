@@ -247,7 +247,7 @@ impl Studio {
                     ),
             );
         };
-        let mut bar = toolbar();
+        let mut bar = wrapping_toolbar();
         for (i, (mode, label)) in [
             (Mode::Expand, tr("展开 *")),
             (Mode::Qualify, tr("限定字段")),
@@ -289,32 +289,37 @@ impl Studio {
                 .collect::<Vec<_>>();
             let alias = self.refactor.alias;
             let table = &q.tables[p.alias_indices[alias]];
+            // In a narrow pane the counts go below, so that the name has room to be typed.
+            let (bar, name_width) = if self.narrow_pane() {
+                (wrapping_toolbar(), 150.)
+            } else {
+                (toolbar(), 0.)
+            };
             root = root.child(
-                toolbar()
-                    .child(choice(
-                        "refactor-alias",
-                        if compact { 168. } else { 240. },
-                        choices[alias].clone(),
-                        choices,
-                        cx,
-                        |s, i, _, cx| {
-                            s.refactor.alias = i;
-                            s.refactor.original = false;
-                            cx.notify();
-                        },
-                    ))
-                    .child(glyph(I::ArrowRight, 15.).text_color(muted()))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .child(text_field(&self.refactor.field).aria_label(tr("新表别名"))),
-                    )
-                    .child(caption(tf!(
-                        "1 处声明 · {} 处引用",
-                        "1 declaration · {} references",
-                        table.references.len()
-                    ))),
+                bar.child(choice(
+                    "refactor-alias",
+                    if compact { 168. } else { 240. },
+                    choices[alias].clone(),
+                    choices,
+                    cx,
+                    |s, i, _, cx| {
+                        s.refactor.alias = i;
+                        s.refactor.original = false;
+                        cx.notify();
+                    },
+                ))
+                .child(glyph(I::ArrowRight, 15.).text_color(muted()))
+                .child(
+                    div()
+                        .min_w(px(name_width))
+                        .flex_1()
+                        .child(text_field(&self.refactor.field).aria_label(tr("新表别名"))),
+                )
+                .child(caption(tf!(
+                    "1 处声明 · {} 处引用",
+                    "1 declaration · {} references",
+                    table.references.len()
+                ))),
             );
         } else if self.refactor.mode == Mode::ExtractCte {
             root = root.child(

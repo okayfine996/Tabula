@@ -1,4 +1,4 @@
-use dbtools::dictionary::{Dictionary as Snapshot, attributes, related};
+use dbtools::dictionary::{Dictionary as Snapshot, constraints, key_rules, related};
 
 use super::*;
 use crate::{
@@ -222,7 +222,7 @@ impl Studio {
                     .child(caption(tr("配色")))
                     .child(choice(
                         "dict-theme",
-                        120.,
+                        by_locale(120., 178.),
                         d.template.theme.label(),
                         Theme::ALL.iter().map(|t| t.label().to_owned()).collect(),
                         cx,
@@ -259,16 +259,22 @@ impl Studio {
         compact: bool,
         cx: &Context<Self>,
     ) -> Div {
+        let narrow = self.narrow_pane();
         let ddl = schema.ddl.clone();
         let mut content = column().child(
             toolbar()
-                .child(glyph(table_icon(view), 16.).text_color(accent()))
+                .child(
+                    glyph(object_icon(Some(self.kind().info().model), view), 16.)
+                        .text_color(accent()),
+                )
                 .child(cell(0., schema.name.clone()).font_semibold())
-                .child(caption(tf!(
-                    "{} 个字段",
-                    "Columns: {}",
-                    schema.columns.len()
-                )))
+                .when(!narrow, |bar| {
+                    bar.child(caption(tf!(
+                        "{} 个字段",
+                        "Columns: {}",
+                        schema.columns.len()
+                    )))
+                })
                 .child(
                     switch("dict-ddl", tr("定义"), self.dictionary.ddl).on_click(cx.listener(
                         |s, _, _, cx| {
@@ -294,19 +300,22 @@ impl Studio {
                     .child(schema.ddl.clone()),
             );
         }
-        let name_width = if compact { 134. } else { 174. };
-        let type_width = if compact { 110. } else { 150. };
+        let (name_width, type_width) = match (self.half_width(), compact) {
+            (true, _) => (118., 100.),
+            (_, true) => (112., 138.),
+            _ => (174., 150.),
+        };
+        // In a narrow pane the constraints go below the name, where they have room.
         content = content.child(
             table_header()
-                .child(cell(name_width, tr("字段")))
+                .child(cell(if narrow { 0. } else { name_width }, tr("字段")))
                 .child(cell(type_width, tr("类型")))
-                .child(cell(0., tr("约束 / 默认值 / 引用"))),
+                .when(!narrow, |header| {
+                    header.child(cell(0., tr("约束 / 默认值 / 引用")))
+                }),
         );
         for c in &schema.columns {
-            let mut tags = vec![attributes(c)];
-            if let Some(value) = &c.default_value {
-                tags.push(tf!("默认 {value}", "Default {value}"));
-            }
+            let mut tags = vec![constraints(c)];
             let fk = related(schema, &c.name);
             if !fk.is_empty() {
                 tags.push(format!("→ {fk}"));
@@ -321,6 +330,7 @@ impl Studio {
                 .join(" · ");
             content = content.child(
                 row()
+                    .when(narrow, |line| line.flex_wrap().gap_y_1())
                     .min_h(px(40.))
                     .px_4()
                     .py_2()
@@ -329,8 +339,13 @@ impl Studio {
                     .border_color(hairline())
                     .child(
                         div()
-                            .w(px(name_width))
-                            .flex_shrink_0()
+                            .map(|name| {
+                                if narrow {
+                                    name.flex_1().min_w(px(90.))
+                                } else {
+                                    name.w(px(name_width)).flex_shrink_0()
+                                }
+                            })
                             .font_medium()
                             .when(c.primary_key, |c| c.text_color(accent()))
                             .child(c.name.clone()),
@@ -343,16 +358,28 @@ impl Studio {
                             .text_color(info())
                             .child(c.data_type.clone()),
                     )
-                    .child(caption(label).flex_1().min_w_0()),
+                    .when(!narrow || !label.is_empty(), |line| {
+                        line.child(
+                            caption(label)
+                                .min_w_0()
+                                .map(|text| if narrow { text.w_full() } else { text.flex_1() }),
+                        )
+                    }),
             );
         }
         if !schema.indexes.is_empty() {
-            let mut section = section().child(heading(I::ListTree, tr("索引")));
+            let mut section =
+                section().child(heading(I::ListTree, by_locale(tr("索引"), "Indexes")));
             for ix in &schema.indexes {
                 section = section.child(
                     row()
                         .gap_2()
-                        .child(cell(name_width, ix.name.clone()).font_medium())
+                        .child(readable(
+                            cell(name_width, ix.name.clone()).font_medium(),
+                            ("dict-index", ix.name.clone()),
+                            &ix.name,
+                            name_width,
+                        ))
                         .child(
                             caption(format!(
                                 "{}{}  ({})",
@@ -386,13 +413,8 @@ impl Studio {
                             "{}  →  {}.{}",
                             fk.column, target, fk.referenced_column
                         )))
-                        .when(!compact, |r| {
-                            r.child(caption(tf!(
-                                "更新 {} · 删除 {}",
-                                "Update {} · delete {}",
-                                fk.on_update,
-                                fk.on_delete
-                            )))
+                        .when_some(key_rules(&fk.on_update, &fk.on_delete), |r, rules| {
+                            r.child(caption(rules))
                         })
                         .when_some(link, |r, i| {
                             r.child(
@@ -461,12 +483,23 @@ impl Studio {
             {
                 continue;
             }
+            let is_view = dict.views.contains(&o.name);
             list = list.child(
                 choice_chip(("dict-object", i), Some(i) == selected_index && !d.failures)
                     .w_full()
                     .h(px(31.))
-                    .child(glyph(table_icon(dict.views.contains(&o.name)), 14.))
-                    .child(cell(0., o.name.clone()))
+                    .child(glyph(
+                        object_icon(Some(self.kind().info().model), is_view),
+                        14.,
+                    ))
+                    .child(readable(
+                        cell(0., o.name.clone()),
+                        ("dict-name", o.name.clone()),
+                        &o.name,
+                        if is_view { 85. } else { 125. },
+                    ))
+                    // The icons of a table and a view look alike at this size.
+                    .when(is_view, |r| r.child(caption(tr("视图")).flex_shrink_0()))
                     .on_click(cx.listener(move |s, _, _, cx| {
                         s.dictionary.index = i;
                         s.dictionary.failures = false;
@@ -534,15 +567,21 @@ impl Studio {
                     .child(
                         column()
                             .h_full()
-                            .w(px(if compact { 174. } else { 222. }))
+                            .w(px(match (self.half_width(), compact) {
+                                (true, _) => 150.,
+                                (_, true) => 174.,
+                                _ => 222.,
+                            }))
+                            .flex_shrink_0()
                             .bg(panel())
                             .border_r_1()
                             .border_color(line())
-                            .child(scroll_body(list)),
+                            .child(side_list(list, panel())),
                     )
                     .child(
                         column()
                             .flex_1()
+                            .min_w_0()
                             .h_full()
                             .overflow_hidden()
                             .child(scroll_body(detail)),
@@ -550,11 +589,11 @@ impl Studio {
             )
             .child(
                 footer()
-                    .child(footer_note(tf!(
-                        "快照 · {}",
-                        "Snapshot · {}",
-                        dict.captured
-                    )))
+                    .child(if self.half_width() {
+                        div().flex_1()
+                    } else {
+                        footer_note(tf!("快照 · {}", "Snapshot · {}", dict.captured))
+                    })
                     .child(
                         tool("save-json-dict", I::Braces, "JSON").on_click(
                             cx.listener(|s, _, _, cx| s.export_dictionary(Format::Json, cx)),
@@ -574,5 +613,25 @@ impl Studio {
                         ),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::key_rules;
+
+    #[test]
+    fn test_should_only_name_rules_that_differ_from_the_default() {
+        assert_eq!(key_rules("NO ACTION", ""), None);
+        let rules = key_rules("no action", "cascade").expect("a rule");
+        assert!(
+            rules.contains("CASCADE") && !rules.contains("ACTION"),
+            "{rules}"
+        );
+        let rules = key_rules("RESTRICT", "SET NULL").expect("two rules");
+        assert!(
+            rules.contains("RESTRICT") && rules.contains("SET NULL"),
+            "{rules}"
+        );
     }
 }

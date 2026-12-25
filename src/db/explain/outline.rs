@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 
 use crate::{
-    i18n::{tf, tr},
+    i18n::{by_locale, tf, tr},
     studio::html,
 };
 
@@ -23,7 +23,7 @@ impl Operation {
         match self {
             Self::Scan => tr("扫描"),
             Self::Lookup => tr("索引"),
-            Self::Join => tr("连接"),
+            Self::Join => by_locale(tr("连接"), "Join"),
             Self::Sort => tr("排序"),
             Self::Group => tr("聚合"),
             Self::Filter => tr("过滤"),
@@ -100,6 +100,32 @@ fn tagged(line: &str, labels: &[&str]) -> Option<f64> {
     line.split(" · ")
         .skip(1)
         .find_map(|value| labels.iter().find_map(|k| numeric(value.strip_prefix(k)?)))
+}
+
+impl Node {
+    /// The detail without the figures that a table of the plan has columns for.
+    pub fn caption(&self) -> String {
+        let has_column = |part: &str| {
+            [
+                "cost ",
+                "read cost ",
+                "rows ",
+                "estimated rows ",
+                "actual ",
+                "actual rows ",
+            ]
+            .iter()
+            .any(|tag| part.starts_with(tag))
+        };
+        let parts: Vec<_> = self
+            .detail
+            .split(" · ")
+            .enumerate()
+            .filter(|(index, part)| *index == 0 || !has_column(part))
+            .map(|(_, part)| part)
+            .collect();
+        parts.join(" · ")
+    }
 }
 
 impl Plan {
@@ -259,6 +285,16 @@ mod tests {
         assert_eq!(plan.peak, 32.02);
         assert!(plan.html().contains("&lt;events&gt;"));
     }
+    #[test]
+    fn test_should_caption_a_step_without_the_figures_of_the_table() {
+        let line = "Seq Scan on orders · cost 328.00 · rows 9 · actual 1.2 ms · filter (total > 1)";
+        let plan = Plan::parse(line.into());
+        assert_eq!(
+            plan.nodes[0].caption(),
+            "Seq Scan on orders · filter (total > 1)"
+        );
+    }
+
     #[test]
     fn mysql_ordering_and_cost_paths_survive_normalization() {
         let value = serde_json::json!({"query_block":{"cost_info":{"query_cost":"2.50"},"ordering_operation":{"using_filesort":true,"table":{"table_name":"events","access_type":"ALL","rows_examined_per_scan":9,"cost_info":{"read_cost":"1.3"}}}}});

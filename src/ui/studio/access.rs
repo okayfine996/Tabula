@@ -1,14 +1,20 @@
 use dbtools::{
-    access::{self, Action, Principal, Principals},
+    access::{self, Action, Principal, Principals, statement::Statement},
     monitor::Report,
 };
+use gpui_kit::component::tooltip::Tooltip;
 
 use super::*;
 use crate::{
     engine::GRANT_LIMIT,
-    i18n::{tf, tr},
+    i18n::{by_locale, tf, tr},
     studio::access::accounts::Realm,
 };
+/// How wide the columns of the grants are. The object takes the rest.
+const SCOPE_WIDTH: f32 = 64.;
+const RIGHT_WIDTH: f32 = 116.;
+const GRANTABLE_WIDTH: f32 = 70.;
+
 mod accounts;
 mod login;
 mod matrix;
@@ -210,19 +216,14 @@ impl Studio {
                     .on_click(cx.listener(move |s, _, _, cx| s.load_grants(i, cx))),
             );
         }
-        column()
-            .w(px(if compact { 186. } else { 231. }))
+        self.list_pane(if compact { 186. } else { 231. })
             .bg(panel())
-            .h_full()
-            .flex_shrink_0()
-            .border_r_1()
-            .border_color(line())
             .child(
                 div()
                     .p_2()
                     .child(text_field(&a.filter).aria_label(tr("筛选用户或角色"))),
             )
-            .child(scroll_body(body))
+            .child(side_list(body, panel()))
             .child(
                 row()
                     .px_3()
@@ -263,12 +264,25 @@ impl Studio {
         };
         let n = report.rows.len();
         let offset = a.report_page * 50;
+        let narrow = self.narrow_pane();
         let mut lines = column();
         for (i, row) in report.rows.iter().enumerate().skip(offset).take(50) {
-            let value = row.join("  ·  ");
-            let copy = value.clone();
-            lines = lines.child(row_item(i, value, copy, cx));
+            lines = lines.child(grant_row(i, row, narrow, cx));
         }
+        // Some servers list their grants as statements.
+        let header = (n > 0 && report.fields.len() == 4).then(|| {
+            // SQL Server says whether a permission is granted or denied.
+            let state = report.fields.get(3).is_some_and(|name| name == "state");
+            table_header()
+                .when(!narrow, |head| head.child(cell(SCOPE_WIDTH, tr("类型"))))
+                .child(cell(0., tr("对象")))
+                .child(cell(RIGHT_WIDTH, by_locale("权限", "Privilege")))
+                .child(cell(
+                    GRANTABLE_WIDTH,
+                    if state { tr("状态") } else { tr("可转授") },
+                ))
+                .child(div().w(px(28.)).flex_shrink_0())
+        });
         let foot = row()
             .px_3()
             .gap_1()
@@ -325,6 +339,7 @@ impl Studio {
             .h_full()
             .flex_1()
             .overflow_hidden()
+            .children(header)
             .child(if n == 0 {
                 blank(
                     I::ShieldCheck,
@@ -355,6 +370,7 @@ impl Studio {
             return self.native_accounts(compact, cx);
         }
         let a = &self.access;
+        let narrow = self.narrow_pane();
         let actions = Action::available(self.kind());
         let who = if a.action == Action::CreateRole {
             heading(I::ShieldCheck, tr("创建角色"))
@@ -366,11 +382,18 @@ impl Studio {
                 .child(
                     // The name matters more than the attributes, so those give way first.
                     heading(I::User, user.label())
-                        .flex_shrink_0()
-                        .max_w(relative(0.7))
+                        .map(|name| {
+                            if narrow {
+                                name.min_w_0()
+                            } else {
+                                name.flex_shrink_0().max_w(relative(0.7))
+                            }
+                        })
                         .truncate(),
                 )
-                .child(caption(user.detail.clone()).truncate())
+                .when(!narrow, |who| {
+                    who.child(caption(user.detail.clone()).truncate())
+                })
         } else {
             caption(tr("请选择用户"))
         };
@@ -398,9 +421,7 @@ impl Studio {
         let mut root = column().flex_1().overflow_hidden().child(top);
         if a.action == Action::Grants {
             return root.child(
-                row()
-                    .flex_1()
-                    .min_h_0()
+                self.split_panes()
                     .overflow_hidden()
                     .child(list)
                     .child(self.grants(cx)),
@@ -499,42 +520,105 @@ impl Studio {
             Err(err) => blank(I::ShieldCheck, tr("权限变更预览"), &err.to_string()),
         };
         root = root.child(
-            row()
-                .flex_1()
-                .min_h_0()
-                .overflow_hidden()
-                .child(list)
-                .child(
-                    column()
-                        .h_full()
-                        .flex_1()
-                        .min_w_0()
-                        .child(controls)
-                        .child(preview),
-                ),
+            self.split_panes().overflow_hidden().child(list).child(
+                column()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .child(controls)
+                    .child(preview),
+            ),
         );
         root.child(self.sql_actions(generated.ok(), "access.sql", cx))
     }
 }
-fn row_item(i: usize, value: String, copy: String, cx: &Context<Studio>) -> Div {
-    row()
+/// One grant: in columns if the server names its parts, or else as the statement. In a narrow
+/// pane the kind of the object goes below its name.
+fn grant_row(i: usize, values: &[String], narrow: bool, cx: &Context<Studio>) -> Div {
+    let copy = values.join("  ·  ");
+    let line = row()
         .w_full()
         .flex_shrink_0()
-        .px_3()
-        .py_2()
+        .px_4()
+        .py_1()
         .gap_2()
         .border_b_1()
-        .border_color(hairline())
+        .border_color(hairline());
+    let line = if let [scope, object, right, grantable] = values {
+        let full = SharedString::from(object.clone());
+        let name = if narrow {
+            stacked(object.clone(), scope.clone())
+        } else {
+            cell(0., object.clone()).min_w_0()
+        };
+        line.when(!narrow, |line| {
+            line.child(cell(SCOPE_WIDTH, scope.clone()).text_color(muted()))
+        })
         .child(
+            name.id(("grant-object", i))
+                .tooltip(move |w, cx| Tooltip::new(full.clone()).build(w, cx)),
+        )
+        .child(
+            cell(RIGHT_WIDTH, right.clone())
+                .text_size(px(12.))
+                .font_family(mono_font()),
+        )
+        .child(cell(GRANTABLE_WIDTH, grantable_label(grantable)).text_color(subtext()))
+    } else if let [text] = values
+        && let Some(grant) = Statement::parse(text)
+    {
+        line.child(statement_text(&grant))
+    } else {
+        line.child(
             div()
                 .flex_1()
                 .min_w_0()
                 .font_family(mono_font())
-                .child(value),
+                .child(copy.clone()),
+        )
+    };
+    line.child(
+        icon_btn(("copy-grant", i), I::Copy, tr("复制授权"))
+            .on_click(cx.listener(move |_, _, _, cx| cx.write_to_clipboard(copy.clone().into()))),
+    )
+}
+
+/// A grant that the server lists as a statement: what it is for, above what it allows.
+fn statement_text(grant: &Statement) -> Div {
+    let target = match grant.object.as_deref() {
+        Some("*.*") => by_locale("所有数据库", "All databases").to_owned(),
+        Some("*") => by_locale("整个服务器", "Whole server").to_owned(),
+        Some(object) => object.to_owned(),
+        None => by_locale("角色", "Role").to_owned(),
+    };
+    column()
+        .flex_1()
+        .min_w_0()
+        .py_1()
+        .gap_1()
+        .child(
+            row()
+                .gap_2()
+                .child(div().min_w_0().font_medium().child(target))
+                .when(grant.grantable, |r| {
+                    r.child(caption(tr("可转授")).flex_shrink_0())
+                }),
         )
         .child(
-            icon_btn(("copy-grant", i), I::Copy, tr("复制授权")).on_click(
-                cx.listener(move |_, _, _, cx| cx.write_to_clipboard(copy.clone().into())),
-            ),
+            div()
+                .text_size(px(12.))
+                .text_color(subtext())
+                .child(grant.rights.join(", ")),
         )
+}
+
+/// Servers answer yes or no in different ways. Any other text says more than that.
+fn grantable_label(value: &str) -> SharedString {
+    if value.eq_ignore_ascii_case("yes") || value.eq_ignore_ascii_case("true") {
+        tr("是").into()
+    } else if value.eq_ignore_ascii_case("no") || value.eq_ignore_ascii_case("false") {
+        "—".into()
+    } else {
+        value.to_owned().into()
+    }
 }

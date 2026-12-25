@@ -4,7 +4,7 @@ use tokio_util::sync::CancellationToken;
 use super::*;
 use crate::{
     engine::DataModel,
-    i18n::{tf, tr},
+    i18n::{by_locale, tf, tr},
     local_file::write_atomic,
     studio as dbtools,
 };
@@ -24,6 +24,7 @@ mod profile;
 mod review;
 pub(super) use assistant::Preset;
 pub(super) use model::Drafts;
+pub(super) use object::Target;
 pub(super) use transfer::CopiedTable;
 mod assistant;
 mod bulk;
@@ -289,9 +290,10 @@ impl Page {
             Self::Profile | Self::Groups | Self::Charts | Self::Dashboard | Self::Monitor => true,
             Self::Dictionary => model != DataModel::KeyValue,
             Self::Assistant => kind.is_sql(),
-            Self::Query | Self::Search => kind.has_tables(),
+            Self::Search => kind.has_tables(),
             Self::Maintenance | Self::Jobs => model != DataModel::Bridge,
-            Self::Transfer
+            Self::Query
+            | Self::Transfer
             | Self::Compare
             | Self::Synthesis
             | Self::Model
@@ -317,7 +319,10 @@ pub(super) struct Studio {
     home: AnyWindowHandle,
     place: host::Place,
     pane_size: Option<Size<Pixels>>,
+    /// Whether the dock shows a title row for this tool instead of a tab strip.
+    alone_in_group: bool,
     page_scroll: ScrollHandle,
+    nav_scroll: ScrollHandle,
     owner: WeakEntity<Workspace>,
     focus: FocusHandle,
     active: Active,
@@ -379,7 +384,7 @@ impl Workspace {
         &mut self,
         page: Page,
         table: Option<String>,
-        target: Option<(dbtools::object::Kind, String)>,
+        target: Option<Target>,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -419,6 +424,7 @@ impl Workspace {
                 (active.config.is_demo && objects.iter().any(|t| t == "orders"))
                     .then(|| "orders".to_string())
             })
+            .or_else(|| objects.iter().find(|name| !views.contains(*name)).cloned())
             .or_else(|| objects.first().cloned())
             .unwrap_or_default();
         let owner = cx.weak_entity();
@@ -429,7 +435,9 @@ impl Workspace {
                 home: w.window_handle(),
                 place: host::Place::Quick,
                 pane_size: None,
+                alone_in_group: false,
                 page_scroll: ScrollHandle::default(),
+                nav_scroll: ScrollHandle::default(),
                 focus: cx.focus_handle(),
                 active,
                 owner,
@@ -492,8 +500,8 @@ impl Workspace {
                 debugger: Default::default(),
                 search: search::Search::new(w, cx),
             };
-            if let Some((ty, name)) = target {
-                panel.object.preselect(ty, name)
+            if let Some(target) = target {
+                panel.object.preselect(target)
             }
             panel.change_page(page, w, cx);
             panel
@@ -601,6 +609,7 @@ impl Studio {
         }
         self.hidden_groups.remove(&page.group());
         self.page = page;
+        self.reveal_in_navigation();
         if self.place == host::Place::Window {
             w.set_window_title(&self.window_title());
         }
@@ -696,6 +705,7 @@ impl Studio {
         self.busy.is_none()
             && (self.dismiss_model_inspector(w, cx)
                 || self.dismiss_chart_editor(w, cx)
+                || (self.page == Page::Monitor && self.close_monitor_row(cx))
                 || (self.page == Page::Access && self.dismiss_account(w, cx))
                 || (self.page == Page::Redis && self.dismiss_redis_detail(w, cx))
                 || (self.page == Page::GridFs && self.cancel_file_change(w, cx))
@@ -805,6 +815,22 @@ fn choose(
 fn switch(id: impl Into<ElementId>, label: impl Into<SharedString>, on: bool) -> Stateful<Div> {
     check_chip(id, label, on).gap_1()
 }
+/// A switch at the start of a line. Its box lines up with the text above and below it, and the
+/// padding of the chip reaches into the margin.
+fn leading_switch(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    on: bool,
+) -> Stateful<Div> {
+    switch(id, label, on).ml_neg_2()
+}
+fn danger_switch(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    on: bool,
+) -> Stateful<Div> {
+    danger_chip(id, label, on).gap_1()
+}
 #[track_caller]
 fn scroll_body(body: Div) -> Div {
     div()
@@ -831,6 +857,17 @@ fn wrapping_toolbar() -> Div {
 fn footer_note(text: impl Into<SharedString>) -> Div {
     caption(text).flex_1().min_w_0().truncate()
 }
+/// A table cell with what the columns beside it would say below its text. A narrow pane has no
+/// room for the columns.
+fn stacked(text: impl Into<SharedString>, note: impl Into<SharedString>) -> Div {
+    column()
+        .flex_1()
+        .min_w_0()
+        .child(div().truncate().font_medium().child(text.into()))
+        .child(caption(note).truncate())
+}
+/// The height of a table row that holds a [`stacked`] cell.
+const STACKED_ROW: Pixels = px(48.);
 fn section() -> Div {
     column().p_4().gap_2().border_b_1().border_color(hairline())
 }
@@ -862,14 +899,13 @@ impl Render for Studio {
         if self.page == Page::Synthesis {
             self.ensure_rule_inputs(w, cx);
         }
+        self.object.focus_requested_name(w, cx);
         let (width, height) = self.frame_size(w);
         let tab = self.place == host::Place::Tab;
         let compact = width < if tab { 795. } else { 965. };
         let narrow = tab && width < 398.;
         let title = self.page.info();
-        let connection = &self.active.config;
-        let short = height < 652.;
-        let connection_title = format!("{} · {}", connection.name, database_name(connection));
+        let short = height < host::SHORT_TOOL;
         let body = if let Some(review) = &self.review {
             self.review_body(review, compact, cx)
         } else {
@@ -880,7 +916,11 @@ impl Render for Studio {
                 Page::Compare => self.compare_body(compact, w, cx),
                 Page::Synthesis => self.synthesis_body(compact, cx),
                 Page::Charts => self.charts_body(compact, height, cx),
-                Page::Dashboard => self.dashboard_body(compact, height, cx),
+                Page::Dashboard => {
+                    // The English labels of the toolbar need nearly the full width of the dialog.
+                    let tight = by_locale(false, width < if tab { 928. } else { 1136. });
+                    self.dashboard_body(compact, tight, height, cx)
+                }
                 Page::Objects => self.object_body(compact, w, cx),
                 Page::Monitor => self.monitor_body(compact, cx),
                 Page::Access => self.access_body(compact, w, cx),
@@ -923,12 +963,15 @@ impl Render for Studio {
             .when(!tab, |r| {
                 r.child(div().font_semibold().text_size(px(16.)).child(title.0))
             })
-            .when(tab, |r| r.child(self.page_button(narrow, cx)))
+            .when(tab, |r| {
+                r.child(self.page_button(width < 300. || narrow && self.busy.is_some(), cx))
+            })
             .when(
-                ((!tab && short) || (tab && width >= 565.)) && self.busy.is_none(),
+                ((!tab && short) || (tab && !self.alone_in_group && width >= 565.))
+                    && self.busy.is_none(),
                 |r| {
                     r.child(separator()).child(
-                        caption(connection_title)
+                        caption(self.connection_title())
                             .min_w_0()
                             .max_w(px(243.))
                             .truncate(),
@@ -1011,9 +1054,15 @@ impl Render for Studio {
                         .child(
                             div()
                                 .flex_1()
+                                .min_w_0()
                                 .max_h(px(58.))
                                 .overflow_y_scrollbar()
-                                .child(error.clone()),
+                                .child(
+                                    row()
+                                        .w_full()
+                                        .min_h(px(24.))
+                                        .child(div().flex_1().min_w_0().child(error.clone())),
+                                ),
                         )
                         .child(icon_btn("clear-tool-error", I::X, tr("关闭提示")).on_click(
                             cx.listener(|s, _, _, cx| {
@@ -1034,7 +1083,7 @@ impl Render for Studio {
             .text_size(px(13.))
             .text_color(ink())
             .overflow_hidden()
-            .when(!tab, |r| r.child(self.navigation(compact, short, cx)))
+            .when(!tab, |r| r.child(self.navigation(compact, height, cx)))
             .child(right);
         self.tool_root(root, cx)
     }
@@ -1074,11 +1123,18 @@ fn table_row() -> Div {
         .text_size(px(13.))
 }
 fn cell(width: f32, text: impl Into<SharedString>) -> Div {
+    let text = text.into();
+    // A second line has no room in a row and would be drawn over its edges.
+    let text = if text.contains(['\n', '\r']) {
+        one_line(&text).into()
+    } else {
+        text
+    };
     div()
         .truncate()
         .when(width > 0., |d| d.w(px(width)).flex_shrink_0())
         .when(width <= 0., |d| d.flex_1())
-        .child(text.into())
+        .child(text)
 }
 fn toolbar() -> Div {
     row()

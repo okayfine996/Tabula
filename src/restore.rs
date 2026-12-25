@@ -1,6 +1,8 @@
 //! SQL dump scanning runs on a blocking worker. Safety checks and execution
 //! use the same bounded, dialect-aware reader, including compound statements.
 use std::{
+    error::Error,
+    fmt,
     fs::File,
     io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
@@ -19,6 +21,18 @@ use crate::{
     db::{DatabaseDriver, sql_splitter},
     i18n::{tf, tr},
 };
+
+/// The user stopped the file. The statements before that have run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cancelled;
+
+impl fmt::Display for Cancelled {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(tr("已停止执行 SQL 文件"))
+    }
+}
+
+impl Error for Cancelled {}
 
 const MAX_PENDING: usize = 64 * 1024 * 1024;
 const MAX_GUNZIP_BYTES: u64 = 2 * 1024 * 1024 * 1024;
@@ -111,7 +125,7 @@ fn scan(
     let mut target = BATCH.min(limit);
     let mut first = true;
     loop {
-        ensure!(!cancel.is_cancelled(), "SQL restore cancelled");
+        ensure!(!cancel.is_cancelled(), Cancelled);
         let remaining = limit.saturating_sub(pending.len()).saturating_add(1);
         let read = input
             .by_ref()
@@ -145,7 +159,7 @@ fn scan(
             sql_splitter::split_sql_prefix_with_kind(text, Some(kind))
         };
         for sql in statements {
-            ensure!(!cancel.is_cancelled(), "SQL restore cancelled");
+            ensure!(!cancel.is_cancelled(), Cancelled);
             ensure!(
                 !sql_splitter::is_batch_repeat(&sql, kind),
                 tr("SQL 文件中的 GO 带有重复次数，请在 SQL 编辑器中执行该文件")
@@ -209,7 +223,7 @@ pub async fn restore_sql_file(
         .context("SQL restore reader task failed")?;
     let executed = result?;
     read_result?;
-    ensure!(!cancel.is_cancelled(), "SQL restore cancelled");
+    ensure!(!cancel.is_cancelled(), Cancelled);
     Ok(executed)
 }
 
@@ -225,7 +239,7 @@ async fn execute(
     loop {
         let statement = tokio::select! {
             biased;
-            _ = cancel.cancelled() => bail!("SQL restore cancelled"),
+            _ = cancel.cancelled() => bail!(Cancelled),
             statement = receiver.recv() => match statement {
                 Some(statement) => statement,
                 None => return Ok(executed),
@@ -233,21 +247,21 @@ async fn execute(
         };
         if !allow_unsafe && sql_splitter::is_unsafe_statement_with_kind(&statement, Some(kind)) {
             bail!(
-                "Safe Mode blocked a potentially destructive statement; review the dump and \
-                 explicitly confirm restore"
+                "{}",
+                tr("安全模式拦截了可能破坏数据的语句，请核对文件后再确认执行")
             );
         }
         let execution = tokio::select! {
             result = driver.execute_sql(&statement) => result,
             _ = cancel.cancelled() => {
                 driver.cancel_running_query().await.context("could not cancel the active SQL restore statement")?;
-                bail!("SQL restore cancelled");
+                bail!(Cancelled);
             },
         };
         let number = executed
             .checked_add(1)
             .context(tr("恢复语句计数超出范围"))?;
-        execution.with_context(|| format!("SQL restore failed at statement {number}"))?;
+        execution.with_context(|| tf!("第 {number} 条语句失败", "Statement {number} failed"))?;
         executed = number;
         progress.send_replace(executed);
     }

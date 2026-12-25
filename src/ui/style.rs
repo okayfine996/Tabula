@@ -1,11 +1,20 @@
 //! Shared visual language for the native workbench and GPUI Kit controls.
-use gpui_kit::component::{
-    Icon, Theme, ThemeColor, ThemeMode,
-    input::{IndentInline, OutdentInline},
+use std::panic::Location;
+
+use gpui_kit::{
+    base::{InteractiveElementExt as _, ScrollBounce},
+    component::{
+        Icon, Selectable as _, Theme, ThemeColor, ThemeMode,
+        input::{IndentInline, OutdentInline},
+        tooltip::Tooltip,
+    },
 };
 
 use super::*;
-use crate::i18n::{tf, tr};
+use crate::{
+    engine::DataModel,
+    i18n::{count_text, tf, tr},
+};
 
 pub(super) fn tone(light: u32, dark: u32) -> Rgba {
     rgb(if LIGHT_THEME.load(Ordering::Relaxed) {
@@ -55,7 +64,7 @@ pub(super) fn primary() -> Rgba {
     tone(0x007f70, 0x4cc9b2)
 }
 /// Text on a `primary` fill. The dark theme uses a bright fill, so its text is dark.
-fn on_primary() -> Rgba {
+pub(super) fn on_primary() -> Rgba {
     tone(0xffffff, 0x07231e)
 }
 /// The recessed track behind the options of a segmented control.
@@ -290,6 +299,20 @@ pub(super) fn rule() -> Div {
 pub(super) fn glyph(name: I, size: f32) -> Icon {
     Icon::new(name).size(px(size)).flex_shrink_0()
 }
+/// What a command reported. The icon tells success from failure without the color.
+pub(super) fn remark(icon: I, color: Rgba, message: impl IntoElement) -> Div {
+    row()
+        .items_start()
+        .gap_2()
+        .text_xs()
+        .text_color(color)
+        .child(div().pt(px(2.)).flex_shrink_0().child(glyph(icon, 14.)))
+        .child(div().flex_1().min_w_0().child(message))
+}
+/// Why a command failed.
+pub(super) fn failure_text(message: impl IntoElement) -> Div {
+    remark(I::CircleAlert, danger(), message)
+}
 /// The space that a focus ring needs around a field, in pixels.
 pub(super) const FOCUS_RING_ROOM: f32 = 4.;
 /// The height of every tab strip, so strips in neighboring panels share one baseline.
@@ -342,6 +365,121 @@ pub(super) fn dock_title_end() -> Div {
         .border_b_1()
         .border_color(line())
 }
+/// The height over which a scrolled list fades out. Less than the space above the text of a row,
+/// because the keyboard brings the current row flush with the edge.
+const SCROLL_FADE: Pixels = px(12.);
+
+/// How far a list can still scroll towards its start and its end.
+fn scroll_room(offset: Pixels, max_offset: Pixels) -> (Pixels, Pixels) {
+    let above = (-offset).max(px(0.));
+    (above, (max_offset - above).max(px(0.)))
+}
+
+/// Fades a scrolling list into `background` at each edge that has more rows behind it, so that
+/// a row cut in half reads as the list going on. Comes after the list, in a parent of its size.
+pub(super) fn scroll_fade(scroll: &ScrollHandle, background: impl Into<Hsla>) -> Canvas<()> {
+    scroll_fade_around(scroll, None, background)
+}
+
+/// Whether the row from `top` to `bottom` is whole in the list and reaches into the fade at one
+/// of its edges.
+fn in_fade(top: Pixels, bottom: Pixels, list: Bounds<Pixels>, at_end: bool) -> bool {
+    let slack = px(1.);
+    top >= list.top() - slack
+        && bottom <= list.bottom() + slack
+        && if at_end {
+            bottom > list.bottom() - SCROLL_FADE
+        } else {
+            top < list.top() + SCROLL_FADE
+        }
+}
+
+/// Like [`scroll_fade`], but keeps the `current` item clear when it was scrolled flush with an
+/// edge, because a half faded selection looks cut off.
+pub(super) fn scroll_fade_around(
+    scroll: &ScrollHandle,
+    current: Option<usize>,
+    background: impl Into<Hsla>,
+) -> Canvas<()> {
+    let background = background.into();
+    let scroll = scroll.clone();
+    canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| {
+            let offset = scroll.offset().y;
+            let (above, below) = scroll_room(offset, scroll.max_offset().y);
+            let current = current.and_then(|index| scroll.bounds_for_item(index));
+            for (room, angle, at_end) in [(above, 0., false), (below, 180., true)] {
+                // Grows with the distance, so that the fade does not pop in.
+                let height = room.min(SCROLL_FADE).min(bounds.size.height);
+                let covers_current = current.is_some_and(|row| {
+                    in_fade(row.top() + offset, row.bottom() + offset, bounds, at_end)
+                });
+                if height <= px(0.) || covers_current {
+                    continue;
+                }
+                let mut edge = bounds;
+                edge.size.height = height;
+                if at_end {
+                    edge.origin.y = bounds.bottom() - height;
+                }
+                window.paint_quad(fill(
+                    edge,
+                    linear_gradient(
+                        angle,
+                        linear_color_stop(background.opacity(0.), 0.),
+                        linear_color_stop(background, 1.),
+                    ),
+                ));
+            }
+        },
+    )
+    .absolute()
+    .size_full()
+    .top_0()
+    .left_0()
+}
+/// A list beside a page that fills its parent and fades at the edges when it scrolls.
+#[derive(IntoElement)]
+pub(super) struct SideList {
+    id: ElementId,
+    rows: Div,
+    background: Hsla,
+}
+
+/// Lets `rows` scroll in the rest of a column whose color is `background`.
+#[track_caller]
+pub(super) fn side_list(rows: Div, background: impl Into<Hsla>) -> Div {
+    div().flex_1().min_h_0().overflow_hidden().child(SideList {
+        id: ElementId::CodeLocation(*Location::caller()),
+        rows,
+        background: background.into(),
+    })
+}
+
+impl RenderOnce for SideList {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let scroll = window
+            .use_keyed_state(self.id.clone(), cx, |_, _| ScrollHandle::default())
+            .read(cx)
+            .clone();
+        let area = div()
+            .id((self.id.clone(), "area"))
+            .size_full()
+            .flex()
+            .flex_col()
+            .overflow_y_scroll()
+            .track_scroll(&scroll)
+            .lock_scroll_axis()
+            .child(self.rows.flex_none().min_h_full());
+        div()
+            .relative()
+            .size_full()
+            .child(ScrollBounce::new((self.id, "bounce"), &scroll, area))
+            .child(scroll_fade(&scroll, self.background))
+            .vertical_scrollbar(&scroll)
+    }
+}
 pub(super) fn dot(color: impl Into<Hsla>) -> Div {
     div()
         .flex_shrink_0()
@@ -380,6 +518,16 @@ pub(super) fn text_field(state: &Entity<InputState>) -> Input {
     Input::new(state).small().min_h(px(30.))
 }
 
+/// Marks a field whose text cannot be used.
+pub(super) fn rejected(field: Input, is_rejected: bool) -> Input {
+    if is_rejected {
+        // The focus ring would hide the red border.
+        field.focus_bordered(false).border_color(danger())
+    } else {
+        field
+    }
+}
+
 /// A text area for prose. Tab moves on to the next control, as it does from a one-line field; the
 /// component would indent the text and never let the focus leave.
 pub(super) fn prose_area(area: Textarea) -> Div {
@@ -405,6 +553,9 @@ pub(super) fn chip(id: impl Into<ElementId>) -> Stateful<Div> {
 }
 /// A chip that stands for one choice. The current choice keeps its color under the pointer.
 pub(super) fn choice_chip(id: impl Into<ElementId>, current: bool) -> Stateful<Div> {
+    tinted_chip(id, current, selected(), accent())
+}
+fn tinted_chip(id: impl Into<ElementId>, current: bool, fill: Rgba, text: Rgba) -> Stateful<Div> {
     row()
         .id(id)
         .map(pressable)
@@ -417,18 +568,18 @@ pub(super) fn choice_chip(id: impl Into<ElementId>, current: bool) -> Stateful<D
         .font_medium()
         .whitespace_nowrap()
         .cursor_pointer()
-        .text_color(if current { accent() } else { subtext() })
-        .when(current, |b| b.bg(selected()))
+        .text_color(if current { text } else { subtext() })
+        .when(current, |b| b.bg(fill))
         // Both states set a hover style: GPUI only follows the pointer on an element that has one,
         // and a chip that stops being current would otherwise keep an old hover color.
         .hover(move |s| {
             if current {
-                s.bg(selected()).text_color(accent())
+                s.bg(fill).text_color(text)
             } else {
                 s.bg(hover()).text_color(ink())
             }
         })
-        .active(|s| s.bg(selected()).text_color(accent()))
+        .active(move |s| s.bg(fill).text_color(text))
 }
 /// A chip that turns one option on or off.
 pub(super) fn check_chip(
@@ -436,12 +587,39 @@ pub(super) fn check_chip(
     label: impl Into<SharedString>,
     on: bool,
 ) -> Stateful<Div> {
-    let label = label.into();
-    choice_chip(id, on)
-        .role(Role::CheckBox)
+    checked(choice_chip(id, on), label.into(), toggled(on))
+}
+/// A chip for all of a list. A line in its box shows that only a part of the list is chosen.
+pub(super) fn check_all_chip(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    state: Toggled,
+) -> Stateful<Div> {
+    checked(choice_chip(id, state == Toggled::True), label.into(), state)
+}
+/// A chip that turns on something that can destroy data. It stays red under the pointer, so the
+/// warning shows right after the click.
+pub(super) fn danger_chip(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    on: bool,
+) -> Stateful<Div> {
+    let chip = tinted_chip(id, on, faint_danger(), danger());
+    checked(chip, label.into(), toggled(on))
+}
+const fn toggled(on: bool) -> Toggled {
+    if on { Toggled::True } else { Toggled::False }
+}
+fn checked(chip: Stateful<Div>, label: SharedString, state: Toggled) -> Stateful<Div> {
+    let icon = match state {
+        Toggled::True => I::SquareCheck,
+        Toggled::False => I::Square,
+        Toggled::Mixed => I::SquareMinus,
+    };
+    chip.role(Role::CheckBox)
         .aria_label(label.clone())
-        .aria_toggled(if on { Toggled::True } else { Toggled::False })
-        .child(glyph(if on { I::SquareCheck } else { I::Square }, 14.))
+        .aria_toggled(state)
+        .child(glyph(icon, 14.).when(state == Toggled::Mixed, |icon| icon.text_color(accent())))
         .child(label)
 }
 pub(super) fn tool(id: impl Into<ElementId>, icon: I, label: impl Into<SharedString>) -> Button {
@@ -453,6 +631,11 @@ pub(super) fn tool(id: impl Into<ElementId>, icon: I, label: impl Into<SharedStr
         .text_size(px(13.))
         .icon(glyph(icon, 15.))
         .label(label)
+}
+/// Commands under a paragraph or a field. It starts further left by the padding of [`tool`], so
+/// that the first icon lines up with the text above.
+pub(super) fn tool_row() -> Div {
+    row().gap_2().ml(px(-8.))
 }
 /// A toolbar command that drops its text, and keeps it as the tooltip, on a narrow page.
 pub(super) fn compact_tool(
@@ -467,17 +650,82 @@ pub(super) fn compact_tool(
         tool(id, icon, label)
     }
 }
+/// Lets a long menu use the window's height. By default a menu past twenty rows is cut at half the
+/// window, which hides its last commands, and a shorter one may cover the button that opens it.
+/// `above` is what the window keeps over the menu.
+pub(super) fn tall_menu(menu: PopupMenu, above: f32, window: &Window) -> PopupMenu {
+    menu.scrollable(true)
+        .max_h((window.viewport_size().height - px(above + 16.)).max(px(200.)))
+}
+/// Sets no text color: the theme's is the right one, and a color set here would also cover the
+/// faint one of a disabled button.
 pub(super) fn icon_btn(id: impl Into<ElementId>, icon: I, hint: impl Into<SharedString>) -> Button {
     let hint = hint.into();
     Button::new(id)
         .ghost()
         .small()
         .size(px(28.))
-        .text_color(subtext())
         .icon(glyph(icon, 16.))
         .accessibility_label(hint.clone())
         .tooltip(hint)
 }
+/// A button that turns something on and off. The pointer does not change its color while it is on,
+/// so a click shows its result at once.
+pub(super) fn switched(button: Button, on: bool) -> Button {
+    button
+        .selected(on)
+        .toggled(on)
+        .when(on, |b| b.bg(selected()).text_color(accent()))
+}
+/// The space before the buttons of a dialog. It says why the command is not ready, or what to know
+/// before using it.
+pub(super) fn action_note(note: Option<String>, color: Rgba) -> impl IntoElement {
+    div()
+        .id("action-note")
+        .flex_1()
+        .min_w_0()
+        .truncate()
+        .text_size(px(12.))
+        .text_color(color)
+        .when_some(note, |place, note| {
+            let full = SharedString::from(note);
+            place
+                .child(full.clone())
+                .tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
+        })
+}
+
+/// A text with its line breaks as spaces, for a row that is one line high.
+pub(super) fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+/// Whether a value needs more room than its text has. The font may be fixed-width, and a Chinese
+/// character takes about two letters.
+fn is_cut(value: &str, room: f32) -> bool {
+    const LETTER: f32 = 7.8;
+    let letters = value
+        .chars()
+        .map(|c| if c.is_ascii() { 1_u16 } else { 2 })
+        .fold(0_u16, u16::saturating_add);
+    f32::from(letters) * LETTER > room
+}
+/// Tells a value in full under the pointer where the cell cuts it off. The room is
+/// the width left for the text.
+pub(super) fn readable(
+    cell: Div,
+    id: (&'static str, String),
+    value: &str,
+    room: f32,
+) -> AnyElement {
+    if !is_cut(value, room) {
+        return cell.into_any_element();
+    }
+    let value = SharedString::from(value.to_owned());
+    cell.id(SharedString::from(format!("{}/{}", id.0, id.1)))
+        .tooltip(move |window, cx| Tooltip::new(value.clone()).build(window, cx))
+        .into_any_element()
+}
+
 pub(super) fn action_btn(
     id: impl Into<ElementId>,
     icon: I,
@@ -522,6 +770,15 @@ pub(super) const fn table_icon(is_view: bool) -> I {
     if is_view { I::PanelsTopLeft } else { I::Table2 }
 }
 
+/// The icon of whatever a database keeps in place of a table: a collection or a key.
+pub(super) const fn object_icon(model: Option<DataModel>, is_view: bool) -> I {
+    match model {
+        Some(DataModel::Document) if !is_view => I::Braces,
+        Some(DataModel::KeyValue) => I::KeyRound,
+        _ => table_icon(is_view),
+    }
+}
+
 pub(super) fn engine_icon(kind: &DatabaseKind) -> Icon {
     let (icon, color) = match kind {
         DatabaseKind::Odbc => (I::Plug, info()),
@@ -546,11 +803,21 @@ pub(super) fn database_name(config: &ConnectionConfig) -> &str {
         .unwrap_or_else(|| tr(config.kind.info().database_label))
 }
 
+/// The name of the connection's database where it stands alone. Redis only numbers its databases.
+pub(super) fn database_title(config: &ConnectionConfig) -> String {
+    let name = database_name(config);
+    if config.kind.info().model == DataModel::KeyValue {
+        format!("DB {name}")
+    } else {
+        name.to_owned()
+    }
+}
+
 /// Says how a recorded query ended, with the color of its status dot. A query that did not finish
 /// has no row count to show.
 pub(super) fn outcome_label(status: &str, rows: u64) -> (Rgba, String) {
     match status {
-        "success" => (good(), tf!("{rows} 行", "Rows: {rows}")),
+        "success" => (good(), tf!("{} 行", "Rows: {}", count_text(rows))),
         "cancelled" => (muted(), tr("已取消").to_owned()),
         _ => (danger(), tr("失败").to_owned()),
     }
@@ -569,8 +836,33 @@ pub(super) fn duration_label(ms: impl Into<u128>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{duration_label, environment_label, outcome_label, production};
+    use gpui_kit::{Bounds, point, px, size};
+
+    use super::{
+        duration_label, environment_label, in_fade, is_cut, one_line, outcome_label, production,
+        scroll_room,
+    };
     use crate::i18n::{Locale, set_current};
+
+    #[test]
+    fn test_should_fade_only_the_edges_with_more_rows() {
+        assert_eq!(scroll_room(px(0.), px(0.)), (px(0.), px(0.)));
+        assert_eq!(scroll_room(px(0.), px(90.)), (px(0.), px(90.)));
+        assert_eq!(scroll_room(px(-30.), px(90.)), (px(30.), px(60.)));
+        assert_eq!(scroll_room(px(-90.), px(90.)), (px(90.), px(0.)));
+    }
+
+    #[test]
+    fn test_should_keep_a_whole_current_row_out_of_the_fade() {
+        let list = Bounds::new(point(px(0.), px(100.)), size(px(80.), px(200.)));
+        assert!(in_fade(px(270.), px(300.), list, true));
+        assert!(!in_fade(px(270.), px(300.), list, false));
+        assert!(in_fade(px(100.), px(130.), list, false));
+        // In the middle, or cut off by the edge itself.
+        assert!(!in_fade(px(180.), px(210.), list, true));
+        assert!(!in_fade(px(285.), px(315.), list, true));
+        assert!(!in_fade(px(85.), px(115.), list, false));
+    }
 
     #[test]
     fn test_should_recognize_a_production_server_in_both_languages() {
@@ -616,5 +908,14 @@ mod tests {
         assert_eq!(outcome_label("success", 3).1, "3 行");
         assert_eq!(outcome_label("cancelled", 0).1, "已取消");
         assert_eq!(outcome_label("error", 0).1, "失败");
+    }
+
+    #[test]
+    fn test_should_offer_the_full_text_only_where_it_does_not_fit() {
+        assert!(!is_cut("DateTime64(3)", 143.));
+        assert!(is_cut("LowCardinality(String)", 143.));
+        assert!(is_cut("发货后由仓库填写的备注信息", 143.));
+        assert!(!is_cut("", 76.));
+        assert_eq!(one_line("First.\r\n\tSecond."), "First. Second.");
     }
 }

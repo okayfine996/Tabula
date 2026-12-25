@@ -20,6 +20,7 @@ pub mod accounts;
 pub mod login;
 pub mod matrix;
 pub mod policy;
+pub mod statement;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Principal {

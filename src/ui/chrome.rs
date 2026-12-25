@@ -1,10 +1,21 @@
-use gpui_kit::component::TitleBar;
+use gpui_kit::component::{Selectable as _, TitleBar, tooltip::Tooltip};
 
 use super::*;
 use crate::{
     engine::DataModel,
-    i18n::{reads_as_failure, tf, tr},
+    i18n::{count_text, reads_as_failure, tf, tr},
 };
+
+/// The number in what a server says about its version, without the build that follows.
+fn version_number<'a>(version: &'a str, engine: &str) -> &'a str {
+    version
+        .strip_prefix(engine)
+        .unwrap_or(version)
+        .split_whitespace()
+        .next()
+        .and_then(|number| number.split('-').next())
+        .unwrap_or_default()
+}
 
 fn brand(size: f32) -> Svg {
     svg()
@@ -15,7 +26,8 @@ fn brand(size: f32) -> Svg {
 }
 
 impl SqlEditorDockPanel {
-    /// The connection that the tab runs on, and whether it is open.
+    /// The connection that the tab runs on, and whether it is open. The name shows only when the
+    /// tabs or the active connection leave a choice; repeated on every tab it only takes room.
     fn connection_label(&self, cx: &App) -> Option<Div> {
         let workspace = self.workspace.upgrade()?;
         let workspace = workspace.read(cx);
@@ -28,6 +40,18 @@ impl SqlEditorDockPanel {
             .or(self.connection.as_ref())?;
         let config = workspace.configs.iter().find(|config| &config.id == id)?;
         let color = connection_color(config);
+        let ambiguous = workspace
+            .query_tabs
+            .iter()
+            .filter_map(QueryTab::connection)
+            .chain(
+                workspace
+                    .session
+                    .active
+                    .as_ref()
+                    .map(|active| active.config.id.as_str()),
+            )
+            .any(|other| other != id);
         Some(
             row()
                 .gap(px(5.))
@@ -42,7 +66,9 @@ impl SqlEditorDockPanel {
                         .border_1()
                         .border_color(soft_icon())
                 })
-                .child(div().max_w(px(90.)).truncate().child(config.name.clone())),
+                .when(ambiguous, |label| {
+                    label.child(div().max_w(px(90.)).truncate().child(config.name.clone()))
+                }),
         )
     }
 
@@ -54,10 +80,10 @@ impl SqlEditorDockPanel {
         }
     }
 
-    pub(super) fn tab_caption(&self, cx: &App) -> Div {
+    pub(super) fn tab_caption(&self, cx: &App) -> impl IntoElement + use<> {
         let (icon, title) = if let Some(grid) = &self.grid_context {
             (
-                table_icon(grid.is_view),
+                object_icon(grid.source.model(), grid.is_view),
                 grid.source.qualified_title(&grid.table),
             )
         } else if let Some(schema) = &self.structure_context {
@@ -77,8 +103,10 @@ impl SqlEditorDockPanel {
             (I::SquareTerminal, self.title.replace("Query ", tr("查询 ")))
         };
         let owner = self.workspace.clone();
+        let menu_owner = self.workspace.clone();
         let id = self.editor.entity_id();
         row()
+            .id(("tab-caption", id))
             // Opening a second document must not move the first one.
             .map(|tab| {
                 if self.alone_in_group {
@@ -129,18 +157,68 @@ impl SqlEditorDockPanel {
                         .on_click(move |_, window, app| {
                             app.stop_propagation();
                             let _ = owner.update(app, |this, cx| {
-                                if let Some(ix) = this
-                                    .query_tabs
-                                    .iter()
-                                    .position(|tab| tab.state.entity_id() == id)
-                                {
+                                if let Some(ix) = this.tab_index(id) {
                                     this.close_query_tab(ix, window, cx);
                                 }
                             });
                         }),
                 )
             })
+            .context_menu(move |menu, _, cx| match menu_owner.upgrade() {
+                Some(owner) => tab_menu(menu, &owner, id, cx),
+                None => menu,
+            })
     }
+}
+
+/// The commands of the tab with the editor `id`.
+fn tab_menu(menu: PopupMenu, owner: &Entity<Workspace>, id: EntityId, cx: &App) -> PopupMenu {
+    let state = owner.read(cx);
+    let alone = state.query_tabs.len() < 2;
+    let welcome = state
+        .tab_index(id)
+        .and_then(|index| state.query_tabs.get(index))
+        .is_none_or(|tab| tab.is_welcome);
+    let reopen = !state.closed_queries.is_empty();
+    menu.item(
+        item(owner, tr("关闭标签"), I::X, move |s, w, cx| {
+            if let Some(index) = s.tab_index(id) {
+                s.close_query_tab(index, w, cx);
+            }
+        })
+        .disabled(welcome),
+    )
+    .item(
+        item(
+            owner,
+            tr("关闭其他标签"),
+            I::PanelTopClose,
+            move |s, w, cx| s.close_tabs_except(Some(id), w, cx),
+        )
+        .disabled(alone),
+    )
+    .item(
+        item(owner, tr("关闭全部标签"), I::CopyX, |s, w, cx| {
+            s.close_tabs_except(None, w, cx)
+        })
+        .disabled(alone && welcome),
+    )
+    .separator()
+    .item(
+        item(
+            owner,
+            tr("重新打开已关闭的查询"),
+            I::FolderClock,
+            |s, w, cx| s.reopen_query(w, cx),
+        )
+        .disabled(!reopen),
+    )
+}
+
+/// Names a status message without its numbers, so that a running count is the same message.
+fn notice_key(message: &str) -> SharedString {
+    let words = message.chars().filter(|c| !c.is_ascii_digit());
+    format!("status-notice-{}", words.collect::<String>()).into()
 }
 
 impl Workspace {
@@ -413,7 +491,7 @@ impl Workspace {
                             .ghost()
                             .small()
                             .h(px(30.))
-                            .max_w(px(if compact { 117. } else { 210. }))
+                            .max_w(px(if compact { 165. } else { 210. }))
                             .icon(glyph(I::Database, 15.).text_color(muted()))
                             .label(name)
                             .dropdown_caret(true)
@@ -543,6 +621,8 @@ impl Workspace {
                             cx,
                         );
                         icon_btn(id, icon, label)
+                            .selected(open)
+                            .toggled(open)
                             .text_color(motion::mix_rgba(subtext(), accent(), t))
                             .bg(motion::mix_rgba(rgba(0), selected(), t))
                             .on_click(move |_, w, app| {
@@ -563,6 +643,8 @@ impl Workspace {
                     "Toggle focus mode  {}",
                     self.shortcut_hint("focus_mode", cx)
                 ))
+                .selected(focus)
+                .toggled(focus)
                 .text_color(motion::mix_rgba(subtext(), accent(), t))
                 .bg(motion::mix_rgba(rgba(0), selected(), t))
                 .on_click(cx.listener(|s, _, w, cx| s.toggle_focus(w, cx)))
@@ -641,17 +723,19 @@ impl Workspace {
                     .connection_server_version
                     .as_deref()
                     .unwrap_or_default();
-                let version = version
-                    .strip_prefix(engine)
-                    .unwrap_or(version)
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or("");
+                let label = format!("{engine} {}", version_number(version, engine));
+                let full = SharedString::from(version.to_owned());
                 bar.child(
                     div()
+                        .id("server-version")
                         .max_w(px(175.))
+                        // A long notice beside it gives way instead.
+                        .flex_shrink_0()
                         .truncate()
-                        .child(format!("{engine} {version}")),
+                        .when(!full.is_empty(), |label| {
+                            label.tooltip(move |w, cx| Tooltip::new(full.clone()).build(w, cx))
+                        })
+                        .child(label),
                 )
                 .child(
                     div()
@@ -674,27 +758,29 @@ impl Workspace {
             })
             .when(caption.is_empty(), |bar| bar.child(div().flex_1()))
             .when(!caption.is_empty(), |bar| {
-                bar.child(separator()).child(
-                    row()
-                        .id("status-detail")
-                        .map(pressable)
-                        .min_w_0()
-                        .flex_1()
-                        .h(px(22.))
-                        .rounded(px(4.))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(hover()))
-                        .text_color(if reads_as_failure(&caption) {
-                            danger()
-                        } else {
-                            subtext()
-                        })
-                        .child(div().truncate().min_w_0().child(caption.clone()))
-                        .on_click(cx.listener(move |s, _, _, cx| {
-                            s.status_detail = Some(caption.clone());
-                            cx.notify();
-                        })),
-                )
+                let failed = reads_as_failure(&caption);
+                let id = notice_key(&caption);
+                bar.child(separator())
+                    .child(motion::notice_glow(
+                        id,
+                        if failed { faint_danger() } else { selected() },
+                        row()
+                            .id("status-detail")
+                            .map(pressable)
+                            .min_w_0()
+                            .px(px(6.))
+                            .h(px(22.))
+                            .rounded(px(4.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(hover()))
+                            .text_color(if failed { danger() } else { subtext() })
+                            .child(div().truncate().min_w_0().child(one_line(&caption)))
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                s.status_detail = Some(caption.clone());
+                                cx.notify();
+                            })),
+                    ))
+                    .child(div().flex_1())
             })
             .when_some(
                 self.last_export
@@ -728,7 +814,7 @@ impl Workspace {
                         .child(tf!(
                             "已处理 {} 行",
                             "Rows processed: {}",
-                            self.session.export_progress.load(Ordering::Relaxed)
+                            count_text(self.session.export_progress.load(Ordering::Relaxed))
                         )),
                 )
             })
@@ -836,13 +922,16 @@ impl Workspace {
     pub(super) fn render_welcome(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         if let Some(active) = &self.session.active {
             let config = &active.config;
-            let writable = !config.read_only && active.driver.supports_transactions();
+            let creates = !config.read_only && config.kind.engine().design().is_some();
+            let imports = creates && active.driver.supports_transactions();
             let count = self.session.objects.lock().len();
             let detail = if self.session.object_catalog_loading {
                 tr("正在读取对象…").into()
             } else if count == 0 {
-                if writable {
+                if imports {
                     tr("数据库中还没有表。可以新建表，或从 Excel、CSV、JSON 等文件导入。").into()
+                } else if creates {
+                    tr("数据库中还没有表，可以新建一张。").into()
                 } else {
                     tr("当前数据库中没有可浏览的对象。").into()
                 }
@@ -853,7 +942,7 @@ impl Workspace {
                 )
             };
             let mut content = column()
-                .max_w(px(490.))
+                .max_w(px(560.))
                 .w_full()
                 .px_6()
                 .gap_3()
@@ -904,31 +993,44 @@ impl Workspace {
                             tool("open-script", I::FolderOpen, tr("打开脚本"))
                                 .on_click(cx.listener(|s, _, w, cx| s.open_script(w, cx))),
                         )
-                        .when(writable, |r| {
+                        .when(creates, |r| {
                             r.child(tool("start-table", I::Table2, tr("新建表")).on_click(
                                 cx.listener(|s, _, w, cx| s.open_ddl_designer(true, w, cx)),
                             ))
-                            .child(
-                                tool("start-import", I::FileUp, tr("导入建表")).on_click(
-                                    cx.listener(|s, _, _, cx| {
-                                        s.pick_data_file(grid::DataFileAction::Create, cx)
-                                    }),
-                                ),
-                            )
+                        })
+                        .when(imports, |r| {
+                            r.child(tool("start-import", I::FileUp, tr("导入建表")).on_click(
+                                cx.listener(|s, _, _, cx| {
+                                    s.pick_data_file(grid::DataFileAction::Create, cx)
+                                }),
+                            ))
                         }),
                 );
             if count > 0 {
                 content = content
                     .child(rule().mt_2())
                     .child(div().text_xs().text_color(muted()).child(tr("快速打开")));
+                let model = self.data_model();
+                let views = self.session.object_views.lock();
                 for (i, name) in self.session.objects.lock().iter().take(4).enumerate() {
                     let table = name.clone();
+                    let is_view = views.contains(name);
                     content = content.child(
                         chip(("quick-object", i))
                             .h(px(30.))
                             .w_full()
-                            .child(glyph(I::Table2, 15.))
+                            .child(glyph(object_icon(model, is_view), 15.))
                             .child(div().truncate().flex_1().child(name.clone()))
+                            // The icons of a table and a view look alike at this size.
+                            .when(is_view, |r| {
+                                r.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_xs()
+                                        .text_color(muted())
+                                        .child(tr("视图")),
+                                )
+                            })
                             .child(glyph(I::ArrowRight, 14.))
                             .on_click(
                                 cx.listener(move |s, _, w, cx| s.open_sidebar_table(&table, w, cx)),
@@ -1152,5 +1254,23 @@ impl Workspace {
                         })),
                 )
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::version_number;
+
+    #[test]
+    fn test_should_show_only_the_number_of_a_server_version() {
+        for (engine, version, number) in [
+            ("MariaDB", "11.4.14-MariaDB-ubu2404", "11.4.14"),
+            ("PostgreSQL", "PostgreSQL 17.12 on aarch64-linux", "17.12"),
+            ("PostgreSQL", "17.12 (Debian 17.12-1)", "17.12"),
+            ("SQLite", "3.54.1", "3.54.1"),
+            ("MySQL", "", ""),
+        ] {
+            assert_eq!(version_number(version, engine), number);
+        }
     }
 }

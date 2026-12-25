@@ -1,8 +1,10 @@
-use super::*;
+use super::{ddl::clear_fields, edits::needs_value, *};
 use crate::{
-    engine::Conflicts,
-    i18n::{by_locale, tf, tr},
+    db::sql_splitter::split_sql_with_kind,
+    engine::{Conflicts, DesignRules, TableOption},
+    i18n::{by_locale, list_separator, tf, tr},
     local_file::write_atomic,
+    studio::dictionary::{constraints, key_rules},
 };
 
 fn caption(text: impl Into<SharedString>) -> Div {
@@ -11,6 +13,41 @@ fn caption(text: impl Into<SharedString>) -> Div {
         .font_medium()
         .text_color(subtext())
         .child(text.into())
+}
+
+/// What to say next to the button that imports, and whether it is a warning.
+fn import_note(
+    kind: &DatabaseKind,
+    schema: &TableSchema,
+    mapping: &[Option<String>],
+    rows: usize,
+) -> Option<(String, bool)> {
+    if rows == 0 {
+        return Some((tr("文件中没有数据行").to_owned(), false));
+    }
+    if mapping.iter().all(Option::is_none) {
+        return Some((tr("请至少为一列选择目标字段").to_owned(), false));
+    }
+    let missing = schema
+        .columns
+        .iter()
+        .filter(|column| {
+            !import::is_non_importable_column(kind, column)
+                && needs_value(kind, schema, column)
+                && !mapping.iter().flatten().any(|name| *name == column.name)
+        })
+        .map(|column| column.name.as_str())
+        .collect::<Vec<_>>();
+    (!missing.is_empty()).then(|| {
+        let names = missing.join(list_separator());
+        (
+            tf!(
+                "必填字段还没有来源列：{names}",
+                "Required columns without a source: {names}"
+            ),
+            true,
+        )
+    })
 }
 
 /// Adds what the form above it describes to the draft. It stays quieter than the command of the
@@ -264,16 +301,18 @@ impl Workspace {
                     ))),
             )
             .child(
-                row()
-                    .gap_2()
-                    .child(options.flex_1().min_w_0())
-                    .child(div().flex_shrink_0())
-                    .child(caption(if conflicts == Some(Conflicts::Merge) {
-                        tr("主键冲突时")
-                    } else {
-                        tr("冲突时")
-                    }))
-                    .child(conflict),
+                row().flex_wrap().gap_2().child(options.max_w_full()).child(
+                    row()
+                        .ml_auto()
+                        .flex_shrink_0()
+                        .gap_2()
+                        .child(caption(if conflicts == Some(Conflicts::Merge) {
+                            tr("主键冲突时")
+                        } else {
+                            tr("冲突时")
+                        }))
+                        .child(conflict),
+                ),
             )
             .child(
                 column()
@@ -329,6 +368,12 @@ impl Workspace {
                     },
                 ))
             });
+        let note = import_note(&kind, &preview.schema, &preview.mapping, row_count);
+        let note_color = if note.as_ref().is_some_and(|(_, is_warning)| *is_warning) {
+            warning()
+        } else {
+            muted()
+        };
         Some(exchange::with_actions(
             height,
             body,
@@ -341,7 +386,10 @@ impl Workspace {
                             .on_click(cx.listener(|s, _, _, cx| s.save_import_report(cx))),
                     )
                 })
-                .child(div().flex_1())
+                .child(action_note(
+                    note.filter(|_| !busy).map(|(text, _)| text),
+                    note_color,
+                ))
                 .child(
                     Button::new("cancel-import")
                         .small()
@@ -374,8 +422,30 @@ impl Workspace {
                 self.sync_index_picker();
             }
             Err(error) => {
-                *self.notice.lock() = error.to_string();
+                let name = self.fields.ddl_column.clone();
+                self.reject_design(&error, &[name], w, cx);
             }
+        }
+        cx.notify();
+    }
+
+    /// Shows why something could not be added to the draft, and marks the first empty field that
+    /// it needs.
+    fn reject_design(
+        &mut self,
+        error: &anyhow::Error,
+        required: &[Entity<InputState>],
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.overlay_feedback = Some(error.to_string());
+        let empty = required
+            .iter()
+            .find(|field| field.read(cx).value().trim().is_empty());
+        self.invalid_field = empty.map(Entity::entity_id);
+        if let Some(field) = empty {
+            let focus = field.read(cx).focus_handle(cx);
+            w.focus(&focus, cx);
         }
         cx.notify();
     }
@@ -408,9 +478,12 @@ impl Workspace {
                 m = m.max_h(px(260.)).scrollable(true);
                 for &ty in types {
                     let field = data_type.clone();
-                    m = m.item(item(&owner, ty, I::Type, move |_, w, cx| {
-                        field.update(cx, |i, cx| i.set_value(ty, w, cx))
-                    }));
+                    m = m.item(item(
+                        &owner,
+                        ty,
+                        structure::field_icon(ty),
+                        move |_, w, cx| field.update(cx, |i, cx| i.set_value(ty, w, cx)),
+                    ));
                 }
                 m
             },
@@ -422,7 +495,7 @@ impl Workspace {
             .label(if editing {
                 tr("暂存变更")
             } else {
-                tr("添加字段")
+                by_locale(tr("添加字段"), "Add column")
             })
             .on_click(cx.listener(|s, _, w, cx| s.add_design_field(w, cx)));
         let kind = self
@@ -455,14 +528,16 @@ impl Workspace {
                     .any(|c| c.original_name() == name);
                 let locked = changed || selected_field || self.ddl_draft.references_field(&name);
                 let edit_name = name.clone();
-                let flags = [
-                    col.primary_key.then_some(tr("主键")),
-                    (!col.nullable).then_some(tr("非空")),
-                ]
-                .into_iter()
-                .flatten()
-                .collect::<Vec<_>>()
-                .join(" · ");
+                let facts = if marked {
+                    tr("将删除此字段").to_owned()
+                } else {
+                    let comment = one_line(col.comment.as_deref().unwrap_or_default());
+                    [constraints(col), comment]
+                        .into_iter()
+                        .filter(|text| !text.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" · ")
+                };
                 row()
                     .px_3()
                     .h(px(34.))
@@ -472,26 +547,33 @@ impl Workspace {
                     .flex_shrink_0()
                     .when(selected_field, |r| r.bg(selected()).text_color(accent()))
                     .when(marked, |r| r.bg(faint_danger()).text_color(danger()))
-                    .child(div().w(px(158.)).truncate().child(name.clone()))
-                    .child(
+                    .child(readable(
+                        div().w(px(158.)).truncate().child(name.clone()),
+                        ("design-field-name", name.clone()),
+                        &name,
+                        158.,
+                    ))
+                    .child(readable(
                         div()
                             .w(px(155.))
                             .truncate()
                             .text_color(info())
                             .child(col.data_type.clone()),
-                    )
-                    .child(
+                        ("design-field-type", name.clone()),
+                        &col.data_type,
+                        155.,
+                    ))
+                    .child(readable(
                         div()
                             .truncate()
                             .flex_1()
                             .text_xs()
                             .text_color(muted())
-                            .child(if marked {
-                                tr("将删除此字段").into()
-                            } else {
-                                flags
-                            }),
-                    )
+                            .child(facts.clone()),
+                        ("design-field-facts", name.clone()),
+                        &facts,
+                        275.,
+                    ))
                     .when(can_edit, |r| {
                         r.child(
                             icon_btn(("edit-field", i), I::Pencil, tr("修改字段"))
@@ -533,7 +615,11 @@ impl Workspace {
                     row()
                         .items_end()
                         .gap_2()
-                        .child(connections::field(tr("字段名"), &self.fields.ddl_column))
+                        .child(connections::checked_field(
+                            by_locale(tr("字段名"), "Column name"),
+                            &self.fields.ddl_column,
+                            self.field_to_mark(),
+                        ))
                         .child(connections::field(tr("数据类型"), &self.fields.ddl_type))
                         .child(ty_picker)
                         .child(connections::field(
@@ -582,18 +668,14 @@ impl Workspace {
                                 )
                             },
                         )
-                        .child(
-                            div()
-                                .w(px(190.))
-                                .child(text_field(&self.ddl_form.col_comment)),
-                        )
-                        .child(div().flex_1())
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(muted())
-                                .child(tr("文本默认值使用单引号")),
-                        ),
+                        .when(design.is_some_and(DesignRules::comments_columns), |row| {
+                            row.child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(120.))
+                                    .child(text_field(&self.ddl_form.col_comment)),
+                            )
+                        }),
                 )
         };
         let has_fields = !new || !self.ddl_draft.columns.is_empty();
@@ -616,7 +698,7 @@ impl Workspace {
                                 .gap_2()
                                 .child(caption(tr("字段")).w(px(158.)))
                                 .child(caption(tr("类型")).w(px(155.)))
-                                .child(caption(tr("约束与变更")))
+                                .child(caption(tr("约束与注释")))
                                 .child(div().flex_1())
                                 .children(self.suggest_comments_button(&kind, schema.as_ref(), cx)),
                         )
@@ -634,10 +716,18 @@ impl Workspace {
                                             .text_color(accent())
                                             .border_b_1()
                                             .border_color(hairline())
-                                            .child(
+                                            .child(readable(
                                                 div().w(px(158.)).truncate().child(name.to_owned()),
-                                            )
-                                            .child(div().flex_1().truncate().child(def.to_owned()))
+                                                ("added-field-name", name.clone()),
+                                                name,
+                                                158.,
+                                            ))
+                                            .child(readable(
+                                                div().flex_1().truncate().child(def.to_owned()),
+                                                ("added-field-type", name.clone()),
+                                                def,
+                                                400.,
+                                            ))
                                             // The color alone would not tell a new field apart.
                                             .child(caption(tr("新字段")))
                                             .child(
@@ -703,7 +793,12 @@ impl Workspace {
                                             .flex_shrink_0()
                                             .px_3()
                                             .text_color(info())
-                                            .child(div().flex_1().truncate().child(desc))
+                                            .child(readable(
+                                                div().flex_1().truncate().child(desc.clone()),
+                                                ("field-change", ix.to_string()),
+                                                &desc,
+                                                620.,
+                                            ))
                                             .child(
                                                 icon_btn(
                                                     ("remove-change", ix),
@@ -760,6 +855,7 @@ impl Workspace {
             .enumerate()
             .map(|(ix, index)| {
                 let name = index.name.clone();
+                let columns = index.columns.join(", ");
                 let marked = self.ddl_draft.drop_indexes.contains(&name);
                 row()
                     .h(px(37.))
@@ -770,14 +866,22 @@ impl Workspace {
                     .px_2()
                     .when(marked, |r| r.bg(faint_danger()).text_color(danger()))
                     .child(glyph(I::ListOrdered, 14.).text_color(muted()))
-                    .child(div().w(px(195.)).truncate().child(index.name.clone()))
-                    .child(
+                    .child(readable(
+                        div().w(px(195.)).truncate().child(name.clone()),
+                        ("design-index-name", name.clone()),
+                        &name,
+                        195.,
+                    ))
+                    .child(readable(
                         div()
                             .truncate()
                             .flex_1()
                             .text_color(muted())
-                            .child(index.columns.join(", ")),
-                    )
+                            .child(columns.clone()),
+                        ("design-index-columns", name.clone()),
+                        &columns,
+                        360.,
+                    ))
                     .when(index.unique, |r| r.child(caption(tr("唯一"))))
                     .child(
                         icon_btn(
@@ -826,7 +930,11 @@ impl Workspace {
                 row()
                     .gap_3()
                     .items_end()
-                    .child(connections::field(tr("索引名"), &self.fields.ddl_index))
+                    .child(connections::checked_field(
+                        tr("索引名"),
+                        &self.fields.ddl_index,
+                        self.field_to_mark(),
+                    ))
                     .child(
                         choice_chip("unique-index", unique)
                             .h(px(32.))
@@ -849,7 +957,8 @@ impl Workspace {
                                         *s.notice.lock() = tr("已添加索引草稿").into();
                                     }
                                     Err(error) => {
-                                        *s.notice.lock() = error.to_string();
+                                        let name = s.fields.ddl_index.clone();
+                                        s.reject_design(&error, &[name], w, cx);
                                     }
                                 }
                                 cx.notify();
@@ -906,6 +1015,7 @@ impl Workspace {
                     .overflow_y_scrollbar()
                     .children(self.ddl_draft.indexes.iter().enumerate().map(
                         |(ix, (name, columns, unique))| {
+                            let columns = columns.join(", ");
                             row()
                                 .h(px(37.))
                                 .flex_shrink_0()
@@ -913,8 +1023,18 @@ impl Workspace {
                                 .px_2()
                                 .text_color(accent())
                                 .child(glyph(I::Plus, 14.))
-                                .child(div().w(px(195.)).truncate().child(name.clone()))
-                                .child(div().truncate().flex_1().child(columns.join(", ")))
+                                .child(readable(
+                                    div().w(px(195.)).truncate().child(name.clone()),
+                                    ("added-index-name", name.clone()),
+                                    name,
+                                    195.,
+                                ))
+                                .child(readable(
+                                    div().truncate().flex_1().child(columns.clone()),
+                                    ("added-index-columns", name.clone()),
+                                    &columns,
+                                    360.,
+                                ))
                                 .when(*unique, |r| r.child(tr("唯一")))
                                 .child(
                                     icon_btn(("remove-index", ix), I::X, tr("移除索引草稿"))
@@ -931,6 +1051,7 @@ impl Workspace {
     }
 
     fn design_foreign_keys(&self, cx: &mut Context<Self>) -> Div {
+        let invalid = self.field_to_mark();
         let existing = if self.ddl_new_table {
             Vec::new()
         } else {
@@ -945,22 +1066,29 @@ impl Workspace {
             .child(
                 row()
                     .gap_2()
-                    .child(connections::field(tr("外键名称"), &self.ddl_form.fk_name))
-                    .child(connections::field(
+                    .child(connections::checked_field(
+                        tr("外键名称"),
+                        &self.ddl_form.fk_name,
+                        invalid,
+                    ))
+                    .child(connections::checked_field(
                         tr("当前表字段（逗号分隔）"),
                         &self.ddl_form.fk_col,
+                        invalid,
                     )),
             )
             .child(
                 row()
                     .gap_2()
-                    .child(connections::field(
+                    .child(connections::checked_field(
                         tr("引用表"),
                         &self.ddl_form.fk_ref_table,
+                        invalid,
                     ))
-                    .child(connections::field(
+                    .child(connections::checked_field(
                         tr("目标表字段（逗号分隔）"),
                         &self.ddl_form.fk_ref_col,
+                        invalid,
                     )),
             )
             .child(
@@ -983,10 +1111,21 @@ impl Workspace {
                     .child(div().flex_1())
                     .child(
                         add_button("add-ddl-fk", tr("添加外键")).on_click(cx.listener(
-                            |s, _, _, cx| {
+                            |s, _, w, cx| {
+                                let form = &s.ddl_form;
+                                // In the order in which they are checked.
+                                let fields = [
+                                    form.fk_name.clone(),
+                                    form.fk_ref_table.clone(),
+                                    form.fk_col.clone(),
+                                    form.fk_ref_col.clone(),
+                                ];
                                 match s.add_ddl_foreign_key(cx) {
-                                    Ok(()) => *s.notice.lock() = tr("已添加外键草稿").into(),
-                                    Err(err) => s.overlay_feedback = Some(err.to_string()),
+                                    Ok(()) => {
+                                        clear_fields(&fields, w, cx);
+                                        *s.notice.lock() = tr("已添加外键草稿").into();
+                                    }
+                                    Err(error) => s.reject_design(&error, &fields, w, cx),
                                 }
                                 cx.notify();
                             },
@@ -1000,22 +1139,31 @@ impl Workspace {
                         .gap_1()
                         .children(self.ddl_draft.foreign_keys.iter().enumerate().map(
                             |(ix, fk)| {
+                                let described = tf!(
+                                    "新增 {} ({}) → {} ({})",
+                                    "Add {} ({}) → {} ({})",
+                                    fk.name,
+                                    fk.columns.join(", "),
+                                    fk.referenced_table,
+                                    fk.referenced_columns.join(", ")
+                                );
                                 row()
                                     .px_3()
                                     .h(px(30.))
                                     .gap_2()
                                     .bg(selected())
                                     .rounded_md()
-                                    .child(div().flex_1().truncate().text_color(accent()).child(
-                                        tf!(
-                                            "新增 {} ({}) → {} ({})",
-                                            "Add {} ({}) → {} ({})",
-                                            fk.name,
-                                            fk.columns.join(", "),
-                                            fk.referenced_table,
-                                            fk.referenced_columns.join(", ")
-                                        ),
+                                    .child(readable(
+                                        div()
+                                            .flex_1()
+                                            .truncate()
+                                            .text_color(accent())
+                                            .child(described.clone()),
+                                        ("added-key", fk.name.clone()),
+                                        &described,
+                                        440.,
                                     ))
+                                    .children(key_rules(&fk.on_update, &fk.on_delete).map(caption))
                                     .child(
                                         icon_btn(("rm-draft-fk", ix), I::X, tr("移除")).on_click(
                                             cx.listener(move |s, _, _, cx| {
@@ -1039,25 +1187,27 @@ impl Workspace {
                     .children(existing.into_iter().enumerate().map(|(ix, fk)| {
                         let drop_name = fk.name.clone();
                         let dropped = self.ddl_draft.drop_foreign_keys.contains(&drop_name);
+                        let described = format!(
+                            "{} ({}) → {} ({})",
+                            fk.name, fk.column, fk.referenced_table, fk.referenced_column
+                        );
                         row()
                             .px_3()
                             .h(px(32.))
                             .gap_2()
                             .border_b_1()
                             .border_color(hairline())
-                            .child(
+                            .child(readable(
                                 div()
                                     .flex_1()
                                     .truncate()
                                     .text_color(if dropped { danger() } else { ink() })
-                                    .child(format!(
-                                        "{} ({}) → {} ({})",
-                                        fk.name,
-                                        fk.column,
-                                        fk.referenced_table,
-                                        fk.referenced_column
-                                    )),
-                            )
+                                    .child(described.clone()),
+                                ("design-key", format!("{}/{}", fk.name, fk.column)),
+                                &described,
+                                440.,
+                            ))
+                            .children(key_rules(&fk.on_update, &fk.on_delete).map(caption))
                             .child(
                                 tool(
                                     ("drop-fk", ix),
@@ -1087,25 +1237,32 @@ impl Workspace {
     }
 
     fn design_checks(&self, cx: &mut Context<Self>) -> Div {
+        let invalid = self.field_to_mark();
         let mut body = column().gap_3().child(
             row()
                 .gap_2()
                 .items_end()
-                .child(
-                    row()
-                        .w(px(210.))
-                        .child(connections::field(tr("约束名"), &self.ddl_form.check_name)),
-                )
-                .child(connections::field(
+                .child(row().w(px(210.)).child(connections::checked_field(
+                    tr("约束名"),
+                    &self.ddl_form.check_name,
+                    invalid,
+                )))
+                .child(connections::checked_field(
                     tr("约束表达式"),
                     &self.ddl_form.check_expr,
+                    invalid,
                 ))
                 .child(
                     add_button("add-ddl-check", tr("添加约束")).on_click(cx.listener(
-                        |s, _, _, cx| {
+                        |s, _, w, cx| {
+                            let form = &s.ddl_form;
+                            let fields = [form.check_name.clone(), form.check_expr.clone()];
                             match s.add_ddl_check(cx) {
-                                Ok(()) => *s.notice.lock() = tr("已添加约束草稿").into(),
-                                Err(err) => s.overlay_feedback = Some(err.to_string()),
+                                Ok(()) => {
+                                    clear_fields(&fields, w, cx);
+                                    *s.notice.lock() = tr("已添加约束草稿").into();
+                                }
+                                Err(error) => s.reject_design(&error, &fields, w, cx),
                             }
                             cx.notify();
                         },
@@ -1115,19 +1272,23 @@ impl Workspace {
         if !self.ddl_draft.checks.is_empty() {
             body = body.child(column().gap_1().children(
                 self.ddl_draft.checks.iter().enumerate().map(|(ix, check)| {
+                    let described = format!("{} · CHECK ({})", check.name, check.expression);
                     row()
                         .px_3()
                         .h(px(30.))
                         .gap_2()
                         .bg(selected())
                         .rounded_md()
-                        .child(
+                        .child(readable(
                             div()
                                 .flex_1()
                                 .truncate()
                                 .text_color(accent())
-                                .child(format!("{} · CHECK ({})", check.name, check.expression)),
-                        )
+                                .child(described.clone()),
+                            ("added-check", check.name.clone()),
+                            &described,
+                            600.,
+                        ))
                         .child(icon_btn(("rm-draft-check", ix), I::X, tr("移除")).on_click(
                             cx.listener(move |s, _, _, cx| {
                                 if ix < s.ddl_draft.checks.len() {
@@ -1143,39 +1304,104 @@ impl Workspace {
                 "添加 CHECK 约束表达式，例如 amount >= 0 或 status IN ('open', 'closed')。",
             )));
         }
-        body
-    }
-
-    fn design_options(&self, _cx: &mut Context<Self>) -> Div {
-        column()
-            .gap_3()
-            .child(connections::field(
-                tr("表注释"),
-                &self.ddl_form.table_comment,
-            ))
-            .child(
-                row()
-                    .gap_3()
-                    .child(connections::field(
-                        tr("存储引擎（MySQL / ClickHouse）"),
-                        &self.ddl_form.table_engine,
-                    ))
-                    .child(connections::field(
-                        tr("字符集（MySQL）"),
-                        &self.ddl_form.table_charset,
-                    ))
-                    .child(connections::field(
-                        tr("排序规则（MySQL）"),
-                        &self.ddl_form.table_collation,
-                    )),
-            )
-            .child(
+        if !self.ddl_new_table {
+            body = body.child(
                 div()
                     .text_xs()
                     .text_color(muted())
-                    .child(tr("切换至「SQL 预览」时将自动应用以上表选项。PostgreSQL \
-                               / Oracle 注释通过 COMMENT ON TABLE 生成。")),
-            )
+                    .child(tr("这里不列出表中已有的检查约束。")),
+            );
+        }
+        body
+    }
+
+    /// The options that the connected database writes for this table.
+    pub(super) fn table_options(&self) -> &'static [TableOption] {
+        let design = self
+            .session
+            .active
+            .as_ref()
+            .and_then(|a| a.config.kind.engine().design());
+        design.map_or(&[], |design| {
+            let rules = design.rules();
+            if self.ddl_new_table {
+                rules.new_table_options
+            } else {
+                rules.table_options
+            }
+        })
+    }
+
+    fn design_options(&self) -> Div {
+        let form = &self.ddl_form;
+        let note = self
+            .session
+            .active
+            .as_ref()
+            .filter(|_| self.ddl_new_table)
+            .and_then(|a| a.config.kind.engine().design())
+            .and_then(|design| design.options_note());
+        let mut short = Vec::new();
+        let mut body = column().gap_3();
+        for option in self.table_options() {
+            match option {
+                TableOption::Comment => {
+                    body = body.child(connections::field(tr("表注释"), &form.table_comment));
+                }
+                TableOption::Engine(_) => {
+                    short.push(connections::field(tr("存储引擎"), &form.table_engine));
+                }
+                TableOption::Charset(_) => {
+                    short.push(connections::field(tr("字符集"), &form.table_charset));
+                }
+                TableOption::Collation(_) => {
+                    short.push(connections::field(tr("排序规则"), &form.table_collation));
+                }
+            }
+        }
+        body.when(!short.is_empty(), |body| {
+            body.child(row().gap_3().children(short))
+        })
+        .child(
+            div()
+                .text_xs()
+                .text_color(muted())
+                .child(note.unwrap_or(if self.ddl_new_table {
+                    tr("留空的选项由数据库决定，填写的内容会出现在「SQL 预览」中。")
+                } else {
+                    tr("留空的选项保持不变，填写的内容会出现在「SQL 预览」中。")
+                })),
+        )
+    }
+
+    /// The tabs with a form that was filled in but not added, which the SQL leaves out.
+    fn unadded_sections(&self, cx: &App) -> Vec<&'static str> {
+        let form = &self.ddl_form;
+        let filled = |input: &Entity<InputState>| !input.read(cx).value().trim().is_empty();
+        let foreign_key = [
+            &form.fk_name,
+            &form.fk_col,
+            &form.fk_ref_table,
+            &form.fk_ref_col,
+        ];
+        [
+            (self.has_unadded_field(cx), by_locale(tr("字段"), "Columns")),
+            (
+                filled(&self.fields.ddl_index),
+                by_locale(tr("索引"), "Indexes"),
+            ),
+            (
+                foreign_key.into_iter().any(filled),
+                by_locale(tr("外键"), "Foreign keys"),
+            ),
+            (
+                filled(&form.check_name) || filled(&form.check_expr),
+                by_locale(tr("检查约束"), "Checks"),
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(unadded, tab)| unadded.then_some(tab))
+        .collect()
     }
 
     pub(super) fn render_ddl_designer_dock(
@@ -1189,9 +1415,21 @@ impl Workspace {
         let list_height = ((height - 506.) / 34.).floor().clamp(3., 7.) * 34.;
         let result = self.ddl_preview(cx);
         let preview_error = result.as_ref().err().map(ToString::to_string);
+        let missing = preview_error.clone();
         let preview = result.ok();
         let can_apply = preview.is_some();
+        let kind = self.session.active.as_ref().map(|a| &a.config.kind);
+        let run_note = preview.as_deref().and_then(|sql| {
+            if kind.is_some_and(|kind| kind.info().transactional_ddl) {
+                Some(tr("本次变更将在同一事务中执行。"))
+            } else if split_sql_with_kind(sql, kind).len() > 1 {
+                Some(tr("多条语句可能只执行一部分，请先备份并核对顺序。"))
+            } else {
+                None
+            }
+        });
         let section = self.ddl_section;
+        let unadded = self.unadded_sections(cx);
         let creating = self.ddl_new_table;
         let db = self
             .session
@@ -1237,16 +1475,17 @@ impl Workspace {
             .as_ref()
             .and_then(|a| a.config.kind.engine().design())
             .is_some_and(|design| design.rules().has_keys);
+        let has_options = !self.table_options().is_empty();
         let design_items = [
             (0usize, I::Columns3, by_locale(tr("字段"), "Columns")),
             (1, I::ListOrdered, by_locale(tr("索引"), "Indexes")),
             (2, I::Link2, by_locale(tr("外键"), "Foreign keys")),
-            (3, I::ShieldCheck, tr("检查约束")),
+            (3, I::ShieldCheck, by_locale(tr("检查约束"), "Checks")),
             (4, I::SlidersHorizontal, tr("表选项")),
             (5, I::FileCode, tr("SQL 预览")),
         ]
         .into_iter()
-        .filter(|(ix, _, _)| *ix != 2 || has_keys)
+        .filter(|(ix, _, _)| (*ix != 2 || has_keys) && (*ix != 4 || has_options))
         .collect::<Vec<_>>();
         let design_map = design_items
             .iter()
@@ -1280,68 +1519,71 @@ impl Workspace {
                 1 => self.design_indexes(cx),
                 2 => self.design_foreign_keys(cx),
                 3 => self.design_checks(cx),
-                4 => self.design_options(cx),
-                _ => column()
-                    .gap_2()
-                    .when_some(self.overlay_feedback.clone(), |c, message| {
-                        c.child(
-                            div()
-                                .rounded_md()
-                                .bg(faint_danger())
-                                .p_2()
-                                .text_color(danger())
-                                .child(tf!(
+                4 => self.design_options(),
+                _ => {
+                    column()
+                        .gap_2()
+                        .when_some(self.overlay_feedback.clone(), |c, message| {
+                            c.child(div().rounded_md().bg(faint_danger()).p_2().child(
+                                failure_text(tf!(
                                     "上次执行未完成 · {message}",
                                     "The last run did not finish · {message}"
                                 )),
-                        )
-                    })
-                    .child(
-                        row()
-                            .gap_2()
-                            .text_xs()
-                            .text_color(subtext())
-                            .child(glyph(I::Database, 14.).text_color(accent()))
-                            .child(
-                                if self
-                                    .session
-                                    .active
-                                    .as_ref()
-                                    .is_some_and(|a| a.config.kind.info().transactional_ddl)
-                                {
-                                    tr("本次变更将在同一事务中执行。")
-                                } else {
-                                    tr("多条语句可能只执行一部分，请先备份并核对顺序。")
-                                },
-                            ),
-                    )
-                    .child(div().max_h(px(255.)).overflow_scrollbar().child(
-                        div().bg(panel()).p_3().text_size(px(13.)).map(
-                            |block| match preview.clone() {
-                                Some(sql) => block.child(SqlText::new(
-                                    "design-sql",
-                                    self.session.language(),
-                                    sql,
-                                )),
-                                None => block.child(preview_error.unwrap_or_else(|| {
-                                    tr("请填写表名并至少添加一个字段或变更。").into()
-                                })),
-                            },
-                        ),
-                    ))
-                    .when(
-                        !self.ddl_draft.drop_columns.is_empty()
-                            || !self.ddl_draft.drop_indexes.is_empty(),
-                        |c| {
+                            ))
+                        })
+                        .when(!unadded.is_empty(), |c| {
                             c.child(
                                 row()
-                                    .text_color(danger())
                                     .gap_2()
+                                    .text_color(warning())
                                     .child(glyph(I::TriangleAlert, 15.))
-                                    .child(tr("包含删除操作，请确认目标和备份。")),
+                                    .child(tf!(
+                                        "「{}」中填写的内容尚未添加，不包含在 SQL 中。",
+                                        "{}: what you entered is not added yet and is not in this \
+                                         SQL.",
+                                        unadded.join(list_separator())
+                                    )),
                             )
-                        },
-                    ),
+                        })
+                        .when_some(run_note, |c, note| {
+                            c.child(
+                                row()
+                                    .gap_2()
+                                    .text_xs()
+                                    .text_color(subtext())
+                                    .child(glyph(I::Database, 14.).text_color(accent()))
+                                    .child(note),
+                            )
+                        })
+                        .child(div().max_h(px(255.)).overflow_y_scrollbar().child(
+                            div().bg(panel()).p_3().text_size(px(13.)).map(|block| {
+                                match preview.clone() {
+                                    Some(sql) => block.child(SqlText::new(
+                                        "design-sql",
+                                        self.session.language(),
+                                        sql,
+                                    )),
+                                    None => block.child(preview_error.unwrap_or_else(|| {
+                                        tr("请填写表名并至少添加一个字段或变更。").into()
+                                    })),
+                                }
+                            }),
+                        ))
+                        .when(
+                            !self.ddl_draft.drop_columns.is_empty()
+                                || !self.ddl_draft.drop_indexes.is_empty()
+                                || !self.ddl_draft.drop_foreign_keys.is_empty(),
+                            |c| {
+                                c.child(
+                                    row()
+                                        .text_color(danger())
+                                        .gap_2()
+                                        .child(glyph(I::TriangleAlert, 15.))
+                                        .child(tr("包含删除操作，请确认目标和备份。")),
+                                )
+                            },
+                        )
+                }
             };
         let footer = row()
             .gap_2()
@@ -1353,7 +1595,8 @@ impl Workspace {
                     cx.listener(move |_, _, _, cx| cx.write_to_clipboard(sql.clone().into())),
                 ))
             })
-            .child(div().flex_1())
+            // The preview page says this in the place of the SQL.
+            .child(action_note(missing.filter(|_| section != 5), muted()))
             .child(
                 Button::new("cancel-design")
                     .ghost()
@@ -1368,6 +1611,7 @@ impl Workspace {
                         .on_click(cx.listener(|s, _, _, cx| {
                             s.sync_ddl_options(cx);
                             s.ddl_section = 5;
+                            s.overlay_feedback = None;
                             cx.notify();
                         })),
                 )
@@ -1491,5 +1735,46 @@ impl Workspace {
         };
         *self.notice.lock() = format!("{verb} · {name}");
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DatabaseKind, TableSchema, import_note};
+    use crate::db::schema::TableColumn;
+
+    fn schema() -> TableSchema {
+        let column = |name: &str, nullable| TableColumn {
+            name: name.into(),
+            data_type: "TEXT".into(),
+            nullable,
+            default_value: None,
+            primary_key: false,
+            extra: String::new(),
+            comment: None,
+        };
+        TableSchema {
+            columns: vec![column("name", false), column("city", true)],
+            name: String::new(),
+            indexes: Vec::new(),
+            foreign_keys: Vec::new(),
+            ddl: String::new(),
+        }
+    }
+
+    #[test]
+    fn test_should_name_required_columns_that_get_no_value() {
+        let note = |mapping: &[Option<&str>], rows| {
+            let mapping = mapping
+                .iter()
+                .map(|name| name.map(str::to_owned))
+                .collect::<Vec<_>>();
+            import_note(&DatabaseKind::Sqlite, &schema(), &mapping, rows)
+        };
+        let (text, is_warning) = note(&[Some("city")], 3).unwrap();
+        assert!(is_warning && text.ends_with("name"), "{text}");
+        assert_eq!(note(&[Some("name"), None], 3), None);
+        assert!(matches!(note(&[None, None], 3), Some((_, false))));
+        assert!(matches!(note(&[Some("name")], 0), Some((_, false))));
     }
 }

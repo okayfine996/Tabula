@@ -1,7 +1,7 @@
 use data::Matches;
 
 use super::*;
-use crate::i18n::{tf, tr};
+use crate::i18n::{by_locale, tf, tr};
 
 pub(super) struct Find {
     pub open: bool,
@@ -49,6 +49,13 @@ impl Records {
         if self.busy || !self.find.open {
             return;
         }
+        self.find.hits = None;
+        self.status = None;
+        self.refresh_hits(cx);
+    }
+
+    /// Looks again. The matches on screen stay until the new ones are here.
+    fn refresh_hits(&mut self, cx: &mut Context<Self>) {
         let page = self.page.clone();
         let pending = self.changes.clone();
         let needle = self.find.query.read(cx).value().to_string();
@@ -60,9 +67,7 @@ impl Records {
         );
         let runtime = self.runtime.clone();
         self.busy = true;
-        self.find.hits = None;
         self.error = None;
-        self.status = None;
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = runtime
@@ -85,17 +90,24 @@ impl Records {
     }
 
     fn replace(&mut self, index: Option<usize>, w: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
         let Some(hits) = &self.find.hits else {
             return;
         };
         let value = self.find.replacement.read(cx).value().to_string();
         match hits.replace(&self.page, &mut self.changes, &value, index) {
             Ok(n) => {
-                if let Some(i) = index.and_then(|i| hits.hits.get(i)) {
-                    self.row = i.row;
-                    self.col = i.col;
+                // The form then shows a record that was changed.
+                let changed = match index {
+                    Some(index) => hits.hits.get(index),
+                    None => hits.hits.iter().find(|hit| hit.replaceable),
+                };
+                if let Some(hit) = changed {
+                    self.row = hit.row;
+                    self.col = hit.col;
                 }
-                self.find.hits = None;
                 self.discard = false;
                 self.error = None;
                 self.status = Some(tf!(
@@ -103,8 +115,9 @@ impl Records {
                     "Fields replaced: {n}. You can undo in the table after staging."
                 ));
                 self.load_fields(w, cx);
+                self.refresh_hits(cx);
             }
-            Err(e) => self.error = Some(e.to_string()),
+            Err(e) => self.error = Some(error_text(&e)),
         }
         cx.notify()
     }
@@ -116,7 +129,7 @@ impl Records {
         let scope_index = f.selected;
         let scope = Button::new("find-column")
             .small()
-            .w(px(151.))
+            .w(px(by_locale(151., 172.)))
             .h(px(30.))
             .label(
                 scope_index
@@ -233,6 +246,9 @@ impl Records {
             })));
         };
         let count = result.hits.len();
+        if count == 0 {
+            return body.child(div().p_4().child(note(tr("没有匹配的记录"))));
+        }
         let owner = cx.entity();
         let list = uniform_list("record-find-list", count, move |range, _, app| {
             let s = owner.read(app);
@@ -258,7 +274,18 @@ impl Records {
                                     .truncate()
                                     .child(s.page.names[col].clone()),
                             )
-                            .child(div().truncate().flex_1().child(h.label.clone()))
+                            .child(div().truncate().flex_1().child(
+                                StyledText::new(h.label.clone()).with_highlights(
+                                    hits.marks(&h.label).into_iter().map(|range| {
+                                        let mark = HighlightStyle {
+                                            color: Some(accent().into()),
+                                            background_color: Some(selected().into()),
+                                            ..HighlightStyle::default()
+                                        };
+                                        (range, mark)
+                                    }),
+                                ),
+                            ))
                             .when(h.replaceable, |r| {
                                 r.child(tool(("replace-hit", i), I::Replace, tr("替换")).on_click(
                                     move |_, w, app| {

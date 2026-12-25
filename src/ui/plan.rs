@@ -2,8 +2,8 @@
 //! an unfocused split must not change the other tab.
 use super::*;
 use crate::{
-    db::explain::outline::{Node, Operation, Plan},
-    i18n::{tf, tr},
+    db::explain::outline::{Node, Operation, Plan, PlanDiff},
+    i18n::{by_locale, tf, tr},
     local_file::write_atomic,
     studio::decimal,
 };
@@ -38,6 +38,28 @@ impl View {
             selected: None,
         }
     }
+
+    fn toggle_baseline(&mut self) {
+        self.baseline = match self.baseline {
+            Some(_) => None,
+            None => Some(self.report.clone()),
+        };
+    }
+
+    fn toggle_folds(&mut self) {
+        if self.folded.is_empty() {
+            self.folded = self
+                .report
+                .nodes
+                .iter()
+                .enumerate()
+                .filter_map(|(i, n)| (n.last > i).then_some(i))
+                .collect();
+            self.selected = None;
+        } else {
+            self.folded.clear();
+        }
+    }
 }
 
 fn operator(kind: Operation) -> (I, Rgba) {
@@ -61,6 +83,15 @@ fn metric(w: f32, v: Option<f64>) -> Div {
         .text_color(if v.is_some() { subtext() } else { muted() })
         .child(v.map(decimal).unwrap_or_else(|| "—".to_string()))
 }
+/// How wide a level of the flowchart is. The levels share the room, so that long steps can be read,
+/// and scroll sideways where it does not hold them all.
+fn graph_column(available: f32, levels: usize) -> f32 {
+    let levels = levels.max(1) as f32;
+    // The padding at both sides, and an arrow with its gaps between two levels.
+    let room = available - 32. - (levels - 1.) * 48.;
+    (room / levels).clamp(220., 420.)
+}
+
 fn head_cell(w: f32, t: &'static str) -> Div {
     div().w(px(w)).flex_shrink_0().text_right().child(t)
 }
@@ -89,9 +120,11 @@ fn node_details(n: &Node, i: usize, shared: &Shared, cx: &Context<Workspace>) ->
         )
         .child(
             column()
+                .id("plan-step-detail")
                 .flex_1()
+                .min_w_0()
                 .max_h(px(90.))
-                .overflow_y_scrollbar()
+                .overflow_y_scroll()
                 .child(div().font_family(mono_font()).child(text))
                 .when(op == Operation::Scan, |col| {
                     col.child(
@@ -116,6 +149,77 @@ fn node_details(n: &Node, i: usize, shared: &Shared, cx: &Context<Workspace>) ->
                 },
             )),
         )
+}
+
+fn difference_text(difference: &PlanDiff) -> String {
+    tf!(
+        "Δ成本 {:+.1} · Δ扫描 {:+}",
+        "Δcost {:+.1} · Δscans {:+}",
+        difference.cost_delta,
+        difference.scan_delta
+    )
+}
+
+/// The commands of the bar, for a plan that is too narrow to show them side by side.
+fn plan_menu(
+    shared: &Shared,
+    view: &View,
+    has_branches: bool,
+    owner: Entity<Workspace>,
+) -> impl IntoElement + use<> {
+    let shared = shared.clone();
+    let report = view.report.clone();
+    let difference = view
+        .baseline
+        .as_ref()
+        .map(|baseline| difference_text(&report.diff(baseline)));
+    let foldable = view.mode == PlanMode::Tree && !view.scans && has_branches;
+    let folded = !view.folded.is_empty();
+    icon_btn("plan-more", I::Ellipsis, tr("更多执行计划操作")).dropdown_menu_with_anchor(
+        Anchor::TopRight,
+        move |menu, _, _| {
+            let (pin, fold) = (shared.clone(), shared.clone());
+            let (saved, copied) = (report.clone(), report.clone());
+            let baseline = if difference.is_some() {
+                tr("清除基线")
+            } else {
+                tr("设为基线")
+            };
+            menu.when_some(difference.clone(), PopupMenu::label)
+                .item(item(&owner, baseline, I::Pin, move |_, _, cx| {
+                    if let Some(view) = pin.lock().as_mut() {
+                        view.toggle_baseline();
+                    }
+                    cx.notify();
+                }))
+                .when(foldable, |menu| {
+                    let label = if folded {
+                        tr("展开全部")
+                    } else {
+                        tr("折叠全部")
+                    };
+                    menu.item(item(&owner, label, I::ListCollapse, move |_, _, cx| {
+                        if let Some(view) = fold.lock().as_mut() {
+                            view.toggle_folds();
+                        }
+                        cx.notify();
+                    }))
+                })
+                .separator()
+                .item(item(
+                    &owner,
+                    tr("导出 HTML 执行计划"),
+                    I::Download,
+                    move |s, _, cx| s.save_local_report("execution-plan.html", saved.html(), cx),
+                ))
+                .item(item(
+                    &owner,
+                    tr("复制执行计划"),
+                    I::Copy,
+                    move |_, _, cx| cx.write_to_clipboard(copied.text.clone().into()),
+                ))
+        },
+    )
 }
 
 impl Workspace {
@@ -163,6 +267,7 @@ impl Workspace {
         let view = shared.lock().clone()?;
         let report = &view.report;
         let compact = width < 650.;
+        let narrow = width <= 500.;
         let tree = shared.clone();
         let graph = shared.clone();
         let text = shared.clone();
@@ -239,7 +344,7 @@ impl Workspace {
                     )
                 },
             )
-            .when_some(diff, |b, d| {
+            .when_some(diff.filter(|_| !narrow), |b, d| {
                 let delta_color = if d.cost_delta < 0.0 || d.scan_delta < 0 {
                     accent()
                 } else if d.cost_delta > 0.0 || d.scan_delta > 0 {
@@ -252,16 +357,11 @@ impl Workspace {
                         .text_size(px(11.))
                         .text_color(delta_color)
                         .px_1()
-                        .child(tf!(
-                            "Δ成本 {:+.1} · Δ扫描 {:+}",
-                            "Δcost {:+.1} · Δscans {:+}",
-                            d.cost_delta,
-                            d.scan_delta
-                        )),
+                        .child(difference_text(&d)),
                 )
             })
             .child(div().flex_1())
-            .when(width > 500., |b| {
+            .when(!narrow, |b| {
                 b.child(
                     choice_chip("plan-baseline", has_baseline)
                         .gap_1()
@@ -272,18 +372,14 @@ impl Workspace {
                         })
                         .on_click(cx.listener(move |_, _, _, cx| {
                             if let Some(v) = pin.lock().as_mut() {
-                                if v.baseline.is_some() {
-                                    v.baseline = None;
-                                } else {
-                                    v.baseline = Some(v.report.clone());
-                                }
+                                v.toggle_baseline();
                             }
                             cx.notify()
                         })),
                 )
             })
             .when(
-                view.mode == PlanMode::Tree && !view.scans && has_branches && width > 480.,
+                view.mode == PlanMode::Tree && !view.scans && has_branches && !narrow,
                 |bar| {
                     bar.child(
                         icon_btn(
@@ -297,25 +393,14 @@ impl Workspace {
                         )
                         .on_click(cx.listener(move |_, _, _, cx| {
                             if let Some(v) = collapse.lock().as_mut() {
-                                if v.folded.is_empty() {
-                                    v.folded = v
-                                        .report
-                                        .nodes
-                                        .iter()
-                                        .enumerate()
-                                        .filter_map(|(i, n)| (n.last > i).then_some(i))
-                                        .collect();
-                                    v.selected = None;
-                                } else {
-                                    v.folded.clear();
-                                }
+                                v.toggle_folds();
                             }
                             cx.notify()
                         })),
                     )
                 },
             )
-            .when(width > 365., |b| {
+            .when(!narrow, |b| {
                 b.child(
                     icon_btn("export-plan", I::Download, tr("导出 HTML 执行计划")).on_click(
                         cx.listener(move |s, _, _, cx| {
@@ -324,9 +409,17 @@ impl Workspace {
                     ),
                 )
             })
-            .child(icon_btn("copy-plan", I::Copy, tr("复制执行计划")).on_click(
-                cx.listener(move |_, _, _, cx| cx.write_to_clipboard(clip.text.clone().into())),
-            ))
+            .map(|b| {
+                if narrow {
+                    b.child(plan_menu(shared, &view, has_branches, cx.entity()))
+                } else {
+                    b.child(icon_btn("copy-plan", I::Copy, tr("复制执行计划")).on_click(
+                        cx.listener(move |_, _, _, cx| {
+                            cx.write_to_clipboard(clip.text.clone().into())
+                        }),
+                    ))
+                }
+            })
             .child(
                 icon_btn("close-plan", I::X, tr("查看原始结果")).on_click(cx.listener(
                     move |_, _, _, cx| {
@@ -362,9 +455,11 @@ impl Workspace {
         }
         if view.mode == PlanMode::Graph {
             let max_depth = report.nodes.iter().map(|n| n.depth).max().unwrap_or(0);
+            let levels = max_depth.min(12) + 1;
+            let column_width = graph_column(width, levels);
             let mut flow = row().p_4().gap_4().items_start();
             for depth in 0..=max_depth.min(12) {
-                let mut col = column().gap_2().w(px(220.)).flex_shrink_0();
+                let mut col = column().gap_2().w(px(column_width)).flex_shrink_0();
                 col = col.child(div().text_size(px(11.)).text_color(muted()).child(tf!(
                     "层级 {}",
                     "Level {}",
@@ -394,7 +489,7 @@ impl Workspace {
                             .border_color(if is_selected { accent() } else { line() })
                             .bg(if is_selected { selected() } else { panel() })
                             .cursor_pointer()
-                            .hover(|r| r.bg(hover()))
+                            .hover(move |r| r.bg(if is_selected { selected() } else { hover() }))
                             .on_click(cx.listener(move |_, _, _, cx| {
                                 if let Some(v) = select.lock().as_mut() {
                                     v.selected = (!is_selected).then_some(i);
@@ -477,7 +572,9 @@ impl Workspace {
             .border_b_1()
             .border_color(line())
             .child(div().flex_1().child(tr("算子与访问路径")))
-            .when(show_rows, |b| b.child(head_cell(76., tr("估算行数"))))
+            .when(show_rows, |b| {
+                b.child(head_cell(76., by_locale("估算行数", "Est. rows")))
+            })
             .when(show_actual, |b| b.child(head_cell(76., tr("实际行数"))))
             .when(show_time, |b| b.child(head_cell(85., tr("耗时 ms"))))
             .when(show_cost, |b| {
@@ -538,11 +635,10 @@ impl Workspace {
                             })),
                     )
                 }));
-            let label = if node.operation == Operation::Lookup
-                || node.operation == Operation::Scan
-                || !show_cost
-            {
+            let label = if !show_cost {
                 node.detail.clone()
+            } else if matches!(node.operation, Operation::Lookup | Operation::Scan) {
+                node.caption()
             } else {
                 node.title.clone()
             };
@@ -559,7 +655,7 @@ impl Workspace {
                     .border_b_1()
                     .border_color(hairline())
                     .cursor_pointer()
-                    .hover(|r| r.bg(hover()))
+                    .hover(move |r| r.bg(if is_selected { selected() } else { hover() }))
                     .when(is_selected, |r| r.bg(selected()))
                     .on_click(cx.listener(move |_, _, _, cx| {
                         if let Some(v) = select.lock().as_mut() {
@@ -631,5 +727,17 @@ impl Workspace {
             root = root.child(node_details(node, i, shared, cx))
         }
         Some(root)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::graph_column;
+
+    #[test]
+    fn test_should_share_the_width_between_the_levels_of_a_plan() {
+        assert_eq!(graph_column(1200., 1), 420.);
+        assert_eq!(graph_column(1000., 3), (1000. - 32. - 96.) / 3.);
+        assert_eq!(graph_column(500., 6), 220.);
     }
 }

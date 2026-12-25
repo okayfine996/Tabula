@@ -44,13 +44,13 @@ impl Studio {
         let top = toolbar()
             .child(self.model_table_choice(if compact { 123. } else { 174. }, cx))
             .child(
-                tool("add-entity", I::Plus, tr("新表"))
+                compact_tool("add-entity", I::Plus, tr("新表"), self.half_width())
                     .on_click(cx.listener(|s, _, _, cx| s.create_entity(cx))),
             )
             .child(separator())
             .child(input(&m.table_name, tr("表名"), 0.))
             .child(
-                tool("apply-name", I::Check, tr("应用表名"))
+                compact_tool("apply-name", I::Check, tr("应用表名"), self.half_width())
                     .disabled(m.doc.entities.is_empty())
                     .on_click(cx.listener(|s, _, _, cx| s.change_entity(cx))),
             )
@@ -75,12 +75,17 @@ impl Studio {
                 tr("点击新表，添加表和字段。"),
             ));
         };
+        // In a narrow pane the type goes below the name, so that both are readable.
+        let narrow = self.narrow_pane();
         let mut lines = column().child(
             table_header()
                 .child(cell(34., tr("键")))
-                .child(cell(0., tr("字段名")))
-                .child(cell(0., tr("数据类型")))
-                .child(cell(70., tr("可空")))
+                .child(cell(0., by_locale(tr("字段名"), "Column name")))
+                .when(!narrow, |header| {
+                    header
+                        .child(cell(0., tr("数据类型")))
+                        .child(cell(70., tr("可空")))
+                })
                 .child(cell(125., tr("操作"))),
         );
         for (j, c) in entity.table.columns.iter().enumerate() {
@@ -120,13 +125,16 @@ impl Studio {
             }
             actions = actions
                 .child(
-                    icon_btn(("edit-model-field", j), I::Pencil, tr("编辑字段")).on_click(
-                        cx.listener(move |s, _, _, cx| {
-                            s.model.editing = Some(j);
-                            s.model.pending_reset = true;
-                            cx.notify()
-                        }),
-                    ),
+                    icon_btn(
+                        ("edit-model-field", j),
+                        I::Pencil,
+                        by_locale(tr("编辑字段"), "Edit column"),
+                    )
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.model.editing = Some(j);
+                        s.model.pending_reset = true;
+                        cx.notify()
+                    })),
                 )
                 .child(
                     icon_btn(
@@ -140,22 +148,23 @@ impl Studio {
                         }
                     })),
                 );
-            lines = lines.child(
-                table_row()
-                    .when(m.editing == Some(j), |r| r.bg(selected()))
-                    .child(cell(34., key).text_color(accent()).text_xs())
-                    .child(cell(0., c.name.clone()).font_medium())
+            let nullable = c.nullable && !c.primary_key;
+            let line = table_row()
+                .when(m.editing == Some(j), |r| r.bg(selected()))
+                .child(cell(34., key).text_color(accent()).text_xs());
+            let line = if narrow {
+                let details = if nullable {
+                    format!("{} · {}", c.data_type, tr("可空"))
+                } else {
+                    c.data_type.clone()
+                };
+                line.h(STACKED_ROW).child(stacked(c.name.clone(), details))
+            } else {
+                line.child(cell(0., c.name.clone()).font_medium())
                     .child(cell(0., c.data_type.clone()).text_color(subtext()))
-                    .child(cell(
-                        70.,
-                        if c.nullable && !c.primary_key {
-                            tr("是")
-                        } else {
-                            tr("否")
-                        },
-                    ))
-                    .child(actions),
-            );
+                    .child(cell(70., if nullable { tr("是") } else { tr("否") }))
+            };
+            lines = lines.child(line.child(actions));
         }
         let edit = section()
             .border_t_1()
@@ -163,17 +172,20 @@ impl Studio {
             .flex_shrink_0()
             .child(
                 row()
+                    .flex_wrap()
                     .gap_2()
-                    .child(caption(if m.editing.is_some() {
-                        tr("修改字段")
-                    } else {
-                        tr("新增字段")
-                    }))
-                    .child(input(&m.column_name, tr("字段名称"), 0.))
+                    .when(!self.half_width(), |r| {
+                        r.child(caption(if m.editing.is_some() {
+                            tr("修改字段")
+                        } else {
+                            tr("新增字段")
+                        }))
+                    })
+                    .child(input(&m.column_name, tr("字段名称"), 0.).min_w(px(120.)))
                     .child(input(
                         &m.column_type,
                         tr("字段类型"),
-                        if compact { 118. } else { 150. },
+                        if compact { 104. } else { 150. },
                     ))
                     .child(choice(
                         "model-type",
@@ -235,7 +247,7 @@ impl Studio {
                             if m.editing.is_some() {
                                 tr("应用修改")
                             } else {
-                                tr("添加字段")
+                                by_locale(tr("添加字段"), "Add column")
                             },
                         )
                         .disabled(m.column_name.read(cx).value().trim().is_empty())
@@ -253,8 +265,12 @@ impl Studio {
                 .child(self.model_table_choice(172., cx))
                 .child(div().flex_1())
                 .child(
-                    tool("model-edit-fields", I::Pencil, tr("编辑字段"))
-                        .on_click(cx.listener(|s, _, _, cx| s.model_stage(Stage::Fields, cx))),
+                    tool(
+                        "model-edit-fields",
+                        I::Pencil,
+                        by_locale(tr("编辑字段"), "Edit columns"),
+                    )
+                    .on_click(cx.listener(|s, _, _, cx| s.model_stage(Stage::Fields, cx))),
                 ),
         );
         let Some(e) = m.doc.entities.get(i) else {
@@ -298,6 +314,7 @@ impl Studio {
                 )))
                 .child(
                     row()
+                        .flex_wrap()
                         .gap_2()
                         .child(choice(
                             "model-source-col",
@@ -329,7 +346,7 @@ impl Studio {
                         ))
                         .child(choice(
                             "model-on-delete",
-                            117.,
+                            132.,
                             ACTIONS[m.on_delete],
                             ACTIONS.iter().map(|t| t.to_string()).collect(),
                             cx,
@@ -404,7 +421,7 @@ impl Studio {
         body =
             body.child(
                 section()
-                    .child(heading(I::Columns3, tr("索引")))
+                    .child(heading(I::Columns3, by_locale(tr("索引"), "Indexes")))
                     .child(keys)
                     .child(
                         row()
@@ -544,7 +561,7 @@ impl Studio {
                             .child(self.model_table_choice(145., cx))
                             .child(choice(
                                 "model-role",
-                                108.,
+                                by_locale(108., 146.),
                                 e.role.label(),
                                 names(&Role::ALL, Role::label),
                                 cx,
@@ -580,6 +597,7 @@ impl Studio {
                 .child(heading(I::TableProperties, tr("批量命名")))
                 .child(
                     row()
+                        .flex_wrap()
                         .gap_2()
                         .child(choice(
                             "model-naming",
@@ -589,7 +607,7 @@ impl Studio {
                             cx,
                             |s, i, _, _| s.model.naming = Naming::ALL[i],
                         ))
-                        .child(input(&m.prefix, tr("表名前缀"), 0.))
+                        .child(input(&m.prefix, tr("表名前缀"), 0.).min_w(px(180.)))
                         .child(
                             tool("apply-names", I::Check, tr("应用到全部表和字段")).on_click(
                                 cx.listener(|s, _, _, cx| {

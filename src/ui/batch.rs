@@ -3,7 +3,10 @@
 use results::result_switch;
 
 use super::*;
-use crate::i18n::{tf, tr};
+use crate::{
+    db::sql_tools::without_leading_comments,
+    i18n::{count_text, tf, tr},
+};
 
 struct Step {
     preview: SharedString,
@@ -19,7 +22,7 @@ pub(super) struct BatchReport {
 }
 
 fn preview(sql: &str) -> String {
-    let mut chars = sql.trim().chars();
+    let mut chars = without_leading_comments(sql).chars();
     let mut label = chars
         .by_ref()
         .take(160)
@@ -69,10 +72,18 @@ impl BatchReport {
             tf!("已接收 {} 项结果", "Received {} results", steps.len())
         };
         if !tables.is_empty() {
-            summary.push_str(&tf!(" · 返回 {returned} 行", " · {returned} rows returned"));
+            summary.push_str(&tf!(
+                " · 返回 {} 行",
+                " · {} rows returned",
+                count_text(returned)
+            ));
         }
         if tables.len() < steps.len() {
-            summary.push_str(&tf!(" · 影响 {affected} 行", " · {affected} rows affected"));
+            summary.push_str(&tf!(
+                " · 影响 {} 行",
+                " · {} rows affected",
+                count_text(affected)
+            ));
         }
         Some(Self {
             steps,
@@ -157,9 +168,11 @@ impl BatchReport {
         }
         if compact && count > 0 {
             tabs.child(
-                icon_btn("batch-report", I::ListChecks, tr("执行记录"))
-                    .when(messages, |b| b.text_color(accent()).bg(selected()))
-                    .on_click(cx.listener(|s, _, _, cx| s.open_messages(cx))),
+                switched(
+                    icon_btn("batch-report", I::ListChecks, tr("执行记录")),
+                    messages,
+                )
+                .on_click(cx.listener(|s, _, _, cx| s.open_messages(cx))),
             )
         } else {
             tabs.child(
@@ -223,7 +236,7 @@ impl BatchReport {
                                         .child(tf!(
                                             "结果 {n} · {} 行",
                                             "Result {n} · Rows: {}",
-                                            step.rows
+                                            count_text(step.rows)
                                         ))
                                         .child(glyph(I::ChevronRight, 14.)),
                                 )
@@ -235,7 +248,7 @@ impl BatchReport {
                             r.child(div().text_color(muted()).flex_shrink_0().child(tf!(
                                 "影响 {} 行",
                                 "Rows affected: {}",
-                                step.rows
+                                count_text(step.rows)
                             )))
                         })
                 })
@@ -336,6 +349,10 @@ mod tests {
         let unmatched = BatchReport::new(&sql[..1], &results[..2]).unwrap();
         assert_eq!(&*unmatched.steps[1].preview, "返回项 2");
         assert_eq!(preview("\nSELECT\tid\nFROM t"), "SELECT id FROM t");
+        assert_eq!(preview("-- Note\n/* more */ SELECT 1"), "SELECT 1");
+        assert_eq!(preview("/*+ hint */ SELECT 1"), "/*+ hint */ SELECT 1");
+        assert_eq!(preview("SELECT 1 -- end"), "SELECT 1 -- end");
+        assert_eq!(preview("-- only a note"), "-- only a note");
         assert_eq!(preview(&"表".repeat(161)).chars().last(), Some('…'));
     }
 }

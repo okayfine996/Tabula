@@ -1,5 +1,5 @@
 use super::*;
-use crate::i18n::tr;
+use crate::{db::sql_tools::without_leading_comments, i18n::tr};
 
 impl DockBasePanel for RawLogDockPanel {
     fn panel_name(&self) -> &'static str {
@@ -59,8 +59,33 @@ impl Focusable for RawLogDockPanel {
         self.focus_handle.clone()
     }
 }
+impl RawLogDockPanel {
+    /// Watches the width the dock gives this panel, which can change without a window resize.
+    fn width_probe(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let panel = cx.entity().downgrade();
+        let shown = self.narrow;
+        canvas(
+            move |bounds, window, _| {
+                let narrow = bounds.size.width < px(480.);
+                if narrow != shown {
+                    window.on_next_frame(move |_, cx| {
+                        let _ = panel.update(cx, |s, cx| {
+                            s.narrow = narrow;
+                            cx.notify();
+                        });
+                    });
+                }
+            },
+            |_, (), _, _| {},
+        )
+        .w_full()
+        .h_0()
+        .flex_shrink_0()
+    }
+}
 impl Render for RawLogDockPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let narrow = self.narrow;
         let entries = self.state.recent_raw_log(200);
         let rows = entries
             .into_iter()
@@ -75,9 +100,11 @@ impl Render for RawLogDockPanel {
                 let caption = if expanded {
                     query
                 } else {
-                    query.split_whitespace().collect::<Vec<_>>().join(" ")
+                    one_line(without_leading_comments(&query))
                 };
                 let detail = entry.detail.unwrap_or_default();
+                let facts =
+                    (narrow && expanded).then(|| format!("{} · {outcome}", entry.connection));
                 let chevron =
                     motion::chevron(("log-chevron", i), expanded, 13., soft_icon(), window, cx);
                 column()
@@ -98,13 +125,15 @@ impl Render for RawLogDockPanel {
                             .hover(|s| s.bg(hover()))
                             .child(chevron)
                             .child(dot(outcome_color))
-                            .child(
-                                div()
-                                    .w(px(105.))
-                                    .truncate()
-                                    .font_medium()
-                                    .child(entry.connection),
-                            )
+                            .when(!narrow, |r| {
+                                r.child(
+                                    div()
+                                        .w(px(105.))
+                                        .truncate()
+                                        .font_medium()
+                                        .child(entry.connection),
+                                )
+                            })
                             .child(
                                 div()
                                     .flex_1()
@@ -115,13 +144,15 @@ impl Render for RawLogDockPanel {
                                     .text_color(if failed { danger() } else { ink() })
                                     .child(caption),
                             )
-                            .child(
-                                div()
-                                    .text_right()
-                                    .w(px(65.))
-                                    .text_color(muted())
-                                    .child(outcome),
-                            )
+                            .when(!narrow, |r| {
+                                r.child(
+                                    div()
+                                        .text_right()
+                                        .w(px(65.))
+                                        .text_color(muted())
+                                        .child(outcome),
+                                )
+                            })
                             .child(
                                 div()
                                     .text_right()
@@ -142,6 +173,14 @@ impl Render for RawLogDockPanel {
                                 cx.notify();
                             })),
                     )
+                    .children(facts.map(|facts| {
+                        div()
+                            .px_4()
+                            .pb_2()
+                            .text_xs()
+                            .text_color(muted())
+                            .child(facts)
+                    }))
                     .when(!detail.is_empty(), |c| {
                         c.child(
                             div()
@@ -159,6 +198,7 @@ impl Render for RawLogDockPanel {
             .size_full()
             .bg(paper())
             .text_color(subtext())
+            .child(self.width_probe(cx))
             .child(dock_title_end())
             .when(is_empty, |p| {
                 p.child(

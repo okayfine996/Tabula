@@ -203,7 +203,7 @@ impl Workspace {
                             QueryOutcome::Success(affected),
                         )
                         .await;
-                    *notice.lock() = tf!(
+                    let outcome = tf!(
                         "已导入 {affected} 行到 {}",
                         "Imported into {} · Rows: {affected}",
                         preview.table
@@ -211,7 +211,7 @@ impl Workspace {
                     let _ = this.update(cx, |state, cx| {
                         state.is_importing = false;
                         state.import_preview = None;
-                        state.apply_filter(cx);
+                        state.refresh_after(outcome, cx);
                     });
                 }
                 Ok(Err(error)) | Err(error) => {

@@ -3,12 +3,12 @@
 use data::{Picker, bar, ratio};
 use dbtools::{
     decimal,
-    profile::{Summary, summarize},
+    profile::{ColumnStats, Summary, summarize},
 };
 use gpui_kit::component::Selectable as _;
 
 use super::*;
-use crate::i18n::{tf, tr};
+use crate::i18n::{count_text, tf, tr};
 
 #[derive(Default)]
 pub(super) struct Profile {
@@ -30,6 +30,57 @@ fn stat(title: &str, value: String) -> Div {
                 .font_semibold()
                 .child(value),
         )
+}
+
+/// The numbers of a column. Text lengths say nothing about a column of dates.
+fn statistics(c: &ColumnStats, rows: usize, slim: bool) -> Div {
+    let line = || row().pt_2().gap_3();
+    let body = column().gap_2().child(
+        line()
+            .child(stat(tr("非空行"), count_text(rows.saturating_sub(c.nulls))))
+            .child(stat(tr("空值率"), ratio(c.nulls, rows)))
+            .child(stat(tr("重复值"), count_text(c.duplicates)))
+            .child(stat(tr("不同值"), count_text(c.distinct))),
+    );
+    if let Some(n) = &c.numeric {
+        body.child(
+            line()
+                .child(stat(tr("最小值"), decimal(n.min)))
+                .child(stat(tr("中位数"), decimal(n.median)))
+                .child(stat(tr("平均值"), decimal(n.mean)))
+                .child(stat(tr("最大值"), decimal(n.max))),
+        )
+        .child(
+            line()
+                .child(stat(tr("总和"), decimal(n.sum)))
+                .child(stat(tr("标准差"), decimal(n.stddev)))
+                .child(stat("Q1", decimal(n.q1)))
+                .child(stat("Q3", decimal(n.q3))),
+        )
+    } else if let Some(dates) = &c.dates {
+        // Up to the day in a narrow place, up to the second elsewhere.
+        let room = if slim { 10 } else { 19 };
+        let shown = |text: &str| text.chars().take(room).collect::<String>();
+        body.child(
+            line()
+                .child(stat(tr("最早"), shown(&dates.earliest)))
+                .child(stat(tr("最晚"), shown(&dates.latest)))
+                .child(stat(tr("跨度（天）"), count_text(dates.days))),
+        )
+    } else if let Some(t) = &c.text {
+        body.child(
+            line()
+                .child(stat(tr("最短长度"), count_text(t.min_len)))
+                .child(stat(tr("平均长度"), format!("{:.1}", t.avg_len)))
+                .child(stat(tr("最长长度"), count_text(t.max_len)))
+                .child(stat(
+                    tr("空白文本"),
+                    count_text(t.whitespace_only.saturating_add(c.empty)),
+                )),
+        )
+    } else {
+        body
+    }
 }
 
 impl Studio {
@@ -118,55 +169,17 @@ impl Studio {
                         .child(div().flex_1())
                         .child(caption(if c.numeric.is_some() {
                             tr("数值")
+                        } else if c.dates.is_some() {
+                            tr("日期")
                         } else {
                             tr("分类")
                         })),
                 )
-                .child(
-                    row()
-                        .pt_2()
-                        .gap_3()
-                        .child(stat(tr("非空行"), (report.rows - c.nulls).to_string()))
-                        .child(stat(tr("空值率"), ratio(c.nulls, report.rows)))
-                        .child(stat(tr("重复值"), c.duplicates.to_string()))
-                        .child(stat(tr("不同值"), c.distinct.to_string())),
-                )
-                .when_some(c.numeric.as_ref(), |body, n| {
-                    body.child(
-                        row()
-                            .pt_2()
-                            .gap_3()
-                            .child(stat(tr("最小值"), decimal(n.min)))
-                            .child(stat(tr("中位数"), decimal(n.median)))
-                            .child(stat(tr("平均值"), decimal(n.mean)))
-                            .child(stat(tr("最大值"), decimal(n.max))),
-                    )
-                    .child(
-                        row()
-                            .pt_2()
-                            .gap_3()
-                            .child(stat(tr("总和"), decimal(n.sum)))
-                            .child(stat(tr("标准差"), decimal(n.stddev)))
-                            .child(stat("Q1", decimal(n.q1)))
-                            .child(stat("Q3", decimal(n.q3))),
-                    )
-                })
-                .when_some(c.text.as_ref(), |body, t| {
-                    body.child(
-                        row()
-                            .pt_2()
-                            .gap_3()
-                            .child(stat(tr("最短长度"), t.min_len.to_string()))
-                            .child(stat(tr("平均长度"), format!("{:.1}", t.avg_len)))
-                            .child(stat(tr("最长长度"), t.max_len.to_string()))
-                            .child(stat(
-                                tr("纯空白/空串"),
-                                format!("{}/{}", t.whitespace_only, c.empty),
-                            )),
-                    )
-                }),
+                .child(statistics(c, report.rows, slim)),
         );
         let histogram = c.numeric.is_some() && !p.frequency;
+        // Bars of one row each would only repeat that nothing repeats.
+        let unique = !histogram && c.duplicates == 0 && c.distinct > 1;
         let mut chart = section().border_b_0().child(
             row()
                 .gap_2()
@@ -174,6 +187,8 @@ impl Studio {
                     I::ChartColumn,
                     if histogram {
                         tr("数值分布")
+                    } else if unique {
+                        tr("没有重复值，仅列出示例")
                     } else {
                         tr("最常见的值")
                     },
@@ -202,14 +217,12 @@ impl Studio {
         {
             n.histogram
                 .iter()
-                .enumerate()
-                .map(|(i, (low, high, count))| {
-                    let end = if i + 1 == n.histogram.len() { "]" } else { ")" };
+                .map(|(low, high, count)| {
                     (
                         if low == high {
                             decimal(*low)
                         } else {
-                            format!("[{}, {}{end}", decimal(*low), decimal(*high))
+                            format!("{} – {}", decimal(*low), decimal(*high))
                         },
                         *count,
                     )
@@ -221,6 +234,15 @@ impl Studio {
         if items.is_empty() {
             chart = chart.child(caption(tr("没有非空值")));
         }
+        let items = if unique {
+            for (label, _) in items {
+                let sample = cell(0., label).text_size(px(12.)).text_color(subtext());
+                chart = chart.child(row().h(px(25.)).child(sample));
+            }
+            vec![]
+        } else {
+            items
+        };
         let max = items.iter().map(|i| i.1).max().unwrap_or_default().max(1);
         for (label, n) in items {
             chart = chart.child(
@@ -279,7 +301,7 @@ impl Studio {
                     } else {
                         tr("共 ")
                     },
-                    report.rows
+                    count_text(report.rows)
                 )))
                 .child(
                     (if slim {
@@ -332,7 +354,9 @@ impl Studio {
         for (index, c) in report.columns.iter().enumerate() {
             let current = index == self.profile.index;
             let type_icon = if c.numeric.is_some() {
-                I::Sigma
+                I::Hash
+            } else if c.dates.is_some() {
+                I::CalendarDays
             } else {
                 I::Type
             };
@@ -348,7 +372,11 @@ impl Studio {
                 .child(
                     row()
                         .gap_2()
-                        .child(caption(tf!("{} 个值", "Values: {}", c.distinct)))
+                        .child(caption(tf!(
+                            "{} 个不同值",
+                            "Distinct: {}",
+                            count_text(c.distinct)
+                        )))
                         .child(div().flex_1())
                         .child(
                             caption(tf!("空值 {}", "Null {}", ratio(c.nulls, report.rows)))
@@ -382,6 +410,6 @@ impl Studio {
             .border_r_1()
             .border_color(line())
             .child(table_header().child(tf!("字段  {}", "Columns  {}", report.columns.len())))
-            .child(scroll_body(fields))
+            .child(side_list(fields, panel()))
     }
 }

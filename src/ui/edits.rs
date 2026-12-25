@@ -1,7 +1,7 @@
 //! Stage, validate, undo and commit data changes.
 use super::*;
 use crate::{
-    i18n::{tf, tr},
+    i18n::{count_text, tf, tr},
     state::QueryOutcome,
 };
 pub(super) mod conflict;
@@ -19,6 +19,92 @@ pub(super) fn automatic_value(
             .engine()
             .data()
             .is_some_and(|data| data.assigns(schema, column))
+}
+
+/// Whether a new row cannot go without a value for this column.
+pub(super) fn needs_value(kind: &DatabaseKind, schema: &TableSchema, column: &TableColumn) -> bool {
+    !column.nullable && column.default_value.is_none() && !automatic_value(kind, schema, column)
+}
+
+/// The first column of an added row that needs a value and has none.
+fn missing_value(
+    draft: &StagedRowInsert,
+    schema: &TableSchema,
+    kind: &DatabaseKind,
+) -> Option<usize> {
+    draft
+        .columns
+        .iter()
+        .zip(&draft.explicit_values)
+        .position(|(name, explicit)| {
+            !explicit
+                && schema
+                    .columns
+                    .iter()
+                    .any(|column| column.name == *name && needs_value(kind, schema, column))
+        })
+}
+
+fn missing_value_text(name: &str) -> String {
+    tf!("请填写必填字段“{name}”", "“{name}” needs a value")
+}
+
+/// What to say about the cell being edited.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum EditHint {
+    /// The new row cannot be added until this column has a value.
+    Missing(String),
+    /// The column takes no null.
+    NotNull,
+    /// The column takes a null, or nothing is known about it.
+    Nullable,
+    /// The text was not taken, for this reason.
+    Rejected(String),
+}
+
+impl EditHint {
+    fn new(
+        name: &str,
+        draft: Option<&StagedRowInsert>,
+        schema: &TableSchema,
+        kind: &DatabaseKind,
+    ) -> Self {
+        let Some(column) = schema.columns.iter().find(|column| column.name == name) else {
+            return Self::Nullable;
+        };
+        let unset = draft.is_some_and(|draft| {
+            draft
+                .columns
+                .iter()
+                .zip(&draft.explicit_values)
+                .any(|(column, explicit)| column == name && !explicit)
+        });
+        if unset && needs_value(kind, schema, column) {
+            Self::Missing(name.to_owned())
+        } else if column.nullable {
+            Self::Nullable
+        } else {
+            Self::NotNull
+        }
+    }
+
+    /// The color that says how urgent the hint is, or `None` for plain advice.
+    pub(super) fn alert(&self) -> Option<Rgba> {
+        match self {
+            Self::Missing(_) => Some(warning()),
+            Self::Rejected(_) => Some(danger()),
+            Self::NotNull | Self::Nullable => None,
+        }
+    }
+
+    pub(super) fn text(&self) -> String {
+        match self {
+            Self::Missing(name) => missing_value_text(name),
+            Self::Rejected(reason) => reason.clone(),
+            Self::NotNull => tr("Tab 切换字段 · 此字段不能为空").to_owned(),
+            Self::Nullable => tr("Tab 切换字段 · 输入 NULL 设为空值").to_owned(),
+        }
+    }
 }
 
 fn first_entry_column(
@@ -104,6 +190,26 @@ impl Workspace {
         (index < self.staged_row_inserts.len()).then_some(index)
     }
 
+    /// What to say about the cell being edited, from what its column accepts.
+    pub(super) fn edit_hint(&self) -> EditHint {
+        if let Some(reason) = &self.cell_error {
+            return EditHint::Rejected(reason.clone());
+        }
+        let schema = self.schema.lock();
+        let (Some(pick), Some(schema), Some(active)) =
+            (&self.selected_cell, schema.as_ref(), &self.session.active)
+        else {
+            return EditHint::Nullable;
+        };
+        let Some(name) = pick.columns.get(pick.col) else {
+            return EditHint::Nullable;
+        };
+        let draft = self
+            .insert_index(pick.row)
+            .and_then(|index| self.staged_row_inserts.get(index));
+        EditHint::new(name, draft, schema, &active.config.kind)
+    }
+
     pub(super) fn cell_uses_default(&self, pick: &GridPick) -> bool {
         let Some(i) = self.insert_index(pick.row) else {
             return false;
@@ -139,10 +245,12 @@ impl Workspace {
             .edit_history
             .record(current);
     }
+    /// Puts the keyboard on the grid, or back in the cell that is still being edited.
     pub(super) fn focus_grid(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.editing_cell.is_none()
-            && let Some(tab) = self.query_tabs.get(self.active_tab_index)
-        {
+        if self.editing_cell.is_some() {
+            let editor = self.fields.grid_edit.read(cx).focus_handle(cx);
+            window.focus(&editor, cx);
+        } else if let Some(tab) = self.query_tabs.get(self.active_tab_index) {
             window.focus(&tab.presentation.focus, cx);
         }
     }
@@ -196,6 +304,7 @@ impl Workspace {
     }
 
     pub(super) fn stage_grid_value(&mut self, value: &str, cx: &mut Context<Self>) {
+        self.cell_error = None;
         if self.grid_is_read_only() || !self.grid_query || self.is_importing {
             *self.notice.lock() = tr("当前表格为只读").into();
             cx.notify();
@@ -236,6 +345,7 @@ impl Workspace {
             Err(error) => {
                 *self.notice.lock() =
                     tf!("无效的单元格值 · {error}", "Invalid cell value · {error}");
+                self.cell_error = Some(error.to_string());
                 cx.notify();
                 return;
             }
@@ -323,6 +433,7 @@ impl Workspace {
         let Some((row, col)) = self.editing_cell else {
             return;
         };
+        self.cell_error = None;
         let Some(cell) = self
             .selected_cell
             .as_ref()
@@ -599,14 +710,8 @@ impl Workspace {
                     })?;
                 let explicitly_set = *explicitly_set;
                 if !explicitly_set {
-                    if !column.nullable
-                        && column.default_value.is_none()
-                        && !automatic_value(kind, schema, column)
-                    {
-                        anyhow::bail!(tf!(
-                            "请填写必填字段 {name}",
-                            "Fill in the required column {name}"
-                        ));
+                    if needs_value(kind, schema, column) {
+                        anyhow::bail!(missing_value_text(name));
                     }
                     continue;
                 }
@@ -636,6 +741,65 @@ impl Workspace {
             anyhow::bail!(tr("没有待提交的修改"));
         }
         Ok(statements)
+    }
+
+    /// Shows the SQL of the staged changes, or opens the first cell that still needs a value.
+    pub(super) fn review_grid_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.edit_missing_value(window, cx) {
+            self.preview_grid_changes(cx);
+        }
+    }
+
+    /// Opens the first required cell without a value in the added rows. Returns whether it did.
+    fn edit_missing_value(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let missing = {
+            let schema = self.schema.lock();
+            let (Some(active), Some(schema)) = (&self.session.active, schema.as_ref()) else {
+                return false;
+            };
+            self.staged_row_inserts
+                .iter()
+                .enumerate()
+                .find_map(|(index, draft)| {
+                    let col = missing_value(draft, schema, &active.config.kind)?;
+                    Some((index, col, draft.columns.clone(), draft.values.clone()))
+                })
+        };
+        let Some((index, col, columns, values)) = missing else {
+            return false;
+        };
+        let Some(result) = self.results.lock().get(self.selected_result).cloned() else {
+            return false;
+        };
+        let Some(name) = columns.get(col).cloned() else {
+            return false;
+        };
+        // The message has to do for a column that is not shown.
+        if self.editing_cell.is_some() || self.hidden_columns.contains(&name) {
+            return false;
+        }
+        let order =
+            results::column_order(&result.columns, &self.hidden_columns, &self.frozen_columns);
+        let local = result.rows.len() + index;
+        let row = self.page_offset as usize + local;
+        self.reveal_grid_column(&result, &order, col);
+        self.grid_vertical_scroll
+            .scroll_to_item(local, ScrollStrategy::Nearest);
+        self.pick_cell(
+            &GridPick {
+                order: Arc::new(order),
+                columns,
+                values: GridRowSelection::Owned(values),
+                row,
+                col,
+            },
+            false,
+            cx,
+        );
+        self.begin_cell_edit(row, col, window, cx);
+        *self.notice.lock() = missing_value_text(&name);
+        cx.notify();
+        true
     }
 
     pub(super) fn preview_grid_changes(&mut self, cx: &mut Context<Self>) {
@@ -743,9 +907,10 @@ impl Workspace {
                             QueryOutcome::Success(affected),
                         )
                         .await;
-                    *notice.lock() = tf!(
-                        "已提交修改，影响 {affected} 行",
-                        "Changes committed · rows affected: {affected}"
+                    let outcome = tf!(
+                        "已提交修改，影响 {} 行",
+                        "Changes committed · rows affected: {}",
+                        count_text(affected)
                     );
                     let _ = this.update(cx, |state, cx| {
                         state.is_importing = false;
@@ -756,7 +921,7 @@ impl Workspace {
                             .edit_history
                             .clear();
                         state.grid_sql_preview = None;
-                        state.apply_filter(cx);
+                        state.refresh_after(outcome, cx);
                     });
                 }
                 Ok(Err(error)) | Err(error) => {
@@ -826,9 +991,12 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::{
-        DatabaseKind, DbValue, TableColumn, TableSchema, automatic_value, first_entry_column,
-        grid_edit_text, parse_grid_input, parse_grid_value,
+        DatabaseKind, DbValue, EditHint, StagedRowInsert, TableColumn, TableSchema,
+        automatic_value, first_entry_column, grid_edit_text, missing_value, parse_grid_input,
+        parse_grid_value,
     };
 
     #[test]
@@ -909,6 +1077,18 @@ mod tests {
             Some(4)
         );
         assert_eq!(first_entry_column(&[1], &names, Some(&table), &kind), None);
+
+        let mut draft = StagedRowInsert {
+            values: Arc::new(vec![DbValue::Null; names.len()]),
+            explicit_values: vec![false; names.len()],
+            columns: Arc::new(names),
+        };
+        for missing in [Some(3), Some(4), None] {
+            assert_eq!(missing_value(&draft, &table, &kind), missing);
+            if let Some(column) = missing {
+                draft.explicit_values[column] = true;
+            }
+        }
         table.columns[3].primary_key = true;
         assert!(
             !automatic_value(&kind, &table, &table.columns[0]),
@@ -926,6 +1106,33 @@ mod tests {
             &table,
             &table.columns[0]
         ));
+    }
+
+    #[test]
+    fn test_should_say_what_an_edited_cell_accepts() {
+        let mut note = column("note", "TEXT");
+        note.nullable = true;
+        let table = TableSchema {
+            name: "test".into(),
+            columns: vec![column("name", "TEXT"), note],
+            indexes: vec![],
+            foreign_keys: vec![],
+            ddl: String::new(),
+        };
+        let mut draft = StagedRowInsert {
+            columns: Arc::new(vec!["name".into(), "note".into()]),
+            values: Arc::new(vec![DbValue::Null; 2]),
+            explicit_values: vec![false; 2],
+        };
+        let hint = |name: &str, draft: Option<&StagedRowInsert>| {
+            EditHint::new(name, draft, &table, &DatabaseKind::Sqlite)
+        };
+        assert_eq!(hint("name", Some(&draft)), EditHint::Missing("name".into()));
+        assert_eq!(hint("note", Some(&draft)), EditHint::Nullable);
+        assert_eq!(hint("name", None), EditHint::NotNull);
+        assert_eq!(hint("other", None), EditHint::Nullable);
+        draft.explicit_values[0] = true;
+        assert_eq!(hint("name", Some(&draft)), EditHint::NotNull);
     }
 
     #[test]

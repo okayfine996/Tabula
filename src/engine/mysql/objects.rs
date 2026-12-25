@@ -81,8 +81,11 @@ impl Objects for Catalog {
                 kind.keyword()
             ),
             Kind::Event => format!(
-                "SELECT event_name,'',event_schema,'',status,'' FROM information_schema.events \
-                 WHERE event_schema={schema} ORDER BY 1"
+                "SELECT event_name,'',event_schema,'',CASE status WHEN 'ENABLED' THEN '{}' WHEN \
+                 'DISABLED' THEN '{}' ELSE status END,'' FROM information_schema.events WHERE \
+                 event_schema={schema} ORDER BY 1",
+                tr("已启用"),
+                tr("已停用"),
             ),
             Kind::Trigger => format!(
                 "SELECT trigger_name,event_object_table,trigger_schema,'',concat(action_timing,' \

@@ -773,7 +773,13 @@ pub fn format_sql_with_profile(
     let mut case_depth = 0_usize;
     let mut previous = String::new();
     let mut select_list = false;
-    for token in tokens {
+    // The token before this one is the sign of a value, as in `= -1`.
+    let mut after_sign = false;
+    for FormatToken {
+        text: token,
+        joined,
+    } in tokens
+    {
         let upper = token.to_ascii_uppercase();
         let is_word = token
             .as_bytes()
@@ -789,6 +795,8 @@ pub fn format_sql_with_profile(
             None
         };
         let text = formatted_keyword.as_deref().unwrap_or(token.as_str());
+        let signed = after_sign && starts_value(text);
+        after_sign = matches!(text, "-" | "+") && expects_value(&previous, &keywords);
         if text == ";" {
             trim_line_end(&mut out);
             out.push(';');
@@ -842,7 +850,12 @@ pub fn format_sql_with_profile(
             }
             previous = text.to_string();
             continue;
-        } else if !out.is_empty() && !out.ends_with([' ', '\n']) && should_space(&previous, text) {
+        } else if !out.is_empty()
+            && !out.ends_with([' ', '\n'])
+            && !signed
+            && !(joined && is_one_symbol(&previous, text))
+            && should_space(&previous, text)
+        {
             out.push(' ');
         }
 
@@ -892,11 +905,84 @@ fn trim_line_end(text: &mut String) {
     }
 }
 
+/// A piece of a statement that the formatter moves as a whole.
+struct FormatToken {
+    text: String,
+    /// Nothing stands between this token and the one before it.
+    joined: bool,
+}
+
+/// Whether two tokens without a space between them mean something else with one: the parts of an
+/// operator such as `@>`, of an account such as `'app'@'%'`, or a prefix and its string.
+fn is_one_symbol(previous: &str, current: &str) -> bool {
+    let is_operator = |text: &str| text.bytes().all(|byte| b"=<>+-*/|#!~^%&@?".contains(&byte));
+    let is_piece = |text: &str| matches!(text, "@" | "@@" | "&" | "[" | "]" | "{" | "}" | ":");
+    if is_piece(previous) || is_piece(current) {
+        return true;
+    }
+    let signs = matches!(current, "-" | "+" | "?");
+    if is_operator(previous) && is_operator(current) {
+        return !signs;
+    }
+    if current.starts_with('@') {
+        return previous == "<" || !is_operator(previous) && !matches!(previous, "," | ")");
+    }
+    current.starts_with('\'') && previous.ends_with(|c: char| c.is_ascii_alphanumeric())
+}
+
+/// Whether a value comes after this token, so that a `-` there is its sign and not a subtraction.
+fn expects_value(previous: &str, keywords: &[&str]) -> bool {
+    let word = previous.to_ascii_uppercase();
+    previous.is_empty()
+        || matches!(previous, "(" | "[" | ",")
+        || previous.bytes().all(|byte| b"=<>+-*/|%".contains(&byte))
+        || keywords.contains(&word.as_str()) && !matches!(word.as_str(), "NULL" | "END")
+}
+
+/// Whether a sign can stand directly before this token. A second sign cannot: `--` is a comment.
+fn starts_value(token: &str) -> bool {
+    token.starts_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '(' | '"' | '`' | '$'))
+}
+
 fn should_space(previous: &str, current: &str) -> bool {
     if current == "(" {
         return matches!(
             previous.to_ascii_uppercase().as_str(),
-            "IN" | "EXISTS" | "ANY" | "ALL" | "FROM" | "SELECT" | "VALUES"
+            "IN" | "EXISTS"
+                | "ANY"
+                | "ALL"
+                | "FROM"
+                | "SELECT"
+                | "VALUES"
+                | "WHERE"
+                | "HAVING"
+                | "AND"
+                | "OR"
+                | "NOT"
+                | "ON"
+                | "AS"
+                | "BY"
+                | "CASE"
+                | "WHEN"
+                | "THEN"
+                | "ELSE"
+                | "UNION"
+                | "EXCEPT"
+                | "INTERSECT"
+                | "JOIN"
+                | "="
+                | "<"
+                | ">"
+                | "<="
+                | ">="
+                | "<>"
+                | "!="
+                | "+"
+                | "-"
+                | "*"
+                | "/"
+                | "%"
+                | "||"
         );
     }
     if current == "."
@@ -917,11 +1003,12 @@ fn should_space(previous: &str, current: &str) -> bool {
     true
 }
 
-fn format_tokens(sql: &str, kind: Option<&DatabaseKind>) -> Vec<String> {
+fn format_tokens(sql: &str, kind: Option<&DatabaseKind>) -> Vec<FormatToken> {
     let rules = &rules(kind).lexical;
     let bytes = sql.as_bytes();
     let mut tokens = Vec::new();
     let mut index = 0;
+    let mut end = None;
     while index < bytes.len() {
         let byte = bytes[index];
         if byte.is_ascii_whitespace() {
@@ -1028,13 +1115,21 @@ fn format_tokens(sql: &str, kind: Option<&DatabaseKind>) -> Vec<String> {
                     }
                 }
             }
-        } else if byte.is_ascii_alphanumeric() || byte == b'_' {
+        } else if byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'@' | 0x80..) {
             index += 1;
-            while index < bytes.len()
-                && (bytes[index].is_ascii_alphanumeric()
-                    || matches!(bytes[index], b'_' | b'$')
-                    || bytes[index] == b'#' && rules.hash_in_names)
-            {
+            while byte == b'@' && bytes.get(index) == Some(&b'@') {
+                index += 1;
+            }
+            while bytes.get(index).is_some_and(|&next| {
+                next.is_ascii_alphanumeric()
+                    || matches!(next, b'_' | b'$' | 0x80..)
+                    || next == b'#' && rules.hash_in_names
+                    // The sign of an exponent, as in `1e-5`.
+                    || matches!(next, b'+' | b'-')
+                        && byte.is_ascii_digit()
+                        && matches!(bytes[index - 1], b'e' | b'E')
+                        && bytes.get(index + 1).is_some_and(u8::is_ascii_digit)
+            }) {
                 index += 1;
             }
             if byte == b'_' && rules.charset_introducers && bytes.get(index) == Some(&b'\'') {
@@ -1062,12 +1157,14 @@ fn format_tokens(sql: &str, kind: Option<&DatabaseKind>) -> Vec<String> {
             while index < bytes.len() && matches!(bytes[index], b'=' | b'>' | b'|' | b'#') {
                 index += 1;
             }
-        } else if byte >= 0x80 {
-            index += sql[index..].chars().next().map_or(1, char::len_utf8);
         } else {
             index += 1;
         }
-        tokens.push(sql[start..index].to_string());
+        tokens.push(FormatToken {
+            text: sql[start..index].to_string(),
+            joined: end == Some(start),
+        });
+        end = Some(index);
     }
     tokens
 }
@@ -1913,6 +2010,79 @@ mod programs {
             "EXPLAIN ANALYZE SELECT 1",
             Some(&Postgres)
         ));
+    }
+
+    /// A space inside one of these changes the statement or makes it invalid.
+    #[test]
+    fn test_should_keep_the_sign_of_a_value_while_formatting() {
+        for (sql, expected) in [
+            (
+                "select a from t where b = -1",
+                "SELECT a\nFROM t\nWHERE b = -1",
+            ),
+            (
+                "select a from t where b=- 1",
+                "SELECT a\nFROM t\nWHERE b = -1",
+            ),
+            ("select -a, +2", "SELECT -a,\n  +2"),
+            (
+                "select a - 1, a -1, a-1",
+                "SELECT a - 1,\n  a - 1,\n  a - 1",
+            ),
+            ("select (-1) - (2)", "SELECT (-1) - (2)"),
+            ("select 5 - -1", "SELECT 5 - -1"),
+            (
+                "select a*(b+c)/(d), count(*)",
+                "SELECT a * (b + c) / (d),\n  count(*)",
+            ),
+            ("select - - 1", "SELECT - -1"),
+            ("select null - 1", "SELECT NULL - 1"),
+            ("select a -> -1", "SELECT a -> -1"),
+        ] {
+            assert_eq!(
+                format_sql_with_options(sql, Some(&DatabaseKind::Postgres), false, 2),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn test_should_keep_symbols_whole_while_formatting() {
+        for (kind, sql) in [
+            (Mysql, "SELECT @total, @@version, @`my var`"),
+            (Mysql, "CREATE USER 'app'@'%', `me`@localhost"),
+            (Mysql, "SELECT 1.5e-3, 1E+5, b'01'"),
+            (Mysql, "SELECT 名称 FROM 订单表"),
+            (
+                SqlServer,
+                "SELECT name FROM t WHERE id = @id AND n <> @@ROWCOUNT",
+            ),
+            (
+                Postgres,
+                "SELECT a @> b, a <@ b, a && b, a << b, a !~* 'x', a ?| b, a <-> b",
+            ),
+            (
+                Postgres,
+                "SELECT a->>'k', a #>> '{x}', tags[1:2], U&'0441', B'01', x::text",
+            ),
+        ] {
+            let words = |text: &str| text.split_whitespace().collect::<String>();
+            let formatted = format_sql_with_profile(sql, Some(&kind), &FormatProfile::standard());
+            assert_eq!(words(&formatted), words(sql), "{formatted}");
+            for symbol in sql
+                .split([' ', ','])
+                .filter(|symbol| !symbol.contains("->>"))
+            {
+                assert!(formatted.contains(symbol), "{symbol:?} in {formatted}");
+            }
+        }
+        let tight = "select a from t where(a=@id)and(b=-1)and c=? and d<@e";
+        let formatted =
+            format_sql_with_profile(tight, Some(&SqlServer), &FormatProfile::standard());
+        assert_eq!(
+            formatted,
+            "SELECT a\nFROM t\nWHERE (a = @id)\n  AND (b = -1)\n  AND c = ?\n  AND d <@e"
+        );
     }
 
     #[test]

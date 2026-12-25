@@ -197,7 +197,7 @@ impl Studio {
                     .border_b_1()
                     .border_color(hairline())
                     .when(picked, |r| r.bg(selected()))
-                    .hover(|r| r.bg(hover()))
+                    .hover(move |r| r.bg(if picked { selected() } else { hover() }))
                     .child(
                         glyph(if picked { I::SquareCheck } else { I::Square }, 16.)
                             .text_color(if picked { accent() } else { muted() }),
@@ -225,16 +225,16 @@ impl Studio {
         root.child(
             table_header()
                 .child(
-                    switch("structure-all", tr("全选"), count == total).on_click(cx.listener(
-                        move |s, _, _, cx| {
+                    leading_switch("structure-all", tr("全选"), count == total).on_click(
+                        cx.listener(move |s, _, _, cx| {
                             s.compare.selected = if count < total {
                                 (0..total).collect()
                             } else {
                                 BTreeSet::new()
                             };
                             cx.notify();
-                        },
-                    )),
+                        }),
+                    ),
                 )
                 .child(cell(0., tr("勾选索引时会自动选中所需的表和字段。")))
                 .when(pages > 1, |r| {

@@ -143,6 +143,32 @@ impl Object {
             format!("{}.{}", self.schema, self.name)
         }
     }
+    /// The name in a list of `namespace`, which goes without saying there.
+    pub fn label(&self, namespace: &str) -> String {
+        let display = self.display();
+        match display.strip_prefix(&format!("{namespace}.")) {
+            Some(name) if self.schema == namespace && self.parent.is_empty() => name.to_owned(),
+            _ => display,
+        }
+    }
+    /// Whether the catalog says that a trigger or an event is on. Some have other states.
+    pub fn is_enabled(&self) -> Option<bool> {
+        if self.description == tr("已启用") {
+            Some(true)
+        } else {
+            (self.description == tr("已停用")).then_some(false)
+        }
+    }
+    /// Whether `text` is how the catalog in the sidebar names exactly this object.
+    pub(crate) fn is_called(&self, text: &str) -> bool {
+        self.display() == text
+            || self.kind == Kind::Function
+                && text
+                    .strip_prefix(self.name.as_str())
+                    .and_then(|rest| rest.strip_prefix('('))
+                    .and_then(|rest| rest.strip_suffix(')'))
+                    .is_some_and(|arguments| arguments == self.arguments)
+    }
     /// The name with its namespace, for an object that belongs to one.
     pub(crate) fn path(&self, db: &Source) -> String {
         if self.kind.root() {
@@ -453,6 +479,39 @@ mod tests {
             arguments: arguments.into(),
             description: String::new(),
             definition: String::new(),
+        }
+    }
+
+    #[test]
+    fn test_should_leave_out_the_schema_that_a_list_is_about() {
+        let mut object = Object {
+            kind: Kind::Event,
+            name: "nightly".into(),
+            parent: String::new(),
+            schema: "shop".into(),
+            arguments: String::new(),
+            description: tr("已启用").into(),
+            definition: String::new(),
+        };
+        assert_eq!(object.label("shop"), "nightly");
+        assert_eq!(object.label("other"), "shop.nightly");
+        assert_eq!(object.is_enabled(), Some(true));
+        object.description = "SLAVESIDE_DISABLED".into();
+        assert_eq!(object.is_enabled(), None);
+        object.parent = "orders".into();
+        assert_eq!(object.label("shop"), "orders.nightly");
+    }
+
+    #[test]
+    fn test_should_tell_functions_with_the_same_name_apart() {
+        let number = sample_object(Kind::Function, "twice", "", "public", "x integer");
+        let text = sample_object(Kind::Function, "twice", "", "public", "x text");
+        let plain = sample_object(Kind::Function, "twice", "", "public", "");
+        assert!(number.is_called("twice(x integer)"));
+        assert!(!text.is_called("twice(x integer)"));
+        assert!(plain.is_called("twice()"));
+        for function in [&number, &text, &plain] {
+            assert!(!function.is_called("twice"));
         }
     }
 

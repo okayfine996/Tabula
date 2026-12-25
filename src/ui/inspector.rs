@@ -2,7 +2,7 @@
 //! on demand. Copy and Save always read the original value, never the preview.
 use super::*;
 use crate::{
-    i18n::{tf, tr},
+    i18n::{count_text, tf, tr},
     local_file::write_atomic,
 };
 mod content;
@@ -225,16 +225,22 @@ impl Render for CellInspectorDockPanel {
         let (part, bytes, pages) = page(value, self.page);
         let raw = part.display();
         let weak = cx.weak_entity();
-        let display = if implicit {
-            div()
-                .text_color(muted())
-                .child(tr("写入时使用数据库默认值"))
+        let missing = matches!(value, DbValue::Null);
+        let rich = (!self.show_raw && self.page == 0)
+            .then(|| rich_view(value))
+            .flatten();
+        // Whether the view shows something else than the value as it is stored.
+        let mut formatted = rich.is_some() || self.thumbnail.is_some();
+        let display = if let Some(note) = value_note(value, implicit) {
+            div().italic().text_color(muted()).child(note)
         } else if self.show_raw {
+            formatted = true;
             div().child(raw)
         } else if pages == 1
             && let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw)
             && (json.is_object() || json.is_array())
         {
+            formatted = true;
             render_json_inspector(
                 &json,
                 None,
@@ -250,7 +256,9 @@ impl Render for CellInspectorDockPanel {
         } else if pages > 1 && !matches!(value, DbValue::Bytes(_)) {
             div().child(raw)
         } else {
-            div().child(inspector_value(&part, self.page * BYTES_PER_PAGE))
+            let shown = inspector_value(&part, self.page * BYTES_PER_PAGE);
+            formatted |= shown != raw;
+            div().child(shown)
         };
         let right_owner = self.workspace.clone();
         let input = self.edit_input.clone();
@@ -345,19 +353,21 @@ impl Render for CellInspectorDockPanel {
                 row()
                     .gap_1()
                     .px_3()
-                    .pb_2()
+                    .mb_2()
+                    // As high as the button that only some values have.
+                    .h(px(23.))
                     .text_xs()
                     .text_color(muted())
                     .child(div().flex_1().truncate().child(if implicit {
                         "DEFAULT".into()
                     } else {
-                        if matches!(value, DbValue::Null) {
+                        if missing {
                             "NULL".into()
                         } else {
-                            format!("{value_type}  ·  {bytes} B")
+                            format!("{value_type}  ·  {} B", count_text(bytes))
                         }
                     }))
-                    .when(!implicit, |r| {
+                    .when(formatted && !implicit && !missing, |r| {
                         r.child(
                             chip("show-raw")
                                 .text_size(px(12.))
@@ -391,47 +401,21 @@ impl Render for CellInspectorDockPanel {
                                 .filter(|_| self.page == 0 && !self.show_raw),
                             |r, image| r.child(img(image).max_w(px(245.)).max_h(px(200.))),
                         )
-                        .child({
-                            let structured_view = if !self.show_raw && self.page == 0 {
-                                match value {
-                                    DbValue::Text(raw) | DbValue::Json(raw) => {
-                                        if let Some(scene) = structured::parse_geometry(raw) {
-                                            Some(structured::render_geometry_preview(scene))
-                                        } else if structured::looks_like_html(raw) {
-                                            Some(structured::render_html_preview(
-                                                &structured::extract_html_preview(raw),
-                                            ))
-                                        } else if structured::looks_like_xml(raw) {
-                                            structured::parse_xml_tree(raw).map(|(nodes, trunc)| {
-                                                structured::render_xml_tree(&nodes, trunc)
-                                            })
-                                        } else {
-                                            None
-                                        }
-                                    }
-                                    _ => None,
-                                }
-                            } else {
-                                None
-                            };
-                            if let Some(rich) = structured_view {
-                                rich
-                            } else {
-                                div()
-                                    .w_full()
-                                    .min_w_0()
-                                    .whitespace_normal()
-                                    .flex_shrink_0()
-                                    .font_family(mono_font())
-                                    .text_size(px(if matches!(value, DbValue::Bytes(_)) {
-                                        10.8
-                                    } else {
-                                        13.
-                                    }))
-                                    .line_height(relative(1.6))
-                                    .child(display)
-                            }
-                        }),
+                        .child(rich.unwrap_or_else(|| {
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .whitespace_normal()
+                                .flex_shrink_0()
+                                .font_family(mono_font())
+                                .text_size(px(if matches!(value, DbValue::Bytes(_)) {
+                                    10.8
+                                } else {
+                                    13.
+                                }))
+                                .line_height(relative(1.6))
+                                .child(display)
+                        })),
                 ),
             )
             .when(pages > 1, |panel| {
@@ -571,18 +555,50 @@ impl Render for CellInspectorDockPanel {
 
 fn format_inspector_datetime(raw: &str) -> Option<String> {
     if let Ok(value) = chrono::DateTime::parse_from_rfc3339(raw) {
-        return Some(value.format("%Y-%m-%d %H:%M:%S%.3f %:z").to_string());
+        return Some(value.format("%Y-%m-%d %H:%M:%S%.f %:z").to_string());
     }
     ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%dT%H:%M:%S%.f"]
         .into_iter()
         .find_map(|format| chrono::NaiveDateTime::parse_from_str(raw, format).ok())
         .map(|value| {
             tf!(
-                "{}（未指定时区）",
-                "{} (no time zone)",
-                value.format("%Y-%m-%d %H:%M:%S%.3f")
+                "{}\n未指定时区",
+                "{}\nNo time zone",
+                value.format("%Y-%m-%d %H:%M:%S%.f")
             )
         })
+}
+
+/// Draws a geometry, a web page or an XML document in a text.
+fn rich_view(value: &DbValue) -> Option<Div> {
+    let (DbValue::Text(raw) | DbValue::Json(raw)) = value else {
+        return None;
+    };
+    if let Some(scene) = structured::parse_geometry(raw) {
+        Some(structured::render_geometry_preview(scene))
+    } else if structured::looks_like_html(raw) {
+        Some(structured::render_html_preview(
+            &structured::extract_html_preview(raw),
+        ))
+    } else if structured::looks_like_xml(raw) {
+        structured::parse_xml_tree(raw)
+            .map(|(nodes, truncated)| structured::render_xml_tree(&nodes, truncated))
+    } else {
+        None
+    }
+}
+
+/// What to say in place of a value that has no text to show.
+fn value_note(value: &DbValue, implicit: bool) -> Option<&'static str> {
+    if implicit {
+        return Some(tr("写入时使用数据库默认值"));
+    }
+    match value {
+        DbValue::Null => Some(tr("数据库空值")),
+        DbValue::Text(text) if text.is_empty() => Some(tr("空内容")),
+        DbValue::Bytes(bytes) if bytes.is_empty() => Some(tr("空内容")),
+        _ => None,
+    }
 }
 
 pub(super) fn inspector_value(value: &DbValue, offset: usize) -> String {
@@ -631,6 +647,25 @@ struct JsonInspectorView<'a> {
     panel: WeakEntity<CellInspectorDockPanel>,
 }
 
+/// The size of the arrow that folds a part of a JSON value.
+const JSON_ARROW: Pixels = px(13.);
+
+/// The text and color of a JSON value that takes one line: any value with nothing inside.
+fn json_leaf(value: &serde_json::Value) -> Option<(String, Rgba)> {
+    Some(match value {
+        serde_json::Value::String(text) => (
+            serde_json::to_string(text).unwrap_or_else(|_| format!("\"{text}\"")),
+            good(),
+        ),
+        serde_json::Value::Number(_) => (value.to_string(), warning()),
+        serde_json::Value::Bool(_) => (value.to_string(), tone(0x7547a5, 0xc6a0f6)),
+        serde_json::Value::Null => ("null".into(), muted()),
+        serde_json::Value::Object(map) if map.is_empty() => ("{}".into(), subtext()),
+        serde_json::Value::Array(list) if list.is_empty() => ("[]".into(), subtext()),
+        serde_json::Value::Object(_) | serde_json::Value::Array(_) => return None,
+    })
+}
+
 fn render_json_inspector(
     value: &serde_json::Value,
     label: Option<String>,
@@ -641,27 +676,21 @@ fn render_json_inspector(
     cx: &mut App,
 ) -> Div {
     let left = px(4. + depth.min(9) as f32 * 12.);
+    // Text starts after the place of the arrow, on lines without an arrow too.
+    let text_left = left + JSON_ARROW + px(4.);
     let is_object = value.is_object();
-    if !is_object && !value.is_array() {
-        let (formatted, color) = match value {
-            serde_json::Value::String(value) => (
-                serde_json::to_string(value).unwrap_or_else(|_| format!("\"{value}\"")),
-                good(),
-            ),
-            serde_json::Value::Number(_) => (value.to_string(), warning()),
-            serde_json::Value::Bool(_) => (value.to_string(), tone(0x7547a5, 0xc6a0f6)),
-            serde_json::Value::Null => ("null".into(), muted()),
-            _ => (value.to_string(), subtext()),
-        };
+    if let Some((shown, color)) = json_leaf(value) {
+        let mut text = label.map_or_else(String::new, |label| format!("{label} "));
+        let key = 0..text.len();
+        text.push_str(&shown);
+        let styles = [
+            (key.clone(), HighlightStyle::color(info().into())),
+            (key.end..text.len(), HighlightStyle::color(color.into())),
+        ];
         return div()
-            .flex()
             .min_w_0()
-            .gap_1()
-            .pl(left)
-            .when_some(label, |r, label| {
-                r.child(div().min_w_0().text_color(info()).child(label))
-            })
-            .child(div().min_w_0().text_color(color).child(formatted));
+            .pl(text_left)
+            .child(StyledText::new(text).with_highlights(styles));
     }
 
     let open = if is_object { "{" } else { "[" };
@@ -670,7 +699,7 @@ fn render_json_inspector(
     let chevron = motion::chevron(
         SharedString::from(format!("json-fold-{path}")),
         !is_collapsed,
-        13.,
+        f32::from(JSON_ARROW),
         muted(),
         window,
         cx,
@@ -749,16 +778,40 @@ fn render_json_inspector(
                     ));
                 }
             }
-            _ => unreachable!(),
+            _ => {}
         }
-        container = container.child(div().pl(left).text_color(subtext()).child(close));
+        container = container.child(div().pl(text_left).text_color(subtext()).child(close));
     }
     container
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{BYTES_PER_PAGE, DbValue, TEXT_PER_PAGE, inspector_value, page, write_cell};
+    use super::{
+        BYTES_PER_PAGE, DbValue, TEXT_PER_PAGE, inspector_value, json_leaf, page, value_note,
+        write_cell,
+    };
+
+    #[test]
+    fn test_should_tell_a_missing_value_from_its_text() {
+        assert!(value_note(&DbValue::Null, false).is_some());
+        assert!(value_note(&DbValue::Text(String::new()), false).is_some());
+        assert!(value_note(&DbValue::Text("NULL".into()), false).is_none());
+        assert_ne!(
+            value_note(&DbValue::Null, false),
+            value_note(&DbValue::Null, true)
+        );
+    }
+
+    #[test]
+    fn test_should_fold_only_json_with_something_inside() {
+        let text = |json| json_leaf(&json).map(|(text, _)| text);
+        assert_eq!(text(serde_json::json!({})).as_deref(), Some("{}"));
+        assert_eq!(text(serde_json::json!([])).as_deref(), Some("[]"));
+        assert_eq!(text(serde_json::json!("a\n")).as_deref(), Some(r#""a\n""#));
+        assert!(text(serde_json::json!({ "a": 1 })).is_none());
+        assert!(text(serde_json::json!([null])).is_none());
+    }
 
     #[test]
     fn text_pages_preserve_multibyte_characters_at_boundaries() {

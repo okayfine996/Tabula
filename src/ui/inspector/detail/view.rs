@@ -1,6 +1,25 @@
 //! Layout for the expanded value, image and page editor modes.
 use super::*;
-use crate::i18n::{tf, tr};
+use crate::i18n::{count_text, tf, tr};
+
+/// The width of the dialog for a short value.
+const COMPACT_WIDTH: f32 = 760.;
+/// The letters that fit a line at that width.
+const COMPACT_COLUMNS: usize = 88;
+/// A value with more rows gets all the room of the window.
+const COMPACT_ROWS: usize = 20;
+/// The height of everything around the text.
+const SURROUNDINGS: f32 = 184.;
+
+/// Counts the rows of a text in the compact dialog. Letters outside ASCII count as wide.
+pub(super) fn text_rows(text: &str) -> usize {
+    text.split('\n')
+        .map(|line| {
+            let columns: usize = line.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum();
+            columns.div_ceil(COMPACT_COLUMNS).max(1)
+        })
+        .sum()
+}
 
 fn strip(height: f32) -> Div {
     row().w_full().h(px(height)).px_4().gap_2().flex_shrink_0()
@@ -198,6 +217,17 @@ impl CellDetail {
             (f32::from(w.viewport_size().height) - 78.).clamp(326., 850.),
         )
     }
+    /// The size of the dialog: compact around a short value.
+    fn frame(&self, w: &Window) -> (f32, f32) {
+        let (width, height) = Self::viewport(w);
+        if self.mode == Mode::Picture || self.content().pages() > 1 || self.rows > COMPACT_ROWS {
+            return (width, height);
+        }
+        (
+            width.min(COMPACT_WIDTH),
+            (self.rows as f32 * 22. + SURROUNDINGS).clamp(326., height),
+        )
+    }
     fn fitted(image: &Picture, w: &Window) -> f32 {
         let (width, height) = Self::viewport(w);
         ((width - 36.) / image.width as f32)
@@ -254,12 +284,15 @@ impl CellDetail {
     }
     fn status(&self) -> String {
         if self.mode == Mode::Picture {
-            if let Some(image) = &self.image
-                && matches!(image.label, "GIF" | "WebP" | "PNG")
-            {
+            if self.image.as_ref().is_some_and(|image| image.animated) {
                 return tr("显示首帧，另存时保留完整文件").into();
             }
-            return tr("使用滚动条或触控板平移图片").into();
+            return if self.zoom.is_none() {
+                tr("完整显示图片")
+            } else {
+                tr("使用滚动条或触控板平移图片")
+            }
+            .into();
         }
         if self.mode == Mode::Edit {
             return if self.content().pages() > 1 {
@@ -286,8 +319,8 @@ impl CellDetail {
             return tf!(
                 "匹配第 {}–{} 字节{suffix}",
                 "Match at bytes {}–{}{suffix}",
-                found.start + 1,
-                found.end
+                count_text(found.start + 1),
+                count_text(found.end)
             );
         }
         if self.content().bytes().len() as u64 > MAX_SIZE {
@@ -309,8 +342,8 @@ impl CellDetail {
             } else {
                 "UTF-8"
             },
-            range.start + 1,
-            range.end
+            count_text(range.start + 1),
+            count_text(range.end)
         )
     }
     fn footer(&self, cx: &mut Context<Self>) -> Div {
@@ -345,6 +378,7 @@ impl CellDetail {
             .gap_1()
             .child(
                 div()
+                    .id("detail-status")
                     .flex_1()
                     .min_w_0()
                     .text_xs()
@@ -354,7 +388,7 @@ impl CellDetail {
                         muted()
                     })
                     .max_h(px(44.))
-                    .overflow_y_scrollbar()
+                    .overflow_y_scroll()
                     .child(self.error.clone().unwrap_or_else(|| self.status())),
             )
             .when(self.mode == Mode::Value && pages > 1, |bar| {
@@ -411,7 +445,7 @@ impl CellDetail {
 }
 impl Render for CellDetail {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (width, height) = Self::viewport(w);
+        let (width, height) = self.frame(w);
         let content = if self.mode == Mode::Picture {
             self.picture(w)
         } else {
@@ -427,7 +461,7 @@ impl Render for CellDetail {
                     Textarea::new(&self.input)
                         .bordered(false)
                         .appearance(false)
-                        .h(px(height - 184.))
+                        .h(px(height - SURROUNDINGS))
                         .readonly(self.mode != Mode::Edit)
                         .aria_label(if self.binary {
                             tr("十六进制字节")
@@ -449,5 +483,19 @@ impl Render for CellDetail {
             .child(content)
             .child(rule())
             .child(self.footer(cx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{COMPACT_COLUMNS, text_rows};
+
+    #[test]
+    fn test_should_count_wrapped_and_wide_rows() {
+        assert_eq!(text_rows(""), 1);
+        assert_eq!(text_rows("a\n\nb"), 3);
+        assert_eq!(text_rows(&"a".repeat(COMPACT_COLUMNS)), 1);
+        assert_eq!(text_rows(&"a".repeat(COMPACT_COLUMNS + 1)), 2);
+        assert_eq!(text_rows(&"表".repeat(COMPACT_COLUMNS)), 2);
     }
 }

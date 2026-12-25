@@ -277,7 +277,7 @@ impl Studio {
                         )
                         .child(choice(
                             "external-dsn",
-                            130.,
+                            if self.narrow_pane() { 100. } else { 130. },
                             format!("DSN · {}", options.len()),
                             options.clone(),
                             cx,
@@ -342,7 +342,9 @@ impl Studio {
         } else {
             format!("{} / {}", src.name, src.schema)
         };
-        let bar = toolbar()
+        let narrow = self.narrow_pane();
+        let bar = self
+            .page_toolbar()
             .child(
                 tool(
                     "external-return",
@@ -405,7 +407,14 @@ impl Studio {
                 .child(
                     bar.child(
                         div()
-                            .w(px(210.))
+                            .map(|filter| {
+                                if narrow {
+                                    // Below the name of the source.
+                                    filter.flex_1().min_w(px(300.))
+                                } else {
+                                    filter.w(px(210.))
+                                }
+                            })
                             .child(text_field(&panel.filter).aria_label(tr("筛选源表"))),
                     ),
                 )
@@ -429,12 +438,15 @@ impl Studio {
                 Some(DbValue::Text(s) | DbValue::Json(s)) => s.chars().take(140).collect(),
                 Some(other) => other.display(),
             };
-            list = list.child(
+            let kind = value.map_or("—", results::value_kind);
+            let line = if narrow {
+                table_row().h(STACKED_ROW).child(stacked(key.clone(), kind))
+            } else {
                 table_row()
                     .child(cell(if compact { 163. } else { 230. }, key.clone()).font_medium())
-                    .child(cell(104., value.map_or("—", results::value_kind)).text_color(muted()))
-                    .child(cell(0., text)),
-            );
+                    .child(cell(104., kind).text_color(muted()))
+            };
+            list = list.child(line.child(cell(0., text)));
         }
         let mut targets = vec![tr("新建数据表…").to_owned()];
         targets.extend(
@@ -445,6 +457,11 @@ impl Studio {
         );
         let target = panel.target.clone().unwrap_or_else(|| targets[0].clone());
         let lock = self.active.config.read_only || !self.active.driver.supports_transactions();
+        let summary = if lock {
+            tr("目标连接为只读").to_owned()
+        } else {
+            tf!("{} · {rows} 行", "{} · Rows: {rows}", batch.table)
+        };
         column()
             .flex_1()
             .min_h_0()
@@ -472,27 +489,41 @@ impl Studio {
                             })),
                     ),
             )
+            // The target and the command fill the footer of a narrow pane.
+            .when(narrow, |page| {
+                page.child(table_header().child(cell(0., summary.clone())))
+            })
             .child(
                 table_header()
-                    .child(cell(if compact { 163. } else { 230. }, tr("源字段")))
-                    .child(cell(104., tr("值类型")))
+                    .child(cell(
+                        match (narrow, compact) {
+                            (true, _) => 0.,
+                            (_, true) => 163.,
+                            _ => 230.,
+                        },
+                        tr("源字段"),
+                    ))
+                    .when(!narrow, |head| head.child(cell(104., tr("值类型"))))
                     .child(cell(0., tr("示例值"))),
             )
             .child(scroll_body(list))
             .child(
                 footer()
-                    .child(cell(
-                        0.,
-                        if lock {
-                            tr("目标连接为只读").into()
+                    .map(|foot| {
+                        if narrow {
+                            foot.child(div().flex_1())
                         } else {
-                            tf!("{} · {rows} 行", "{} · Rows: {rows}", batch.table)
-                        },
-                    ))
-                    .child(glyph(I::ArrowRight, 16.).text_color(muted()))
+                            foot.child(cell(0., summary))
+                                .child(glyph(I::ArrowRight, 16.).text_color(muted()))
+                        }
+                    })
                     .child(choice(
                         "external-target",
-                        if compact { 174. } else { 235. },
+                        match (narrow, compact) {
+                            (true, _) => 150.,
+                            (_, true) => 174.,
+                            _ => 235.,
+                        },
                         target,
                         targets.clone(),
                         cx,

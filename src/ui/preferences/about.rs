@@ -120,19 +120,24 @@ impl Workspace {
                 .with_type(NotificationType::Warning)
                 .title(tr("Tabula 上次意外退出"))
                 .message(tr("崩溃报告已保存在本机，没有上传。"))
-                .action(move |_, _, cx| {
+                .action(move |_, _, _| {
                     let owner = owner.clone();
                     Button::new("crash-details")
                         .small()
                         .label(tr("查看详情"))
-                        .on_click(cx.listener(move |notice, _, w, cx| {
-                            notice.dismiss(w, cx);
+                        .on_click(move |_, w, cx| {
                             owner.update(cx, |s, cx| s.preferences(PAGE, w, cx));
-                        }))
+                        })
                 }),
             cx,
         );
         cx.notify();
+    }
+
+    /// Closes the notice of a crash, which covers the page that explains the same crash.
+    pub(super) fn close_crash_notice(w: &mut Window, cx: &mut App) {
+        // Deferred, because a command of the notice itself can open the page.
+        w.defer(cx, |w, cx| w.remove_notification::<CrashNotice>(cx));
     }
 
     pub(in crate::ui) fn show_update_at_start(
@@ -265,7 +270,7 @@ impl Workspace {
             .child(rule())
             .child(license_section())
             .when_some(self.overlay_feedback.clone(), |page, message| {
-                page.child(div().text_xs().text_color(danger()).child(message))
+                page.child(failure_text(message))
             })
     }
 
@@ -286,8 +291,7 @@ impl Workspace {
                  To report the problem, open the log folder and attach the file to an issue."
             )))
             .child(
-                row()
-                    .gap_2()
+                tool_row()
                     .child(
                         tool("crash-folder", I::FolderOpen, tr("打开日志文件夹"))
                             .on_click(|_, _, cx| open_logs(cx)),
@@ -305,8 +309,7 @@ impl Workspace {
             .gap_2()
             .child(div().font_medium().child(tr("版本更新")))
             .child(
-                row()
-                    .gap_2()
+                tool_row()
                     .child(
                         tool("check-updates", I::RefreshCw, tr("检查更新"))
                             .loading(self.about.checking)
@@ -362,8 +365,7 @@ impl Workspace {
                     .child(Link::new("project").href(REPOSITORY).child(tr("项目主页"))),
             )
             .child(
-                row()
-                    .gap_2()
+                tool_row()
                     .child(
                         tool("copy-diagnostics", I::Copy, tr("复制版本信息")).on_click(
                             cx.listener(|_, _, w, cx| {

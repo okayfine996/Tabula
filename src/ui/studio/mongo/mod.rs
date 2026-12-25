@@ -185,8 +185,8 @@ impl Studio {
             lists.extend(b.data.queries.iter().map(|q| q.name.clone()))
         }
         // The English labels do not fit a narrow page.
-        let tight = compact && by_locale(false, true);
-        let mut bar = toolbar()
+        let tight = self.half_width() || compact && by_locale(false, true);
+        let mut bar = wrapping_toolbar()
             .gap_1()
             .child(choice(
                 "query-coll",
@@ -242,38 +242,42 @@ impl Studio {
             .on_click(cx.listener(|s, _, w, cx| s.design_validation(w, cx))),
         )
         .child(div().flex_1())
-        .child(choice(
-            "mongo-saved",
-            if compact { 108. } else { 144. },
-            tr("本地查询"),
-            lists,
-            cx,
-            |s, i, w, cx| {
-                let q = if i == 0 {
-                    Some(Query::new(s.mongo.q.collection.clone()))
-                } else {
-                    s.mongo
-                        .library
-                        .as_ref()
-                        .and_then(|b| b.data.queries.get(i - 1))
-                        .cloned()
-                };
-                if let Some(q) = q {
-                    s.mongo.set(q, w, cx);
-                    s.error = None;
-                    s.message = None
-                }
-            },
-        ))
         .child(
-            compact_tool("mongo-save", I::Save, tr("保存"), tight)
-                .disabled(m.library.is_none())
-                .on_click(cx.listener(|s, _, _, cx| {
-                    s.mongo.store = !s.mongo.store;
-                    s.mongo.removing = None;
-                    s.message = None;
-                    cx.notify()
-                })),
+            row()
+                .gap_1()
+                .child(choice(
+                    "mongo-saved",
+                    if compact { by_locale(108., 126.) } else { 144. },
+                    tr("本地查询"),
+                    lists,
+                    cx,
+                    |s, i, w, cx| {
+                        let q = if i == 0 {
+                            Some(Query::new(s.mongo.q.collection.clone()))
+                        } else {
+                            s.mongo
+                                .library
+                                .as_ref()
+                                .and_then(|b| b.data.queries.get(i - 1))
+                                .cloned()
+                        };
+                        if let Some(q) = q {
+                            s.mongo.set(q, w, cx);
+                            s.error = None;
+                            s.message = None
+                        }
+                    },
+                ))
+                .child(
+                    compact_tool("mongo-save", I::Save, tr("保存"), tight)
+                        .disabled(m.library.is_none())
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            s.mongo.store = !s.mongo.store;
+                            s.mongo.removing = None;
+                            s.message = None;
+                            cx.notify()
+                        })),
+                ),
         )
     }
     pub(super) fn mongo_body(
@@ -349,13 +353,14 @@ impl Studio {
             };
         }
         let aggregate = m.q.aggregate;
+        let narrow = self.narrow_pane();
         let footer = footer()
             .child(
                 compact_tool(
                     "job-aggregate",
                     I::Clock,
                     tr("加入批处理"),
-                    compact && by_locale(false, true),
+                    narrow || compact && by_locale(false, true),
                 )
                 .disabled(self.busy.is_some() || m.q.collection.is_empty())
                 .on_click(cx.listener(|s, _, w, cx| {
@@ -379,31 +384,43 @@ impl Studio {
             )
             .when(!aggregate, |r| {
                 r.child(
-                    tool("as-stages", I::Workflow, tr("转为管道"))
+                    compact_tool("as-stages", I::Workflow, tr("转为管道"), self.half_width())
                         .on_click(cx.listener(|s, _, w, cx| s.convert_find(w, cx))),
                 )
             })
             .when(aggregate, |r| {
                 r.child(
-                    tool("mongo-save-view", I::Layers, tr("创建视图…"))
-                        .tooltip(tr("使用启用的阶段创建视图，不包含自动追加的结果上限"))
-                        .disabled(
-                            self.busy.is_some()
-                                || self.active.config.read_only
-                                || m.q.collection.is_empty()
-                                || !m.q.stages.iter().any(|s| s.enabled)
-                                || self.views.contains(&m.q.collection),
-                        )
-                        .on_click(cx.listener(|s, _, w, cx| s.design_pipeline_view(w, cx))),
+                    compact_tool(
+                        "mongo-save-view",
+                        I::Layers,
+                        tr("创建视图…"),
+                        self.half_width(),
+                    )
+                    .tooltip(tr("使用启用的阶段创建视图，不包含自动追加的结果上限"))
+                    .disabled(
+                        self.busy.is_some()
+                            || self.active.config.read_only
+                            || m.q.collection.is_empty()
+                            || !m.q.stages.iter().any(|s| s.enabled)
+                            || self.views.contains(&m.q.collection),
+                    )
+                    .on_click(cx.listener(|s, _, w, cx| s.design_pipeline_view(w, cx))),
                 )
             })
             .child(div().flex_1())
             .when(!aggregate, |r| {
-                r.child(caption(tr("跳过")))
-                    .child(field(&m.skip, tr("跳过文档数"), 64.))
+                r.child(caption(tr("跳过"))).child(field(
+                    &m.skip,
+                    tr("跳过文档数"),
+                    if narrow { 50. } else { 64. },
+                ))
             })
             .child(caption(by_locale(tr("返回"), "Limit")))
-            .child(field(&m.limit, tr("最多返回"), 72.))
+            .child(field(
+                &m.limit,
+                tr("最多返回"),
+                if narrow { 56. } else { 72. },
+            ))
             .child(
                 action_btn(
                     "run-mongo",

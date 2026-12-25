@@ -1,6 +1,5 @@
 //! Chart options are owned by Studio and applied to the current sample.
 use dbtools::charts::Ohlc;
-use gpui_kit::component::checkbox::Checkbox;
 
 use super::*;
 use crate::i18n::{by_locale, tf, tr};
@@ -10,6 +9,8 @@ struct Options<'a> {
     spec: &'a Spec,
     busy: bool,
     compact: bool,
+    /// The page is a narrow pane, where the pickers take only the width that they need.
+    narrow: bool,
     cx: &'a Context<'a, Studio>,
 }
 
@@ -29,7 +30,7 @@ impl Options<'_> {
         edit: impl Fn(&mut Spec, usize) + 'static,
     ) -> AnyElement {
         // The narrow lists hold short fixed choices, which need more room in English.
-        let width = if width < 8. {
+        let width = if width < 8. && !self.narrow {
             width * by_locale(1., 1.25)
         } else {
             width
@@ -118,7 +119,12 @@ impl Options<'_> {
         let p = self.spec;
         let fields = self.fields.clone();
         let group_fields = fields.clone();
-        let width = if self.compact { 7.7 } else { 10.5 };
+        // The labels are longer in English, and the row still has to fit on one line.
+        let width = if self.compact {
+            7.7
+        } else {
+            by_locale(10.5, 8.)
+        };
         let by = control_row()
             .child(self.select(
                 "chart-kind",
@@ -154,7 +160,7 @@ impl Options<'_> {
             .child(self.select(
                 "chart-bucket",
                 tr("分组方式"),
-                by_locale(5.9, 6.9),
+                by_locale(5.9, if self.narrow { 8.5 } else { 6.9 }),
                 p.bucket.label(),
                 Bucket::labels(),
                 |spec, i| {
@@ -243,7 +249,7 @@ impl Options<'_> {
                 "chart-series",
                 tr("按字段拆分系列"),
                 ix,
-                9.,
+                if self.narrow { 8. } else { 9. },
                 |spec, index| {
                     if spec.group == index
                         && let Some(old) = spec.split
@@ -255,15 +261,17 @@ impl Options<'_> {
                 },
             ))
             .child(swap)
-            .child(
-                caption(if p.kind == Kind::Stacked {
-                    tr("最多 10 个系列 · 正负值分别堆叠")
-                } else {
-                    tr("最多 10 个系列 · 空白表示无数据")
-                })
-                .flex_1()
-                .truncate(),
-            )
+            .when(!self.narrow, |r| {
+                r.child(
+                    caption(if p.kind == Kind::Stacked {
+                        tr("最多 10 个系列 · 正负值分别堆叠")
+                    } else {
+                        tr("最多 10 个系列 · 空白表示无数据")
+                    })
+                    .flex_1()
+                    .truncate(),
+                )
+            })
     }
 
     fn secondary(&self) -> Div {
@@ -284,11 +292,13 @@ impl Options<'_> {
                     },
                 ))
             })
-            .child(
-                caption(tr("以左轴分组为准，右轴缺失的数值显示为断点。"))
-                    .flex_1()
-                    .truncate(),
-            )
+            .when(!self.narrow, |r| {
+                r.child(
+                    caption(tr("以左轴分组为准，右轴缺失的数值显示为断点。"))
+                        .flex_1()
+                        .truncate(),
+                )
+            })
     }
 
     fn prices(&self) -> Div {
@@ -356,12 +366,16 @@ impl Options<'_> {
             .child(self.select(
                 "chart-sequence",
                 tr("组内升序"),
-                if self.compact { 6.5 } else { 8.5 },
+                if self.compact && !self.narrow {
+                    6.5
+                } else {
+                    8.5
+                },
                 by,
                 order,
                 |p, i| p.sequence = i.checked_sub(1),
             ))
-            .when(p.ohlc.is_none(), |r| {
+            .when(p.ohlc.is_none() && !self.narrow, |r| {
                 r.child(
                     caption(tr("每组首笔开盘，末笔收盘。相同排序值按读取顺序处理。"))
                         .flex_1()
@@ -384,7 +398,7 @@ impl Options<'_> {
             .child(self.select(
                 "chart-order",
                 tr("排列"),
-                6.7,
+                by_locale(6.7, if self.narrow { 7.5 } else { 6.7 }),
                 p.order.label(),
                 if p.kind == Kind::Pareto {
                     Vec::new()
@@ -410,13 +424,12 @@ impl Options<'_> {
                 },
             ))
             .child(
-                Checkbox::new("chart-null")
-                    .small()
-                    .label(tr("忽略空组"))
-                    .checked(p.exclude_null)
-                    .disabled(self.busy)
-                    .on_change(self.cx.listener(|s, checked, _, cx| {
-                        s.update_graph(cx, |p| p.exclude_null = *checked)
+                switch("chart-null", tr("忽略空组"), p.exclude_null)
+                    .when(self.busy, |chip| chip.opacity(0.5))
+                    .on_click(self.cx.listener(|s, _, _, cx| {
+                        if s.busy.is_none() {
+                            s.update_graph(cx, |p| p.exclude_null = !p.exclude_null)
+                        }
                     })),
             )
             .child(
@@ -453,6 +466,7 @@ impl Studio {
             fields: sample.set.columns.iter().map(|c| c.name.clone()).collect(),
             spec,
             compact,
+            narrow: self.narrow_pane(),
             busy: self.busy.is_some(),
             cx,
         };

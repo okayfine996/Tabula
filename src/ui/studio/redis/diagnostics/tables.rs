@@ -2,7 +2,7 @@
 use std::cmp::Reverse;
 
 use super::*;
-use crate::i18n::{tf, tr};
+use crate::i18n::{by_locale, count_text, tf, tr};
 
 impl Studio {
     fn usage_row(
@@ -51,9 +51,17 @@ impl Studio {
                             .rounded_full(),
                     ),
             );
-        table_row()
-            .child(cell(29., index.saturating_add(1).to_string()).text_color(muted()))
-            .child(cell(0., item.title()))
+        let row =
+            table_row().child(cell(29., index.saturating_add(1).to_string()).text_color(muted()));
+        if self.narrow_pane() {
+            let facts = format!("{} · {}", item.kind, r::ttl_label(item.ttl));
+            return row
+                .h(STACKED_ROW)
+                .child(stacked(item.title(), facts))
+                .child(metric)
+                .child(open);
+        }
+        row.child(cell(0., item.title()))
             .child(cell(76., item.kind.clone()).text_color(subtext()))
             .when(!compact, |r| r.child(cell(74., item.primary.to_string())))
             .child(cell(101., r::ttl_label(item.ttl)))
@@ -117,7 +125,7 @@ impl Studio {
                 } else {
                     tf!(
                         "{} 个主节点  ·  采样 {} 次  ·  跳过 {}  ·  显示 {} 项",
-                        "{} primaries  ·  {} samples  ·  {} skipped  ·  {} shown",
+                        "Primaries: {}  ·  samples: {}  ·  skipped: {}  ·  shown: {}",
                         report.node_count(),
                         report.sampled,
                         report.skipped,
@@ -137,9 +145,11 @@ impl Studio {
             let head = table_header()
                 .child(cell(29., "#"))
                 .child(cell(0., tr("键名称")))
-                .child(cell(76., tr("类型")))
-                .when(!compact, |h| h.child(cell(74., tr("主节点"))))
-                .child(cell(101., tr("有效期")))
+                .when(!self.narrow_pane(), |head| {
+                    head.child(cell(76., tr("类型")))
+                        .when(!compact, |h| h.child(cell(74., tr("主节点"))))
+                        .child(cell(101., tr("有效期")))
+                })
                 .child(div().w_24().text_right().child(tr("内存占用 ↓")))
                 .child(div().w_7());
             let rows = column().children(
@@ -215,21 +225,33 @@ impl Studio {
             };
             out = out.child(blank(I::Clock, tr("暂无匹配记录"), hint));
         } else {
+            let narrow = self.narrow_pane();
             let head = table_header()
-                .child(cell(155., tr("本地时间")))
-                .child(cell(64., tr("主节点")))
-                .when(!compact, |h| h.child(cell(72., tr("日志 ID"))))
-                .child(cell(0., tr("命令")))
+                .when(!narrow, |head| {
+                    head.child(cell(155., tr("本地时间")))
+                        .child(cell(64., tr("主节点")))
+                        .when(!compact, |h| h.child(cell(72., tr("日志 ID"))))
+                })
+                .child(cell(0., by_locale("命令", "Command")))
                 .child(cell(70., tr("参数量")).text_right())
                 .child(cell(106., tr("耗时 (μs)")).text_right());
             let table = column().children(rows.iter().map(|entry| {
-                table_row()
-                    .child(cell(155., entry.at.clone()).text_color(muted()))
-                    .child(cell(64., entry.primary.to_string()))
-                    .when(!compact, |r| r.child(cell(72., entry.id.to_string())))
-                    .child(cell(0., entry.command.clone()).font_medium())
-                    .child(cell(70., entry.argc.to_string()).text_right())
-                    .child(cell(106., entry.micros.to_string()).text_right())
+                // The server keeps whole seconds here.
+                let at = entry.at.trim_end_matches(".000").to_owned();
+                let row = if narrow {
+                    let facts = format!("{at} · {} {}", tr("主节点"), entry.primary);
+                    table_row()
+                        .h(STACKED_ROW)
+                        .child(stacked(entry.command.clone(), facts))
+                } else {
+                    table_row()
+                        .child(cell(155., at).text_color(muted()))
+                        .child(cell(64., entry.primary.to_string()))
+                        .when(!compact, |r| r.child(cell(72., entry.id.to_string())))
+                        .child(cell(0., entry.command.clone()).font_medium())
+                };
+                row.child(cell(70., entry.argc.to_string()).text_right())
+                    .child(cell(106., count_text(entry.micros)).text_right())
             }));
             out = out.child(head).child(scroll_body(table));
         }

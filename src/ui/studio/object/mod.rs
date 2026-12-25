@@ -1,7 +1,55 @@
+use std::mem::take;
+
+use anyhow::bail;
 use dbtools::object::{self, Draft, Event, Kind, Object, Operation, Timing};
+use gpui_kit::component::tooltip::Tooltip;
 
 use super::*;
 use crate::i18n::{tf, tr};
+
+/// The object the page opens on, and what to do with it there.
+#[derive(Clone, Debug)]
+pub(in crate::ui) struct Target {
+    kind: Kind,
+    name: String,
+    action: Operation,
+}
+impl Target {
+    /// Shows how the object is defined. Without a name, the first of its kind.
+    pub fn show(kind: Kind, name: String) -> Self {
+        Self {
+            kind,
+            name,
+            action: Operation::Definition,
+        }
+    }
+    pub fn rename(kind: Kind, name: String) -> Self {
+        Self {
+            action: Operation::Rename,
+            ..Self::show(kind, name)
+        }
+    }
+    /// Shows the statement that drops the object. Nothing runs yet.
+    pub fn drop(kind: Kind, name: String) -> Self {
+        Self {
+            action: Operation::Drop,
+            ..Self::show(kind, name)
+        }
+    }
+    /// Shows the statement that refreshes a materialized view. Nothing runs yet.
+    pub fn refresh(name: String) -> Self {
+        Self {
+            action: Operation::Refresh,
+            ..Self::show(Kind::Materialized, name)
+        }
+    }
+    pub fn create(kind: Kind) -> Self {
+        Self {
+            action: Operation::Create,
+            ..Self::show(kind, String::new())
+        }
+    }
+}
 
 pub(super) struct Objects {
     draft: Draft,
@@ -17,7 +65,8 @@ pub(super) struct Objects {
     columns: Vec<String>,
     selected: Option<usize>,
     definition: Option<String>,
-    requested: Option<String>,
+    requested: Option<Target>,
+    asks_name: bool,
     offset: usize,
 }
 const PER_PAGE: usize = 80;
@@ -48,12 +97,33 @@ impl Objects {
             selected: None,
             definition: None,
             requested: None,
+            asks_name: false,
             offset: 0,
         }
     }
-    pub fn preselect(&mut self, kind: Kind, name: String) {
-        self.draft.kind = kind;
-        self.requested = Some(name)
+    pub fn preselect(&mut self, target: Target) {
+        self.draft.kind = target.kind;
+        self.requested = Some(target)
+    }
+    /// Moves to the field for the name once the page that was opened to ask for it is loaded.
+    /// Until then the field is not there.
+    pub fn focus_requested_name(&mut self, w: &mut Window, cx: &mut App) {
+        if take(&mut self.asks_name) {
+            self.ask_name(w, cx);
+        }
+    }
+    /// Moves to the field for the name. A rename starts from the current name.
+    fn ask_name(&self, w: &mut Window, cx: &mut App) {
+        let current = self
+            .active()
+            .filter(|_| self.action == Operation::Rename)
+            .map(|object| object.name.clone())
+            .unwrap_or_default();
+        self.name.update(cx, |input, cx| {
+            input.set_value(current, w, cx);
+            input.select_all(w, cx);
+        });
+        w.focus(self.name.read(cx).presentation().focus_handle(), cx);
     }
     fn active(&self) -> Option<&Object> {
         self.items.as_ref()?.get(self.selected?)
@@ -90,9 +160,22 @@ impl Objects {
                 .active()
                 .context(tr("请选择对象"))?
                 .toggle_enabled_sql(db, false),
+            Operation::Definition if self.items.as_ref().is_some_and(Vec::is_empty) => {
+                bail!(tr("暂无此类对象，可点击“新建”创建"))
+            }
             Operation::Definition => self.definition.clone().context(tr("请从左侧选择对象")),
         }
     }
+}
+
+/// What to know before the statement below it runs. A long text takes a second line.
+fn action_banner(icon: I, text: &'static str) -> Div {
+    table_header()
+        .h_auto()
+        .min_h(px(40.))
+        .py_2()
+        .child(glyph(icon, 15.).flex_shrink_0())
+        .child(div().flex_1().min_w_0().child(text))
 }
 
 fn icon(kind: Kind) -> I {
@@ -123,11 +206,15 @@ impl Studio {
             return;
         }
         let db = self.source();
+        let namespace = db.namespace.clone();
         let o = &mut self.object;
         let kind = o.draft.kind;
-        let focus = o
-            .requested
-            .take()
+        let requested = o.requested.take();
+        let action = requested
+            .as_ref()
+            .map_or(Operation::Definition, |target| target.action);
+        let focus = requested
+            .map(|target| target.name)
             .or_else(|| o.active().map(|x| x.display()))
             .unwrap_or_else(|| self.table.clone());
         o.selected = None;
@@ -143,14 +230,54 @@ impl Studio {
                 Ok(items)
             },
             move |s, items, cx| {
-                let idx = items
-                    .iter()
-                    .position(|item| item.display() == focus || item.name == focus)
+                let exact = items.iter().position(|item| item.is_called(&focus));
+                let found = exact.or_else(|| items.iter().position(|item| item.name == focus));
+                // Two tables can each have an index with this name.
+                let same = items.iter().filter(|item| item.name == focus).count();
+                if action == Operation::Drop && exact.is_none() && same > 1 {
+                    s.object.items = Some(items);
+                    s.error = Some(tf!(
+                        "有多个对象名为“{focus}”。请从左侧选择要删除的那个。",
+                        "Several objects are named “{focus}”. Select the one to drop on the left."
+                    ));
+                    return;
+                }
+                let renames = found
+                    .and_then(|i| items.get(i))
+                    .is_some_and(|item| item.can_rename(s.kind()));
+                // Another object must not be changed in place of one that is not there.
+                if found.is_none()
+                    && matches!(
+                        action,
+                        Operation::Rename | Operation::Drop | Operation::Refresh
+                    )
+                {
+                    s.object.items = Some(items);
+                    s.error = Some(tf!(
+                        "这一类对象里没有“{focus}”。它可能已被改名或删除，或属于其他类型。",
+                        "“{focus}” is not among the objects of this kind. It may have been \
+                         renamed or dropped, or be of another kind."
+                    ));
+                    return;
+                }
+                let idx = found
+                    .or_else(|| items.iter().position(|item| item.name == namespace))
                     .or_else(|| (!items.is_empty()).then_some(0));
                 s.object.items = Some(items);
+                if action == Operation::Create {
+                    s.object.asks_name = true;
+                    s.start_draft(cx);
+                    return;
+                }
                 if let Some(i) = idx {
                     s.object.offset = i / PER_PAGE * PER_PAGE;
-                    s.select_object(i, cx)
+                    s.select_object(i, cx);
+                    if matches!(action, Operation::Drop | Operation::Refresh) {
+                        s.object.action = action;
+                    } else if action == Operation::Rename && renames {
+                        s.object.action = action;
+                        s.object.asks_name = true;
+                    }
                 }
             },
             cx,
@@ -219,9 +346,8 @@ impl Studio {
         self.message = None;
         self.object.action = action;
         if matches!(action, Operation::Rename | Operation::Create) {
-            self.object.name.update(cx, |t, cx| t.set_value("", w, cx));
             self.object.body.update(cx, |t, cx| t.set_value("", w, cx));
-            w.focus(self.object.name.read(cx).presentation().focus_handle(), cx);
+            self.object.ask_name(w, cx);
         }
         if action == Operation::Execute {
             w.focus(
@@ -239,17 +365,21 @@ impl Studio {
             self.object
                 .event_schedule
                 .update(cx, |t, cx| t.set_value("EVERY 1 DAY", w, cx));
-            let table = self
-                .objects
-                .iter()
-                .find(|t| **t == self.table && !self.views.contains(*t))
-                .or_else(|| self.objects.iter().find(|t| !self.views.contains(*t)))
-                .cloned()
-                .unwrap_or_default();
-            self.object.draft = Draft::new(self.object.draft.kind, table.clone());
-            self.object_columns(table, cx)
+            self.start_draft(cx);
         }
         cx.notify()
+    }
+    fn start_draft(&mut self, cx: &mut Context<Self>) {
+        self.object.action = Operation::Create;
+        let table = self
+            .objects
+            .iter()
+            .find(|t| **t == self.table && !self.views.contains(*t))
+            .or_else(|| self.objects.iter().find(|t| !self.views.contains(*t)))
+            .cloned()
+            .unwrap_or_default();
+        self.object.draft = Draft::new(self.object.draft.kind, table.clone());
+        self.object_columns(table, cx)
     }
     fn object_list(&self, compact: bool, cx: &Context<Self>) -> Div {
         let o = &self.object;
@@ -262,6 +392,7 @@ impl Studio {
             .collect::<Vec<_>>();
         let count = hits.len();
         let offset = o.offset.min(count.saturating_sub(1) / PER_PAGE * PER_PAGE);
+        let namespace = self.source().namespace;
         let mut list = column().p_2().gap_1();
         for &(i, obj) in hits.iter().skip(offset).take(PER_PAGE) {
             let current = o.selected == Some(i) && o.action != Operation::Create;
@@ -272,7 +403,11 @@ impl Studio {
                     .h(px(32.))
                     .flex_shrink_0()
                     .child(glyph(icon(obj.kind), 15.))
-                    .child(div().truncate().flex_1().child(obj.display()))
+                    .child(div().truncate().flex_1().child(obj.label(&namespace)))
+                    .tooltip({
+                        let name = SharedString::from(obj.display());
+                        move |w, cx| Tooltip::new(name.clone()).build(w, cx)
+                    })
                     .on_click(cx.listener(move |s, _, _, cx| s.select_object(i, cx))),
             );
         }
@@ -287,7 +422,13 @@ impl Studio {
             );
         }
         column()
-            .w(px(if compact { 191. } else { 235. }))
+            .w(px(if self.narrow_pane() {
+                148.
+            } else if compact {
+                191.
+            } else {
+                235.
+            }))
             .flex_shrink_0()
             .h_full()
             .border_r_1()
@@ -300,10 +441,12 @@ impl Studio {
                         .cleanable(true),
                 ),
             )
-            .child(scroll_body(list))
+            .child(side_list(list, panel()))
             .child(
                 row()
-                    .px_2()
+                    // In line with the icons of the list above.
+                    .pl_4()
+                    .pr_2()
                     .h(px(38.))
                     .flex_shrink_0()
                     .border_t_1()
@@ -331,10 +474,61 @@ impl Studio {
                     }),
             )
     }
+    /// The columns of the new index in their order. A click on one takes it out.
+    fn index_columns(&self, cx: &Context<Self>) -> Div {
+        let draft = &self.object.draft;
+        let free = self
+            .object
+            .columns
+            .iter()
+            .filter(|name| !draft.columns.contains(name))
+            .cloned()
+            .collect::<Vec<_>>();
+        let choices = free.clone();
+        row()
+            .flex_wrap()
+            .gap_2()
+            .child(caption(tr("索引字段")))
+            .children(draft.columns.iter().map(|name| {
+                let column = name.clone();
+                Button::new(ElementId::Name(format!("index-column-{name}").into()))
+                    .outline()
+                    .small()
+                    .h(px(30.))
+                    .max_w(px(180.))
+                    .icon(I::X)
+                    .label(name.clone())
+                    .tooltip(tf!("移除字段“{name}”", "Remove column “{name}”"))
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.object.draft.columns.retain(|name| *name != column);
+                        cx.notify()
+                    }))
+            }))
+            .child(choice(
+                "index-add",
+                145.,
+                tr("选择字段"),
+                free,
+                cx,
+                move |s, i, _, _| {
+                    if let Some(name) = choices.get(i) {
+                        s.object.draft.columns.push(name.clone());
+                    }
+                },
+            ))
+            .child(
+                switch("unique-index", tr("唯一索引"), draft.unique).on_click(cx.listener(
+                    |s, _, _, cx| {
+                        s.object.draft.unique = !s.object.draft.unique;
+                        cx.notify()
+                    },
+                )),
+            )
+    }
     fn create_controls(&self, compact: bool, cx: &Context<Self>) -> Div {
         let o = &self.object;
         let draft = &o.draft;
-        let mut input = row().gap_2().child(
+        let mut input = row().gap_2().child(caption(tr("名称"))).child(
             div()
                 .flex_1()
                 .child(text_field(&o.name).aria_label(tr("新对象名称"))),
@@ -365,7 +559,12 @@ impl Studio {
             .flex_shrink_0()
             .border_b_1()
             .border_color(line())
-            .child(input);
+            .child(input)
+            .when(draft.kind == Kind::Table, |c| {
+                c.child(caption(tr("先生成一份简单的建表语句，\
+                                    再到查询编辑器中补充字段。要逐个设置字段，\
+                                    请用侧栏的“新建表”。")))
+            });
         if draft.kind == Kind::Trigger {
             let times = Timing::choices(self.kind());
             controls = controls.child(
@@ -391,45 +590,7 @@ impl Studio {
             );
         }
         if draft.kind == Kind::Index {
-            let fields = o.columns.clone();
-            let selected = draft.columns.clone();
-            controls = controls
-                .child(
-                    row()
-                        .gap_2()
-                        .child(
-                            switch("unique-index", tr("唯一索引"), draft.unique).on_click(
-                                cx.listener(|s, _, _, cx| {
-                                    s.object.draft.unique = !s.object.draft.unique;
-                                    cx.notify()
-                                }),
-                            ),
-                        )
-                        .child(choice(
-                            "index-add",
-                            145.,
-                            tr("选择字段"),
-                            fields.clone(),
-                            cx,
-                            move |s, i, _, _| {
-                                let cols = &mut s.object.draft.columns;
-                                if !cols.contains(&fields[i]) {
-                                    cols.push(fields[i].clone());
-                                }
-                            },
-                        ))
-                        .child(
-                            tool("undo-field", I::Undo, tr("移除末列"))
-                                .disabled(selected.is_empty())
-                                .on_click(cx.listener(|s, _, _, cx| {
-                                    s.object.draft.columns.pop();
-                                    cx.notify()
-                                })),
-                        ),
-                )
-                .when(!selected.is_empty(), |r| {
-                    r.child(caption(selected.join(" → ")).truncate())
-                });
+            controls = controls.child(self.index_columns(cx));
         }
         if draft.kind == Kind::Sequence {
             controls =
@@ -496,62 +657,69 @@ impl Studio {
         let busy = self.busy.is_some();
         let edit = o.action != Operation::Definition;
         let current = o.active();
-        let toolbar =
-            toolbar()
-                .child(choice(
-                    "object-kind",
-                    if compact { 124. } else { 153. },
-                    kind.label(),
-                    kinds.iter().map(|k| k.label().into()).collect(),
-                    cx,
-                    move |s, i, w, cx| {
-                        s.object.filter.update(cx, |t, cx| t.set_value("", w, cx));
-                        s.object.draft.kind = kinds[i];
-                        s.object.selected = None;
-                        s.reload_objects(cx);
-                    },
-                ))
-                .child(
-                    tool("create-object", I::Plus, tr("新建"))
+        let toolbar = toolbar()
+            .child(choice(
+                "object-kind",
+                168.,
+                kind.label(),
+                kinds.iter().map(|k| k.label().into()).collect(),
+                cx,
+                move |s, i, w, cx| {
+                    s.object.filter.update(cx, |t, cx| t.set_value("", w, cx));
+                    s.object.draft.kind = kinds[i];
+                    s.object.selected = None;
+                    s.reload_objects(cx);
+                },
+            ))
+            .child(
+                tool("create-object", I::Plus, tr("新建"))
+                    .disabled(busy)
+                    .on_click(cx.listener(|s, _, w, cx| s.object_action(Operation::Create, w, cx))),
+            )
+            .child(div().flex_1())
+            .when(edit, |bar| {
+                bar.child(
+                    tool(
+                        "cancel-object",
+                        I::ArrowLeft,
+                        if current.is_some() {
+                            tr("返回定义")
+                        } else {
+                            tr("返回")
+                        },
+                    )
+                    .disabled(busy)
+                    .on_click(
+                        cx.listener(|s, _, w, cx| s.object_action(Operation::Definition, w, cx)),
+                    ),
+                )
+            })
+            .when(!edit && current.is_some_and(|v| v.can_execute()), |bar| {
+                bar.child(
+                    tool("execute-object", I::Play, tr("运行"))
                         .disabled(busy)
                         .on_click(
-                            cx.listener(|s, _, w, cx| s.object_action(Operation::Create, w, cx)),
+                            cx.listener(|s, _, w, cx| s.object_action(Operation::Execute, w, cx)),
                         ),
                 )
-                .child(div().flex_1())
-                .when(edit, |bar| {
+            })
+            .when(
+                !edit && current.is_some_and(|v| v.can_refresh(self.kind())),
+                |bar| {
                     bar.child(
-                        tool("cancel-object", I::ArrowLeft, tr("返回定义"))
+                        tool("refresh-mview", I::RefreshCw, tr("刷新数据"))
                             .disabled(busy)
                             .on_click(cx.listener(|s, _, w, cx| {
-                                s.object_action(Operation::Definition, w, cx)
+                                s.object_action(Operation::Refresh, w, cx)
                             })),
                     )
-                })
-                .when(!edit && current.is_some_and(|v| v.can_execute()), |bar| {
-                    bar.child(
-                        tool("execute-object", I::Play, tr("运行"))
-                            .disabled(busy)
-                            .on_click(cx.listener(|s, _, w, cx| {
-                                s.object_action(Operation::Execute, w, cx)
-                            })),
-                    )
-                })
-                .when(
-                    !edit && current.is_some_and(|v| v.can_refresh(self.kind())),
-                    |bar| {
-                        bar.child(
-                            tool("refresh-mview", I::RefreshCw, tr("刷新物化视图"))
-                                .disabled(busy)
-                                .on_click(cx.listener(|s, _, w, cx| {
-                                    s.object_action(Operation::Refresh, w, cx)
-                                })),
-                        )
-                    },
-                )
-                .when(
-                    !edit && current.is_some_and(|v| v.can_toggle_enabled(self.kind())),
-                    |bar| {
+                },
+            )
+            .when(
+                !edit && current.is_some_and(|v| v.can_toggle_enabled(self.kind())),
+                |bar| {
+                    let enabled = current.and_then(Object::is_enabled);
+                    bar.when(enabled != Some(true), |bar| {
                         bar.child(
                             tool("enable-object", I::Zap, tr("启用"))
                                 .disabled(busy)
@@ -559,68 +727,73 @@ impl Studio {
                                     s.object_action(Operation::Enable, w, cx)
                                 })),
                         )
-                        .child(
-                            tool("disable-object", I::X, tr("禁用"))
+                    })
+                    .when(enabled != Some(false), |bar| {
+                        bar.child(
+                            tool("disable-object", I::Pause, tr("停用"))
                                 .disabled(busy)
                                 .on_click(cx.listener(|s, _, w, cx| {
                                     s.object_action(Operation::Disable, w, cx)
                                 })),
                         )
-                    },
-                )
-                .when(
-                    !edit && current.is_some_and(|v| v.can_rename(self.kind())),
-                    |bar| {
-                        bar.child(
-                            tool("rename-object", I::Pencil, tr("重命名"))
-                                .disabled(busy)
-                                .on_click(cx.listener(|s, _, w, cx| {
-                                    s.object_action(Operation::Rename, w, cx)
-                                })),
-                        )
-                    },
-                )
-                .when(
-                    !edit
-                        && current.is_some_and(|item| {
-                            matches!(item.kind, Kind::Function | Kind::Procedure)
-                                && match self.kind() {
-                                    DatabaseKind::Postgres => item.description == "plpgsql",
-                                    kind => dbtools::debugger::supported(kind),
-                                }
-                        }),
-                    |bar| {
-                        bar.child(
-                            tool("debug-object", I::Bug, tr("调试"))
-                                .disabled(busy)
-                                .on_click(cx.listener(|s, _, w, cx| {
-                                    if let Some(item) = s.object.active() {
-                                        s.debugger.target =
-                                            Some(if *s.kind() == DatabaseKind::Postgres {
-                                                format!("{}({})", item.name, item.arguments)
-                                            } else {
-                                                item.name.clone()
-                                            });
-                                        s.change_page(Page::Debugger, w, cx);
-                                    }
-                                })),
-                        )
-                    },
-                )
-                .when(!edit && current.is_some(), |bar| {
+                    })
+                },
+            )
+            .when(
+                !edit && current.is_some_and(|v| v.can_rename(self.kind())),
+                |bar| {
                     bar.child(
-                        tool("drop-object", I::Trash, tr("删除 SQL"))
+                        tool("rename-object", I::Pencil, tr("重命名"))
                             .disabled(busy)
                             .on_click(
-                                cx.listener(|s, _, w, cx| s.object_action(Operation::Drop, w, cx)),
+                                cx.listener(|s, _, w, cx| {
+                                    s.object_action(Operation::Rename, w, cx)
+                                }),
                             ),
                     )
-                })
-                .child(
-                    icon_btn("object-reload", I::RefreshCw, tr("重新载入"))
+                },
+            )
+            .when(
+                !edit
+                    && current.is_some_and(|item| {
+                        matches!(item.kind, Kind::Function | Kind::Procedure)
+                            && match self.kind() {
+                                DatabaseKind::Postgres => item.description == "plpgsql",
+                                kind => dbtools::debugger::supported(kind),
+                            }
+                    }),
+                |bar| {
+                    bar.child(
+                        tool("debug-object", I::Bug, tr("调试"))
+                            .disabled(busy)
+                            .on_click(cx.listener(|s, _, w, cx| {
+                                if let Some(item) = s.object.active() {
+                                    s.debugger.target =
+                                        Some(if *s.kind() == DatabaseKind::Postgres {
+                                            format!("{}({})", item.name, item.arguments)
+                                        } else {
+                                            item.name.clone()
+                                        });
+                                    s.change_page(Page::Debugger, w, cx);
+                                }
+                            })),
+                    )
+                },
+            )
+            .when(!edit && current.is_some(), |bar| {
+                bar.child(
+                    tool("drop-object", I::Trash, by_locale(tr("删除…"), "Drop…"))
                         .disabled(busy)
-                        .on_click(cx.listener(|s, _, _, cx| s.reload_objects(cx))),
-                );
+                        .on_click(
+                            cx.listener(|s, _, w, cx| s.object_action(Operation::Drop, w, cx)),
+                        ),
+                )
+            })
+            .child(
+                icon_btn("object-reload", I::RefreshCw, tr("重新载入"))
+                    .disabled(busy)
+                    .on_click(cx.listener(|s, _, _, cx| s.reload_objects(cx))),
+            );
         let mut content = column().flex_1().h_full().overflow_hidden();
         match o.action {
             Operation::Definition => {
@@ -628,7 +801,10 @@ impl Studio {
                     content = content.child(
                         table_header()
                             .h(px(40.))
-                            .child(heading(icon(kind), item.display()).truncate())
+                            .child(
+                                heading(icon(kind), item.label(&self.source().namespace))
+                                    .truncate(),
+                            )
                             .child(div().flex_1())
                             .child(caption(item.description.clone()).truncate()),
                     )
@@ -637,12 +813,12 @@ impl Studio {
             Operation::Create => content = content.child(self.create_controls(compact, cx)),
             Operation::Drop => {
                 content = content.child(
-                    table_header()
-                        .h(px(40.))
-                        .bg(faint_danger())
-                        .text_color(danger())
-                        .child(glyph(I::TriangleAlert, 15.))
-                        .child(tr("删除可能影响关联对象。执行前请确认已有可用的备份。")),
+                    action_banner(
+                        I::TriangleAlert,
+                        tr("删除可能影响关联对象。执行前请确认已有可用的备份。"),
+                    )
+                    .bg(faint_danger())
+                    .text_color(danger()),
                 )
             }
             Operation::Rename => {
@@ -664,12 +840,10 @@ impl Studio {
                 )
             }
             Operation::Refresh => {
-                content = content.child(
-                    table_header()
-                        .h(px(40.))
-                        .child(glyph(I::RefreshCw, 15.))
-                        .child(tr("将刷新物化视图数据。请确认当前负载允许执行刷新语句。")),
-                )
+                content = content.child(action_banner(
+                    I::RefreshCw,
+                    tr("将刷新物化视图数据。请确认当前负载允许执行刷新语句。"),
+                ))
             }
             Operation::Enable | Operation::Disable => {
                 let text = if o.action == Operation::Enable {
@@ -677,19 +851,14 @@ impl Studio {
                 } else {
                     tr("禁用当前对象。执行后将暂时停止触发或调度。")
                 };
-                content = content.child(
-                    table_header()
-                        .h(px(40.))
-                        .child(glyph(
-                            if o.action == Operation::Enable {
-                                I::Zap
-                            } else {
-                                I::X
-                            },
-                            15.,
-                        ))
-                        .child(text),
-                )
+                content = content.child(action_banner(
+                    if o.action == Operation::Enable {
+                        I::Zap
+                    } else {
+                        I::Pause
+                    },
+                    text,
+                ))
             }
         }
         let sql = self.object.sql(&self.source(), cx);

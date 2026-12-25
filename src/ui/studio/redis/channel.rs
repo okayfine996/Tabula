@@ -173,7 +173,13 @@ impl Studio {
         let c = &self.redis.channel;
         let busy = self.busy.is_some();
         let live = c.connection.is_some();
-        let mut bar = toolbar().gap_2();
+        let narrow = self.narrow_pane();
+        let mut bar = if narrow && !live {
+            wrapping_toolbar()
+        } else {
+            toolbar()
+        }
+        .gap_2();
         if let Some((name, _)) = &c.connection {
             bar = bar
                 .child(glyph(I::Network, 15.).text_color(if c.connected {
@@ -206,7 +212,17 @@ impl Studio {
                 )
         } else {
             bar = bar
-                .child(field(&c.channel, tr("订阅频道或模式"), 0.))
+                .child(
+                    row()
+                        .map(|input| {
+                            if narrow {
+                                input.w_full()
+                            } else {
+                                input.flex_1()
+                            }
+                        })
+                        .child(field(&c.channel, tr("订阅频道或模式"), 0.)),
+                )
                 .child(
                     switch("glob", by_locale(tr("模式"), "Pattern"), c.glob).on_click(cx.listener(
                         |s, _, _, cx| {
@@ -222,9 +238,13 @@ impl Studio {
                 );
         }
         bar = bar
-            .child(separator())
+            .child(if narrow && !live {
+                div().flex_1()
+            } else {
+                separator()
+            })
             .child(
-                tool(
+                compact_tool(
                     "sub-list",
                     I::List,
                     if c.show_active {
@@ -232,7 +252,9 @@ impl Studio {
                     } else {
                         tr("活跃频道")
                     },
+                    self.half_width(),
                 )
+                .toggled(c.show_active)
                 .disabled(busy)
                 .on_click(cx.listener(|s, _, _, cx| {
                     if s.redis.channel.show_active {
@@ -312,10 +334,12 @@ impl Studio {
             let width = if compact { 134. } else { 192. };
             main = main.child(
                 table_header()
-                    .child(cell(106., tr("时间")))
-                    .child(cell(width, tr("频道")))
+                    .when(!narrow, |head| {
+                        head.child(cell(106., tr("时间")))
+                            .child(cell(width, tr("频道")))
+                    })
                     .child(cell(0., tr("消息")))
-                    .child(cell(64., tr("字节")))
+                    .child(cell(64., by_locale(tr("字节"), "Bytes")))
                     .child(div().w(px(30.))),
             );
             for (i, msg) in c.entries.iter().enumerate() {
@@ -324,26 +348,31 @@ impl Studio {
                 } else {
                     format!("{}…", msg.total)
                 };
-                list = list.child(
+                let text = r::label(&msg.data, 256);
+                let row = if narrow {
+                    table_row()
+                        .h(STACKED_ROW)
+                        .child(stacked(text, format!("{} · {}", msg.channel, msg.at)))
+                } else {
                     table_row()
                         .child(cell(106., msg.at.clone()).text_xs().text_color(muted()))
                         .child(cell(width, msg.channel.clone()).text_color(accent()))
-                        .child(cell(0., r::label(&msg.data, 256)))
-                        .child(cell(64., size).text_color(muted()))
-                        .child(
-                            icon_btn(("copy-message", i), I::Copy, tr("复制消息，最多 64 KiB"))
-                                .on_click(cx.listener({
-                                    let data = msg.data.clone();
-                                    move |_, _, _, cx| {
-                                        cx.write_to_clipboard(
-                                            String::from_utf8(data.to_vec())
-                                                .unwrap_or_else(|_| hex_bytes(&data))
-                                                .into(),
-                                        )
-                                    }
-                                })),
-                        ),
-                );
+                        .child(cell(0., text))
+                };
+                list = list.child(row.child(cell(64., size).text_color(muted())).child(
+                    icon_btn(("copy-message", i), I::Copy, tr("复制消息，最多 64 KiB")).on_click(
+                        cx.listener({
+                            let data = msg.data.clone();
+                            move |_, _, _, cx| {
+                                cx.write_to_clipboard(
+                                    String::from_utf8(data.to_vec())
+                                        .unwrap_or_else(|_| hex_bytes(&data))
+                                        .into(),
+                                )
+                            }
+                        }),
+                    ),
+                ));
             }
             main = main.child(scroll_body(list))
         }
@@ -362,14 +391,27 @@ impl Studio {
                 c.count
             )
         };
+        let fields = row()
+            .gap_2()
+            .map(|fields| {
+                if narrow {
+                    fields.w_full()
+                } else {
+                    fields.flex_1()
+                }
+            })
+            .child(field(
+                &c.destination,
+                tr("发布频道"),
+                if compact { 152. } else { 194. },
+            ))
+            .child(field(&c.payload, tr("消息内容"), 0.));
         main.child(table_header().child(cell(0., status))).child(
             footer()
-                .child(field(
-                    &c.destination,
-                    tr("发布频道"),
-                    if compact { 152. } else { 194. },
-                ))
-                .child(field(&c.payload, tr("消息内容"), 0.))
+                .when(narrow, |bar| {
+                    bar.h_auto().py_2().flex_wrap().justify_between()
+                })
+                .child(fields)
                 .child(
                     switch("publish-hex", "HEX", c.hex).on_click(cx.listener(|s, _, _, cx| {
                         s.redis.channel.hex = !s.redis.channel.hex;

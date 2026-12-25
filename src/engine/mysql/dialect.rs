@@ -55,7 +55,7 @@ pub(super) fn console(command: MetaCommand<'_>) -> Option<String> {
     Some(match command {
         MetaCommand::Tables { namespace } => format!(
             "SELECT table_name FROM information_schema.tables WHERE table_schema = {} AND \
-             table_type = 'BASE TABLE' ORDER BY table_name;",
+             table_type IN ('BASE TABLE', 'SYSTEM VERSIONED') ORDER BY table_name;",
             schema(namespace)
         ),
         MetaCommand::Views { namespace } => format!(

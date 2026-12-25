@@ -124,10 +124,11 @@ impl Studio {
         cx: &Context<Self>,
     ) -> Div {
         let width = if compact { 150. } else { 192. };
+        let narrow = self.narrow_pane();
         let mut rows = column().flex_shrink_0().child(
             table_header()
-                .child(cell(width, tr("待确认消息 ID")))
-                .child(cell(0., tr("消费者")))
+                .child(cell(if narrow { 0. } else { width }, tr("待确认消息 ID")))
+                .when(!narrow, |head| head.child(cell(0., tr("消费者"))))
                 .child(cell(59., tr("投递数")))
                 .child(cell(106., tr("空闲时间")))
                 .child(
@@ -149,11 +150,17 @@ impl Studio {
         }
         for item in &groups.pending {
             let id = SharedString::from(format!("redis-ack-{}", item.id));
-            rows = rows.child(
+            let row = if narrow {
+                table_row()
+                    .h(STACKED_ROW)
+                    .child(stacked(item.id.clone(), item.consumer.clone()))
+            } else {
                 table_row()
                     .child(cell(width, item.id.clone()))
                     .child(cell(0., item.consumer.clone()))
-                    .child(cell(59., item.deliveries.to_string()))
+            };
+            rows = rows.child(
+                row.child(cell(59., item.deliveries.to_string()))
                     .child(cell(106., idle(item.idle_ms)))
                     .child(self.group_action(id, Op::StreamAck, &g.name, &item.id, I::Check, cx)),
             );

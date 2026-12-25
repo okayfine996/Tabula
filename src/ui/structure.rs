@@ -2,6 +2,7 @@ use super::*;
 use crate::{
     engine::CatalogScope,
     i18n::{by_locale, reads_as_failure, tf, tr},
+    studio::dictionary::shown_extra,
 };
 
 /// The icon for a declared column type. A column of a view may have none.
@@ -107,17 +108,18 @@ fn blank(icon: I, title: &str, detail: &str) -> Div {
                 .text_xs()
                 .text_color(muted())
                 .max_w(px(440.))
+                .text_center()
                 .child(detail.to_owned()),
         )
 }
 
 impl Workspace {
     fn columns_grid(&self, schema: &TableSchema, width: f32) -> Div {
-        let total = width.max(835.);
+        let total = width.max(861.);
         let columns = &[
             (tr("字段"), 198.),
             (tr("数据类型"), 167.),
-            (tr("约束"), 102.),
+            (tr("约束"), 128.),
             (tr("允许空值"), 93.),
             (tr("默认值"), 170.),
             (tr("备注"), 0.),
@@ -130,7 +132,7 @@ impl Workspace {
                 let fk = schema.foreign_keys.iter().any(|fk| fk.column == col.name);
                 let name = col.name.clone();
                 let ty = col.data_type.clone();
-                let constraints = cell(102.)
+                let constraints = cell(128.)
                     .text_size(px(12.))
                     .font_medium()
                     .when(col.primary_key, |c| {
@@ -141,6 +143,10 @@ impl Workspace {
                                 .child(glyph(I::KeyRound, 14.))
                                 .child(tr("主键")),
                         )
+                    })
+                    // A key that is also a reference, as in a table that joins two others.
+                    .when(fk && col.primary_key, |c| {
+                        c.child(glyph(I::Link2, 14.).text_color(info()))
                     })
                     .when(fk && !col.primary_key, |c| {
                         c.child(
@@ -155,17 +161,29 @@ impl Workspace {
                         c.text_color(soft_icon()).child("—")
                     });
                 let nullable = col.nullable && !col.primary_key;
+                let default = col.default_value.as_deref().unwrap_or("");
+                let remark = col
+                    .comment
+                    .clone()
+                    .filter(|comment| !comment.is_empty())
+                    .unwrap_or_else(|| shown_extra(col));
                 record(i)
-                    .child(
+                    .child(readable(
                         cell(198.)
                             .child(glyph(field_icon(&col.data_type), 14.).text_color(soft_icon()))
                             .child(div().truncate().font_medium().child(col.name.clone())),
-                    )
-                    .child(
+                        ("column-name", col.name.clone()),
+                        &col.name,
+                        152.,
+                    ))
+                    .child(readable(
                         label(167., &col.data_type)
                             .text_color(info())
                             .font_family(mono_font()),
-                    )
+                        ("column-type", col.name.clone()),
+                        &col.data_type,
+                        143.,
+                    ))
                     .child(constraints)
                     .child(
                         cell(93.)
@@ -173,20 +191,18 @@ impl Workspace {
                             .child(glyph(if nullable { I::Check } else { I::Minus }, 14.))
                             .child(if nullable { tr("是") } else { tr("否") }),
                     )
-                    .child(
-                        label(170., col.default_value.as_deref().unwrap_or(""))
-                            .font_family(mono_font()),
-                    )
-                    .child(
-                        label(
-                            0.,
-                            col.comment
-                                .as_deref()
-                                .filter(|comment| !comment.is_empty())
-                                .unwrap_or(&col.extra),
-                        )
-                        .text_color(subtext()),
-                    )
+                    .child(readable(
+                        label(170., default).font_family(mono_font()),
+                        ("column-default", col.name.clone()),
+                        default,
+                        146.,
+                    ))
+                    .child(readable(
+                        label(0., &one_line(&remark)).text_color(subtext()),
+                        ("column-remark", col.name.clone()),
+                        &remark,
+                        total - 780.,
+                    ))
                     .context_menu(move |m, _, _| {
                         let name = name.clone();
                         let ty = ty.clone();
@@ -213,8 +229,9 @@ impl Workspace {
                 tr("该对象没有返回可查看的索引。"),
             );
         }
+        let total = width.max(740.);
         column()
-            .w(px(width.max(740.)))
+            .w(px(total))
             .flex_shrink_0()
             .child(fields(&[
                 (tr("索引名称"), 265.),
@@ -223,16 +240,34 @@ impl Workspace {
                 (tr("索引字段"), 0.),
             ]))
             .children(schema.indexes.iter().enumerate().map(|(i, idx)| {
+                let columns = idx.columns.join(", ");
                 record(i)
-                    .child(
+                    .child(readable(
                         cell(265.)
                             .child(glyph(I::ListOrdered, 14.).text_color(soft_icon()))
                             .child(div().truncate().font_medium().child(idx.name.clone())),
-                    )
+                        ("index-name", idx.name.clone()),
+                        &idx.name,
+                        219.,
+                    ))
                     .child(label(130., &idx.index_type).text_color(info()))
                     .child(label(103., if idx.unique { tr("是") } else { tr("否") }))
-                    .child(label(0., &idx.columns.join(", ")).font_family(mono_font()))
+                    .child(readable(
+                        label(0., &columns).font_family(mono_font()),
+                        ("index-columns", idx.name.clone()),
+                        &columns,
+                        total - 522.,
+                    ))
             }))
+    }
+    /// Whether tables of the connected database can refer to each other. An engine that says
+    /// nothing about its keys keeps the page for them.
+    pub(super) fn has_foreign_keys(&self) -> bool {
+        self.session
+            .active
+            .as_ref()
+            .and_then(|a| a.config.kind.engine().design())
+            .is_none_or(|design| design.rules().has_keys)
     }
     fn foreign_keys_grid(&self, schema: &TableSchema, width: f32, cx: &mut Context<Self>) -> Div {
         if schema.foreign_keys.is_empty() {
@@ -247,8 +282,9 @@ impl Workspace {
             .active
             .as_ref()
             .and_then(|a| a.config.schema.as_deref());
+        let total = width.max(850.);
         column()
-            .w(px(width.max(850.)))
+            .w(px(total))
             .flex_shrink_0()
             .child(fields(&[
                 (tr("字段"), 150.),
@@ -268,13 +304,19 @@ impl Workspace {
                     .referenced_schema
                     .as_ref()
                     .map_or_else(|| table.clone(), |ns| format!("{ns}.{table}"));
+                // One key has a row for each of its columns.
+                let id = format!("{}/{}", fk.name, fk.column);
+                let target = display.clone();
                 record(i)
-                    .child(
+                    .child(readable(
                         cell(150.)
                             .child(glyph(I::Link2, 14.).text_color(info()))
                             .child(div().truncate().font_medium().child(fk.column.clone())),
-                    )
-                    .child(
+                        ("key-column", id.clone()),
+                        &fk.column,
+                        104.,
+                    ))
+                    .child(readable(
                         cell(165.)
                             .when(same_schema, |c| {
                                 c.child(
@@ -290,11 +332,24 @@ impl Workspace {
                                 )
                             })
                             .when(!same_schema, |c| c.child(div().truncate().child(display))),
-                    )
-                    .child(label(145., &fk.referenced_column))
+                        ("key-table", id.clone()),
+                        &target,
+                        119.,
+                    ))
+                    .child(readable(
+                        label(145., &fk.referenced_column),
+                        ("key-target", id.clone()),
+                        &fk.referenced_column,
+                        121.,
+                    ))
                     .child(label(112., &fk.on_update).text_color(subtext()))
                     .child(label(112., &fk.on_delete).text_color(subtext()))
-                    .child(label(0., &fk.name))
+                    .child(readable(
+                        label(0., &fk.name),
+                        ("key-name", id),
+                        &fk.name,
+                        total - 708.,
+                    ))
             }))
     }
     fn ddl_definition(
@@ -408,8 +463,7 @@ impl Workspace {
                                 .child(sql),
                         )
                         .child(
-                            row()
-                                .gap_2()
+                            tool_row()
                                 .child(tool(("copy-sync", i), I::Copy, tr("复制 SQL")).on_click(
                                     cx.listener(move |_, _, _, cx| {
                                         cx.write_to_clipboard(copy.clone().into())
@@ -467,7 +521,7 @@ impl Workspace {
             .px_3()
             .gap_1()
             .overflow_hidden()
-            .child(glyph(table_icon(view), 17.).text_color(accent()))
+            .child(glyph(object_icon(self.data_model(), view), 17.).text_color(accent()))
             .child(
                 div()
                     .ml_1()
@@ -513,22 +567,27 @@ impl Workspace {
                         .on_click(cx.listener(|s, _, w, cx| s.open_ddl_designer(false, w, cx))),
                 )
             });
-        let mut tabs = vec![
-            (I::Columns3, by_locale(tr("字段"), "Columns")),
-            (I::ListOrdered, by_locale(tr("索引"), "Indexes")),
-            (I::Link2, by_locale(tr("外键"), "Foreign keys")),
-            (I::FileCode, "DDL"),
-            (I::Network, tr("关系图")),
-        ];
-        if can_compare {
-            tabs.push((I::GitCompare, tr("结构对比")));
-        }
+        let has_keys = self.has_foreign_keys();
+        let tabs = [
+            (0_usize, I::Columns3, by_locale(tr("字段"), "Columns")),
+            (1, I::ListOrdered, by_locale(tr("索引"), "Indexes")),
+            (2, I::Link2, by_locale(tr("外键"), "Foreign keys")),
+            (3, I::FileCode, "DDL"),
+            (4, I::Network, tr("关系图")),
+            (5, I::GitCompare, tr("结构对比")),
+        ]
+        .into_iter()
+        .filter(|(i, ..)| (*i != 2 || has_keys) && (*i != 5 || can_compare))
+        .collect::<Vec<_>>();
+        let shown = tabs.iter().map(|(i, ..)| *i).collect::<Vec<_>>();
         let strip = tab_strip("structure-tabs")
             .px_3()
             .bg(paper())
-            .selected_index(ix)
-            .on_click(cx.listener(|s, next: &usize, _, cx| {
-                let i = *next;
+            .selected_index(shown.iter().position(|i| *i == ix).unwrap_or(0))
+            .on_click(cx.listener(move |s, next: &usize, _, cx| {
+                let Some(&i) = shown.get(*next) else {
+                    return;
+                };
                 s.structure_tab = i;
                 if i == 4 && s.er_diagram.lock().is_none() {
                     s.generate_er_diagram(cx);
@@ -538,7 +597,7 @@ impl Workspace {
                 }
                 cx.notify();
             }))
-            .children(tabs.into_iter().enumerate().map(|(i, (icon, text))| {
+            .children(tabs.into_iter().map(|(i, icon, text)| {
                 let count = schema
                     .as_ref()
                     .filter(|_| width > 610.)
@@ -588,7 +647,16 @@ impl Workspace {
             let status = self.notice.lock().clone();
             let failed = reads_as_failure(&status);
             if failed {
-                blank(I::TableProperties, tr("无法读取表结构"), &status)
+                let gone = self
+                    .query_tabs
+                    .get(self.active_tab_index)
+                    .and_then(|tab| self.missing_table_note(tab, cx));
+                match gone {
+                    Some((reason, close)) => {
+                        blank(I::TableProperties, tr("无法读取表结构"), &reason).child(close)
+                    }
+                    None => blank(I::TableProperties, tr("无法读取表结构"), &status),
+                }
             } else {
                 column()
                     .size_full()
@@ -653,8 +721,9 @@ impl Workspace {
                 .border_color(line())
                 .child(
                     glyph(
-                        grid.as_ref()
-                            .map_or(I::Columns3, |grid| table_icon(grid.is_view)),
+                        grid.as_ref().map_or(I::Columns3, |grid| {
+                            object_icon(grid.source.model(), grid.is_view)
+                        }),
                         16.,
                     )
                     .text_color(accent()),

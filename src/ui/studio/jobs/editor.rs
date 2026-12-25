@@ -354,6 +354,7 @@ impl Studio {
         let mut body = column().child(
             section().child(
                 row()
+                    .flex_wrap()
                     .gap_2()
                     .child(caption(tr("连接")))
                     .child(choice(
@@ -387,10 +388,9 @@ impl Studio {
                         },
                     ))
                     .child(div().flex_1())
-                    .child(caption(tr("步骤")))
-                    .child(choice(
+                    .child(row().gap_2().child(caption(tr("步骤"))).child(choice(
                         "job-kind",
-                        214.,
+                        240.,
                         edit.kind.name(),
                         kinds.iter().map(|k| k.name().into()).collect(),
                         cx,
@@ -401,7 +401,7 @@ impl Studio {
                             s.error = None;
                             cx.notify()
                         },
-                    )),
+                    ))),
             ),
         );
         let mut form = section();
@@ -409,7 +409,7 @@ impl Studio {
             let tasks = Task::available(&edit.source.kind);
             form = form.child(row().gap_2().child(caption(tr("操作"))).child(choice(
                 "job-task",
-                214.,
+                240.,
                 edit.task.map_or(tr("选择维护操作"), Task::title),
                 tasks.iter().map(|task| task.title().into()).collect(),
                 cx,
@@ -481,7 +481,7 @@ impl Studio {
         if edit.kind == Kind::SqlFile {
             form = form.child(
                 row().child(
-                    switch(
+                    leading_switch(
                         "job-destructive",
                         tr("允许删除对象和无条件修改"),
                         edit.destructive,
@@ -499,6 +499,7 @@ impl Studio {
             let targets = targets.clone();
             form = form.child(
                 row()
+                    .flex_wrap()
                     .gap_2()
                     .child(caption(tr("目标")))
                     .child(choice(
@@ -542,6 +543,7 @@ impl Studio {
             form = form
                 .child(
                     row()
+                        .flex_wrap()
                         .gap_2()
                         .child(caption(tr("目标")))
                         .child(choice(

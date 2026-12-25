@@ -16,6 +16,7 @@ use crate::{
         ColumnTarget, DesignRules, DropIndex, ForeignKeyActions, Identity, SqlRules, Stored,
         TableDesign,
     },
+    error_text::cause_text,
     i18n::{tf, tr},
 };
 
@@ -880,11 +881,7 @@ pub async fn execute_design(
                     .strip_prefix("IMPORT_ROW_INDEX=")
                     .and_then(|s| s.parse::<usize>().ok())
                 {
-                    let cause = error
-                        .chain()
-                        .nth(1)
-                        .unwrap_or(error.root_cause())
-                        .to_string();
+                    let cause = cause_text(error.chain().nth(1).unwrap_or(error.root_cause()));
                     let message =
                         if let Some(field) = cause.strip_prefix("UNIQUE constraint failed: ") {
                             tf!(
@@ -894,11 +891,16 @@ pub async fn execute_design(
                         } else {
                             cause
                         };
-                    anyhow::anyhow!(tf!(
-                        "第 {} 条结构变更失败 · {message}",
-                        "Structure change {} failed · {message}",
-                        index + 1
-                    ))
+                    // The number only helps when there is more than one.
+                    if statements.len() == 1 {
+                        anyhow::anyhow!(message)
+                    } else {
+                        anyhow::anyhow!(tf!(
+                            "第 {} 条结构变更失败 · {message}",
+                            "Structure change {} failed · {message}",
+                            index + 1
+                        ))
+                    }
                 } else {
                     error
                 }

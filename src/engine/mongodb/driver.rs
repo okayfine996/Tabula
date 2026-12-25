@@ -15,6 +15,7 @@ use futures_util::TryStreamExt;
 use mongodb::{
     Client,
     bson::{Bson, Document, doc},
+    error::ErrorKind,
     options::IndexOptions,
 };
 use parking_lot::Mutex;
@@ -33,6 +34,9 @@ use crate::{
     local_file::read_pem,
     state::RawQueryLogger,
 };
+
+/// The server's `CommandNotSupportedOnView`.
+const NOT_ON_VIEW: i32 = 166;
 
 pub struct MongoDriver {
     client: Client,
@@ -801,7 +805,13 @@ impl DatabaseDriver for MongoDriver {
             .collect();
         let started = Instant::now();
         let indexes_result: Result<Vec<IndexSchema>> = async {
-            let mut cursor = coll.list_indexes().await?;
+            let mut cursor = match coll.list_indexes().await {
+                // A view has no indexes of its own, and the server refuses to list them.
+                Err(error) if matches!(&*error.kind, ErrorKind::Command(e) if e.code == NOT_ON_VIEW) => {
+                    return Ok(Vec::new());
+                }
+                cursor => cursor?,
+            };
             let mut indexes = Vec::new();
             while let Some(index) = cursor.try_next().await? {
                 let options: IndexOptions = index.options.unwrap_or_default();
@@ -1007,6 +1017,7 @@ mod tests {
             .expect("system clock after Unix epoch")
             .as_nanos();
         let collection = format!("tabula_it_{}_{}", std::process::id(), suffix);
+        let view = format!("{collection}_view");
         let db = driver.client.database(&driver.database);
         db.collection::<mongodb::bson::Document>(&collection)
             .insert_many([
@@ -1049,14 +1060,28 @@ mod tests {
             anyhow::ensure!(page.rows[0][id_column] == DbValue::Int(2));
             anyhow::ensure!(page.rows[0][payload_column] == DbValue::Text("beta".into()));
             anyhow::ensure!(driver.count_rows(&collection, Some(r#"{"id":2}"#)).await? == 1);
+            db.run_command(
+                doc! {"create": &view, "viewOn": &collection, "pipeline": [{"$match": {"id": 2}}]},
+            )
+            .await?;
+            let described = driver.describe_table(&driver.database, &view).await?;
+            anyhow::ensure!(
+                described
+                    .columns
+                    .iter()
+                    .any(|column| column.name == "payload")
+            );
+            anyhow::ensure!(described.indexes.is_empty());
             Ok::<_, anyhow::Error>(())
         }
         .await;
+        let view_cleanup = db.collection::<mongodb::bson::Document>(&view).drop().await;
         let cleanup = db
             .collection::<mongodb::bson::Document>(&collection)
             .drop()
             .await;
         result.expect("MongoDB collection catalog and paging smoke test");
+        view_cleanup.expect("drop MongoDB smoke view");
         cleanup.expect("drop MongoDB smoke collection");
     }
 }
