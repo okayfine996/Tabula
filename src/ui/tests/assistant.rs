@@ -189,6 +189,33 @@ async fn test_should_show_a_reply_as_it_arrives_and_keep_it_when_stopped(cx: &mu
 }
 
 #[gpui_kit::test]
+async fn test_should_choose_the_tables_a_question_names(cx: &mut TestAppContext) {
+    with_cities(cx, |app, cx| {
+        let address = app.service(vec![answer(&["ok"])], cx)?;
+        app.use_models(vec![testing::local("本机", &address, "model")], cx)?;
+        app.open_assistant(cx)?;
+        app.wait("the input", cx, |window, _| {
+            window.try_find("ai-review").is_some()
+        })?;
+        app.enter("助手问题", "每个 city 有多少人", cx)?;
+        app.wait_for("已选 1 张表", cx)?;
+        app.click("ai-tables", cx)?;
+        app.click("pick-clear", cx)?;
+        app.click("ai-tables-ok", cx)?;
+        app.enter("助手问题", "列出 cities 的名称", cx)?;
+        app.wait_for("选表结构", cx)?;
+        // The user removed it, so a new question does not bring it back.
+        for _ in 0..40 {
+            cx.run_until_parked();
+            cx.executor().advance_clock(Duration::from_millis(10));
+        }
+        assert!(app.act(cx, |window, _| shows(window, "选表结构"))?);
+        Ok(())
+    })
+    .await;
+}
+
+#[gpui_kit::test]
 async fn test_should_finish_one_model_when_the_other_fails(cx: &mut TestAppContext) {
     with_cities(cx, |app, cx| {
         let bad = app.service(vec![reply("500 Internal Server Error", "no")], cx)?;

@@ -6,6 +6,7 @@ use std::ops::Range;
 
 use anyhow::{Context, Result, ensure};
 use sqlparser::{
+    keywords::Keyword,
     parser::Parser,
     tokenizer::{Location, Token, Tokenizer, Whitespace},
 };
@@ -87,7 +88,6 @@ pub enum SqlStyle {
 /// Syntax colors for line-based read-only views. Preserve original byte
 /// ranges across dollar-quoted strings and multiline comments.
 pub fn plpgsql_styles(sql: &str) -> Vec<(Range<usize>, SqlStyle)> {
-    use sqlparser::keywords::Keyword;
     scan(sql, &Db::Postgres)
         .unwrap_or_default()
         .into_iter()
@@ -123,6 +123,73 @@ pub fn plpgsql_styles(sql: &str) -> Vec<(Range<usize>, SqlStyle)> {
             Some((item.bytes, style))
         })
         .collect()
+}
+
+/// Words that no engine accepts as an unquoted table name. Other keywords can be names.
+const NEVER_NAMES: &[Keyword] = &[
+    Keyword::AND,
+    Keyword::AS,
+    Keyword::CASE,
+    Keyword::ELSE,
+    Keyword::FROM,
+    Keyword::GROUP,
+    Keyword::HAVING,
+    Keyword::IN,
+    Keyword::IS,
+    Keyword::JOIN,
+    Keyword::NOT,
+    Keyword::NULL,
+    Keyword::ON,
+    Keyword::OR,
+    Keyword::ORDER,
+    Keyword::SELECT,
+    Keyword::SET,
+    Keyword::THEN,
+    Keyword::UNION,
+    Keyword::WHEN,
+    Keyword::WHERE,
+];
+
+/// A name in SQL, such as `sales.orders`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct NamePath {
+    pub parts: Vec<String>,
+    /// It follows a word that a table comes after, such as `FROM`.
+    pub after_from: bool,
+}
+
+/// The names outside of strings and comments. The SQL does not have to be valid, but its quotes
+/// have to be closed.
+///
+/// # Errors
+/// Returns an error if the text cannot be split into tokens.
+pub fn name_paths(sql: &str, kind: &Db) -> Result<Vec<NamePath>> {
+    let items = scan(sql, kind)?;
+    let code = items.iter().filter(|item| !item.trivia());
+    let mut paths: Vec<NamePath> = Vec::new();
+    // Whether the last path goes on, and whether a table comes next.
+    let (mut open, mut table_next) = (false, false);
+    for item in code {
+        let Token::Word(word) = &item.token else {
+            open = matches!(item.token, Token::Period) && !paths.is_empty();
+            continue;
+        };
+        if open && let Some(path) = paths.last_mut() {
+            path.parts.push(word.value.clone());
+        } else if word.quote_style.is_some() || !NEVER_NAMES.contains(&word.keyword) {
+            paths.push(NamePath {
+                parts: vec![word.value.clone()],
+                after_from: table_next,
+            });
+        }
+        open = false;
+        table_next = word.quote_style.is_none()
+            && matches!(
+                word.keyword,
+                Keyword::FROM | Keyword::JOIN | Keyword::UPDATE | Keyword::INTO
+            );
+    }
+    Ok(paths)
 }
 
 fn meaningful_comment(raw: &str) -> bool {

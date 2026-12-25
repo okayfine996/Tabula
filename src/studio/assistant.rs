@@ -6,7 +6,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use futures_util::future::join_all;
+use futures_util::{StreamExt, TryStreamExt, future::join_all, stream};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
@@ -16,7 +16,7 @@ use super::{Source, check_cancel};
 use crate::{
     ai::{
         EVENT_BUFFER, Event, Finish, Message, Outbound, Part, PartSource, Role, Service,
-        contains_credential, stream,
+        contains_credential, stream as ask_model,
     },
     config::{
         ai::{Profile, Target},
@@ -30,6 +30,7 @@ use crate::{
 };
 
 pub mod fill;
+pub mod tables;
 
 pub const BUILT_INS: &[(&str, &str)] = &[
     ("自由提问", "回答下方的数据库问题。"),
@@ -124,6 +125,9 @@ impl Actions {
         Ok(())
     }
 }
+
+/// How many structures are read at the same time.
+const SCHEMA_READS: usize = 4;
 
 pub type Shared = Arc<Mutex<Notebook>>;
 
@@ -431,7 +435,10 @@ impl Draft {
                 .is_none_or(|(one, other)| one.target != other.target),
             tr("请选择两个不同的模型")
         );
-        ensure!(self.tables.len() <= 20, tr("每次最多附加 20 张表"));
+        ensure!(
+            self.tables.len() <= tables::MAX_TABLES,
+            tr("每次最多附加 20 张表")
+        );
         if self.action == "自由提问" {
             ensure!(!self.question.trim().is_empty(), tr("请填写问题"));
         } else {
@@ -461,10 +468,18 @@ impl Draft {
             );
             parts.push(Part::new(PartSource::Sql, sql).after(tr("\n\n附加 SQL\n")));
         }
-        for table in self.tables {
-            check_cancel(token)?;
-            let schema = db.schema(&table).await?;
-            parts.push(table_part(&table, &schema)?);
+        // The order stays the same, so the preview does not change between two attempts.
+        let schemas = stream::iter(self.tables)
+            .map(|table| async move {
+                check_cancel(token)?;
+                let schema = db.schema(&table).await?;
+                anyhow::Ok((table, schema))
+            })
+            .buffered(SCHEMA_READS)
+            .try_collect::<Vec<_>>()
+            .await?;
+        for (table, schema) in &schemas {
+            parts.push(table_part(table, schema)?);
         }
         check_cancel(token)?;
         let question = if self.question.trim().is_empty() {
@@ -562,7 +577,7 @@ impl Request {
                 }
             }
         };
-        let (end, ()) = tokio::join!(stream(&service, &self.outbound, events, token), relay);
+        let (end, ()) = tokio::join!(ask_model(&service, &self.outbound, events, token), relay);
         end
     }
 }

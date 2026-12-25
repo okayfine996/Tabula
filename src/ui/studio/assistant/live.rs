@@ -187,7 +187,8 @@ impl Studio {
         // Every answer has ended, unless the task was lost.
         turn.close(tr("后台任务中断"));
         let answered = turn.answers.iter().any(Answer::is_usable);
-        let untouched = self.assistant.question.read(cx).value().trim() == turn.question.trim();
+        let typed = self.assistant.question.read(cx).value();
+        let untouched = typed.trim().is_empty() || typed.trim() == turn.question.trim();
         {
             let mut book = self.assistant.book.lock();
             book.append(turn);
@@ -201,7 +202,7 @@ impl Studio {
             self.assistant.clear_input = true;
             self.assistant.action = "自由提问".into();
             self.assistant.with_sql = false;
-            self.picker.set(self.objects.clone(), vec![], 20);
+            self.start_tables(vec![], cx);
         }
         cx.notify();
     }

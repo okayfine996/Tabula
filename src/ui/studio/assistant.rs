@@ -1,17 +1,26 @@
 //! SQL assistant. Opening a panel and previewing a draft never contact a model.
+use std::{ops::Range, time::Duration};
+
 use dbtools::{
-    assistant::{Actions, Draft, Request, Room, Shared},
+    assistant::{
+        Actions, Draft, Request, Room, Shared,
+        tables::{self, MAX_TABLES, Selection, Suggestion, suggest},
+    },
     library::{Library, Snapshot},
 };
 
 use super::*;
 use crate::{
     config::ai::{AiSettings, Profile, ProfileId},
+    db::sql_splitter::statement_at_cursor_with_kind,
     i18n::{tf, tr},
 };
 
 mod live;
 use live::{Live, answer_problem, answer_tabs, receivers};
+
+/// How long the user has to pause before tables are suggested again.
+const SUGGEST_AFTER: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum View {
@@ -43,6 +52,13 @@ pub(super) struct Assistant {
     history: bool,
     with_sql: bool,
     action: String,
+    pub(super) tables: Selection,
+    /// Counts the changes that need new suggestions. The latest one wins.
+    asked: u64,
+    /// A change is not in the suggestions yet.
+    stale: bool,
+    /// The place in the editor that the suggestions belong to.
+    place: (Range<usize>, usize),
     actions: Option<Snapshot<Actions>>,
     action_name: Entity<InputState>,
     instruction: Entity<TextareaState>,
@@ -57,6 +73,46 @@ pub(super) struct Assistant {
     clear_input: bool,
 }
 
+/// The SQL that a question is about. Finding it can take a moment in a long script.
+struct CurrentSql {
+    text: SharedString,
+    selection: Range<usize>,
+    cursor: usize,
+    kind: DatabaseKind,
+}
+
+impl CurrentSql {
+    fn read(&self) -> Option<String> {
+        if self.selection.is_empty() {
+            statement_at_cursor_with_kind(&self.text, self.cursor, Some(&self.kind))
+        } else {
+            self.text.get(self.selection.clone()).map(str::to_owned)
+        }
+    }
+}
+
+/// Everything a suggestion needs, so that it can be made on another thread.
+struct Clues {
+    sql: Option<CurrentSql>,
+    question: String,
+    kind: DatabaseKind,
+    namespace: String,
+    catalog: Vec<String>,
+}
+
+impl Clues {
+    fn suggest(&self) -> Suggestion {
+        let sql = self.sql.as_ref().and_then(CurrentSql::read);
+        suggest(tables::Context {
+            kind: &self.kind,
+            namespace: &self.namespace,
+            catalog: &self.catalog,
+            sql: sql.as_deref(),
+            question: &self.question,
+        })
+    }
+}
+
 impl Assistant {
     pub(super) fn new(
         book: Shared,
@@ -67,6 +123,30 @@ impl Assistant {
     ) -> Self {
         let question =
             cx.new(|cx| TextareaState::new(w, cx).placeholder(tr("输入问题或补充要求…")));
+        cx.subscribe(&question, |s, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                s.suggest_tables(cx);
+            }
+        })
+        .detach();
+        if let Some(editor) = &editor {
+            cx.subscribe(editor, |s, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    s.suggest_tables(cx);
+                }
+            })
+            .detach();
+            // Moving the cursor to another statement sends no event.
+            cx.observe(editor, |s, editor, cx| {
+                let editor = editor.read(cx);
+                let place = (editor.selected_range(), editor.cursor());
+                if s.assistant.place != place {
+                    s.assistant.place = place;
+                    s.suggest_tables(cx);
+                }
+            })
+            .detach();
+        }
         let instruction = cx.new(|cx| {
             TextareaState::new(w, cx).placeholder(tr("写下每次使用这个操作时需要发送的指令…"))
         });
@@ -84,6 +164,10 @@ impl Assistant {
             history: true,
             with_sql: false,
             action: "自由提问".into(),
+            tables: Selection::default(),
+            asked: 0,
+            stale: false,
+            place: (0..0, 0),
             actions: None,
             editing: None,
             confirm_remove: false,
@@ -136,23 +220,11 @@ impl Assistant {
             );
         }
         let sql = if self.with_sql {
-            let editor = self
-                .editor
-                .as_ref()
-                .context(tr("请打开一个查询标签页"))?
-                .read(cx);
-            let input = editor.value();
-            let range = editor.selected_range();
-            Some(if range.is_empty() {
-                crate::db::sql_splitter::statement_at_cursor_with_kind(
-                    &input,
-                    editor.cursor(),
-                    Some(kind),
-                )
-                .context(tr("请将光标放在查询中"))?
-            } else {
-                input.get(range).context(tr("请重新选择 SQL"))?.to_owned()
-            })
+            Some(
+                self.current_sql(kind, cx)?
+                    .read()
+                    .context(tr("请将光标放在查询中"))?,
+            )
         } else {
             None
         };
@@ -169,6 +241,21 @@ impl Assistant {
             tables,
             sql,
             history,
+        })
+    }
+
+    /// Where the current SQL is: the selection, or the statement at the cursor.
+    fn current_sql(&self, kind: &DatabaseKind, cx: &App) -> anyhow::Result<CurrentSql> {
+        let editor = self
+            .editor
+            .as_ref()
+            .context(tr("请打开一个查询标签页"))?
+            .read(cx);
+        Ok(CurrentSql {
+            text: editor.value(),
+            selection: editor.selected_range(),
+            cursor: editor.cursor(),
+            kind: kind.clone(),
         })
     }
 
@@ -248,14 +335,67 @@ impl Studio {
         };
         self.assistant.action = preset.action.into();
         self.assistant.with_sql = preset.with_sql && self.assistant.editor.is_some();
-        self.picker.set(self.objects.clone(), preset.tables, 20);
+        self.start_tables(preset.tables, cx);
         cx.notify();
+    }
+
+    /// Starts the next question with these tables and new suggestions.
+    fn start_tables(&mut self, chosen: Vec<String>, cx: &mut Context<Self>) {
+        let known = |table: &String| self.objects.contains(table);
+        self.assistant.tables = Selection::with(chosen.into_iter().filter(known).collect());
+        let shown = self.assistant.tables.tables();
+        self.picker.set(self.objects.clone(), shown, MAX_TABLES);
+        self.suggest_tables(cx);
+    }
+
+    fn clues(&self, cx: &App) -> Clues {
+        Clues {
+            sql: self.assistant.current_sql(self.kind(), cx).ok(),
+            question: self.assistant.question.read(cx).value().to_string(),
+            kind: self.kind().clone(),
+            namespace: self.ns().to_owned(),
+            catalog: self.objects.clone(),
+        }
+    }
+
+    /// Suggests tables again once the user pauses.
+    fn suggest_tables(&mut self, cx: &mut Context<Self>) {
+        if self.page != Page::Assistant {
+            return;
+        }
+        self.assistant.asked += 1;
+        self.assistant.stale = true;
+        let asked = self.assistant.asked;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SUGGEST_AFTER).await;
+            let clues = this.read_with(cx, |s, cx| {
+                (s.assistant.asked == asked && s.assistant.stale).then(|| s.clues(cx))
+            });
+            let Ok(Some(clues)) = clues else { return };
+            let found = cx
+                .background_executor()
+                .spawn(async move { clues.suggest() })
+                .await;
+            let _ = this.update(cx, |s, cx| {
+                if s.assistant.asked == asked && s.assistant.stale {
+                    s.show_suggestion(found);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn show_suggestion(&mut self, found: Suggestion) {
+        self.assistant.stale = false;
+        self.assistant.tables.suggest(found);
+        self.picker.show(self.assistant.tables.tables());
     }
 
     pub(super) fn init_assistant(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.assistant.reset_dialog();
         self.picker.clear_filter(w, cx);
-        self.picker.set(self.objects.clone(), vec![], 20);
+        self.start_tables(vec![], cx);
         self.run(
             tr("正在读取本地操作"),
             move |_| async move { Library::local("ai-actions.json")?.load::<Actions>() },
@@ -273,9 +413,14 @@ impl Studio {
         if self.busy.is_some() {
             return;
         }
+        if self.assistant.stale {
+            // The user did not pause before the preview.
+            let found = self.clues(cx).suggest();
+            self.show_suggestion(found);
+        }
         let draft = match self
             .assistant
-            .prepare(self.kind(), self.picker.selection(), cx)
+            .prepare(self.kind(), self.assistant.tables.tables(), cx)
         {
             Err(e) => {
                 self.error = Some(e.to_string());
@@ -423,7 +568,7 @@ impl Studio {
             .question
             .update(cx, |input, cx| input.set_value("", w, cx));
         self.assistant.with_sql = false;
-        self.picker.set(self.objects.clone(), vec![], 20);
+        self.start_tables(vec![], cx);
         self.error = None;
         self.message = None;
         cx.notify();
@@ -745,7 +890,7 @@ impl Studio {
             .unwrap_or_default();
         let pinned = actions.pinned.contains(&a.action);
         let options = actions.names();
-        let n = self.picker.selection().len();
+        let n = a.tables.tables().len();
         let bar = row()
             .gap_1()
             .h(px(36.))
@@ -820,9 +965,17 @@ impl Studio {
                         tf!("已选 {n} 张表", "{n} tables selected")
                     },
                 )
+                .tooltip(tr("按当前 SQL 和问题自动选择，可以修改"))
                 .disabled(busy || self.objects.is_empty())
                 .on_click(cx.listener(|s, _, _, cx| s.show_assistant_view(View::Tables, cx))),
             );
+        let too_many = a.tables.too_many().map(|count| {
+            caption(tf!(
+                "SQL 引用了 {count} 张表，已选前 {MAX_TABLES} 张",
+                "The SQL refers to {count} tables. The first {MAX_TABLES} are selected"
+            ))
+            .text_color(warning())
+        });
         column()
             .px_4()
             .py_2()
@@ -831,6 +984,7 @@ impl Studio {
             .border_t_1()
             .border_color(line())
             .child(bar)
+            .children(too_many)
             .child(
                 Textarea::new(&a.question)
                     .small()

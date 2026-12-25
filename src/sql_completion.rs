@@ -442,7 +442,7 @@ fn completion_prefix(before: &str) -> (usize, String, Option<String>) {
     (start, prefix, qualifier)
 }
 
-fn sql_tokens(sql: &str) -> Vec<String> {
+pub(crate) fn sql_tokens(sql: &str) -> Vec<String> {
     let bytes = sql.as_bytes();
     let mut tokens = Vec::new();
     let mut index = 0;

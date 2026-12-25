@@ -2245,6 +2245,7 @@
  "按字段顺序": "By column order",
  "按字符计数，末列 * 表示剩余文本": "Counted in characters. * as the last width takes the remaining text",
  "按年": "By year",
+ "按当前 SQL 和问题自动选择，可以修改": "Chosen from the current SQL and the question. You can change it",
  "按收藏或分组筛选": "Filter by favorites or group",
  "按文件名查找": "Find by file name",
  "按文件首行匹配目标表字段，冲突时回滚。Excel 使用首张工作表。": "Matches target columns by the first row of the file and rolls back on conflict. For Excel, the first worksheet is used.",
