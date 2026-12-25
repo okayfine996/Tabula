@@ -369,9 +369,9 @@ pub struct NameRules {
     pub quoted_text: bool,
     /// 表名可能只有大小写不同（MySQL、MariaDB）。只有大小写不同时“无法核对”。
     pub table_case: bool,
-    /// 查询表和视图清单中没有的关系。`None` 表示清单已经完整。
     /// `ORDER BY` 可以使用 `count(*)` 等表达式的简短结果名。
     pub implicit_names: bool,
+    /// 查询表和视图清单中没有的关系。`None` 表示清单已经完整。
     pub unlisted: Option<fn(namespace: &str) -> String>,
 }
 ```
