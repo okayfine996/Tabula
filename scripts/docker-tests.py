@@ -860,6 +860,7 @@ def suite(binary, engine):
         filters.append("live_large_results")
     if engine in ACCOUNTS:
         filters.extend(["live_connection_options", "live_copy_in_the_same_engine",
+                        "live_assistant_compares_names",
                         "test_should_manage_live_sql_logins_and_direct_grants",
                         "test_should_release_live_sql_sessions_on_a_non_tokio_ui_thread"])
     if engine in ("oracle", "sqlserver"):

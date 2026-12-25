@@ -3,15 +3,24 @@
 //! The text is a list of rows that follows its end. A read-only editor cannot do this: replacing
 //! its text resets the scroll position and the selection. The editor takes over when the reply
 //! ends.
-use std::time::Duration;
+use std::{
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
-use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
+use gpui_kit::component::{
+    message_scroller::{MessageScroller, MessageScrollerState},
+    tooltip::Tooltip,
+};
 use tokio::sync::mpsc::Receiver;
 use tokio_util::sync::DropGuard;
 
 use super::{
     super::*,
-    dbtools::assistant::{Answer, AnswerState, Request, Turn, Update},
+    dbtools::assistant::{
+        Answer, AnswerState, Request, Turn, Update,
+        review::{Checker, Verdict},
+    },
 };
 use crate::{
     ai::EVENT_BUFFER,
@@ -189,14 +198,16 @@ impl Studio {
         let answered = turn.answers.iter().any(Answer::is_usable);
         let typed = self.assistant.question.read(cx).value();
         let untouched = typed.trim().is_empty() || typed.trim() == turn.question.trim();
-        {
+        let turn = {
             let mut book = self.assistant.book.lock();
-            book.append(turn);
+            let turn = book.append(turn);
             if chosen {
                 let last = book.room().turns.len().saturating_sub(1);
                 book.choose(last, shown);
             }
-        }
+            turn
+        };
+        self.check_names(turn, cx);
         // The next question may already be in the input.
         if answered && untouched {
             self.assistant.clear_input = true;
@@ -205,6 +216,27 @@ impl Studio {
             self.start_tables(vec![], cx);
         }
         cx.notify();
+    }
+
+    /// Compares the SQL of the replies with the database. The result belongs to the turn, so it
+    /// cannot appear next to another one.
+    fn check_names(&self, turn: Arc<Turn>, cx: &mut Context<Self>) {
+        let checker = Checker {
+            source: self.source(),
+            catalog: self.objects.clone(),
+            known: turn.structures.clone(),
+        };
+        // It ends on its own: every read has a time limit, and it never waits for the user.
+        let check = self
+            .runtime
+            .spawn(async move { turn.check(&checker).await });
+        cx.spawn(async move |this, cx| {
+            if let Err(error) = check.await {
+                tracing::warn!(%error, "the names of a reply were not checked");
+            }
+            let _ = this.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
     }
 
     pub(super) fn live_chat(&self, live: &Live, compact: bool, cx: &Context<Self>) -> Div {
@@ -350,6 +382,49 @@ pub(super) fn answer_problem(answer: &Answer) -> Option<AnyElement> {
             .child(div().flex_1().min_w_0().child(text))
             .into_any_element(),
     )
+}
+
+/// Says whether the names in the SQL of a reply exist, with one line for each piece of SQL.
+pub(super) fn name_checks(turn: &Turn, shown: usize) -> Vec<AnyElement> {
+    let Some(reviews) = turn.reviews.get(shown).and_then(OnceLock::get) else {
+        return Vec::new();
+    };
+    let many = reviews.len() > 1;
+    let shown = reviews.iter().enumerate();
+    shown
+        .filter_map(|(index, review)| {
+            let (verdict, text) = review.summary()?;
+            let text = if many {
+                format!("SQL {} · {text}", index + 1)
+            } else {
+                text
+            };
+            let (icon, color) = match verdict {
+                Verdict::Passed => (I::CircleCheck, muted()),
+                Verdict::Unverified => (I::Info, muted()),
+                Verdict::Missing => (I::TriangleAlert, warning()),
+            };
+            Some(
+                row()
+                    .id(("ai-names", index))
+                    .test_support()
+                    .role(Role::Status)
+                    .aria_label(text.clone())
+                    .tooltip(|w, cx| {
+                        Tooltip::new(tr("只核对表名和列名，不表示 SQL 正确")).build(w, cx)
+                    })
+                    .px_4()
+                    .py_1()
+                    .gap_2()
+                    .flex_shrink_0()
+                    .text_size(px(12.))
+                    .text_color(color)
+                    .child(glyph(icon, 14.))
+                    .child(div().flex_1().min_w_0().child(text))
+                    .into_any_element(),
+            )
+        })
+        .collect()
 }
 
 /// What the preview says about who gets the content.

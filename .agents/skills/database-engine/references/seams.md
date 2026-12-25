@@ -38,6 +38,7 @@ Each contract makes one feature visible. Add it with its live test.
 | `Accounts` | Accounts, roles and the privilege matrix |
 | `ServerBackup` | Backups on the disk of the server |
 | `EditorRules`, `parser`, `console` | Completion, snippets, syntax help |
+| `EditorRules::names` | Whether the assistant checks the tables and columns in a reply. Leave it `None` until `live_assistant_compares_names` covers the engine, because a missing hidden column or system table calls a correct name missing |
 
 ## Easy to miss
 

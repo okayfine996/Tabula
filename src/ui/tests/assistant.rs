@@ -189,6 +189,20 @@ async fn test_should_show_a_reply_as_it_arrives_and_keep_it_when_stopped(cx: &mu
 }
 
 #[gpui_kit::test]
+async fn test_should_say_which_names_of_a_reply_are_missing(cx: &mut TestAppContext) {
+    with_cities(cx, |app, cx| {
+        let sql = "```sql\nSELECT id FROM city\n```\n```sql\nSELECT id FROM towns\n```";
+        let address = app.service(vec![answer(&[sql])], cx)?;
+        app.use_models(vec![testing::local("本机", &address, "model")], cx)?;
+        app.open_assistant(cx)?;
+        app.ask("有哪些城市", cx)?;
+        app.wait_for("SQL 1 · 表和列都已找到", cx)?;
+        app.wait_for("SQL 2 · 1 个名称没有找到：towns", cx)
+    })
+    .await;
+}
+
+#[gpui_kit::test]
 async fn test_should_choose_the_tables_a_question_names(cx: &mut TestAppContext) {
     with_cities(cx, |app, cx| {
         let address = app.service(vec![answer(&["ok"])], cx)?;

@@ -31,4 +31,5 @@ pub(super) static RULES: EditorRules = EditorRules {
         "multiIf",
     ],
     snippets: SNIPPETS,
+    names: None,
 };

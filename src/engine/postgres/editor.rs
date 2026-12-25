@@ -1,5 +1,9 @@
 //! Words for the query editor.
-use crate::engine::EditorRules;
+use crate::{
+    config::connection::DatabaseKind,
+    db::string_literal,
+    engine::{EditorRules, NameRules},
+};
 
 pub(super) static RULES: EditorRules = EditorRules {
     language: "sql-postgres",
@@ -52,4 +56,34 @@ pub(super) static RULES: EditorRules = EditorRules {
              SET name = EXCLUDED.name;",
         ),
     ],
+    names: Some(&NAMES),
 };
+
+static NAMES: NameRules = NameRules {
+    hidden_columns: &["ctid", "xmin", "xmax", "cmin", "cmax", "tableoid"],
+    system_tables: &["pg_"],
+    words: &[
+        "current_catalog",
+        "current_role",
+        "current_schema",
+        "current_user",
+        "session_user",
+        "system_user",
+        "user",
+    ],
+    word_arguments: &[("normalize", 1)],
+    whole_rows: true,
+    quoted_text: false,
+    table_case: false,
+    unlisted: Some(unlisted),
+};
+
+/// Materialized views, foreign tables and sequences, and what the search path adds.
+fn unlisted(namespace: &str) -> String {
+    let schema = string_literal(&DatabaseKind::Postgres, namespace);
+    format!(
+        "SELECT c.relname FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = \
+         c.relnamespace WHERE c.relkind IN ('r','p','v','m','f','S') AND (n.nspname = {schema} OR \
+         pg_catalog.pg_table_is_visible(c.oid))"
+    )
+}

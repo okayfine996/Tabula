@@ -30,4 +30,5 @@ pub(super) static RULES: EditorRules = EditorRules {
         "FLATTEN",
     ],
     snippets: SNIPPETS,
+    names: None,
 };

@@ -17,7 +17,7 @@ use crate::{
 };
 
 mod live;
-use live::{Live, answer_problem, answer_tabs, receivers};
+use live::{Live, answer_problem, answer_tabs, name_checks, receivers};
 
 /// How long the user has to pause before tables are suggested again.
 const SUGGEST_AFTER: Duration = Duration::from_millis(250);
@@ -878,6 +878,11 @@ impl Studio {
             .child(select)
             .child(self.assistant.reader(body, w, cx))
             .children((!sent).then(|| answer_problem(answer)).flatten())
+            .children(if sent {
+                Vec::new()
+            } else {
+                name_checks(&entry.turn, shown)
+            })
             .child(models)
     }
     fn assistant_composer(&self, empty: bool, compact: bool, cx: &Context<Self>) -> Div {

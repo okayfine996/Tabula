@@ -1,5 +1,9 @@
 //! Words for the query editor.
-use crate::engine::EditorRules;
+use crate::{
+    config::connection::DatabaseKind,
+    db::string_literal,
+    engine::{EditorRules, NameRules},
+};
 
 pub(super) static RULES: EditorRules = EditorRules {
     language: "sql-mysql",
@@ -48,4 +52,29 @@ pub(super) static RULES: EditorRules = EditorRules {
              = VALUES(name);",
         ),
     ],
+    names: Some(&NAMES),
 };
+
+/// MariaDB and MySQL. `ROW_START` and `ROW_END` belong to the versioned tables of MariaDB.
+static NAMES: NameRules = NameRules {
+    hidden_columns: &["_rowid", "row_start", "row_end"],
+    system_tables: &["dual"],
+    words: &[
+        "localtime",
+        "localtimestamp",
+        "utc_date",
+        "utc_time",
+        "utc_timestamp",
+    ],
+    word_arguments: &[("timestampdiff", 0), ("timestampadd", 0), ("get_format", 0)],
+    whole_rows: false,
+    quoted_text: false,
+    table_case: true,
+    unlisted: Some(unlisted),
+};
+
+/// Sequences of MariaDB and the views of the system.
+fn unlisted(namespace: &str) -> String {
+    let schema = string_literal(&DatabaseKind::Mysql, namespace);
+    format!("SELECT table_name FROM information_schema.tables WHERE table_schema = {schema}")
+}

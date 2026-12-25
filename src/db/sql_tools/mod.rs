@@ -1,6 +1,7 @@
 //! Offline editor operations. All edits use byte ranges in the original text.
 //! SQL is never round-tripped through the AST printer.
 pub mod insight;
+pub mod names;
 pub mod refactor;
 use std::ops::Range;
 

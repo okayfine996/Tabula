@@ -169,6 +169,8 @@ fn test_should_close_answers_when_the_task_is_lost() {
             content: String::new(),
         },
         answers: vec![Answer::new("a".into()), Answer::new("b".into())],
+        structures: Structures::default(),
+        reviews: vec![],
     };
     turn.answers[0].apply(Change::Event(Event::Active));
     assert_eq!(turn.answers[0].state, AnswerState::Thinking);

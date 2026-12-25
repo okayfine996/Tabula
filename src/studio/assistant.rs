@@ -2,7 +2,9 @@
 //! written to disk. Outgoing text is assembled once for review and sending.
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::Arc,
+    mem,
+    sync::{Arc, OnceLock},
+    time::Instant,
 };
 
 use anyhow::{Context, Result, ensure};
@@ -16,7 +18,7 @@ use super::{Source, check_cancel};
 use crate::{
     ai::{
         EVENT_BUFFER, Event, Finish, Message, Outbound, Part, PartSource, Role, Service,
-        contains_credential, stream as ask_model,
+        contains_credential, sql_suggestions, stream as ask_model,
     },
     config::{
         ai::{Profile, Target},
@@ -30,7 +32,10 @@ use crate::{
 };
 
 pub mod fill;
+pub mod review;
 pub mod tables;
+
+use self::review::{Checker, Review, Structures};
 
 pub const BUILT_INS: &[(&str, &str)] = &[
     ("自由提问", "回答下方的数据库问题。"),
@@ -223,6 +228,10 @@ pub struct Turn {
     pub question: String,
     pub sent: Message,
     pub answers: Vec<Answer>,
+    pub structures: Structures,
+    /// What was found out about the SQL of each answer, once it is known. Every conversation
+    /// that contains this turn shares it.
+    pub reviews: Vec<OnceLock<Vec<Review>>>,
 }
 impl Turn {
     pub fn first_valid(&self) -> usize {
@@ -230,6 +239,24 @@ impl Turn {
             .iter()
             .position(Answer::is_usable)
             .unwrap_or_default()
+    }
+
+    /// Compares the SQL of every answer with the database and keeps the result.
+    pub async fn check(&self, checker: &Checker) {
+        for (answer, review) in self.answers.iter().zip(&self.reviews) {
+            let sql = if answer.is_usable() {
+                sql_suggestions(answer.body())
+            } else {
+                Vec::new()
+            };
+            let found = if sql.is_empty() {
+                Vec::new()
+            } else {
+                checker.check(sql).await
+            };
+            // Only this method sets it, once for each turn.
+            let _ = review.set(found);
+        }
     }
 
     /// Ends the answers that are still running, when no more news can arrive.
@@ -309,12 +336,15 @@ impl Notebook {
     pub fn room(&self) -> &Room {
         &self.rooms[self.current]
     }
-    pub fn append(&mut self, turn: Turn) {
+    /// Adds a turn that has ended, and returns it so that its SQL can be checked.
+    pub fn append(&mut self, turn: Turn) -> Arc<Turn> {
         let selected = turn.first_valid();
+        let turn = Arc::new(turn);
         self.rooms[self.current].turns.push(Entry {
-            turn: Arc::new(turn),
+            turn: turn.clone(),
             selected,
         });
+        turn
     }
     pub fn remove(&mut self) {
         self.rooms.remove(self.current);
@@ -354,6 +384,8 @@ pub struct Request {
     pub receivers: Vec<Receiver>,
     pub question: String,
     outbound: Outbound,
+    /// What was read for the question. The reply is compared with it.
+    structures: Structures,
 }
 
 /// A model that gets the request.
@@ -414,6 +446,7 @@ fn table_part(table: &str, schema: &TableSchema) -> Result<Part> {
 
 impl Draft {
     pub async fn prepare(self, db: &Source, token: &CancellationToken) -> Result<Request> {
+        let started = Instant::now();
         ensure!(
             (1..=2).contains(&self.models.len()),
             tr("请先在设置中添加模型配置")
@@ -497,7 +530,14 @@ impl Draft {
             })
             .collect::<Vec<_>>();
         messages.push((Role::User, parts));
+        // Names, addresses and content stay out of the log.
+        tracing::debug!(
+            tables = schemas.len(),
+            elapsed_ms = started.elapsed().as_millis(),
+            "prepared a question for the assistant"
+        );
         Ok(Request {
+            structures: Arc::new(schemas.into_iter().collect()),
             receivers,
             question,
             outbound: Outbound::check(system, messages)?,
@@ -528,6 +568,8 @@ impl Request {
     /// Returns an error if there is no message.
     pub fn turn(&self) -> Result<Turn> {
         Ok(Turn {
+            structures: self.structures.clone(),
+            reviews: self.receivers.iter().map(|_| OnceLock::new()).collect(),
             question: self.question.clone(),
             sent: self
                 .outbound
@@ -569,8 +611,19 @@ impl Request {
     ) -> Result<Finish> {
         let service = service(target).await?;
         let (events, mut received) = mpsc::channel(EVENT_BUFFER);
+        let started = Instant::now();
         let relay = async move {
+            let (mut active, mut text) = (false, false);
             while let Some(event) = received.recv().await {
+                let seen = match event {
+                    Event::Active => &mut active,
+                    Event::Text(_) => &mut text,
+                };
+                if !mem::replace(seen, true) {
+                    let has_text = matches!(event, Event::Text(_));
+                    let elapsed_ms = started.elapsed().as_millis();
+                    tracing::debug!(index, has_text, elapsed_ms, "a reply has started");
+                }
                 let change = Change::Event(event);
                 if updates.send(Update { index, change }).await.is_err() {
                     break;

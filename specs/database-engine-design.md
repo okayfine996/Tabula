@@ -68,7 +68,7 @@ The two lower layers read an engine through `DatabaseKind`: `config` needs schem
 | `maintenance` | `Maintenance` | Vacuum, analyze, check and similar tasks | The tasks are hidden |
 | `accounts` | `Accounts` | Accounts, roles and privileges | Access control is hidden |
 | `server_backup` | `ServerBackup` | Backups on the disk of the server | The page is hidden |
-| `parser`, `editor`, `console` | Editor help | Highlighting, completion, snippets, `\d` shortcuts | A generic answer, because these only advise |
+| `parser`, `editor`, `console` | Editor help | Highlighting, completion, snippets, `\d` shortcuts, checking the names in AI replies | A generic answer, because these only advise. `EditorRules::names` is `None`, so names are not checked |
 
 `stored_port`, `uri_options`, `implied_ssl_mode`, `split_path` and `uses_http` have defaults and exist for engines whose addresses need more than `EngineInfo` can say.
 

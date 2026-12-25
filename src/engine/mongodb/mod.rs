@@ -68,6 +68,7 @@ static EDITOR: EditorRules = EditorRules {
         ),
         ("统计文档 count", r#"{"count": "collection", "query": {}}"#),
     ],
+    names: None,
 };
 
 #[async_trait]

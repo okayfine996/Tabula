@@ -50,7 +50,7 @@ pub use dialect::{
     GuardRules, LexicalRules, MetaCommand, NameLimit, NameQuotes, Paging, ScriptStyle, SqlRules,
     TableName, TextRules, UNKNOWN,
 };
-pub use editor::{EditorRules, PLAIN, SNIPPETS};
+pub use editor::{EditorRules, NameRules, PLAIN, SNIPPETS};
 pub use explain::Explain;
 pub use info::{
     ConnectionOption, DataModel, EngineInfo, FormKind, Namespace, Transport, UriScheme,

@@ -54,6 +54,7 @@ static EDITOR: EditorRules = EditorRules {
         ("查看哈希 HGETALL", "HGETALL key"),
         ("查看流范围 XRANGE", "XRANGE stream - + COUNT 50"),
     ],
+    names: None,
 };
 
 #[async_trait]

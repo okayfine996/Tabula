@@ -343,7 +343,7 @@ pub struct Review { pub findings: Vec<Finding>, pub complete: bool }
 | `CREATE TABLE` 新建的表 | 同一段中后面的引用算已知，不查清单 |
 | 三段以上的列名、JSON 路径 | “无法核对” |
 
-大小写按引擎的 `quoted_case` 规则比较。嵌套上限 64 层，单段 SQL 上限 64 KiB，超过时“无法核对”。
+大小写按引擎的 `quoted_case` 规则比较。嵌套上限 64 层，单段 SQL 上限 64 KiB、1,000 个运算符，超过时“无法核对”。运算符需要单独限制：解析器的嵌套限制不计 `a + b + c …` 这样的长链，过深的语法树会耗尽栈并使程序退出。
 
 ### 引擎差异
 
@@ -356,15 +356,26 @@ pub names: Option<&'static NameRules>,
 pub struct NameRules {
     /// 每张表都有但不列出的列。
     pub hidden_columns: &'static [&'static str],
-    /// 不加 schema 就能使用的系统表，按前缀匹配。
+    /// 不加 schema 就能使用的系统表。完全相同时算找到，只有前缀相同时“无法核对”。
     pub system_tables: &'static [&'static str],
+    /// 不带括号的函数，看起来像列，例如 `current_role`。
+    pub words: &'static [&'static str],
+    /// 某个参数是单词而不是列的函数，例如 `timestampdiff(day, …)`。
+    pub word_arguments: &'static [(&'static str, usize)],
+    /// 表名可以表示整行，例如 `to_json(users)`。
+    pub whole_rows: bool,
+    /// 双引号中的名称不是列时，按文本读取（SQLite）。
+    pub quoted_text: bool,
+    /// 表名可能只有大小写不同（MySQL、MariaDB）。只有大小写不同时“无法核对”。
+    pub table_case: bool,
     /// 查询表和视图清单中没有的关系。`None` 表示清单已经完整。
     pub unlisted: Option<fn(namespace: &str) -> String>,
 }
 ```
 
 - M1 为 PostgreSQL、MySQL、MariaDB 和 SQLite 提供规则，每个都用真实服务器测试。其他引擎为 `None`，显示“此数据库暂不支持核对”。这符合[引擎架构](database-engine-design.md)“未知时隐藏，不借用其他引擎的行为”的规则。
-- 遗漏的关系只在有表未找到时查询一次。查询失败时，未找到的表改为“无法核对”。
+- 遗漏的关系只在有表未找到时查询一次，同时重新读取表和视图清单，因为界面中的清单可能已过时。查询失败时，未找到的表改为“无法核对”。
+- `ALTER`、`DROP` 等会改变结构的语句之后，同一段中的名称不再报 `Missing`。
 - 物化视图读不到列时，它的列“无法核对”。
 
 ### 读取表结构
