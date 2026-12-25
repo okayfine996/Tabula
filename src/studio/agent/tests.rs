@@ -1,3 +1,5 @@
+mod writes;
+
 use std::{path::Path, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
@@ -151,6 +153,8 @@ async fn watch(mut received: mpsc::Receiver<News>, decide: Decide) -> (Vec<Step>
                 confirmations += 1;
                 let _ = answer.send(decision);
             }
+            // The tests of writes answer in their own way. Here nobody does, which is a no.
+            News::Write { .. } | News::Settle { .. } | News::Expired => {}
             News::Asking(_) | News::Usage(_) | News::Compacted => {}
         }
     }
@@ -645,8 +649,8 @@ async fn test_should_say_whether_the_database_has_stopped() -> Result<()> {
     let shop = Shop::open("local", TABLES).await?;
     let session = Session::new(shop.access(), Duration::from_secs(5));
     session.get().await?;
-    assert!(session.cancel(std::future::ready(())).await);
-    assert!(!session.cancel(std::future::pending::<()>()).await);
+    assert!(session.cancel(std::future::ready(())).await.is_some());
+    assert!(session.cancel(std::future::pending::<()>()).await.is_none());
     Ok(())
 }
 

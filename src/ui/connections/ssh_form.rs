@@ -309,7 +309,7 @@ impl Workspace {
                     (
                         ConnectionPage::Agent,
                         tr("Agent 权限"),
-                        self.agent_rules != AgentRules::default(),
+                        self.agent_production || self.agent_rules != AgentRules::default(),
                     ),
                 ]
                 .into_iter()

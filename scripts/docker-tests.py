@@ -874,6 +874,8 @@ def suite(binary, engine):
         filters.append("live_mysql_statement_profile")
     if engine in ("postgres", "mysql", "mariadb", "clickhouse"):
         filters.append("live_read_only_")
+    if engine in ("postgres", "mysql", "mariadb"):
+        filters.append("live_writes_")
     if engine == "postgres":
         filters.append("test_should_enforce_live_postgres_row_security")
     if engine == "redis":

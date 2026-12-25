@@ -21,7 +21,7 @@ use crate::{
     engine::{
         ConnectContext, DataModel, EditorRules, Engine, EngineInfo, Explain, FormKind, Maintenance,
         MetaCommand, Monitor, Namespace, Objects, SqlRules, TableData, TableDesign, Transport,
-        UriScheme, sqlite::driver::SqliteDriver,
+        UriScheme, WriteRules, sqlite::driver::SqliteDriver,
     },
 };
 
@@ -93,6 +93,13 @@ impl Engine for Sqlite {
 
     fn read_only(&self) -> bool {
         true
+    }
+
+    fn writes(&self) -> Option<&'static WriteRules> {
+        Some(&WriteRules {
+            alone: &[&["VACUUM"]],
+            mixed_tables: false,
+        })
     }
 
     async fn connect(&self, context: ConnectContext<'_>) -> Result<Arc<dyn DatabaseDriver>> {

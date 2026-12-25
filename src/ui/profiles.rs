@@ -405,6 +405,7 @@ impl Workspace {
         }
         self.connection_form_read_only = config.read_only;
         self.agent_rules = self.settings_snapshot.ai.agent_rules(&config.id);
+        self.agent_production = self.settings_snapshot.ai.allows_production_writes(config);
         self.prompt_password = config.prompt_password;
         let mongo_tls = |name: &str| {
             config.uri_options.as_ref().and_then(|query| {
@@ -616,14 +617,20 @@ impl Workspace {
         let runtime = self.runtime.clone();
         let notice = self.notice.clone();
         let is_editing = editing_connection_id.is_some();
-        let known = self.settings_snapshot.ai.agent_rules(&saved_id);
-        let rules = (self.agent_rules != known).then_some((saved_id.clone(), self.agent_rules));
+        let known = &self.settings_snapshot.ai;
+        let allowed = old.is_some_and(|old| known.allows_production_writes(old));
+        // Another address needs another decision, so only a choice in this form is kept.
+        let production = (self.agent_production != allowed).then_some(self.agent_production);
+        let rules = self.agent_rules;
+        let choice = (rules != known.agent_rules(&saved_id) || production.is_some())
+            .then(|| (config.clone(), rules, production));
         cx.spawn(async move |this, cx| {
             let result = runtime
                 .run_blocking(move || -> anyhow::Result<_> {
                     let _credential_guard = keyring::credential_write_lock();
                     persist_profiles(&updated, &changes, revision, &latest_revision)?;
-                    let ai = rules.map(|(id, rules)| ai::set_agent_rules(&id, rules));
+                    let ai =
+                        choice.map(|(config, rules, writes)| ai::set_agent(&config, rules, writes));
                     Ok((updated, ai))
                 })
                 .await;
@@ -641,8 +648,8 @@ impl Workspace {
                             Some(Ok(ai)) => workspace.keep_ai_settings(&ai, cx),
                             Some(Err(error)) => {
                                 *notice.lock() = tf!(
-                                    "连接已保存，但 Agent 的确认方式没有保存 · {error}",
-                                    "The connection was saved, but not when the agent asks · \
+                                    "连接已保存，但 Agent 权限没有保存 · {error}",
+                                    "The connection was saved, but not what the agent may do · \
                                      {error}"
                                 );
                             }

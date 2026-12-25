@@ -45,7 +45,7 @@ fn segments(text: &str) -> Vec<Segment<'_>> {
 }
 
 /// Text with one element for each line, so that a longer reply only lays out its last line again.
-fn lines(text: &str) -> Div {
+pub(super) fn lines(text: &str) -> Div {
     let line = |line: &str| div().min_h(rems(0.6)).child(line.to_owned());
     column().children(text.lines().map(line))
 }
@@ -58,6 +58,8 @@ fn state_look(state: &StepState) -> (I, Rgba, &'static str) {
         StepState::Failed => (I::TriangleAlert, danger(), tr("失败")),
         StepState::Refused => (I::Ban, muted(), tr("未允许")),
         StepState::Stopped => (I::Square, muted(), tr("已停止")),
+        StepState::RolledBack => (I::Undo2, muted(), tr("已回滚")),
+        StepState::Unknown => (I::TriangleAlert, danger(), tr("结果未知")),
         StepState::TooLong => (I::TriangleAlert, warning(), tr("结果未发送")),
     }
 }
@@ -152,7 +154,7 @@ impl Agent {
                     ("agent-example-index", tr("这条查询为什么没有用到索引？")),
                 ],
             ),
-            Level::Read | Level::Write => (
+            Level::Read => (
                 tr("Agent 会查看结构并运行只读查询，然后回答。查询结果会发送给 AI 服务。"),
                 [
                     (
@@ -160,6 +162,13 @@ impl Agent {
                         tr("上个月退款最多的 10 个客户是谁？"),
                     ),
                     ("agent-example-orphans", tr("有没有订单没有对应客户？")),
+                ],
+            ),
+            Level::Write => (
+                tr("Agent 还能修改数据和结构。每条写入执行前，你都会看到完整语句并逐条确认。"),
+                [
+                    ("agent-example-merge", tr("把重复的客户合并成一个")),
+                    ("agent-example-add-index", tr("给 orders 加上缺少的索引")),
                 ],
             ),
         };
@@ -394,19 +403,35 @@ impl Agent {
                                         .child(lines(sql)),
                                 )
                                 .child(
-                                    row().child(
-                                        tool(
-                                            ("agent-step-open", id),
-                                            I::SquareTerminal,
-                                            tr("在查询中打开"),
+                                    row()
+                                        .gap_1()
+                                        .child(
+                                            tool(
+                                                ("agent-step-open", id),
+                                                I::SquareTerminal,
+                                                tr("在查询中打开"),
+                                            )
+                                            .on_click(
+                                                {
+                                                    let sql = sql.clone();
+                                                    cx.listener(move |_, _, _, cx| {
+                                                        cx.emit(Ask::OpenSql(sql.clone()));
+                                                    })
+                                                },
+                                            ),
                                         )
-                                        .on_click({
-                                            let sql = sql.clone();
-                                            cx.listener(move |_, _, _, cx| {
-                                                cx.emit(Ask::OpenSql(sql.clone()));
-                                            })
+                                        .when_some(step.check.clone(), |bar, check| {
+                                            bar.child(
+                                                tool(
+                                                    ("agent-step-check", id),
+                                                    I::ListChecks,
+                                                    tr("打开核对查询"),
+                                                )
+                                                .on_click(cx.listener(move |_, _, _, cx| {
+                                                    cx.emit(Ask::OpenSql(check.clone()));
+                                                })),
+                                            )
                                         }),
-                                    ),
                                 )
                         })
                         .child(caption_text("agent-step-caption", caption))
@@ -453,7 +478,9 @@ impl Agent {
                     "Agent 会自己决定查看哪些表。发送的内容包括你的问题，库、表、列、\
                      键和索引的名称，类型、注释和执行计划。错误信息和执行计划可能包含数据值。\
                      不会执行计划中的语句。权限为“只读”时，Agent \
-                     还可以查询数据行，每条查询最多发送 50 行。你可以随时把权限改为“仅结构”。",
+                     还可以查询数据行，每条查询最多发送 50 \
+                     行。权限为“读写”时，它还可以提出写入，每条都要你确认。\
+                     你可以随时把权限改为“仅结构”。",
                 ),
             ))
             .child(caption_text("agent-rules", rules))
@@ -513,7 +540,8 @@ impl Agent {
                         "The statement does not run. The plan goes to {service} and may hold \
                          values from the data."
                     ),
-                    Operation::Query => tf!(
+                    // A statement that writes has a card of its own.
+                    Operation::Write | Operation::Query => tf!(
                         "以只读方式执行，数据库会拒绝写入。最多 50 行结果会发送到 {service}。",
                         "It runs read-only: the database refuses writes. Up to 50 rows of the \
                          result go to {service}."
@@ -547,6 +575,13 @@ impl Agent {
                     .child(caption_text("agent-confirm-scope", sent))
                     .child(choice(tr("允许这一次"), whole, tr("拒绝")))
             }
+            Waiting::Write { draft, .. } => self.write_card(draft, cx),
+            Waiting::Settle {
+                sql,
+                expected,
+                affected,
+                ..
+            } => Self::settle_card(sql, *expected, *affected, cx),
             Waiting::Preview { text, .. } => column()
                 .gap_2()
                 .child(status(

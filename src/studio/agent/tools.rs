@@ -5,7 +5,7 @@ use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use super::{permission::Operation, session::Open};
+use super::{change::Change, permission::Operation, session::Open};
 use crate::{
     ai::{Call, Tool},
     config::connection::DatabaseKind,
@@ -30,6 +30,8 @@ const MAX_ROWS: usize = 50;
 const MAX_CELL: usize = 200;
 /// The longest plan, in rows.
 const MAX_PLAN: usize = 2_000;
+/// The longest explanation of a write, in characters.
+const MAX_PURPOSE: usize = 300;
 const MAX_SQL: usize = 32 * 1024;
 /// The longest result, in characters.
 const MAX_RESULT: usize = 12_000;
@@ -42,6 +44,7 @@ pub(super) enum Request {
     Describe { tables: Vec<String> },
     Explain { sql: String },
     Query { sql: String },
+    Write { change: Change, purpose: String },
 }
 
 /// What the model gets for a call, and how many rows it holds.
@@ -71,6 +74,13 @@ struct Tables {
 #[serde(deny_unknown_fields)]
 struct Sql {
     sql: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Writing {
+    sql: String,
+    purpose: String,
 }
 
 /// The tools for a database. They stay the same for a whole conversation.
@@ -120,6 +130,21 @@ pub(super) fn offered(kind: &DatabaseKind) -> Vec<Tool> {
             arguments: schema(json!({"sql": {"type": "string"}}), json!(["sql"])),
         });
     }
+    if kind.engine().writes().is_some() {
+        let description = tr(
+            "执行一条修改数据或结构的语句。需要“读写”权限，用户每次都会确认。purpose \
+             用一句话向用户说明要改什么、为什么。结果是实际影响的行数，不返回数据行。不接受账号、\
+             权限、设置和事务语句。",
+        );
+        tools.push(Tool {
+            name: "run_write",
+            description: description.into(),
+            arguments: schema(
+                json!({"sql": {"type": "string"}, "purpose": {"type": "string"}}),
+                json!(["sql", "purpose"]),
+            ),
+        });
+    }
     tools
 }
 
@@ -161,6 +186,15 @@ impl Request {
                     sql: read_statement(kind, &sql)?,
                 })
             }
+            "run_write" => {
+                let Writing { sql, purpose } = arguments_of(arguments)?;
+                ensure!(sql.len() <= MAX_SQL, tr("SQL 过长"));
+                let purpose = purpose.replace(char::is_control, " ");
+                Ok(Self::Write {
+                    change: Change::read(kind, &sql)?,
+                    purpose: shorten(purpose.trim(), MAX_PURPOSE),
+                })
+            }
             _ => {
                 let sql = arguments_of::<Sql>(arguments)?.sql;
                 ensure!(sql.len() <= MAX_SQL, tr("SQL 过长"));
@@ -176,6 +210,7 @@ impl Request {
             Self::Databases | Self::Tables { .. } | Self::Describe { .. } => Operation::Structure,
             Self::Explain { .. } => Operation::Plan,
             Self::Query { .. } => Operation::Query,
+            Self::Write { .. } => Operation::Write,
         }
     }
 
@@ -197,12 +232,14 @@ impl Request {
             ),
             Self::Explain { .. } => tr("读取执行计划，不执行语句").into(),
             Self::Query { sql } => tf!("查询：{}", "Query: {}", first_words(sql)),
+            Self::Write { change, .. } => tf!("写入：{}", "Write: {}", first_words(&change.sql)),
         }
     }
 
     pub(super) fn sql(&self) -> Option<&str> {
         match self {
             Self::Explain { sql } | Self::Query { sql } => Some(sql),
+            Self::Write { change, .. } => Some(&change.sql),
             Self::Databases | Self::Tables { .. } | Self::Describe { .. } => None,
         }
     }
@@ -213,6 +250,8 @@ impl Request {
             Self::Databases => databases(open).await?,
             Self::Tables { filter } => tables(open, filter).await?,
             Self::Describe { tables } => describe(open, tables).await?,
+            // It needs a confirmation of its own, which only `Run::write` asks for.
+            Self::Write { .. } => anyhow::bail!(tr("没有这个工具")),
             Self::Query { sql } => {
                 let (set, more) = open.driver.read_only_query(sql, MAX_ROWS).await?;
                 return Ok(Found {
@@ -243,7 +282,6 @@ fn arguments_of<T: serde::de::DeserializeOwned>(arguments: Map<String, Value>) -
     serde_json::from_value(Value::Object(arguments)).context(tr("参数不符合工具的说明"))
 }
 
-/// Cuts a long text and says so, because the model must not take a part for the whole.
 /// The start of a statement on one line, for a title.
 fn first_words(sql: &str) -> String {
     const MAX_TITLE: usize = 80;
@@ -259,6 +297,7 @@ fn first_words(sql: &str) -> String {
     line
 }
 
+/// Cuts a long text and says so, because the model must not take a part for the whole.
 pub(super) fn shorten(text: &str, limit: usize) -> String {
     match text.char_indices().nth(limit) {
         Some((end, _)) => format!(

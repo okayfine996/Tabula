@@ -14,7 +14,12 @@ use super::{
 };
 use crate::{
     config::connection::ConnectionConfig,
-    db::{PageQueryRequest, explain, quote_identifier, reading::read_statement, sql_splitter},
+    db::{
+        PageQueryRequest, explain, quote_identifier,
+        reading::read_statement,
+        sql_splitter,
+        writing::{Write, Written, decision},
+    },
     engine::{
         clickhouse::driver::ClickHouseDriver, mongodb::driver::MongoDriver, network::NetworkDriver,
         oracle::driver::OracleDriver, redis::driver::RedisDriver,
@@ -1239,6 +1244,159 @@ async fn live_read_only_queries_cannot_write() -> Result<()> {
     ensure!(after.rows[0][0].display() == "3", "{after:?}");
     // The session of the editor can still write.
     run("INSERT INTO ro_t VALUES (4)").await?;
+    Ok(())
+}
+
+/// Runs a statement and answers when it asks. `meanwhile` runs before the answer.
+async fn write_and_decide(
+    db: &Source,
+    sql: &str,
+    transaction: bool,
+    keep: bool,
+    meanwhile: Option<&str>,
+) -> Result<(Option<u64>, Result<Written>)> {
+    let (decision, judge) = decision();
+    let write = Write {
+        sql: sql.to_owned(),
+        transaction,
+    };
+    let answer = async {
+        let affected = judge.affected.await.ok();
+        if affected.is_some()
+            && let Some(sql) = meanwhile
+        {
+            db.driver.execute_sql(sql).await?;
+        }
+        let _ = judge.keep.send(keep);
+        anyhow::Ok(affected)
+    };
+    let (done, affected) = tokio::join!(db.driver.write_statement(write, decision), answer);
+    Ok((affected?, done))
+}
+
+/// Rows, rollbacks, refusals and lost connections of statements that the agent runs.
+#[tokio::test]
+#[ignore = "requires a disposable server from scripts/docker-tests.py"]
+async fn live_writes_wait_for_a_decision() -> Result<()> {
+    let db = temporary().await?;
+    let postgres = db.kind == Db::Postgres;
+    let run = |sql: &'static str| {
+        let driver = db.driver.clone();
+        async move { driver.execute_sql(sql).await.context(sql) }
+    };
+    let ids = || async {
+        let sets = db
+            .driver
+            .execute_sql("SELECT id FROM wr_t ORDER BY id")
+            .await?;
+        let rows = sets.iter().flat_map(|set| set.rows.iter());
+        anyhow::Ok(rows.map(|row| row[0].display()).collect::<Vec<_>>())
+    };
+    run("CREATE TABLE wr_t (id INT PRIMARY KEY, note VARCHAR(20))").await?;
+    run("INSERT INTO wr_t VALUES (1, 'a'), (2, 'a'), (3, 'b')").await?;
+    let committed = |affected| Written::Committed { affected };
+    // Rows that match count, also when they already have the value.
+    let update = "UPDATE wr_t SET note = 'a' WHERE id < 3";
+    let (asked, done) = write_and_decide(&db, update, true, true, None).await?;
+    ensure!(asked == Some(2) && done? == committed(2));
+    let delete = "DELETE FROM wr_t WHERE id IN (2, 3)";
+    let seen = "INSERT INTO wr_t VALUES (9, 'other session')";
+    let (asked, done) = write_and_decide(&db, delete, true, false, Some(seen)).await?;
+    let done = done?;
+    ensure!(
+        asked == Some(2) && done == Written::RolledBack { complete: true },
+        "{asked:?} {done:?}"
+    );
+    ensure!(ids().await? == ["1", "2", "3", "9"]);
+    // The server refuses these, and nothing stays.
+    for sql in [
+        "INSERT INTO wr_t VALUES (10, 'x'), (1, 'twice')",
+        "INSERT INTO wr_t VALUES (11, 'x'); INSERT INTO wr_t VALUES (12, 'x')",
+        "UPDATE wr_none SET id = 1",
+    ] {
+        for transaction in [true, false] {
+            let (_, done) = write_and_decide(&db, sql, transaction, true, None).await?;
+            ensure!(done.is_err(), "{sql}: {done:?}");
+        }
+    }
+    ensure!(ids().await? == ["1", "2", "3", "9"]);
+    let (asked, done) = write_and_decide(
+        &db,
+        "CREATE INDEX wr_i ON wr_t (note)",
+        postgres,
+        false,
+        None,
+    )
+    .await?;
+    if postgres {
+        ensure!(asked.is_some() && done? == Written::RolledBack { complete: true });
+        run("CREATE INDEX wr_i ON wr_t (note)").await?;
+        let alone = "CREATE INDEX CONCURRENTLY wr_j ON wr_t (note)";
+        let (_, done) = write_and_decide(&db, alone, true, true, None).await?;
+        ensure!(done.is_err());
+        let (asked, done) = write_and_decide(&db, alone, false, true, None).await?;
+        ensure!(asked.is_none() && matches!(done?, Written::Committed { .. }));
+        db.driver.ensure_atomic_import_target("wr_t").await?;
+    } else {
+        ensure!(asked.is_none() && matches!(done?, Written::Committed { .. }));
+        run("CREATE TABLE wr_old (id INT) ENGINE = MyISAM").await?;
+        db.driver.ensure_atomic_import_target("wr_t").await?;
+        let old = db.driver.ensure_atomic_import_target("wr_old").await;
+        ensure!(old.is_err());
+        let sql = "INSERT INTO wr_old VALUES (1)";
+        let (_, done) = write_and_decide(&db, sql, true, false, None).await?;
+        ensure!(done? == Written::RolledBack { complete: false });
+    }
+    // The connection is lost before the COMMIT: nobody can tell, although nothing has changed.
+    let kill = if postgres {
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = current_database() \
+         AND state = 'idle in transaction'"
+            .to_owned()
+    } else {
+        let sql = "SELECT MAX(id) FROM information_schema.processlist WHERE db = DATABASE() AND \
+                   command = 'Sleep'";
+        // The session that writes is the newest one.
+        run("SELECT 1").await?;
+        sql.to_owned()
+    };
+    let (decided, judge) = decision();
+    let write = Write {
+        sql: delete.to_owned(),
+        transaction: true,
+    };
+    let answer = async {
+        judge.affected.await?;
+        let sets = db.driver.execute_sql(&kill).await?;
+        if !postgres {
+            let id = sets[0].rows[0][0].display();
+            db.driver.execute_sql(&format!("KILL {id}")).await?;
+        }
+        let _ = judge.keep.send(true);
+        anyhow::Ok(())
+    };
+    let (done, answered) = tokio::join!(db.driver.write_statement(write, decided), answer);
+    answered?;
+    ensure!(matches!(done, Ok(Written::Unknown { .. })), "{done:?}");
+    ensure!(ids().await? == ["1", "2", "3", "9"]);
+    // A statement that is at work can be stopped, and then has changed nothing.
+    let slow = if postgres {
+        "UPDATE wr_t SET note = 'slow' WHERE id > 0 AND pg_sleep(20) IS NOT NULL"
+    } else {
+        "UPDATE wr_t SET note = 'slow' WHERE id > 0 AND SLEEP(20) = 0"
+    };
+    for transaction in [true, false] {
+        let started = std::time::Instant::now();
+        let work = write_and_decide(&db, slow, transaction, false, None);
+        tokio::pin!(work);
+        let early = tokio::time::timeout(std::time::Duration::from_secs(1), &mut work).await;
+        ensure!(early.is_err(), "the slow statement has ended");
+        db.driver.cancel_running_query().await?;
+        let (_, done) = tokio::time::timeout(std::time::Duration::from_secs(10), work).await??;
+        ensure!(!matches!(done, Ok(Written::Unknown { .. })), "{done:?}");
+        ensure!(started.elapsed().as_secs() < 15);
+    }
+    let sets = run("SELECT COUNT(*) FROM wr_t WHERE note = 'slow'").await?;
+    ensure!(sets[0].rows[0][0].display() == "0");
     Ok(())
 }
 

@@ -19,6 +19,7 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 mod host;
 mod saved;
 mod view;
+mod write;
 
 use super::{ai_parts::reader, *};
 use crate::{
@@ -69,10 +70,32 @@ enum Waiting {
         service: String,
         answer: oneshot::Sender<Verdict>,
     },
+    Write {
+        draft: write::Draft,
+        answer: oneshot::Sender<Option<String>>,
+    },
+    /// Rows have changed in a transaction that is still open.
+    Settle {
+        sql: String,
+        expected: Option<u64>,
+        affected: u64,
+        answer: oneshot::Sender<bool>,
+    },
     Preview {
         text: Entity<EditorState>,
         answer: oneshot::Sender<bool>,
     },
+}
+
+impl Waiting {
+    /// What the user would allow. A preview allows nothing.
+    fn operation(&self) -> Option<Operation> {
+        match self {
+            Self::Confirm { operation, .. } => Some(*operation),
+            Self::Write { .. } | Self::Settle { .. } => Some(Operation::Write),
+            Self::Preview { .. } => None,
+        }
+    }
 }
 
 struct Work {
@@ -187,6 +210,11 @@ impl Agent {
         self.known = now.is_some();
         if let Some(now) = now {
             changed |= self.access.follow(now);
+            let allowed = workspace
+                .settings_snapshot
+                .ai
+                .allows_production_writes(self.access.config());
+            changed |= self.access.set_production(allowed);
             // A connection that is protected now takes back what the user chose before.
             let guarded = Environment::is_guarded(&self.access.config().environment);
             self.level.set_guarded(guarded);
@@ -209,8 +237,8 @@ impl Agent {
     fn set_level(&mut self, level: Level) {
         self.level.set(level);
         if let Phase::Working(work) = &mut self.phase
-            && matches!(&work.waiting, Some(Waiting::Confirm { operation, .. })
-                if operation.level() > level)
+            && let Some(operation) = work.waiting.as_ref().and_then(Waiting::operation)
+            && operation.level() > level
         {
             // The sender goes with it, which counts as a refusal.
             work.waiting = None;
@@ -475,6 +503,26 @@ impl Agent {
                     answer,
                 });
             }
+            News::Write { proposal, answer } => {
+                work.status = tr("正在等待你确认").into();
+                let draft = write::Draft::new(proposal, w, cx);
+                work.waiting = Some(Waiting::Write { draft, answer });
+            }
+            News::Settle {
+                sql,
+                expected,
+                affected,
+                answer,
+            } => {
+                work.status = tr("改动还没有提交，正在等待你决定").into();
+                work.waiting = Some(Waiting::Settle {
+                    sql,
+                    expected,
+                    affected,
+                    answer,
+                });
+            }
+            News::Expired => work.waiting = None,
             News::Preview { outbound, answer } => {
                 work.status = tr("正在等待你确认").into();
                 let text = reader(outbound.transcript(), "text", w, cx);
@@ -533,6 +581,11 @@ impl Agent {
         // Nobody waits any more if the work has ended in the meantime.
         match waiting {
             Waiting::Confirm { answer, .. } => drop(answer.send(verdict)),
+            Waiting::Write { draft, answer } => {
+                let typed = (verdict != Verdict::Refuse).then(|| draft.typed(cx));
+                drop(answer.send(typed));
+            }
+            Waiting::Settle { answer, .. } => drop(answer.send(verdict != Verdict::Refuse)),
             Waiting::Preview { answer, .. } => drop(answer.send(verdict != Verdict::Refuse)),
         }
         self.input.update(cx, |input, cx| input.focus(w, cx));
@@ -597,6 +650,10 @@ impl Agent {
 impl Agent {
     pub(super) fn typed(&self, cx: &App) -> String {
         self.input.read(cx).value().to_string()
+    }
+
+    pub(super) fn can_write(&self) -> bool {
+        self.access.blocked(Level::Write).is_none()
     }
 
     pub(super) fn target(&self) -> &crate::config::connection::ConnectionConfig {

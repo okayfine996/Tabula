@@ -37,13 +37,13 @@ impl Drop for Session {
     }
 }
 
-enum Console {
+pub(super) enum Console {
     Postgres(PoolConnection<Postgres>, u64),
     Mysql(PoolConnection<MySql>, u64),
 }
 
 impl NetworkDriver {
-    async fn open_console(&self) -> Result<Console> {
+    pub(super) async fn open_console(&self) -> Result<Console> {
         match self {
             Self::Postgres(pool, ..) => {
                 let mut conn = pool.acquire().await?;

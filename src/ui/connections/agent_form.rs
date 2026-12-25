@@ -14,11 +14,13 @@ use crate::{
 const OPERATIONS: [Operation; 3] = [Operation::Structure, Operation::Plan, Operation::Query];
 const RULES: [Rule; 3] = [Rule::Allowed, Rule::OncePerConversation, Rule::EveryTime];
 
-fn chosen(rules: &mut AgentRules, operation: Operation) -> &mut Option<Rule> {
+/// Writes have no choice: each one is confirmed.
+fn choose(rules: &mut AgentRules, operation: Operation, rule: Option<Rule>) {
     match operation {
-        Operation::Structure => &mut rules.structure,
-        Operation::Plan => &mut rules.plan,
-        Operation::Query => &mut rules.query,
+        Operation::Structure => rules.structure = rule,
+        Operation::Plan => rules.plan = rule,
+        Operation::Query => rules.query = rule,
+        Operation::Write => {}
     }
 }
 
@@ -31,13 +33,13 @@ fn with_choice(
     guarded: bool,
 ) -> AgentRules {
     let usual = operation.rule(guarded, AgentRules::default());
-    *chosen(&mut rules, operation) = (rule != usual).then_some(rule);
+    choose(&mut rules, operation, (rule != usual).then_some(rule));
     rules
 }
 
 fn is_offered(operation: Operation, rule: Rule, guarded: bool) -> bool {
     let mut rules = AgentRules::default();
-    *chosen(&mut rules, operation) = Some(rule);
+    choose(&mut rules, operation, Some(rule));
     operation.rule(guarded, rules) == rule
 }
 
@@ -45,7 +47,9 @@ impl Workspace {
     pub(super) fn agent_fields(&self, cx: &mut Context<Self>) -> Div {
         let environment = value(&self.fields.connection_environment, cx);
         let guarded = Environment::is_guarded(&environment);
-        let reads = self.connection_form_kind.engine().read_only();
+        let engine = self.connection_form_kind.engine();
+        let reads = engine.read_only();
+        let writes = engine.writes().is_some();
         let intro = if guarded {
             tr("此连接的环境按生产环境处理。确认方式只能改得更严格。")
         } else {
@@ -89,11 +93,49 @@ impl Workspace {
                             .child(row().gap_1().flex_wrap().children(choices))
                     }),
             )
+            .when(writes, |form| {
+                form.child(
+                    column()
+                        .gap_1()
+                        .child(caption(Operation::Write.name()))
+                        .child(self.write_choice(guarded, cx)),
+                )
+            })
             .when(!reads, |form| {
                 form.child(caption(tr(
                     "尚未验证这种数据库能阻止写入，Agent 只能查看结构。"
                 )))
             })
+    }
+
+    /// Production needs a decision of the user before the agent may even propose a write.
+    fn write_choice(&self, guarded: bool, cx: &mut Context<Self>) -> Div {
+        let caption = |text| div().text_size(px(12.)).text_color(muted()).child(text);
+        let place = column().gap_1();
+        if self.connection_form_read_only {
+            return place.child(caption(tr("此连接是只读的，Agent 不能写入。")));
+        }
+        if !guarded {
+            return place.child(caption(tr(
+                "在对话中把权限改为“读写”后才能写入，每一条都要你确认。"
+            )));
+        }
+        let name = tr("允许在此生产连接上写入");
+        place
+            .child(
+                row().child(
+                    check_chip("agent-production", name, self.agent_production)
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            s.agent_production = !s.agent_production;
+                            cx.notify();
+                        }))
+                        .test_support(),
+                ),
+            )
+            .child(caption(tr("默认关闭。开启后，你可以在对话中选择“读写”，\
+                               每一条写入仍要确认。错误的写入会直接影响生产数据，\
+                               有的无法回滚。修改服务器地址或用户后需要重新开启。\
+                               ")))
     }
 }
 

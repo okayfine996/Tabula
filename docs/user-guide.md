@@ -44,9 +44,9 @@ The first request for a connection asks whether its structure may be sent to the
 
 ### Agent
 
-Press `⌘ ⇧ A` (`Ctrl Shift A`) or choose **Agent** in the toolbar, and ask about the database. The agent looks at tables, columns, keys, indexes and query plans by itself, then answers. With the permission **Read-only**, it can also run read-only queries. If something has to be written, it only gives you the SQL to run yourself.
+Press `⌘ ⇧ A` (`Ctrl Shift A`) or choose **Agent** in the toolbar, and ask about the database. The agent looks at tables, columns, keys, indexes and query plans by itself, then answers. With the permission **Read-only**, it can also run read-only queries. With **Read & write**, it can also change data and structures, and you confirm each statement. Without that permission, it only gives you the SQL to run yourself.
 
-- **Permission**: choose **Structure only** or **Read-only** below the input. Only you can raise it. A new conversation starts with **Read-only** in a development database, and with **Structure only** in production, in an unknown environment and on a read-only connection. Lowering it counts at once.
+- **Permission**: choose **Structure only**, **Read-only** or **Read & write** below the input. Only you can raise it. A new conversation starts with **Read-only** in a development database, and with **Structure only** in production, in an unknown environment and on a read-only connection. **Read & write** is never the default and only holds for the current conversation. Lowering it counts at once.
 - Queries run in a read-only session, in which the database refuses writes. This works with PostgreSQL, MySQL, MariaDB, ClickHouse and SQLite. With other databases, the agent can only look at the structure.
 - Up to 50 rows of each query go to the AI service, with up to 200 characters for each value. The queries are also in the query history, marked “Agent”.
 - Each conversation is a tab. It belongs to the connection and the database that were open when you started it. Its header shows the target, the environment and whether the connection is read-only.
@@ -56,6 +56,19 @@ Press `⌘ ⇧ A` (`Ctrl Shift A`) or choose **Agent** in the toolbar, and ask a
 - Press Escape or choose **Stop** at any time.
 - Conversations are not saved on their own. **Save conversation** in the header keeps a copy on this computer, and an empty conversation offers it again. The copy may hold data from the database and is not encrypted. You can delete it at any time.
 - When a conversation gets long, Tabula shortens its older part and tells you. Your questions are kept in full.
+
+#### Letting the agent write
+
+Writes work with PostgreSQL, MySQL, MariaDB and SQLite, and not on read-only connections.
+
+- **You confirm each statement**: before it runs, you see the whole statement, the target, how many rows it should change and whether it can be rolled back. The line “The agent says” comes from the model, so trust the statement and not the line. A confirmation holds for this one statement.
+- **Unexpected rows**: if data changes in a transaction and the number of rows is not the expected one, or could not be known before, nothing is committed yet. You decide whether to commit or roll back. Without a decision, it is rolled back after 2 minutes. A statement that cannot be rolled back takes effect at once.
+- **Large damage**: to drop an object, empty a table or change rows without a condition, you have to type the name of the object.
+- **No second try**: if a write does not go through, the ones after it do not run. If the connection is lost, the step shows **Result unknown**. Open it to find a query with which you can check.
+- **Production**: writes are off. To allow them, edit the connection and choose **Allow writes to this production connection** under **Agent access**. After a change of the server address or the user, you have to do this again.
+- The agent cannot change accounts, permissions or settings of the server.
+
+The expected number does not include rows that triggers or cascading foreign keys change.
 
 A read-only session cannot prevent every side effect, such as a function that calls another service. For important databases, use an account that can only read.
 
@@ -111,7 +124,7 @@ To remove everything, uninstall the program, delete these folders, and delete th
 Tabula has no account, no telemetry and no server of its own. It connects only to:
 
 - the databases, proxies and tunnels that you set up;
-- the AI service that you set up, when you send a request, ask for suggested comments or load its list of models. A request holds your words, the SQL that you work on, and the names, types and keys of related tables. Fixing and optimizing also send the error message or the explain plan, which can contain values from your data. The assistant never sends query results. The agent also sends the names and comments of the databases, tables, columns and indexes that it reads, and query plans. With the permission **Read-only**, it also sends query results, up to 50 rows for each query. The send log in the settings shows the full text of each request, and is kept in memory only. Loading the list sends only the key;
+- the AI service that you set up, when you send a request, ask for suggested comments or load its list of models. A request holds your words, the SQL that you work on, and the names, types and keys of related tables. Fixing and optimizing also send the error message or the explain plan, which can contain values from your data. The assistant never sends query results. The agent also sends the names and comments of the databases, tables, columns and indexes that it reads, and query plans. With the permission **Read-only** or **Read & write**, it also sends query results, up to 50 rows for each query, and the number of rows that a write changed or its error message. The send log in the settings shows the full text of each request, and is kept in memory only. Loading the list sends only the key;
 - the mail server and web addresses that you put into a job;
 - `api.github.com`, when you check for updates. The automatic check is off until you turn it on. The request holds the name `Tabula` and nothing else about you. GitHub sees your IP address, as with any request.
 

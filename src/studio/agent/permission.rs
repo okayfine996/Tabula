@@ -84,6 +84,7 @@ pub enum Operation {
     Structure,
     Plan,
     Query,
+    Write,
 }
 
 /// An answer of the user to a confirmation.
@@ -100,6 +101,7 @@ impl Operation {
             Self::Structure => tr("读取表结构"),
             Self::Plan => tr("读取执行计划"),
             Self::Query => tr("运行只读查询"),
+            Self::Write => tr("执行写入"),
         }
     }
 
@@ -108,6 +110,7 @@ impl Operation {
         match self {
             Self::Structure | Self::Plan => Level::Schema,
             Self::Query => Level::Read,
+            Self::Write => Level::Write,
         }
     }
 
@@ -121,6 +124,7 @@ impl Operation {
             (Self::Plan, true) => (Rule::EveryTime, chosen.plan),
             (Self::Query, false) => return chosen.query.unwrap_or(Rule::OncePerConversation),
             (Self::Query, true) => (Rule::EveryTime, chosen.query),
+            (Self::Write, _) => return Rule::EveryTime,
         };
         chosen.map_or(usual, |chosen| chosen.max(usual))
     }

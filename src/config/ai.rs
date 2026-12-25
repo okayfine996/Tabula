@@ -9,11 +9,14 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
+use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
-use super::{keyring, settings};
+use super::{connection::ConnectionConfig, keyring, settings};
 use crate::{
     ai::{Endpoint, ModelName},
+    db::value::hex_bytes,
     i18n::tr,
 };
 
@@ -108,6 +111,10 @@ pub struct AiSettings {
     /// with the connection, so that an imported connection never brings its own rules.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     agent: BTreeMap<String, AgentRules>,
+    /// The production connections that the agent may write to, by id, each with the target that
+    /// the user has seen. Another target under the same id needs another decision.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    production_writes: BTreeMap<String, String>,
 }
 
 /// When the agent has to ask before it reads. Later ones are stricter.
@@ -182,6 +189,12 @@ impl AiSettings {
 
     pub fn agent_rules(&self, connection: &str) -> AgentRules {
         self.agent.get(connection).copied().unwrap_or_default()
+    }
+
+    /// Whether the user lets the agent write to this connection although it is production.
+    pub fn allows_production_writes(&self, config: &ConnectionConfig) -> bool {
+        let known = self.production_writes.get(&config.id);
+        known.is_some_and(|known| *known == target_of(config))
     }
 
     /// Whether removing this configuration leaves its key without a use.
@@ -437,19 +450,51 @@ pub fn allow(consent: &Consent) -> Result<AiSettings> {
     })
 }
 
-/// Keeps the rules of the agent for a connection. This blocks.
+/// Keeps what the user has chosen for the agent on a connection. Without `production`, the choice
+/// about writes in production stays with the target it was made for. This blocks.
 ///
 /// # Errors
 /// Returns an error if the settings cannot be written.
-pub fn set_agent_rules(connection: &str, rules: AgentRules) -> Result<AiSettings> {
+pub fn set_agent(
+    config: &ConnectionConfig,
+    rules: AgentRules,
+    production: Option<bool>,
+) -> Result<AiSettings> {
     settings::update_ai(&mut |ai| {
         if rules == AgentRules::default() {
-            ai.agent.remove(connection);
+            ai.agent.remove(&config.id);
         } else {
-            ai.agent.insert(connection.to_owned(), rules);
+            ai.agent.insert(config.id.clone(), rules);
+        }
+        match production {
+            Some(true) => {
+                let target = target_of(config);
+                ai.production_writes.insert(config.id.clone(), target);
+            }
+            Some(false) => {
+                ai.production_writes.remove(&config.id);
+            }
+            None => {}
         }
         Ok(())
     })
+}
+
+/// Tells one server and user from another. It is a hash, so that the settings do not repeat the
+/// address.
+fn target_of(config: &ConnectionConfig) -> String {
+    let target = json!([
+        config.kind,
+        config.host,
+        config.port,
+        config.username,
+        config.sqlite_path,
+        config.uri_options,
+        config.ssh_tunnel,
+        config.http_tunnel,
+        config.proxy,
+    ]);
+    hex_bytes(&Sha256::digest(target.to_string()))
 }
 
 #[cfg(test)]
@@ -549,6 +594,30 @@ mod tests {
         fn delete(&self, _: &str) -> Result<()> {
             anyhow::bail!("no keychain")
         }
+    }
+
+    #[test]
+    fn test_should_only_allow_production_writes_for_the_same_target() -> Result<()> {
+        let config = ConnectionConfig::from_uri("shop", "postgres://app@db.example:5432/shop")?;
+        let mut ai = AiSettings::default();
+        assert!(!ai.allows_production_writes(&config));
+        ai.production_writes
+            .insert(config.id.clone(), target_of(&config));
+        assert!(ai.allows_production_writes(&config));
+        // The name and the environment are not part of the target.
+        let mut renamed = config.clone();
+        renamed.name = "other".into();
+        assert!(ai.allows_production_writes(&renamed));
+        for uri in [
+            "postgres://app@other.example:5432/shop",
+            "postgres://app@db.example:5433/shop",
+            "postgres://root@db.example:5432/shop",
+        ] {
+            let mut other = ConnectionConfig::from_uri("shop", uri)?;
+            other.id.clone_from(&config.id);
+            assert!(!ai.allows_production_writes(&other), "{uri}");
+        }
+        Ok(())
     }
 
     #[test]

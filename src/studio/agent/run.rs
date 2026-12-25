@@ -1,4 +1,5 @@
 //! Answers one question: asks the model, runs the steps it wants, and asks again.
+mod write;
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -10,6 +11,7 @@ use tokio::{
     time::timeout,
 };
 use tokio_util::sync::CancellationToken;
+pub use write::{DECISION_WAIT, Proposal};
 
 use super::{
     permission::{Decisions, Dial, Level, Operation, Verdict},
@@ -94,7 +96,10 @@ impl Conversation {
                  回答前先用工具查看数据库，不要猜测表名和列名。\n- \
                  只有权限是“只读”或“读写”时，才能用 run_query \
                  读取数据。需要更高权限时，说明原因，由用户决定是否调整。\n- \
-                 不能执行写入。需要写入时，只给出 SQL 草稿供用户自己运行。\n- \
+                 只有权限是“读写”时，才能用 run_write \
+                 修改数据或结构。每次只写一条语句，用户会逐条确认。先用查询确认要修改哪些行，\
+                 条件要尽量精确。没有 run_write 或权限不够时，只给出 SQL 草稿。\n- \
+                 写入失败、回滚或结果未知时，不要重复执行，先说明情况。\n- \
                  问题有歧义，并且会影响结果时，先提问，或说明你采用的假设。\n- \
                  数据结论必须来自查询结果，并说明口径，例如时间范围、筛选条件和是否去重。\
                  结果不完整时不要当作全部。\n- \
@@ -106,8 +111,12 @@ impl Conversation {
                  {database}).\n- Look at the database with the tools before you answer. Do not \
                  guess the names of tables or columns.\n- You can read rows with run_query only \
                  if the permission is “Read-only” or “Read & write”. If you need more, say why \
-                 and let the user decide.\n- You cannot write. If something has to be written, \
-                 only give the SQL as a draft that the user can run.\n- If the question is \
+                 and let the user decide.\n- You can change data or structures with run_write \
+                 only if the permission is “Read & write”. Write one statement at a time; the \
+                 user confirms each one. Find out first which rows are concerned, and make the \
+                 condition as exact as possible. Without run_write or the permission, only give \
+                 the SQL as a draft.\n- If a write failed, was rolled back or has an unknown \
+                 result, do not run it again. Say what happened first.\n- If the question is \
                  ambiguous and that changes the result, ask first or say what you have \
                  assumed.\n- Statements about data must come from query results. Say how they are \
                  defined, such as the period, the filters and whether duplicates count. Do not \
@@ -241,6 +250,10 @@ pub enum StepState {
     Failed,
     Refused,
     Stopped,
+    /// A write that did not stay.
+    RolledBack,
+    /// Nobody knows whether a write has taken effect.
+    Unknown,
     /// Its result was not sent, because the request would have been too long.
     TooLong,
 }
@@ -255,6 +268,9 @@ pub struct Step {
     pub state: StepState,
     /// What the model gets. It is also all that the database returned to the agent.
     pub result: String,
+    /// A query with which the user can check a write.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check: Option<String>,
 }
 
 /// How the work on a question ended.
@@ -291,6 +307,22 @@ pub enum News {
         sql: Option<String>,
         answer: oneshot::Sender<Verdict>,
     },
+    /// A statement wants to write. The answer is the name that the user has typed, which counts
+    /// only if the proposal asks for one. It holds for this one statement.
+    Write {
+        proposal: Proposal,
+        answer: oneshot::Sender<Option<String>>,
+    },
+    /// The transaction is still open, and the number of rows is not the expected one. The answer
+    /// tells whether to keep the change.
+    Settle {
+        sql: String,
+        expected: Option<u64>,
+        affected: u64,
+        answer: oneshot::Sender<bool>,
+    },
+    /// Nobody waits for the last answer any more.
+    Expired,
     Preview {
         outbound: Arc<Outbound>,
         answer: oneshot::Sender<bool>,
@@ -317,6 +349,8 @@ pub async fn run(
         stop,
         batch: Vec::new(),
         ended: true,
+        halted: false,
+        unclear: false,
     };
     run.conversation
         .begin(&question, run.setting.level.get(), &run.setting.service);
@@ -336,6 +370,10 @@ struct Run {
     batch: Vec<Step>,
     /// Whether every step that was cut short is known to have ended in the database.
     ended: bool,
+    /// A write of this reply did not go through, so the ones after it do not run.
+    halted: bool,
+    /// The result of a write is unknown, so nothing else is written for this question.
+    unclear: bool,
 }
 
 impl Run {
@@ -510,6 +548,7 @@ impl Run {
     /// Runs the calls of a reply one after the other. Every call gets a result, because services
     /// refuse a conversation in which one is missing.
     async fn run_calls(&mut self, calls: Vec<Call>, over: bool) {
+        self.halted = false;
         let mut results = Vec::with_capacity(calls.len());
         for call in calls {
             let text = if over {
@@ -535,13 +574,27 @@ impl Run {
             sql: None,
             state: StepState::Running,
             result: String::new(),
+            check: None,
         };
         match Request::read(call, &self.kind) {
             Ok(request) => {
                 step.title = request.title();
                 step.sql = request.sql().map(str::to_owned);
                 self.tell(News::Step(step.clone())).await;
-                (step.state, step.result) = self.carry_out(&request, &step).await;
+                (step.state, step.result) = match &request {
+                    Request::Write { change, purpose } => {
+                        let done = self.write(change, purpose, &step).await;
+                        // Something may have changed only if the statement has run.
+                        let is_worth_a_check = match done.0 {
+                            StepState::Done | StepState::RolledBack | StepState::Unknown => true,
+                            StepState::Failed | StepState::Stopped => !change.transaction,
+                            _ => false,
+                        };
+                        step.check = change.check.clone().filter(|_| is_worth_a_check);
+                        done
+                    }
+                    request => self.carry_out(request, &step).await,
+                };
             }
             Err(error) => {
                 step.state = StepState::Failed;
@@ -562,10 +615,6 @@ impl Run {
     async fn carry_out(&mut self, request: &Request, step: &Step) -> (StepState, String) {
         let operation = request.operation();
         let detail = request.sql().unwrap_or_default();
-        let refused = || {
-            let text = tr("用户没有允许此操作。不要再次请求，请用已有的信息继续。");
-            (StepState::Refused, text.to_owned())
-        };
         if let Some(refusal) = self.beyond_level(operation) {
             return refusal;
         }
@@ -653,12 +702,12 @@ impl Run {
                 (StepState::Failed, tf!("失败：{text}", "Failed: {text}"))
             }
             None => {
-                self.ended &= self.session.cancel(work).await;
+                self.ended &= self.session.cancel(work).await.is_some();
                 outcome = QueryOutcome::Cancelled;
                 (StepState::Stopped, stopped_text())
             }
             Some(Err(_)) => {
-                let text = if self.session.cancel(work).await {
+                let text = if self.session.cancel(work).await.is_some() {
                     tr("超过时间上限，已停止")
                 } else {
                     tr("超过时间上限，无法确认数据库是否已停止")
@@ -668,6 +717,11 @@ impl Run {
         };
         (state, text, outcome)
     }
+}
+
+fn refused() -> (StepState, String) {
+    let text = tr("用户没有允许此操作。不要再次请求，请用已有的信息继续。");
+    (StepState::Refused, text.to_owned())
 }
 
 fn stopped_text() -> String {

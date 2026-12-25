@@ -37,6 +37,7 @@ pub mod sqlite;
 pub mod sqlserver;
 #[cfg(test)]
 mod tests;
+mod writes;
 
 pub use accounts::{AccountRules, Accounts, GRANT_LIMIT};
 pub use backup::{BackupRules, ServerBackup};
@@ -59,6 +60,7 @@ pub use language::{CommandLanguage, Statement};
 pub use maintenance::{Maintenance, Target};
 pub use monitor::Monitor;
 pub use objects::{BEFORE_AND_AFTER, ObjectRules, Objects, Parts, TablePart};
+pub use writes::WriteRules;
 
 use crate::{
     config::connection::{ConnectionConfig, DatabaseKind, driver_options},
@@ -140,6 +142,12 @@ pub trait Engine: Send + Sync {
     /// the read-only state. `live_read_only_queries_cannot_write` has to pass first.
     fn read_only(&self) -> bool {
         false
+    }
+
+    /// How [`DatabaseDriver::write_statement`] works here, or `None` if nobody has tested it.
+    /// `live_writes_wait_for_a_decision` has to pass first.
+    fn writes(&self) -> Option<&'static WriteRules> {
+        None
     }
 
     /// Opens a driver. Secrets are resolved and the forwarder of an HTTP tunnel or a proxy is

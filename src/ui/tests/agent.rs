@@ -356,3 +356,101 @@ async fn test_should_save_when_the_agent_has_to_ask(cx: &mut TestAppContext) {
     })
     .await;
 }
+
+fn write(sql: &str) -> Vec<Step> {
+    let arguments = json!({"sql": sql, "purpose": "改名"}).to_string();
+    vec![
+        head("200 OK"),
+        call(0, "run_write", &arguments),
+        finish("tool_calls"),
+    ]
+}
+
+const RENAME: &str = "UPDATE city SET name = '广州' WHERE name = '北京'";
+
+impl App {
+    fn choose_writing(&self, cx: &mut TestAppContext) -> anyhow::Result<()> {
+        self.click("agent-level", cx)?;
+        self.point_at(
+            "读写 — 还能执行写入，每一次都要你确认",
+            cx,
+            super::click_position,
+        )?;
+        self.wait_for("权限：读写", cx)
+    }
+}
+
+#[gpui_kit::test]
+async fn test_should_write_after_the_user_has_confirmed(cx: &mut TestAppContext) {
+    with_cities(cx, |app, cx| {
+        let drop_it = "DROP TABLE city";
+        let scripts = vec![
+            write(RENAME),
+            answer(&["改好了。"]),
+            write(drop_it),
+            answer(&["已删除。"]),
+        ];
+        app.agent_answers(scripts, "dev", cx, agreed)?;
+        app.keys(&["secondary-shift-a"], cx)?;
+        app.choose_writing(cx)?;
+        app.go_on("改名", cx)?;
+        app.wait_for("Agent 的说明：改名", cx)?;
+        app.wait("the effect", cx, |w, _| {
+            w.try_find("agent-write-effect").is_some()
+        })?;
+        app.click("agent-write-run", cx)?;
+        app.wait_for("改好了。", cx)?;
+        app.point_at(
+            "写入：UPDATE city SET name = '广州' WHERE name = '北京' · 完成",
+            cx,
+            super::click_position,
+        )?;
+        app.wait("the check", cx, |w, _| {
+            w.try_find(("agent-step-check", 1_usize)).is_some()
+        })?;
+        // Dropping a table needs its name.
+        app.point_at("Agent 问题", cx, super::click_position)?;
+        app.go_on("删掉", cx)?;
+        app.wait_for("此操作风险较高。输入“city”后才能执行。", cx)?;
+        app.point_at("对象名", cx, super::click_position)?;
+        app.act(cx, |w, cx| w.input("city", cx))?;
+        app.click("agent-write-run", cx)?;
+        app.wait_for("已删除。", cx)?;
+        app.wait_for("写入：DROP TABLE city · 完成", cx)
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn test_should_allow_writes_to_production_in_the_connection(cx: &mut TestAppContext) {
+    with_cities(cx, |app, cx| {
+        app.agent_answers(Vec::new(), "生产", cx, agreed)?;
+        let config = app.workspace.read_with(cx, |s, _| {
+            let id = s.active.as_ref().map(|active| active.config.id.clone());
+            s.configs
+                .iter()
+                .find(|config| Some(&config.id) == id.as_ref())
+                .cloned()
+        });
+        let config = config.ok_or_else(|| anyhow::anyhow!("the connection is not saved"))?;
+        app.keys(&["secondary-shift-a"], cx)?;
+        let agent = app.agent(cx)?;
+        assert!(!agent.read_with(cx, |s, _| s.can_write()));
+        for allowed in [true, false] {
+            app.act(cx, |w, cx| {
+                app.workspace
+                    .update(cx, |s, cx| s.edit_connection(&config, w, cx));
+            })?;
+            app.point_at("Agent 权限", cx, super::click_position)?;
+            app.point_at("允许在此生产连接上写入", cx, super::click_position)?;
+            app.click("save-connection", cx)?;
+            app.wait("the saved choice", cx, |_, cx| {
+                let ai = &app.workspace.read(cx).settings_snapshot.ai;
+                ai.allows_production_writes(&config) == allowed
+                    && agent.read(cx).can_write() == allowed
+            })?;
+        }
+        Ok(())
+    })
+    .await;
+}

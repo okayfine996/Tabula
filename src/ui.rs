@@ -1441,6 +1441,8 @@ pub struct Workspace {
     connection_form_read_only: bool,
     /// When the agent asks before it uses the connection in the form.
     agent_rules: AgentRules,
+    /// Whether the agent may write to it although it is production.
+    agent_production: bool,
     editing_connection_id: Option<String>,
     login_request: Option<connections::LoginRequest>,
     prompt_password: bool,
@@ -1693,6 +1695,7 @@ impl Workspace {
             connection_ssl_mode: 0,
             connection_form_read_only: false,
             agent_rules: AgentRules::default(),
+            agent_production: false,
             editing_connection_id: None,
             login_request: None,
             prompt_password: false,

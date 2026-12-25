@@ -67,14 +67,16 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> anyhow::Result<()> {
         let active = self.active.clone().context(tr("请先连接 SQL 数据库"))?;
-        let access = Access::new(
+        let mut access = Access::new(
             active.config,
             self.session_password.clone(),
             self.state.clone(),
             active.driver,
         );
-        let conversation = Conversation::new(&access)?;
         let models = self.settings_snapshot.ai.clone();
+        let allowed = models.allows_production_writes(access.config());
+        access.set_production(allowed);
+        let conversation = Conversation::new(&access)?;
         let (owner, runtime) = (cx.entity(), self.runtime.clone());
         let agent = cx.new(|cx| {
             let mut agent = Agent::new(access, conversation, &owner, runtime, w, cx);

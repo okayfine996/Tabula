@@ -11,6 +11,7 @@ use crate::{
         Column, DatabaseDriver, PageQueryRequest, QueryResultSet, ServerInfo, ensure_result_fits,
         schema::{ForeignKeySchema, IndexSchema, TableColumn, TableSchema},
         value::DbValue,
+        writing::{Decision, Write, Written},
     },
     i18n::{tf, tr},
     state::RawQueryLogger,
@@ -58,6 +59,41 @@ impl SqliteDriver {
             );
         }
     }
+}
+/// Runs one statement and keeps the change if `decision` wants that. Every statement of SQLite
+/// either happens as a whole or not at all, also outside of a transaction.
+fn write_one(c: &Connection, write: &Write, decision: Decision) -> Result<Written> {
+    anyhow::ensure!(c.is_autocommit(), tr("请先提交或回滚当前 SQL 事务"));
+    if !write.transaction {
+        let affected = affected_rows(c, &write.sql)?;
+        return Ok(Written::Committed { affected });
+    }
+    c.execute_batch("BEGIN IMMEDIATE")?;
+    let done = affected_rows(c, &write.sql).and_then(|affected| {
+        if !decision.block(affected) {
+            return Ok(Written::RolledBack { complete: true });
+        }
+        c.execute_batch("COMMIT")?;
+        Ok(Written::Committed { affected })
+    });
+    // Some errors end the transaction, others leave it open.
+    if !c.is_autocommit() {
+        c.execute_batch("ROLLBACK")?;
+    }
+    done
+}
+fn affected_rows(c: &Connection, sql: &str) -> Result<u64> {
+    let before = c.total_changes();
+    let mut stmt = c.prepare(sql)?;
+    let mut rows = stmt.query([])?;
+    while rows.next()?.is_some() {}
+    drop(rows);
+    // sqlite3_changes() keeps the count of an earlier statement.
+    Ok(if c.total_changes() == before {
+        0
+    } else {
+        c.changes()
+    })
 }
 /// Runs one statement that cannot write. SQLite also refuses writes itself then, but
 /// `query_only` alone allows statements that write to another file, such as VACUUM INTO.
@@ -458,6 +494,20 @@ impl DatabaseDriver for SqliteDriver {
         self.log_query(sql, started, rows, &result);
         result
     }
+    async fn write_statement(&self, write: Write, decision: Decision) -> Result<Written> {
+        let started = std::time::Instant::now();
+        let sql = write.sql.clone();
+        let work = self
+            .worker
+            .call_or_interrupt(move |c| write_one(c, &write, decision));
+        let result = work.await;
+        let rows = match &result {
+            Ok(Written::Committed { affected }) => *affected,
+            _ => 0,
+        };
+        self.log_query(&sql, started, rows, &result);
+        result
+    }
     async fn execute_transaction(&self, statements: &[String]) -> Result<u64> {
         let logger = self.logger.clone();
         let statements = statements.to_vec();
@@ -575,7 +625,11 @@ impl DatabaseDriver for SqliteDriver {
 #[cfg(test)]
 mod tests {
     use super::SqliteDriver;
-    use crate::db::{DatabaseDriver, PageQueryRequest, value::DbValue};
+    use crate::db::{
+        DatabaseDriver, PageQueryRequest,
+        value::DbValue,
+        writing::{Write, Written, decision},
+    };
 
     #[tokio::test]
     async fn test_should_refuse_a_result_that_does_not_fit() -> anyhow::Result<()> {
@@ -629,6 +683,64 @@ mod tests {
             // The connection can still write for the user.
             driver.execute_sql("INSERT INTO t VALUES (4)").await?;
         }
+        Ok(())
+    }
+
+    /// Runs a statement and answers yes or no about its rows, or does not answer.
+    async fn write(
+        driver: &SqliteDriver,
+        sql: &str,
+        keep: Option<bool>,
+    ) -> anyhow::Result<(Written, Option<u64>)> {
+        let (decided, judge) = decision();
+        let write = Write {
+            sql: sql.to_owned(),
+            transaction: true,
+        };
+        let answer = async {
+            let affected = judge.affected.await.ok();
+            if let Some(keep) = keep {
+                let _ = judge.keep.send(keep);
+            }
+            affected
+        };
+        let (written, affected) = tokio::join!(driver.write_statement(write, decided), answer);
+        Ok((written?, affected))
+    }
+
+    #[tokio::test]
+    async fn test_should_only_keep_a_write_after_a_yes() -> anyhow::Result<()> {
+        let driver = SqliteDriver::open(":memory:")?;
+        let make = "CREATE TABLE t(id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1), (2), (3)";
+        driver.execute_sql(make).await?;
+        let count = async || {
+            let sets = driver.execute_sql("SELECT count(*) FROM t").await?;
+            anyhow::Ok(sets[0].rows[0][0].display())
+        };
+        for keep in [Some(false), None] {
+            let (written, affected) = write(&driver, "DELETE FROM t WHERE id > 1", keep).await?;
+            assert!(matches!(written, Written::RolledBack { complete: true }));
+            assert_eq!(affected, Some(2));
+            assert_eq!(count().await?, "3");
+        }
+        for sql in [
+            "INSERT INTO t VALUES (7), (1)",
+            "DELETE FROM t; DELETE FROM t",
+            "",
+        ] {
+            assert!(write(&driver, sql, Some(true)).await.is_err(), "{sql}");
+            assert_eq!(count().await?, "3");
+        }
+        let (written, _) = write(&driver, "DELETE FROM t WHERE id > 1", Some(true)).await?;
+        assert!(matches!(written, Written::Committed { affected: 2 }));
+        assert_eq!(count().await?, "1");
+        // A transaction of the user is neither used nor ended.
+        driver
+            .execute_sql("BEGIN; INSERT INTO t VALUES (5)")
+            .await?;
+        assert!(write(&driver, "DELETE FROM t", Some(true)).await.is_err());
+        driver.execute_sql("ROLLBACK").await?;
+        assert_eq!(count().await?, "1");
         Ok(())
     }
 

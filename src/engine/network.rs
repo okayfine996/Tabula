@@ -7,6 +7,7 @@ mod options;
 mod postgres;
 #[cfg(test)]
 mod secure_tests;
+mod write;
 use std::{
     collections::BTreeMap,
     sync::{
@@ -33,6 +34,7 @@ use crate::{
         schema::{ForeignKeySchema, IndexSchema, TableColumn, TableSchema},
         string_literal,
         value::DbValue,
+        writing::{Decision, Write, Written},
     },
     i18n::{tf, tr},
     state::RawQueryLogger,
@@ -1037,6 +1039,10 @@ impl DatabaseDriver for NetworkDriver {
 
     async fn read_only_query(&self, sql: &str, limit: usize) -> Result<(QueryResultSet, bool)> {
         self.read_in_own_session(sql, limit).await
+    }
+
+    async fn write_statement(&self, write: Write, decision: Decision) -> Result<Written> {
+        self.write_in_own_session(&write, decision).await
     }
 
     async fn execute_object_sql(&self, sql: &str) -> Result<Vec<QueryResultSet>> {

@@ -2,7 +2,7 @@
 //! open transaction or temporary tables, and stopping it does not stop a query of the user.
 use std::{fmt, sync::Arc, time::Duration};
 
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use tokio::{sync::OnceCell, task::spawn_blocking, time::timeout};
 use zeroize::Zeroizing;
 
@@ -27,6 +27,8 @@ pub struct Access {
     state: AppState,
     /// The driver of the editor, for a database that only exists inside that connection.
     shared: Option<Arc<dyn DatabaseDriver>>,
+    /// The user lets the agent write to this connection although it is production.
+    production: bool,
 }
 
 impl Access {
@@ -44,6 +46,7 @@ impl Access {
             password,
             state,
             shared,
+            production: false,
         }
     }
 
@@ -63,15 +66,32 @@ impl Access {
                 Some(tr("尚未验证这种数据库能阻止写入，只能查看结构"))
             }
             Level::Read => None,
-            Level::Write => Some(tr("此版本尚未提供")),
+            Level::Write if self.config.kind.engine().writes().is_none() => {
+                Some(tr("尚未验证这种数据库的写入，最高为“只读”"))
+            }
+            Level::Write if self.config.read_only => Some(tr("此连接是只读的")),
+            Level::Write if !self.production && self.is_guarded() => {
+                Some(tr("生产库默认不能写入。可以编辑连接，在“Agent 权限”中开启"))
+            }
+            Level::Write => None,
         }
     }
 
-    /// The level of a new conversation.
+    /// Whether the environment is production or unknown.
+    pub fn is_guarded(&self) -> bool {
+        Environment::is_guarded(&self.config.environment)
+    }
+
+    /// Takes over whether the user lets the agent write to this connection although it is
+    /// production. Returns whether that has changed.
+    pub fn set_production(&mut self, allowed: bool) -> bool {
+        std::mem::replace(&mut self.production, allowed) != allowed
+    }
+
+    /// The level of a new conversation. Nobody writes without having chosen that.
     pub fn usual_level(&self) -> Level {
-        let careful = self.config.read_only
-            || Environment::is_guarded(&self.config.environment)
-            || self.blocked(Level::Read).is_some();
+        let careful =
+            self.config.read_only || self.is_guarded() || self.blocked(Level::Read).is_some();
         if careful { Level::Schema } else { Level::Read }
     }
 
@@ -114,6 +134,10 @@ pub(super) struct Session {
     access: Access,
     limit: Duration,
     open: OnceCell<Open>,
+    /// The user has not marked the connection as read-only.
+    writable: bool,
+    /// Only opens for a statement that the user has confirmed.
+    writer: OnceCell<Arc<dyn DatabaseDriver>>,
 }
 
 impl Session {
@@ -121,6 +145,7 @@ impl Session {
     pub(super) fn new(mut access: Access, limit: Duration) -> Self {
         let own = access.config.query_timeout_secs.map(u64::from);
         let limit = own.map_or(limit, |own| limit.min(Duration::from_secs(own)));
+        let writable = !access.config.read_only;
         // An engine that can refuse writes does so from the start.
         access.config.read_only |= access.config.kind.engine().read_only();
         access.config.query_timeout_secs = u16::try_from(limit.as_secs().max(1)).ok();
@@ -128,6 +153,8 @@ impl Session {
             access,
             limit,
             open: OnceCell::new(),
+            writable,
+            writer: OnceCell::new(),
         }
     }
 
@@ -139,18 +166,31 @@ impl Session {
         self.open
             .get_or_try_init(|| async {
                 let config = &self.access.config;
-                let driver = match &self.access.shared {
-                    Some(driver) => driver.clone(),
-                    None => {
-                        let password = self.access.password.clone();
-                        let logger = self.access.state.raw_query_logger(config.name.clone());
-                        engine::open(config, password, true, logger).await?
-                    }
-                };
+                let driver = self.connect(config).await?;
                 let namespace = studio::namespace(config, driver.as_ref()).await?;
                 Ok(Open { driver, namespace })
             })
             .await
+    }
+
+    async fn connect(&self, config: &ConnectionConfig) -> Result<Arc<dyn DatabaseDriver>> {
+        if let Some(driver) = &self.access.shared {
+            return Ok(driver.clone());
+        }
+        let password = self.access.password.clone();
+        let logger = self.access.state.raw_query_logger(config.name.clone());
+        engine::open(config, password, true, logger).await
+    }
+
+    /// The connection for statements that write. Queries never use it.
+    pub(super) async fn writer(&self) -> Result<Arc<dyn DatabaseDriver>> {
+        ensure!(self.writable, tr("此连接是只读的"));
+        let writer = self.writer.get_or_try_init(|| async {
+            let mut config = self.access.config.clone();
+            config.read_only = false;
+            timeout(self.limit, self.connect(&config)).await?
+        });
+        writer.await.cloned()
     }
 
     /// Adds a statement of the agent to the history of queries.
@@ -172,18 +212,28 @@ impl Session {
     }
 
     /// Asks the database to stop what it does for this conversation, and waits for `work` to come
-    /// back. Returns whether it did, because only then nothing is running any more.
-    pub(super) async fn cancel(&self, work: impl Future) -> bool {
+    /// back. Without a result, something may still be running.
+    pub(super) async fn cancel<T>(&self, work: impl Future<Output = T>) -> Option<T> {
+        match self.open.get() {
+            Some(open) => self.cancel_on(&open.driver, work).await,
+            None => timeout(CANCEL_WAIT, work).await.ok(),
+        }
+    }
+
+    pub(super) async fn cancel_on<T>(
+        &self,
+        driver: &Arc<dyn DatabaseDriver>,
+        work: impl Future<Output = T>,
+    ) -> Option<T> {
         // A shared connection may be at work for the user, whose query has to go on.
-        if let Some(open) = self.open.get()
-            && self.access.shared.is_none()
-            && let Err(error) = timeout(CANCEL_WAIT, open.driver.cancel_running_query())
+        if self.access.shared.is_none()
+            && let Err(error) = timeout(CANCEL_WAIT, driver.cancel_running_query())
                 .await
                 .map_err(anyhow::Error::from)
                 .and_then(|done| done)
         {
             tracing::debug!(%error, "the database did not confirm the cancel request");
         }
-        timeout(CANCEL_WAIT, work).await.is_ok()
+        timeout(CANCEL_WAIT, work).await.ok()
     }
 }

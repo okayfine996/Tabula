@@ -12,6 +12,7 @@
 //! The model only names a tool and its arguments. What a tool may do, which database it reaches
 //! and who receives the result are decided here and by the user, never by text from the model or
 //! from the database.
+mod change;
 pub mod permission;
 mod recap;
 mod run;
@@ -19,7 +20,10 @@ mod session;
 mod tools;
 
 pub use self::{
-    run::{Conversation, End, Kept, Limits, News, Question, Setting, Step, StepState, run},
+    run::{
+        Conversation, DECISION_WAIT, End, Kept, Limits, News, Proposal, Question, Setting, Step,
+        StepState, run,
+    },
     session::Access,
 };
 
