@@ -1,5 +1,8 @@
 //! The AI settings and the replies of the assistant, against a local service.
-use std::{thread::sleep, time::Duration};
+use std::{
+    thread::sleep,
+    time::{Duration, Instant},
+};
 
 use gpui_kit::{
     ScrollDelta, TestAppContext, point, px,
@@ -21,6 +24,13 @@ impl App {
     fn service(&self, scripts: Vec<Vec<Step>>, cx: &TestAppContext) -> anyhow::Result<String> {
         let runtime = self.workspace.read_with(cx, |s, _| s.runtime.clone());
         Ok(runtime.block_on(serve(scripts))?.0)
+    }
+
+    fn keys(&self, keys: &[&str], cx: &mut TestAppContext) -> anyhow::Result<()> {
+        for key in keys {
+            self.act(cx, |window, cx| window.press(key, cx))?;
+        }
+        Ok(())
     }
 
     fn use_models(&self, models: Vec<Profile>, cx: &mut TestAppContext) -> anyhow::Result<()> {
@@ -203,6 +213,37 @@ async fn test_should_say_which_names_of_a_reply_are_missing(cx: &mut TestAppCont
 }
 
 #[gpui_kit::test]
+async fn test_should_ask_with_the_keyboard_only(cx: &mut TestAppContext) {
+    with_cities(cx, |app, cx| {
+        let address = app.service(vec![answer(&["第一个回复"]), answer(&["第二个回复"])], cx)?;
+        app.use_models(vec![testing::local("本机", &address, "model")], cx)?;
+        app.open_assistant(cx)?;
+        app.wait("the input", cx, |window, _| {
+            window.try_find("ai-review").is_some()
+        })?;
+        app.enter("助手问题", "有哪些城市", cx)?;
+        // Tab leaves the input: the model, then the preview.
+        app.keys(&["tab", "tab", "enter"], cx)?;
+        app.wait("the preview", cx, |window, _| {
+            window.try_find("ai-send").is_some()
+        })?;
+        app.keys(&["tab", "tab", "enter"], cx)?;
+        app.wait_for("第一个回复", cx)?;
+        app.wait("the end of the reply", cx, |window, _| {
+            window.try_find("ai-copy").is_some()
+        })?;
+        app.enter("助手问题", "还有吗", cx)?;
+        app.keys(&["secondary-enter"], cx)?;
+        app.wait("the second preview", cx, |window, _| {
+            window.try_find("ai-send").is_some()
+        })?;
+        app.keys(&["tab", "tab", "enter"], cx)?;
+        app.wait_for("第二个回复", cx)
+    })
+    .await;
+}
+
+#[gpui_kit::test]
 async fn test_should_choose_the_tables_a_question_names(cx: &mut TestAppContext) {
     with_cities(cx, |app, cx| {
         let address = app.service(vec![answer(&["ok"])], cx)?;
@@ -320,6 +361,59 @@ async fn test_should_close_the_connection_when_the_panel_is_released(cx: &mut Te
         app.workspace
             .read_with(cx, |s, _| s.runtime.clone())
             .block_on(left)?;
+        Ok(())
+    })
+    .await;
+}
+
+/// The design asks for 200 rows per second up to 1 MiB, which is 10 rows for each redraw. The time
+/// covers the update, the layout of the whole window and one extra frame of the test. It has to
+/// stay below half of the 50 ms between two redraws, so that input is never held up.
+#[gpui_kit::test]
+#[ignore = "Measures the time. Run it in a release build"]
+async fn test_should_redraw_a_long_reply_quickly(cx: &mut TestAppContext) {
+    const SIZES: usize = 5;
+    const REDRAWS: usize = 20;
+    with_cities(cx, |app, cx| {
+        let row = "一行回复的内容，大约一百字节长。0123456789 abcdefghij 0123456789 abcdefghij\n";
+        let piece = 1024 * 1024 / SIZES / row.len();
+        let count = SIZES * (REDRAWS + 1);
+        let (gates, waits): (Vec<_>, Vec<_>) = (0..count).map(|_| oneshot::channel()).unzip();
+        let mut script = vec![head("200 OK")];
+        for (index, wait) in waits.into_iter().enumerate() {
+            let rows = if index % (REDRAWS + 1) == 0 {
+                piece - 10 * REDRAWS
+            } else {
+                10
+            };
+            script.push(Step::Wait(wait));
+            script.push(text(&row.repeat(rows)));
+        }
+        let address = app.service(vec![script], cx)?;
+        app.use_models(vec![testing::local("本机", &address, "model")], cx)?;
+        app.open_assistant(cx)?;
+        app.ask("写一篇长文", cx)?;
+        let mut gates = gates.into_iter();
+        for size in 1..=SIZES {
+            let mut times = Vec::new();
+            for gate in gates.by_ref().take(REDRAWS + 1) {
+                assert!(gate.send(()).is_ok());
+                sleep(Duration::from_millis(10));
+                let start = Instant::now();
+                cx.executor().advance_clock(Duration::from_millis(50));
+                app.act(cx, |_, _| ())?;
+                times.push(start.elapsed());
+            }
+            times.remove(0);
+            times.sort();
+            let start = Instant::now();
+            app.act(cx, |_, _| ())?;
+            let idle = start.elapsed();
+            let (median, slowest) = (times[REDRAWS / 2], times[REDRAWS - 1]);
+            let rows = size * piece;
+            eprintln!("{rows} rows: median {median:?}, slowest {slowest:?}, no change {idle:?}");
+            assert!(median < Duration::from_millis(25));
+        }
         Ok(())
     })
     .await;

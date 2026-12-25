@@ -278,6 +278,27 @@ fn save_with(
     })
 }
 
+/// The key to load the models of an address with, if one is stored. This blocks.
+///
+/// A service on this computer rarely needs a key, so it also works without a keychain. It is asked
+/// without a key then, and decides itself whether it needs one.
+///
+/// # Errors
+/// Returns an error if the key of a remote service cannot be read.
+pub fn stored_key(endpoint: &Endpoint) -> Result<Option<Zeroizing<String>>> {
+    stored_key_with(&Keychain, endpoint)
+}
+
+fn stored_key_with(keys: &dyn KeyStore, endpoint: &Endpoint) -> Result<Option<Zeroizing<String>>> {
+    match keys.get(&endpoint.account()) {
+        Err(error) if endpoint.is_local() => {
+            tracing::warn!(%error, "the keychain cannot be read");
+            Ok(None)
+        }
+        key => key,
+    }
+}
+
 /// Removes a configuration, and the key of its address if no other one uses it. This blocks.
 ///
 /// # Errors
@@ -292,14 +313,18 @@ fn remove_with(keys: &dyn KeyStore, commit: Commit<'_>, id: &ProfileId) -> Resul
     let saved = commit(&mut |ai| {
         unused = ai
             .is_last_with_key(id)
-            .then(|| ai.get(id).and_then(Profile::account))
-            .flatten();
+            .then(|| ai.get(id))
+            .flatten()
+            .and_then(|profile| Some((profile.account()?, profile.keyless)));
         ai.remove(id);
         Ok(())
     })?;
-    if let Some(account) = unused {
-        keys.delete(&account)
-            .context(tr("配置已删除，但未能从钥匙串删除密钥"))?;
+    if let Some((account, keyless)) = unused {
+        match keys.delete(&account) {
+            // There was no key to lose.
+            Err(error) if keyless => tracing::warn!(%error, "the keychain cannot be changed"),
+            result => result.context(tr("配置已删除，但未能从钥匙串删除密钥"))?,
+        }
     }
     Ok(saved)
 }
@@ -358,6 +383,36 @@ mod tests {
             self.0.borrow_mut().remove(account);
             Ok(())
         }
+    }
+
+    /// Like a Linux session without a Secret Service.
+    struct NoKeychain;
+
+    impl KeyStore for NoKeychain {
+        fn get(&self, _: &str) -> Result<Option<Zeroizing<String>>> {
+            anyhow::bail!("no keychain")
+        }
+        fn set(&self, _: &str, _: &str) -> Result<()> {
+            anyhow::bail!("no keychain")
+        }
+        fn delete(&self, _: &str) -> Result<()> {
+            anyhow::bail!("no keychain")
+        }
+    }
+
+    #[test]
+    fn test_should_use_a_local_service_without_a_keychain() -> Result<()> {
+        let stored = RefCell::new(AiSettings::default());
+        let profile = testing::local("a", "http://localhost:11434/v1", "qwen");
+        let local = Endpoint::try_from(profile.endpoint.as_str())?;
+        assert!(stored_key_with(&NoKeychain, &local)?.is_none());
+        save_with(&NoKeychain, &commit(&stored), profile.clone(), "")?;
+        remove_with(&NoKeychain, &commit(&stored), &profile.id)?;
+        assert!(stored.borrow().profiles().is_empty());
+
+        let remote = Endpoint::try_from("https://example.com/v1")?;
+        assert!(stored_key_with(&NoKeychain, &remote).is_err());
+        Ok(())
     }
 
     /// Settings in memory, with the same order of steps as the file.

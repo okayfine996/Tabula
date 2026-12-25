@@ -68,6 +68,7 @@ On first launch (with no saved connections, drafts, or workspace), Tabula opens 
 - **Cell Inspector**: Collapsible JSON viewer, timestamp & hex inspection, inline image preview, paginated long-text reading, and save-to-file.
 - **Import & Export**: Import CSV and JSON (UTF-8 / GBK) with column mapping, type inference (for table creation), and conflict handling. Export results, pages, or full tables to CSV, JSON, NDJSON, SQL, and XLSX, plus logical schema/data dumps and streaming `.sql.gz` restore.
 - **Connections & Tunnels**: Nested `/` connection folders with drag-and-drop and color tags, several profiles for one connection, HTTP `CONNECT` / SOCKS5 proxies and HTTP tunnels (TLS via `rustls` + `aws-lc-rs`), and Navicat `.ncx` XML import/export without plaintext secrets.
+- **SQL Assistant**: Optional, with your own Anthropic or OpenAI-compatible service, or Ollama. It selects the relevant tables, shows you the exact content before it is sent, and checks the names in the reply against the database. It never runs SQL. See the [guide](docs/user-guide.md#sql-assistant).
 - **Interface**: Chinese and English, switched in Settings without a restart.
 - **Modeling, BI & Automation**: Data Modeler supporting Crow's Foot / IDEF1X / UML / Simple notations, notes, and bidirectional DDL sync; interactive cross-filtered BI charts; Data Dictionary export (Markdown, HTML, PDF); profiling & cross-engine search; cron-scheduled batch jobs with headless CLI (`tabula list-jobs` / `tabula run-job`).
 

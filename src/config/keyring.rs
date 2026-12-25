@@ -1,9 +1,11 @@
 use std::sync::OnceLock;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use parking_lot::{Mutex, MutexGuard};
 use secrecy::SecretString;
 use zeroize::Zeroizing;
+
+use crate::i18n::tr;
 
 static CREDENTIAL_WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
@@ -126,7 +128,7 @@ pub fn get_ai_api_key(account: &str) -> Result<Option<Zeroizing<String>>> {
     match keyring::Entry::new("Tabula AI", account)?.get_password() {
         Ok(api_key) => Ok(Some(Zeroizing::new(api_key))),
         Err(keyring::Error::NoEntry) => Ok(None),
-        Err(error) => Err(error.into()),
+        Err(error) => Err(error).context(tr("无法读取系统密钥库")),
     }
 }
 pub fn delete_ai_api_key(account: &str) -> Result<()> {

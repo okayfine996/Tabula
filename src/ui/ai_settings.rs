@@ -9,7 +9,7 @@ use crate::{
     ai::{Endpoint, ModelName, list},
     config::{
         ai::{self, AiSettings, Profile, ProfileId},
-        keyring, settings,
+        settings,
     },
     i18n::{tf, tr},
 };
@@ -194,10 +194,8 @@ impl AiPanel {
             let found = runtime
                 .run(async move {
                     let key = if typed.trim().is_empty() {
-                        let account = address.account();
-                        // Without a stored key, the service decides whether it needs one.
-                        tokio::task::spawn_blocking(move || keyring::get_ai_api_key(&account))
-                            .await??
+                        let address = address.clone();
+                        tokio::task::spawn_blocking(move || ai::stored_key(&address)).await??
                     } else {
                         Some(typed)
                     };

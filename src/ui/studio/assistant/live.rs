@@ -142,6 +142,7 @@ impl Studio {
         };
         let token = CancellationToken::new();
         self.assistant.reset_dialog();
+        self.assistant.focus_input = true;
         self.assistant.live = Some(Live::new(turn, token.clone(), cx));
         self.busy = Some((tr("正在等待模型回复").into(), token.clone()));
         let (updates, news) = tokio::sync::mpsc::channel(EVENT_BUFFER);
@@ -385,15 +386,22 @@ pub(super) fn answer_problem(answer: &Answer) -> Option<AnyElement> {
 }
 
 /// Says whether the names in the SQL of a reply exist, with one line for each piece of SQL.
-pub(super) fn name_checks(turn: &Turn, shown: usize) -> Vec<AnyElement> {
-    let Some(reviews) = turn.reviews.get(shown).and_then(OnceLock::get) else {
-        return Vec::new();
-    };
+/// The wrong names come first, and a long list scrolls so that the reply keeps its room.
+pub(super) fn name_checks(turn: &Turn, shown: usize) -> Option<impl IntoElement> {
+    let reviews = turn.reviews.get(shown).and_then(OnceLock::get)?;
     let many = reviews.len() > 1;
-    let shown = reviews.iter().enumerate();
-    shown
-        .filter_map(|(index, review)| {
-            let (verdict, text) = review.summary()?;
+    let mut results = reviews
+        .iter()
+        .enumerate()
+        .filter_map(|(index, review)| review.summary().map(|result| (index, result)))
+        .collect::<Vec<_>>();
+    if results.is_empty() {
+        return None;
+    }
+    results.sort_by_key(|(_, (verdict, _))| *verdict);
+    let rows = results
+        .into_iter()
+        .map(|(index, (verdict, text))| {
             let text = if many {
                 format!("SQL {} · {text}", index + 1)
             } else {
@@ -404,27 +412,32 @@ pub(super) fn name_checks(turn: &Turn, shown: usize) -> Vec<AnyElement> {
                 Verdict::Unverified => (I::Info, muted()),
                 Verdict::Missing => (I::TriangleAlert, warning()),
             };
-            Some(
-                row()
-                    .id(("ai-names", index))
-                    .test_support()
-                    .role(Role::Status)
-                    .aria_label(text.clone())
-                    .tooltip(|w, cx| {
-                        Tooltip::new(tr("只核对表名和列名，不表示 SQL 正确")).build(w, cx)
-                    })
-                    .px_4()
-                    .py_1()
-                    .gap_2()
-                    .flex_shrink_0()
-                    .text_size(px(12.))
-                    .text_color(color)
-                    .child(glyph(icon, 14.))
-                    .child(div().flex_1().min_w_0().child(text))
-                    .into_any_element(),
-            )
+            row()
+                .id(("ai-names", index))
+                .test_support()
+                .role(Role::Status)
+                .aria_label(text.clone())
+                .tooltip(|w, cx| Tooltip::new(tr("只核对表名和列名，不表示 SQL 正确")).build(w, cx))
+                .px_4()
+                .py_1()
+                .gap_2()
+                .flex_shrink_0()
+                .text_size(px(12.))
+                .text_color(color)
+                .child(glyph(icon, 14.))
+                .child(div().flex_1().min_w_0().child(text))
         })
-        .collect()
+        .collect::<Vec<_>>();
+    Some(
+        div()
+            .id("ai-name-checks")
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .max_h(px(84.))
+            .overflow_y_scroll()
+            .children(rows),
+    )
 }
 
 /// What the preview says about who gets the content.

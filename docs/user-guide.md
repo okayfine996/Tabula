@@ -29,6 +29,25 @@ To update, install the new version over the old one. Connections, drafts and set
 
 `⌘ K` (`Ctrl K`) opens the command palette, which finds every tool, table and setting.
 
+## SQL assistant
+
+The assistant is off until you add one or more models in **Settings → AI assistant**. It works with Anthropic and with services that follow the OpenAI format, including Ollama on your computer. Keys are in the credential store of the system. Remote services need HTTPS.
+
+1. Open **SQL assistant** from the toolbar or the command palette, and write a question. You can ask two models at once.
+2. Tabula selects the tables that the current SQL and the question name, up to 20. You can change the selection, and your changes stay until the question is sent.
+3. Choose **Preview request** or press `⌘ Enter` (`Ctrl Enter`), check the content and confirm. It holds the instructions, the question, names, types and keys of tables and columns, and the SQL and earlier messages that you attach. Rows, defaults and comments are not sent. Content that looks like it holds a key is refused, and Tabula says where it is.
+4. The reply appears while it is written, and you can stop it at any time. The assistant never runs SQL. Open it in a query, read it, and run it yourself.
+
+Tabula compares the tables and columns in the SQL of a reply with the connected database:
+
+| Message | Meaning |
+| --- | --- |
+| All tables and columns were found | The names exist. **The SQL can still be wrong** |
+| Names not found | They can be misspelled, or your account may not see them |
+| Names not checked | They come from a subquery or another schema, for example, or a transaction is open |
+
+This works with PostgreSQL, MySQL, MariaDB and SQLite. Other databases say that names cannot be checked yet.
+
 ## Run jobs without a window
 
 ```sh
@@ -62,7 +81,7 @@ To remove everything, uninstall the program, delete these folders, and delete th
 Tabula has no account, no telemetry and no server of its own. It connects only to:
 
 - the databases, proxies and tunnels that you set up;
-- the AI service that you set up, when you send a question. You can check the content before it is sent;
+- the AI service that you set up, when you send a question, ask for suggested comments or load its list of models. You can check a question before it is sent, and loading the list sends only the key;
 - the mail server and web addresses that you put into a job;
 - `api.github.com`, when you check for updates. The automatic check is off until you turn it on. The request holds the name `Tabula` and nothing else about you. GitHub sees your IP address, as with any request.
 

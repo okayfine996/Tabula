@@ -340,3 +340,33 @@ async fn test_should_suggest_comments_from_structure_only() -> Result<()> {
     assert_eq!(list, [(columns[0].clone(), "编号".to_owned())]);
     Ok(())
 }
+
+/// Goal G2 of the PRD: the time of Tabula itself, from the click to the end of a reply that the
+/// service sends at once. Structures are not part of it.
+#[tokio::test]
+#[ignore = "Measures the time. Run it in a release build"]
+async fn test_should_send_a_question_quickly() -> Result<()> {
+    let db = crate::studio::demo().await?;
+    let token = CancellationToken::new();
+    let count = 100;
+    let (address, _server) = serve((0..count).map(|_| answer(&["ok"])).collect()).await?;
+    let mut times = Vec::new();
+    for _ in 0..count {
+        let mut draft = draft(&address);
+        draft.models.truncate(1);
+        draft.tables.clear();
+        draft.sql = Some(format!("SELECT '{}'", "x".repeat(20_000)));
+        let started = Instant::now();
+        let turn = follow(&draft.prepare(&db, &token).await?, &token).await?;
+        times.push(started.elapsed());
+        assert!(turn.answers[0].is_usable());
+    }
+    times.sort();
+    eprintln!(
+        "median {:?}, 95 % {:?}",
+        times[count / 2],
+        times[count * 95 / 100]
+    );
+    assert!(times[count * 95 / 100] < Duration::from_millis(300));
+    Ok(())
+}

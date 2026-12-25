@@ -8,6 +8,7 @@ use dbtools::{
     },
     library::{Library, Snapshot},
 };
+use gpui_kit::component::input::{IndentInline, OutdentInline};
 
 use super::*;
 use crate::{
@@ -71,6 +72,10 @@ pub(super) struct Assistant {
     show_sent: bool,
     reading: Option<(String, Entity<EditorState>)>,
     clear_input: bool,
+    /// The input gets the focus when it is shown again, because the control that had it is gone.
+    focus_input: bool,
+    /// The same for the preview, so that the next Tab reaches its buttons.
+    focus_preview: bool,
 }
 
 /// The SQL that a question is about. Finding it can take a moment in a long script.
@@ -123,10 +128,13 @@ impl Assistant {
     ) -> Self {
         let question =
             cx.new(|cx| TextareaState::new(w, cx).placeholder(tr("输入问题或补充要求…")));
-        cx.subscribe(&question, |s, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
-                s.suggest_tables(cx);
-            }
+        cx.subscribe(&question, |s, _, event: &InputEvent, cx| match event {
+            InputEvent::Change => s.suggest_tables(cx),
+            // Ctrl+Enter, or ⌘+Enter on a Mac. The user still has to confirm the preview.
+            InputEvent::PressEnter {
+                secondary: true, ..
+            } if s.busy.is_none() && s.assistant.actions.is_some() => s.review_assistant(cx),
+            _ => {}
         })
         .detach();
         if let Some(editor) = &editor {
@@ -178,6 +186,8 @@ impl Assistant {
             show_sent: false,
             reading: None,
             clear_input: false,
+            focus_input: false,
+            focus_preview: false,
         }
     }
     pub(super) fn is_receiving(&self) -> bool {
@@ -435,6 +445,7 @@ impl Studio {
             move |cancel| async move { draft.prepare(&db, &cancel).await },
             |s, request, _| {
                 s.assistant.request = Some(request);
+                s.assistant.focus_preview = true;
             },
             cx,
         );
@@ -559,6 +570,7 @@ impl Studio {
         self.error = None;
         self.message = None;
         self.assistant.request = None;
+        self.assistant.focus_input = view == View::Chat;
         self.assistant.view = view;
         cx.notify();
     }
@@ -878,11 +890,7 @@ impl Studio {
             .child(select)
             .child(self.assistant.reader(body, w, cx))
             .children((!sent).then(|| answer_problem(answer)).flatten())
-            .children(if sent {
-                Vec::new()
-            } else {
-                name_checks(&entry.turn, shown)
-            })
+            .children((!sent).then(|| name_checks(&entry.turn, shown)).flatten())
             .child(models)
     }
     fn assistant_composer(&self, empty: bool, compact: bool, cx: &Context<Self>) -> Div {
@@ -991,10 +999,23 @@ impl Studio {
             .child(bar)
             .children(too_many)
             .child(
-                Textarea::new(&a.question)
-                    .small()
-                    .h(px(if compact { 56. } else { 74. }))
-                    .aria_label(tr("助手问题")),
+                div()
+                    // A question needs no tab character, and without this the keyboard could not
+                    // leave the input.
+                    .capture_action(|_: &IndentInline, w, cx| {
+                        cx.stop_propagation();
+                        w.focus_next(cx);
+                    })
+                    .capture_action(|_: &OutdentInline, w, cx| {
+                        cx.stop_propagation();
+                        w.focus_prev(cx);
+                    })
+                    .child(
+                        Textarea::new(&a.question)
+                            .small()
+                            .h(px(if compact { 56. } else { 74. }))
+                            .aria_label(tr("助手问题")),
+                    ),
             )
             .child(
                 row()
@@ -1076,6 +1097,13 @@ impl Studio {
             let preview = request.preview();
             let (messages, models) = (request.message_count(), request.receivers.len());
             let receivers = receivers(request).collect::<Vec<_>>();
+            let reader = self.assistant.reader(&preview, w, cx);
+            if self.assistant.focus_preview {
+                self.assistant.focus_preview = false;
+                if let Some((_, reader)) = &self.assistant.reading {
+                    reader.update(cx, |reader, cx| reader.focus(w, cx));
+                }
+            }
             return column()
                 .flex_1()
                 .min_h_0()
@@ -1087,7 +1115,7 @@ impl Studio {
                             "请检查 SQL 字面值、表名和历史中是否包含敏感信息。"
                         ))),
                 )
-                .child(self.assistant.reader(&preview, w, cx))
+                .child(reader)
                 .child(
                     footer()
                         .child(caption(tf!(
@@ -1110,6 +1138,12 @@ impl Studio {
                                 .on_click(cx.listener(|s, _, _, cx| s.send_assistant(cx))),
                         ),
                 );
+        }
+        if self.assistant.focus_input {
+            self.assistant.focus_input = false;
+            self.assistant
+                .question
+                .update(cx, |input, cx| input.focus(w, cx));
         }
         match self.assistant.view {
             View::Tables => {

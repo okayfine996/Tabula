@@ -91,12 +91,12 @@ pub struct Review {
     pub skipped: Option<Reason>,
 }
 
-/// How a result is shown.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// How a result is shown. The worst one comes first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Verdict {
-    Passed,
-    Unverified,
     Missing,
+    Unverified,
+    Passed,
 }
 
 impl Review {
@@ -127,7 +127,7 @@ impl Review {
                 let count = unverified.len();
                 Some(tf!(
                     "{count} 个名称无法核对 · {}",
-                    "{count} names not checked · {}",
+                    "Not checked ({count}) · {}",
                     reason.text()
                 ))
             }
@@ -151,7 +151,7 @@ impl Review {
             }
             let mut text = tf!(
                 "{count} 个名称没有找到：{names}",
-                "{count} names not found: {names}"
+                "Not found ({count}): {names}"
             );
             if let Some(doubt) = doubt {
                 text.push_str("  ·  ");
