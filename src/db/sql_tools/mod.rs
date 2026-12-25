@@ -2,13 +2,13 @@
 //! SQL is never round-tripped through the AST printer.
 pub mod insight;
 pub mod names;
+pub mod parse;
 pub mod refactor;
 use std::ops::Range;
 
 use anyhow::{Context, Result, ensure};
 use sqlparser::{
     keywords::Keyword,
-    parser::Parser,
     tokenizer::{Location, Token, Tokenizer, Whitespace},
 };
 

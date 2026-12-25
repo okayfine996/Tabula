@@ -15,11 +15,11 @@ All notable changes to this project will be documented in this file. See [conven
 - Query builder, schema and data comparison, data transfer, data generation, charts and dashboards, server monitoring, account management, scheduled jobs, and backup for the open-source databases.
 - Chinese and English interface, which follows the language of the system.
 - SQL assistant with several saved models, replies that appear while they are written, automatic selection of the relevant tables, and a check of the table and column names in the SQL of a reply (PostgreSQL, MySQL, MariaDB and SQLite).
+- About page with version, licenses, update check, and access to logs and crash reports. Nothing is uploaded, and the check at launch is off until you turn it on.
 
 ### Upgrade notes
 
 - The AI address and model of an earlier version become the first saved model, and its key keeps working. An earlier version cannot read the new settings: after a downgrade, enter the address and the model again. The key stays in the credential store.
-- About page with version, licenses, update check, and access to logs and crash reports. Nothing is uploaded, and the check at launch is off until you turn it on.
 
 ### Known limits
 

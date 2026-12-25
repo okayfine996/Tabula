@@ -16,26 +16,23 @@ use sqlparser::{
         Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, Statement, TableAlias,
         TableFactor, TableObject, TableWithJoins, Update, UpdateTableFromKind, Visit, Visitor,
     },
-    keywords::Keyword,
-    parser::Parser,
-    tokenizer::{Location, Token},
+    parser::ParserError,
+    tokenizer::Location,
 };
 
-use super::scan;
+use super::{parse::parse, scan};
 use crate::{config::connection::DatabaseKind as Db, engine::NameRules};
 
 /// Longer SQL is not read.
 const MAX_BYTES: usize = 64 * 1024;
 const MAX_DEPTH: usize = 64;
-/// The most operators. The parser nests `a + b + c` once for each of them, without a limit, and a
-/// tree that is too deep would exhaust the stack.
-const MAX_OPERATORS: usize = 1_000;
 
 /// Why it is not certain what a name means.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Doubt {
     /// The SQL cannot be read.
     Syntax,
+    /// It is too long, or nested too deeply.
     TooLong,
     /// Statements of this kind are not read, or an earlier one can change the tables.
     Statement,
@@ -126,68 +123,20 @@ pub fn resolve(
         return Err(Doubt::Syntax);
     }
     let items = scan(sql, kind).map_err(|_| Doubt::Syntax)?;
-    if items.iter().filter(|item| links(&item.token)).count() > MAX_OPERATORS {
-        return Err(Doubt::TooLong);
-    }
     let places = items
         .into_iter()
         .map(|item| (item.start, item.bytes))
         .collect::<HashMap<_, _>>();
-    let statements = Parser::new(kind.engine().parser())
-        .with_recursion_limit(MAX_DEPTH)
-        .try_with_sql(sql)
-        .and_then(|mut parser| parser.parse_statements())
-        .map_err(|_| Doubt::Syntax)?;
+    let statements =
+        parse(sql, kind.engine().parser(), MAX_DEPTH).map_err(|error| match error {
+            ParserError::RecursionLimitExceeded => Doubt::TooLong,
+            _ => Doubt::Syntax,
+        })?;
     let mut resolver = Resolver::new(kind, rules, schema);
     for statement in &statements {
         resolver.statement(statement);
     }
     resolver.finish(&places)
-}
-
-/// Whether the parser can add a level for this token without counting it as nested.
-fn links(token: &Token) -> bool {
-    match token {
-        Token::Word(word) => {
-            word.quote_style.is_none()
-                && matches!(
-                    word.keyword,
-                    Keyword::AND
-                        | Keyword::OR
-                        | Keyword::XOR
-                        | Keyword::NOT
-                        | Keyword::IS
-                        | Keyword::IN
-                        | Keyword::LIKE
-                        | Keyword::ILIKE
-                        | Keyword::SIMILAR
-                        | Keyword::REGEXP
-                        | Keyword::RLIKE
-                        | Keyword::BETWEEN
-                        | Keyword::COLLATE
-                        | Keyword::AT
-                        | Keyword::DIV
-                        | Keyword::MOD
-                        | Keyword::OPERATOR
-                        | Keyword::UNION
-                        | Keyword::EXCEPT
-                        | Keyword::MINUS
-                        | Keyword::INTERSECT
-                )
-        }
-        Token::Whitespace(_)
-        | Token::Number(..)
-        | Token::SingleQuotedString(_)
-        | Token::DoubleQuotedString(_)
-        | Token::Placeholder(_)
-        | Token::Comma
-        | Token::Period
-        | Token::LParen
-        | Token::RParen
-        | Token::SemiColon
-        | Token::EOF => false,
-        _ => true,
-    }
 }
 
 /// What is known about the columns of a source.
@@ -1215,6 +1164,7 @@ mod tests {
     use std::thread;
 
     use super::*;
+    use crate::db::sql_tools::parse::MAX_OPERATORS;
 
     fn read(sql: &str, kind: &Db) -> Result<Names, Doubt> {
         let rules = kind.engine().editor().names.ok_or(Doubt::Statement)?;
@@ -1481,7 +1431,7 @@ mod tests {
             let sum = format!("select {} from t", "1+".repeat(half) + "a");
             let union = "select a from t union ".repeat(MAX_BYTES / 24) + "select a from t";
             let and = format!("select 1 from t where a{}", " and a".repeat(MAX_BYTES / 7));
-            assert_eq!(columns(&deep, &Db::Postgres), "Syntax");
+            assert_eq!(columns(&deep, &Db::Postgres), "TooLong");
             assert_eq!(
                 columns(&"x".repeat(MAX_BYTES + 1), &Db::Postgres),
                 "TooLong"

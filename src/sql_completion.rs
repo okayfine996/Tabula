@@ -811,12 +811,13 @@ fn fuzzy_score(candidate: &str, query: &str) -> Option<i32> {
     q_chars.peek().is_none().then_some(score)
 }
 
-fn extract_ctes(statement: &str) -> BTreeMap<String, Vec<String>> {
+pub(crate) fn extract_ctes(statement: &str) -> BTreeMap<String, Vec<String>> {
     use sqlparser::{
         ast::{SelectItem, SetExpr, Statement},
         dialect::GenericDialect,
-        parser::Parser,
     };
+
+    use crate::db::sql_tools::parse::parse;
     let mut out = BTreeMap::new();
     if !statement
         .trim_start()
@@ -825,11 +826,7 @@ fn extract_ctes(statement: &str) -> BTreeMap<String, Vec<String>> {
     {
         return out;
     }
-    let Ok(stmts) = Parser::new(&GenericDialect {})
-        .with_recursion_limit(32)
-        .try_with_sql(statement)
-        .and_then(|mut p| p.parse_statements())
-    else {
+    let Ok(stmts) = parse(statement, &GenericDialect {}, 32) else {
         return out;
     };
     let Some(Statement::Query(query)) = stmts.first() else {

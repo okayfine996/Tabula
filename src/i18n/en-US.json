@@ -272,7 +272,7 @@
  "SQL 编辑器": "SQL editor",
  "SQL 编辑器字体": "SQL editor font",
  "SQL 转储": "SQL dump",
- "SQL 过长": "The SQL is too long",
+ "SQL 过长或嵌套过深": "The SQL is too long or nested too deeply",
  "SQL 重构": "SQL refactoring",
  "SQL 预览": "SQL preview",
  "SQLite · 仅保存在内存中": "SQLite · kept in memory only",

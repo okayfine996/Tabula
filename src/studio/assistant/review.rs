@@ -57,7 +57,7 @@ impl Reason {
         match self {
             Self::Unsupported => tr("此数据库暂不支持核对"),
             Self::Doubt(Doubt::Syntax) => tr("SQL 无法解析"),
-            Self::Doubt(Doubt::TooLong) => tr("SQL 过长"),
+            Self::Doubt(Doubt::TooLong) => tr("SQL 过长或嵌套过深"),
             Self::Doubt(Doubt::Statement) => tr("含有改变结构或不支持核对的语句"),
             Self::Doubt(Doubt::Derived) => tr("来自子查询、函数或别名"),
             Self::Doubt(Doubt::Path) => tr("名称包含多个部分"),
