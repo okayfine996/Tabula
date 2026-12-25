@@ -21,7 +21,7 @@ enum View {
 /// What to fill in when the assistant opens for an object or a failed query. Nothing is sent
 /// until the user has reviewed it.
 pub(in crate::ui) struct Preset {
-    pub action: &'static str,
+    pub action: BuiltIn,
     pub tables: Vec<String>,
     pub question: String,
     pub with_sql: bool,
@@ -79,7 +79,7 @@ impl Assistant {
             compare: false,
             history: true,
             with_sql: false,
-            action: "自由提问".into(),
+            action: BuiltIn::Ask.name().into(),
             actions: None,
             editing: None,
             confirm_remove: false,
@@ -207,7 +207,7 @@ impl Studio {
         let Some(preset) = self.assistant.preset.take() else {
             return;
         };
-        self.assistant.action = preset.action.into();
+        self.assistant.action = preset.action.name().into();
         self.assistant.with_sql = preset.with_sql && self.assistant.editor.is_some();
         self.picker.set(self.objects.clone(), preset.tables, 20);
         cx.notify();
@@ -223,7 +223,7 @@ impl Studio {
             |s, actions, cx| {
                 s.apply_preset(cx);
                 if actions.data.instruction(&s.assistant.action).is_err() {
-                    s.assistant.action = "自由提问".into();
+                    s.assistant.action = BuiltIn::Ask.name().into();
                 }
                 s.assistant.actions = Some(actions);
             },
@@ -269,7 +269,7 @@ impl Studio {
                 s.assistant.reset_dialog();
                 if success {
                     s.assistant.clear_input = true;
-                    s.assistant.action = "自由提问".into();
+                    s.assistant.action = BuiltIn::Ask.name().into();
                     s.assistant.with_sql = false;
                     s.picker.set(s.objects.clone(), vec![], 20);
                 }
@@ -348,7 +348,7 @@ impl Studio {
             return;
         }
         let name = if remove {
-            "自由提问".to_owned()
+            BuiltIn::Ask.name().to_owned()
         } else {
             a.action_name.read(cx).value().trim().to_owned()
         };
@@ -558,18 +558,17 @@ impl Studio {
         let busy = self.busy.is_some();
         if room.turns.is_empty() {
             let mut quick = row().gap_2();
-            for (i, label) in ["解释语句", "优化查询", "设计表结构"]
-                .iter()
-                .copied()
+            for (i, action) in [BuiltIn::Explain, BuiltIn::Optimize, BuiltIn::DesignTable]
+                .into_iter()
                 .enumerate()
             {
                 quick = quick.child(
                     Button::new(("ai-question", i))
-                        .label(tr(label))
+                        .label(Actions::title(action.name()))
                         .small()
                         .disabled(busy)
                         .on_click(cx.listener(move |s, _, _, cx| {
-                            s.assistant.action = label.to_owned();
+                            s.assistant.action = action.name().to_owned();
                             s.assistant.with_sql = i < 2 && s.assistant.editor.is_some();
                             cx.notify()
                         })),
