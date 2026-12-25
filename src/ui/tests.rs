@@ -1366,3 +1366,53 @@ async fn test_should_leave_the_selected_table_behind_when_the_connection_changes
     })
     .await;
 }
+
+#[gpui_kit::test]
+async fn test_should_ask_before_a_risky_sql_file_runs(cx: &mut TestAppContext) {
+    with_cities(cx, |app, cx| {
+        let path = app.folder.path().join("cleanup.sql");
+        write(&path, "DROP TABLE city;")?;
+        app.act(cx, |_, cx| {
+            app.workspace
+                .update(cx, |workspace, cx| workspace.restore_sql_file(path, cx));
+        })?;
+        app.wait("the question", cx, |window, _| {
+            window.try_find("confirm-risk").is_some()
+        })?;
+        let title = |cx: &TestAppContext| {
+            app.workspace
+                .read_with(cx, |workspace, _| workspace.question_title())
+        };
+        assert_eq!(title(cx).as_deref(), Some("运行“cleanup.sql”？"));
+        app.act(cx, |window, cx| window.press("escape", cx))?;
+        assert_eq!(title(cx), None);
+        assert_eq!(app.stored()?.len(), 3, "the file did not run");
+        Ok(())
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn test_should_leave_the_review_of_a_tool_one_step_at_a_time_with_escape(
+    cx: &mut TestAppContext,
+) {
+    with_cities(cx, |app, cx| {
+        let shown = |id: &'static str, cx: &mut TestAppContext| {
+            app.act(cx, |window, _| window.try_find(id).is_some())
+        };
+        app.open_table("city", cx)?;
+        app.click("studio", cx)?;
+        app.click("tool-page-Synthesis", cx)?;
+        app.click("plan-generate", cx)?;
+        app.click("commit-plan", cx)?;
+        app.act(cx, |window, cx| window.press("escape", cx))?;
+        assert!(shown("commit-plan", cx)?, "the plan is still there");
+        app.act(cx, |window, cx| window.press("escape", cx))?;
+        assert!(shown("plan-generate", cx)?, "the settings are back");
+        app.act(cx, |window, cx| window.press("escape", cx))?;
+        assert!(!shown("studio-modal", cx)?, "the tool closes last");
+        assert_eq!(app.stored()?.len(), 3, "nothing was written");
+        Ok(())
+    })
+    .await;
+}

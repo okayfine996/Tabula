@@ -32,6 +32,8 @@ pub(super) fn field_icon(ty: &str) -> I {
         .map_or(I::Type, |(icon, _)| icon)
 }
 
+/// Every cell has a width of its own. A cell that grows with its row takes the width of a long
+/// text, which is then cut off without an ellipsis.
 fn cell(width: f32) -> Div {
     row()
         .flex_shrink_0()
@@ -39,8 +41,7 @@ fn cell(width: f32) -> Div {
         .gap_2()
         .px_3()
         .overflow_hidden()
-        .when(width > 0., |r| r.w(px(width)))
-        .when(width <= 0., |r| r.flex_1())
+        .w(px(width))
         .border_r_1()
         .border_color(hairline())
 }
@@ -87,6 +88,35 @@ fn fields(columns: &[(&str, f32)]) -> Div {
         )
 }
 
+/// The comment of a column, or its extra attributes. Some databases report no comment as "".
+fn remark<'a>(comment: Option<&'a str>, extra: &'a str) -> &'a str {
+    comment
+        .filter(|comment| !comment.is_empty())
+        .unwrap_or(extra)
+}
+
+/// The narrowest index grid. Below it, the grid scrolls.
+const INDEXES_MIN: f32 = 740.;
+
+/// The widths of the name, the type, the uniqueness and the indexed columns. The first and the last
+/// share the space beyond the minimum.
+fn index_widths(total: f32) -> [f32; 4] {
+    let name = 265. + (total - INDEXES_MIN).max(0.) / 2.;
+    [name, 130., 103., total - name - 233.]
+}
+
+/// The narrowest foreign key grid. Below it, the grid scrolls.
+const FOREIGN_KEYS_MIN: f32 = 796.;
+
+/// The widths of the column, the referenced table, the referenced column, the two rules and the
+/// name of the key. The name is often the longest text, so it gets half of the space
+/// beyond the minimum. The rules never need more than their own width.
+fn foreign_key_widths(total: f32) -> [f32; 6] {
+    let spare = (total - FOREIGN_KEYS_MIN).max(0.) / 6.;
+    let name = 164. + spare * 3.;
+    [144. + spare, 132. + spare, 140. + spare, 108., 108., name]
+}
+
 fn blank(icon: I, title: &str, detail: &str) -> Div {
     column()
         .size_full()
@@ -114,13 +144,14 @@ fn blank(icon: I, title: &str, detail: &str) -> Div {
 impl Workspace {
     fn columns_grid(&self, schema: &TableSchema, width: f32) -> Div {
         let total = width.max(835.);
+        let remarks = total - 730.;
         let columns = &[
             (tr("字段"), 198.),
             (tr("数据类型"), 167.),
             (tr("约束"), 102.),
             (tr("允许空值"), 93.),
             (tr("默认值"), 170.),
-            (tr("备注"), 0.),
+            (tr("备注"), remarks),
         ];
         column()
             .w(px(total))
@@ -178,14 +209,8 @@ impl Workspace {
                             .font_family(mono_font()),
                     )
                     .child(
-                        label(
-                            0.,
-                            col.comment
-                                .as_deref()
-                                .filter(|comment| !comment.is_empty())
-                                .unwrap_or(&col.extra),
-                        )
-                        .text_color(subtext()),
+                        label(remarks, remark(col.comment.as_deref(), &col.extra))
+                            .text_color(subtext()),
                     )
                     .context_menu(move |m, _, _| {
                         let name = name.clone();
@@ -213,25 +238,27 @@ impl Workspace {
                 tr("该对象没有返回可查看的索引。"),
             );
         }
+        let total = width.max(INDEXES_MIN);
+        let [name, kind, unique, targets] = index_widths(total);
         column()
-            .w(px(width.max(740.)))
+            .w(px(total))
             .flex_shrink_0()
             .child(fields(&[
-                (tr("索引名称"), 265.),
-                (tr("类型"), 130.),
-                (tr("唯一索引"), 103.),
-                (tr("索引字段"), 0.),
+                (tr("索引名称"), name),
+                (tr("类型"), kind),
+                (tr("唯一索引"), unique),
+                (tr("索引字段"), targets),
             ]))
             .children(schema.indexes.iter().enumerate().map(|(i, idx)| {
                 record(i)
                     .child(
-                        cell(265.)
+                        cell(name)
                             .child(glyph(I::ListOrdered, 14.).text_color(soft_icon()))
                             .child(div().truncate().font_medium().child(idx.name.clone())),
                     )
-                    .child(label(130., &idx.index_type).text_color(info()))
-                    .child(label(103., if idx.unique { tr("是") } else { tr("否") }))
-                    .child(label(0., &idx.columns.join(", ")).font_family(mono_font()))
+                    .child(label(kind, &idx.index_type).text_color(info()))
+                    .child(label(unique, if idx.unique { tr("是") } else { tr("否") }))
+                    .child(label(targets, &idx.columns.join(", ")).font_family(mono_font()))
             }))
     }
     fn foreign_keys_grid(&self, schema: &TableSchema, width: f32, cx: &mut Context<Self>) -> Div {
@@ -247,16 +274,18 @@ impl Workspace {
             .active
             .as_ref()
             .and_then(|a| a.config.schema.as_deref());
+        let total = width.max(FOREIGN_KEYS_MIN);
+        let [field, table_width, target, on_update, on_delete, name] = foreign_key_widths(total);
         column()
-            .w(px(width.max(850.)))
+            .w(px(total))
             .flex_shrink_0()
             .child(fields(&[
-                (tr("字段"), 150.),
-                (tr("引用表"), 165.),
-                (tr("引用字段"), 145.),
-                (tr("更新规则"), 112.),
-                (tr("删除规则"), 112.),
-                (tr("外键名称"), 0.),
+                (tr("字段"), field),
+                (tr("引用表"), table_width),
+                (tr("引用字段"), target),
+                (tr("更新规则"), on_update),
+                (tr("删除规则"), on_delete),
+                (tr("外键名称"), name),
             ]))
             .children(schema.foreign_keys.iter().enumerate().map(|(i, fk)| {
                 let table = fk.referenced_table.clone();
@@ -270,17 +299,17 @@ impl Workspace {
                     .map_or_else(|| table.clone(), |ns| format!("{ns}.{table}"));
                 record(i)
                     .child(
-                        cell(150.)
+                        cell(field)
                             .child(glyph(I::Link2, 14.).text_color(info()))
                             .child(div().truncate().font_medium().child(fk.column.clone())),
                     )
                     .child(
-                        cell(165.)
+                        cell(table_width)
                             .when(same_schema, |c| {
                                 c.child(
                                     chip(("open-fk", i))
                                         .px_0()
-                                        .max_w(px(140.))
+                                        .max_w_full()
                                         .text_color(accent())
                                         .child(div().truncate().child(display.clone()))
                                         .child(glyph(I::ArrowUpRight, 14.))
@@ -291,10 +320,10 @@ impl Workspace {
                             })
                             .when(!same_schema, |c| c.child(div().truncate().child(display))),
                     )
-                    .child(label(145., &fk.referenced_column))
-                    .child(label(112., &fk.on_update).text_color(subtext()))
-                    .child(label(112., &fk.on_delete).text_color(subtext()))
-                    .child(label(0., &fk.name))
+                    .child(label(target, &fk.referenced_column))
+                    .child(label(on_update, &fk.on_update).text_color(subtext()))
+                    .child(label(on_delete, &fk.on_delete).text_color(subtext()))
+                    .child(label(name, &fk.name))
             }))
     }
     fn ddl_definition(
@@ -762,7 +791,26 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
-    use super::{I, field_icon};
+    use super::{FOREIGN_KEYS_MIN, I, field_icon, foreign_key_widths, index_widths, remark};
+
+    #[test]
+    fn test_should_fill_the_grid_and_leave_room_for_names() {
+        for total in [FOREIGN_KEYS_MIN, 1000., 1600.] {
+            let keys = foreign_key_widths(total);
+            assert!((keys.iter().sum::<f32>() - total).abs() < 0.1, "{total}");
+            assert!(keys.iter().all(|width| *width <= keys[5]), "{total}");
+            let indexes = index_widths(total);
+            assert!((indexes.iter().sum::<f32>() - total).abs() < 0.1, "{total}");
+            assert!(indexes[0] >= 265., "{total}");
+        }
+    }
+
+    #[test]
+    fn test_should_show_the_extra_attributes_when_the_comment_is_empty() {
+        assert_eq!(remark(None, "auto_increment"), "auto_increment");
+        assert_eq!(remark(Some(""), "auto_increment"), "auto_increment");
+        assert_eq!(remark(Some("编号"), "auto_increment"), "编号");
+    }
 
     #[test]
     fn test_should_choose_the_icon_from_the_declared_type() {

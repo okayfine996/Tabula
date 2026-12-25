@@ -20,9 +20,8 @@ impl Studio {
                 )
                 .child(
                     icon_btn("dbg-edit-cancel", I::X, tr("取消")).on_click(cx.listener(
-                        |s, _, _, cx| {
-                            s.debugger.edit = None;
-                            cx.notify()
+                        |s, _, w, cx| {
+                            s.dismiss_debug_step(w, cx);
                         },
                     )),
                 ),
@@ -422,6 +421,9 @@ impl Studio {
                             .map(pressable)
                             .cursor_pointer()
                             .gap_1()
+                            // Room for the focus ring, with the text still in line with the rest.
+                            .mx(px(-4.))
+                            .px_1()
                             .hover(|b| b.bg(hover()))
                             .rounded(px(4.))
                             .h(px(26.))
@@ -588,9 +590,8 @@ impl Studio {
                 footer()
                     .child(
                         tool("dbg-edit", I::ArrowLeft, tr("返回设置")).on_click(cx.listener(
-                            |s, _, _, cx| {
-                                s.debugger.confirmation = None;
-                                cx.notify()
+                            |s, _, w, cx| {
+                                s.dismiss_debug_step(w, cx);
                             },
                         )),
                     )
