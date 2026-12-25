@@ -8,6 +8,7 @@ use crate::{
         testing::{Step, answer, finish, head, reply, serve, text},
     },
     config::{ai::testing::local, connection::DatabaseKind},
+    i18n::{Locale, set_current},
     studio::checks::named,
 };
 
@@ -40,6 +41,22 @@ async fn follow(request: &Request, token: &CancellationToken) -> Result<Turn> {
     })
     .await?;
     Ok(turn)
+}
+
+/// A question without a text is listed by its action, in the language of the interface.
+#[tokio::test]
+async fn test_should_name_a_turn_after_the_translated_action() -> Result<()> {
+    set_current(Locale::EnUs);
+    let db = crate::studio::demo().await?;
+    let draft = Draft {
+        action: BuiltIn::Comment.name().into(),
+        question: String::new(),
+        ..draft("http://localhost:1/v1")
+    };
+    let request = draft.prepare(&db, &CancellationToken::new()).await?;
+    assert_eq!(request.turn()?.question, "Add comments");
+    set_current(Locale::ZhCn);
+    Ok(())
 }
 
 #[tokio::test]
@@ -239,6 +256,46 @@ fn pinned_custom_prompts_round_trip_without_storing_history() -> Result<()> {
     let saved = lib.load::<Actions>()?.data;
     assert_eq!(saved.names()[0], "新建索引");
     assert_eq!(saved.instruction("新建索引")?, "根据字段类型和查询设计索引");
+    Ok(())
+}
+
+/// The names are stored in `ai-actions.json`, so a change would lose the pins of the user.
+#[test]
+fn test_should_keep_the_stored_names_of_the_built_in_actions() {
+    assert_eq!(
+        BuiltIn::ALL.map(BuiltIn::name),
+        [
+            "自由提问",
+            "审阅 SQL",
+            "解释语句",
+            "优化查询",
+            "排查报错",
+            "转换方言",
+            "格式化",
+            "设计表结构",
+            "补充注释",
+            "生成样例数据",
+        ]
+    );
+}
+
+#[test]
+fn test_should_resolve_every_built_in_action_in_english() -> Result<()> {
+    set_current(Locale::EnUs);
+    let actions = Actions::default();
+    for action in BuiltIn::ALL {
+        let name = action.name();
+        let instruction = actions.instruction(name)?;
+        assert_eq!(instruction, action.instruction());
+        assert!(instruction.is_ascii(), "{name} has no English instruction");
+        assert!(
+            Actions::title(name).is_ascii(),
+            "{name} has no English title"
+        );
+        // A translated title is not an identifier.
+        assert!(actions.instruction(Actions::title(name)).is_err());
+    }
+    set_current(Locale::ZhCn);
     Ok(())
 }
 

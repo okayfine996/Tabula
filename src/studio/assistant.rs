@@ -37,45 +37,73 @@ pub mod tables;
 
 use self::review::{Checker, Review, Structures};
 
-pub const BUILT_INS: &[(&str, &str)] = &[
-    ("自由提问", "回答下方的数据库问题。"),
-    (
-        "审阅 SQL",
-        "审查查询的正确性和潜在副作用，描述风险并提供改进的完整语句。",
-    ),
-    (
-        "解释语句",
-        "分步解释查询、输入输出、连接关系、空值和边界条件。",
-    ),
-    (
-        "优化查询",
-        "给出等价的查询改写和可选索引建议。区分推测和有证据支持的结论。",
-    ),
-    (
-        "排查报错",
-        "根据提供的错误和上下文解释原因，并给出修正后的完整语句。",
-    ),
-    (
-        "转换方言",
-        "按用户指定的目标数据库改写 SQL，说明不可移植的部分。",
-    ),
-    (
-        "格式化",
-        "统一缩进和关键字风格，保留参数及注释，保持逻辑不变。",
-    ),
-    (
-        "设计表结构",
-        "根据需求设计表、键、约束和索引，说明重要取舍。",
-    ),
-    (
-        "补充注释",
-        "根据字段语义生成表与列的中文注释，标记可能需要确认的含义。",
-    ),
-    (
-        "生成样例数据",
-        "按表结构生成少量虚构数据及插入语句，避免使用真实个人信息。",
-    ),
-];
+/// An action that comes with the app.
+///
+/// `ai-actions.json` and [`Draft::action`] identify an action by its source name, so
+/// [`BuiltIn::name`] must not be translated or changed. [`Actions::title`] is what the user sees.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BuiltIn {
+    Ask,
+    Review,
+    Explain,
+    Optimize,
+    Diagnose,
+    Convert,
+    Format,
+    DesignTable,
+    Comment,
+    SampleData,
+}
+
+impl BuiltIn {
+    pub const ALL: [Self; 10] = [
+        Self::Ask,
+        Self::Review,
+        Self::Explain,
+        Self::Optimize,
+        Self::Diagnose,
+        Self::Convert,
+        Self::Format,
+        Self::DesignTable,
+        Self::Comment,
+        Self::SampleData,
+    ];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Ask => "自由提问",
+            Self::Review => "审阅 SQL",
+            Self::Explain => "解释语句",
+            Self::Optimize => "优化查询",
+            Self::Diagnose => "排查报错",
+            Self::Convert => "转换方言",
+            Self::Format => "格式化",
+            Self::DesignTable => "设计表结构",
+            Self::Comment => "补充注释",
+            Self::SampleData => "生成样例数据",
+        }
+    }
+
+    /// The instruction for the model, in the language of the interface.
+    fn instruction(self) -> &'static str {
+        tr(match self {
+            Self::Ask => "回答下方的数据库问题。",
+            Self::Review => "审查查询的正确性和潜在副作用，描述风险并提供改进的完整语句。",
+            Self::Explain => "分步解释查询、输入输出、连接关系、空值和边界条件。",
+            Self::Optimize => "给出等价的查询改写和可选索引建议。区分推测和有证据支持的结论。",
+            Self::Diagnose => "根据提供的错误和上下文解释原因，并给出修正后的完整语句。",
+            Self::Convert => "按用户指定的目标数据库改写 SQL，说明不可移植的部分。",
+            Self::Format => "统一缩进和关键字风格，保留参数及注释，保持逻辑不变。",
+            Self::DesignTable => "根据需求设计表、键、约束和索引，说明重要取舍。",
+            Self::Comment => "根据字段语义生成表与列的中文注释，标记可能需要确认的含义。",
+            Self::SampleData => "按表结构生成少量虚构数据及插入语句，避免使用真实个人信息。",
+        })
+    }
+
+    fn find(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|action| action.name() == name)
+    }
+}
 
 #[derive(Clone, Serialize, Deserialize, Default)]
 pub struct Actions {
@@ -84,9 +112,9 @@ pub struct Actions {
 }
 impl Actions {
     pub fn names(&self) -> Vec<String> {
-        let mut names = BUILT_INS
+        let mut names = BuiltIn::ALL
             .iter()
-            .map(|(name, _)| name.to_string())
+            .map(|action| action.name().to_owned())
             .chain(self.custom.keys().cloned())
             .collect::<Vec<_>>();
         names.sort_by_key(|n| !self.pinned.contains(n));
@@ -94,16 +122,11 @@ impl Actions {
     }
     /// The built-in actions are stored by their source name and translated when shown.
     pub fn title(name: &str) -> &str {
-        match BUILT_INS.iter().find(|(k, _)| *k == name) {
-            Some((k, _)) => tr(k),
-            None => name,
-        }
+        BuiltIn::find(name).map_or(name, |action| tr(action.name()))
     }
     pub fn instruction(&self, name: &str) -> Result<&str> {
-        BUILT_INS
-            .iter()
-            .find(|(k, _)| *k == name)
-            .map(|(_, v)| tr(v))
+        BuiltIn::find(name)
+            .map(BuiltIn::instruction)
             .or_else(|| self.custom.get(name).map(String::as_str))
             .context(tr("请先选择一个操作"))
     }
@@ -115,7 +138,9 @@ impl Actions {
             tr("请填写 1 至 32 个字符的操作名")
         );
         ensure!(
-            !BUILT_INS.iter().any(|(k, _)| *k == name || tr(k) == name),
+            !BuiltIn::ALL
+                .iter()
+                .any(|action| action.name() == name || tr(action.name()) == name),
             tr("内置操作不可覆盖")
         );
         ensure!(
@@ -472,7 +497,7 @@ impl Draft {
             self.tables.len() <= tables::MAX_TABLES,
             tr("每次最多附加 20 张表")
         );
-        if self.action == "自由提问" {
+        if self.action == BuiltIn::Ask.name() {
             ensure!(!self.question.trim().is_empty(), tr("请填写问题"));
         } else {
             ensure!(
@@ -516,7 +541,7 @@ impl Draft {
         }
         check_cancel(token)?;
         let question = if self.question.trim().is_empty() {
-            self.action
+            Actions::title(&self.action).to_owned()
         } else {
             self.question
         };

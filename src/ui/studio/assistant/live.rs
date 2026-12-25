@@ -18,7 +18,7 @@ use tokio_util::sync::DropGuard;
 use super::{
     super::*,
     dbtools::assistant::{
-        Answer, AnswerState, Request, Turn, Update,
+        Answer, AnswerState, BuiltIn, Request, Turn, Update,
         review::{Checker, Verdict},
     },
 };
@@ -212,7 +212,7 @@ impl Studio {
         // The next question may already be in the input.
         if answered && untouched {
             self.assistant.clear_input = true;
-            self.assistant.action = "自由提问".into();
+            self.assistant.action = BuiltIn::Ask.name().into();
             self.assistant.with_sql = false;
             self.start_tables(vec![], cx);
         }

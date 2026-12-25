@@ -23,6 +23,7 @@ mod picker;
 mod profile;
 mod review;
 pub(super) use assistant::Preset;
+pub(super) use dbtools::assistant::BuiltIn;
 pub(super) use model::Drafts;
 pub(super) use transfer::CopiedTable;
 mod assistant;
