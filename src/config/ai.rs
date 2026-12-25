@@ -1,0 +1,459 @@
+//! Saved AI models: where they are, what they are called and which one is the default.
+//!
+//! Keys are not part of the settings. The keychain holds one key for each service address, so two
+//! configurations with the same address share it.
+use std::fmt;
+
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
+
+use super::{keyring, settings};
+use crate::{
+    ai::{Endpoint, ModelName},
+    i18n::tr,
+};
+
+const MAX_PROFILES: usize = 20;
+const MAX_NAME_CHARS: usize = 40;
+/// The address that older versions filled in before the user had chosen a service.
+const LEGACY_ENDPOINT: &str = "https://api.openai.com/v1";
+
+/// Identifies a configuration while its name changes.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ProfileId(String);
+
+impl ProfileId {
+    /// # Errors
+    /// Returns an error if the system has no random numbers.
+    pub fn random() -> Result<Self> {
+        let id = getrandom::u64().context("generate an id")?;
+        Ok(Self(format!("{id:016x}")))
+    }
+}
+
+impl fmt::Display for ProfileId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// A saved model. The values are as the user or the settings file wrote them, so that a mistake can
+/// be corrected instead of being lost. [`Profile::target`] checks them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Profile {
+    pub id: ProfileId,
+    pub name: String,
+    pub endpoint: String,
+    pub model: String,
+    /// Whether to send no key. It only counts for a service on this computer.
+    #[serde(default)]
+    pub keyless: bool,
+}
+
+/// A valid configuration, ready for a request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Target {
+    pub endpoint: Endpoint,
+    pub model: ModelName,
+    /// The account of the key, or `None` to send no key.
+    pub account: Option<String>,
+}
+
+impl Profile {
+    /// # Errors
+    /// Returns an error if the address or the model name is not valid.
+    pub fn target(&self) -> Result<Target> {
+        let endpoint = Endpoint::try_from(self.endpoint.as_str())?;
+        let account = (!self.keyless || !endpoint.is_local()).then(|| endpoint.account());
+        Ok(Target {
+            model: ModelName::try_from(self.model.as_str())?,
+            endpoint,
+            account,
+        })
+    }
+
+    /// The host of the service, or the text of an address that is not valid.
+    pub fn host(&self) -> String {
+        Endpoint::try_from(self.endpoint.as_str())
+            .map_or_else(|_| self.endpoint.clone(), |endpoint| endpoint.label())
+    }
+
+    fn account(&self) -> Option<String> {
+        let endpoint = Endpoint::try_from(self.endpoint.as_str()).ok()?;
+        Some(endpoint.account())
+    }
+}
+
+/// The saved models in the order in which they were added.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AiSettings {
+    #[serde(rename = "default", skip_serializing_if = "Option::is_none")]
+    chosen: Option<ProfileId>,
+    profiles: Vec<Profile>,
+}
+
+impl AiSettings {
+    pub fn profiles(&self) -> &[Profile] {
+        &self.profiles
+    }
+
+    pub fn get(&self, id: &ProfileId) -> Option<&Profile> {
+        self.profiles.iter().find(|profile| profile.id == *id)
+    }
+
+    /// The model to use unless the user chooses another.
+    pub fn default_profile(&self) -> Option<&Profile> {
+        self.chosen
+            .as_ref()
+            .and_then(|id| self.get(id))
+            .or(self.profiles.first())
+    }
+
+    /// Whether removing this configuration leaves its key without a use.
+    pub fn is_last_with_key(&self, id: &ProfileId) -> bool {
+        self.get(id).is_some_and(|profile| {
+            let account = profile.account();
+            account.is_some()
+                && !self
+                    .profiles
+                    .iter()
+                    .any(|other| other.id != *id && other.account() == account)
+        })
+    }
+
+    /// Adds a configuration, or replaces the one with the same id.
+    fn put(&mut self, mut profile: Profile) -> Result<()> {
+        profile.name = profile.name.trim().to_owned();
+        profile.endpoint = profile.endpoint.trim().to_owned();
+        profile.model = profile.model.trim().to_owned();
+        ensure!(!profile.name.is_empty(), tr("请填写配置名称"));
+        ensure!(
+            profile.name.chars().count() <= MAX_NAME_CHARS
+                && !profile.name.chars().any(char::is_control),
+            tr("配置名称不能超过 40 个字符")
+        );
+        let taken = |other: &Profile| other.id != profile.id && other.name == profile.name;
+        ensure!(
+            !self.profiles.iter().any(taken),
+            tr("已有同名的配置，请换一个名称")
+        );
+        profile.target()?;
+        if let Some(saved) = self.profiles.iter_mut().find(|p| p.id == profile.id) {
+            *saved = profile;
+        } else {
+            ensure!(
+                self.profiles.len() < MAX_PROFILES,
+                tr("最多保存 20 套模型配置")
+            );
+            self.profiles.push(profile);
+        }
+        Ok(())
+    }
+
+    fn remove(&mut self, id: &ProfileId) {
+        self.profiles.retain(|profile| profile.id != *id);
+        if self.chosen.as_ref() == Some(id) {
+            self.chosen = None;
+        }
+    }
+
+    fn choose(&mut self, id: &ProfileId) -> Result<()> {
+        ensure!(self.get(id).is_some(), tr("此配置已被删除"));
+        self.chosen = Some(id.clone());
+        Ok(())
+    }
+}
+
+/// The settings of versions that saved a single model. They are read but not written.
+#[derive(Debug, Deserialize)]
+#[serde(default)]
+pub(super) struct LegacyAi {
+    ai_endpoint: String,
+    ai_model: String,
+    ai_keyless: bool,
+}
+
+impl Default for LegacyAi {
+    fn default() -> Self {
+        Self {
+            ai_endpoint: LEGACY_ENDPOINT.into(),
+            ai_model: String::new(),
+            ai_keyless: false,
+        }
+    }
+}
+
+impl From<LegacyAi> for AiSettings {
+    /// Reading the same file again gives the same result, because nothing is written until the
+    /// user saves a setting.
+    fn from(old: LegacyAi) -> Self {
+        if old.ai_model.trim().is_empty() && old.ai_endpoint.trim() == LEGACY_ENDPOINT {
+            return Self::default();
+        }
+        let id = ProfileId("migrated".into());
+        let host = reqwest::Url::parse(old.ai_endpoint.trim())
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_owned));
+        let name = host.unwrap_or_else(|| tr("AI 服务").to_owned());
+        Self {
+            chosen: Some(id.clone()),
+            profiles: vec![Profile {
+                id,
+                name: name.chars().take(MAX_NAME_CHARS).collect(),
+                endpoint: old.ai_endpoint,
+                model: old.ai_model,
+                keyless: old.ai_keyless,
+            }],
+        }
+    }
+}
+
+/// Where keys are kept. Tests replace the keychain.
+trait KeyStore {
+    fn get(&self, account: &str) -> Result<Option<Zeroizing<String>>>;
+    fn set(&self, account: &str, key: &str) -> Result<()>;
+    fn delete(&self, account: &str) -> Result<()>;
+}
+
+struct Keychain;
+
+impl KeyStore for Keychain {
+    fn get(&self, account: &str) -> Result<Option<Zeroizing<String>>> {
+        keyring::get_ai_api_key(account)
+    }
+    fn set(&self, account: &str, key: &str) -> Result<()> {
+        keyring::set_ai_api_key(account, key)
+    }
+    fn delete(&self, account: &str) -> Result<()> {
+        keyring::delete_ai_api_key(account)
+    }
+}
+
+/// A change of the saved list.
+pub(super) type Change<'a> = dyn FnMut(&mut AiSettings) -> Result<()> + 'a;
+/// Applies a change and returns the new list.
+type Commit<'a> = &'a dyn Fn(&mut Change<'_>) -> Result<AiSettings>;
+
+/// Saves a configuration and, if `key` is not empty, the key of its address. This blocks.
+///
+/// # Errors
+/// Returns an error if a value is not valid, if a remote service has no key, or if the keychain or
+/// the settings cannot be written. The old key is put back in that case.
+pub fn save(profile: Profile, key: &str) -> Result<AiSettings> {
+    let _guard = keyring::credential_write_lock();
+    save_with(&Keychain, &settings::update_ai, profile, key)
+}
+
+fn save_with(
+    keys: &dyn KeyStore,
+    commit: Commit<'_>,
+    mut profile: Profile,
+    key: &str,
+) -> Result<AiSettings> {
+    let endpoint = Endpoint::try_from(profile.endpoint.as_str())?;
+    let account = endpoint.account();
+    let key = key.trim();
+    if key.is_empty() {
+        // A local service gets no key, unless this configuration already had one.
+        profile.keyless &= endpoint.is_local();
+        ensure!(
+            profile.keyless || keys.get(&account)?.is_some(),
+            tr("此地址没有单独保存的密钥，请填写 API 密钥")
+        );
+        return commit(&mut |ai| ai.put(profile.clone()));
+    }
+    profile.keyless = false;
+    let previous = keys.get(&account)?;
+    keys.set(&account, key)?;
+    commit(&mut |ai| ai.put(profile.clone())).or_else(|error| {
+        match &previous {
+            Some(previous) => keys.set(&account, previous),
+            None => keys.delete(&account),
+        }?;
+        Err(error)
+    })
+}
+
+/// Removes a configuration, and the key of its address if no other one uses it. This blocks.
+///
+/// # Errors
+/// Returns an error if the settings or the keychain cannot be written.
+pub fn remove(id: &ProfileId) -> Result<AiSettings> {
+    let _guard = keyring::credential_write_lock();
+    remove_with(&Keychain, &settings::update_ai, id)
+}
+
+fn remove_with(keys: &dyn KeyStore, commit: Commit<'_>, id: &ProfileId) -> Result<AiSettings> {
+    let mut unused = None;
+    let saved = commit(&mut |ai| {
+        unused = ai
+            .is_last_with_key(id)
+            .then(|| ai.get(id).and_then(Profile::account))
+            .flatten();
+        ai.remove(id);
+        Ok(())
+    })?;
+    if let Some(account) = unused {
+        keys.delete(&account)
+            .context(tr("配置已删除，但未能从钥匙串删除密钥"))?;
+    }
+    Ok(saved)
+}
+
+/// Makes a configuration the default. This blocks.
+///
+/// # Errors
+/// Returns an error if it no longer exists or the settings cannot be written.
+pub fn choose_default(id: &ProfileId) -> Result<AiSettings> {
+    settings::update_ai(&mut |ai| ai.choose(id))
+}
+
+#[cfg(test)]
+pub mod testing {
+    use super::*;
+
+    /// A configuration for a service on this computer that needs no key.
+    pub fn local(name: &str, endpoint: &str, model: &str) -> Profile {
+        Profile {
+            id: ProfileId(name.to_owned()),
+            name: name.to_owned(),
+            endpoint: endpoint.to_owned(),
+            model: model.to_owned(),
+            keyless: true,
+        }
+    }
+
+    pub fn settings(profiles: Vec<Profile>) -> AiSettings {
+        AiSettings {
+            chosen: None,
+            profiles,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{cell::RefCell, collections::BTreeMap};
+
+    use anyhow::bail;
+
+    use super::{testing::local, *};
+
+    #[derive(Default)]
+    struct Keys(RefCell<BTreeMap<String, String>>);
+
+    impl KeyStore for Keys {
+        fn get(&self, account: &str) -> Result<Option<Zeroizing<String>>> {
+            Ok(self.0.borrow().get(account).cloned().map(Zeroizing::new))
+        }
+        fn set(&self, account: &str, key: &str) -> Result<()> {
+            self.0.borrow_mut().insert(account.into(), key.into());
+            Ok(())
+        }
+        fn delete(&self, account: &str) -> Result<()> {
+            self.0.borrow_mut().remove(account);
+            Ok(())
+        }
+    }
+
+    /// Settings in memory, with the same order of steps as the file.
+    fn commit(stored: &RefCell<AiSettings>) -> impl Fn(&mut Change<'_>) -> Result<AiSettings> + '_ {
+        |change| {
+            let mut next = stored.borrow().clone();
+            change(&mut next)?;
+            stored.replace(next.clone());
+            Ok(next)
+        }
+    }
+
+    fn remote(id: &str, model: &str) -> Profile {
+        Profile {
+            keyless: false,
+            ..local(id, "https://example.org/v1", model)
+        }
+    }
+
+    #[test]
+    fn test_should_share_the_key_of_an_address_until_the_last_use() -> Result<()> {
+        let (keys, stored) = (Keys::default(), RefCell::new(AiSettings::default()));
+        let write = commit(&stored);
+        assert!(save_with(&keys, &write, remote("a", "one"), " ").is_err());
+        save_with(&keys, &write, remote("a", "one"), " first ")?;
+        save_with(&keys, &write, remote("b", "two"), "")?;
+        let account = Endpoint::try_from("https://example.org/v1")?.account();
+        assert_eq!(
+            keys.0.borrow().get(&account).map(String::as_str),
+            Some("first")
+        );
+        remove_with(&keys, &write, &ProfileId("a".into()))?;
+        assert_eq!(keys.0.borrow().len(), 1);
+        let left = remove_with(&keys, &write, &ProfileId("b".into()))?;
+        assert!(left.profiles().is_empty() && keys.0.borrow().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn test_should_put_the_old_key_back_when_the_settings_cannot_be_saved() -> Result<()> {
+        let keys = Keys::default();
+        let account = Endpoint::try_from("https://example.org/v1")?.account();
+        let full = |_: &mut Change<'_>| bail!("disk full");
+        assert!(save_with(&keys, &full, remote("a", "one"), "new").is_err());
+        assert!(keys.0.borrow().is_empty());
+        keys.set(&account, "old")?;
+        assert!(save_with(&keys, &full, remote("a", "one"), "new").is_err());
+        assert_eq!(
+            keys.0.borrow().get(&account).map(String::as_str),
+            Some("old")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_should_send_no_key_only_to_a_local_service() -> Result<()> {
+        let (keys, stored) = (Keys::default(), RefCell::new(AiSettings::default()));
+        let write = commit(&stored);
+        let service = local("a", "http://localhost:11434/v1", "one");
+        let saved = save_with(&keys, &write, service.clone(), "")?;
+        let target = |ai: &AiSettings| ai.default_profile().context("no profile")?.target();
+        assert_eq!(target(&saved)?.account, None);
+        let saved = save_with(&keys, &write, service, "key")?;
+        assert!(target(&saved)?.account.is_some());
+        let mut moved = remote("a", "one");
+        moved.keyless = true;
+        assert!(moved.target()?.account.is_some());
+        assert!(save_with(&keys, &write, moved, "").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_should_keep_names_apart_and_follow_the_default() -> Result<()> {
+        let mut ai = AiSettings::default();
+        let service = |id: &str| local(id, "http://localhost/v1", "m");
+        ai.put(service("a"))?;
+        ai.put(service("b"))?;
+        assert_eq!(ai.default_profile().map(|p| p.name.as_str()), Some("a"));
+        ai.choose(&ProfileId("b".into()))?;
+        assert_eq!(ai.default_profile().map(|p| p.name.as_str()), Some("b"));
+        let renamed = |name: &str| Profile {
+            name: name.into(),
+            ..service("b")
+        };
+        for name in ["a", "", " ", &"x".repeat(MAX_NAME_CHARS + 1)] {
+            assert!(ai.put(renamed(name)).is_err(), "{name:?}");
+        }
+        ai.put(renamed(" c "))?;
+        assert_eq!(ai.default_profile().map(|p| p.name.as_str()), Some("c"));
+        ai.remove(&ProfileId("b".into()));
+        assert_eq!(ai.default_profile().map(|p| p.name.as_str()), Some("a"));
+        assert!(ai.choose(&ProfileId("b".into())).is_err());
+        for n in 1..MAX_PROFILES {
+            ai.put(service(&n.to_string()))?;
+        }
+        assert!(ai.put(service("more")).is_err());
+        Ok(())
+    }
+}

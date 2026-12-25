@@ -480,7 +480,7 @@ impl Workspace {
                 groups: groups::Groups::new(w, cx),
                 assistant: assistant::Assistant::new(
                     self.assistant.clone(),
-                    self.settings_snapshot.clone(),
+                    self.settings_snapshot.ai.clone(),
                     self.query_tabs
                         .get(self.active_tab_index)
                         .filter(|t| t.is_sql())
@@ -928,7 +928,9 @@ impl Render for Studio {
                             tool(
                                 "cancel-task",
                                 I::CircleStop,
-                                if self.can_pause_transfer() {
+                                if self.assistant.is_receiving() {
+                                    tr("停止生成")
+                                } else if self.can_pause_transfer() {
                                     tr("暂停")
                                 } else {
                                     tr("停止")

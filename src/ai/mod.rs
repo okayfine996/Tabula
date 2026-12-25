@@ -1,0 +1,65 @@
+//! Requests to AI services.
+//!
+//! Every request goes through [`stream()`], which only accepts an [`Outbound`]: text that has
+//! passed the credential check. This module knows nothing about databases or the interface.
+mod endpoint;
+mod models;
+mod outbound;
+mod sse;
+mod stream;
+#[cfg(test)]
+pub mod testing;
+
+pub use self::{
+    endpoint::{Endpoint, ModelName},
+    models::list,
+    outbound::{Message, Outbound, Part, PartSource, Role, contains_credential},
+    stream::{EVENT_BUFFER, Event, Finish, Service, complete, stream},
+};
+
+/// Only explicit SQL fences become editor actions. A prose mention of a
+/// fence or an incomplete block never becomes executable text.
+pub fn sql_suggestions(response: &str) -> Vec<String> {
+    let mut lines = response.lines();
+    let mut out = Vec::new();
+    while let Some(line) = lines.next() {
+        let line = line.trim();
+        let Some(delim) = ["```", "~~~"].into_iter().find(|d| line.starts_with(d)) else {
+            continue;
+        };
+        let tag = line[delim.len()..].trim().to_ascii_lowercase();
+        let sql = matches!(
+            tag.as_str(),
+            "sql" | "mysql" | "pgsql" | "postgresql" | "sqlite" | "tsql" | "plsql"
+        );
+        let mut code = String::new();
+        for line in lines.by_ref() {
+            if line.trim() == delim {
+                if sql && !code.trim().is_empty() {
+                    out.push(code.trim().to_owned());
+                }
+                break;
+            }
+            if sql {
+                code.push_str(line);
+                code.push('\n');
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+pub use self::outbound::OutboundError;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sql_actions_ignore_other_languages_and_incomplete_excerpts() {
+        let input = "```py\nsome_text\n```\n```SQL\nSELECT 1\n```\n~~~PostgreSQL\nSELECT \
+                     2;\n~~~\n```sql\nSELECT 3";
+        assert_eq!(sql_suggestions(input), ["SELECT 1", "SELECT 2;"]);
+    }
+}

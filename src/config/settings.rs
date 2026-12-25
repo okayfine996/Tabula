@@ -11,7 +11,12 @@ use anyhow::{Context, Result};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
-use super::{dictionary::Template, dirs::project_dirs, palette::CellColors};
+use super::{
+    ai::{AiSettings, Change, LegacyAi},
+    dictionary::Template,
+    dirs::project_dirs,
+    palette::CellColors,
+};
 use crate::{
     i18n::tr,
     local_file::{MIB, read_text, write_limited},
@@ -39,10 +44,7 @@ pub struct AppSettings {
     pub result_panel_height: u16,
     pub editor_font_family: String,
     pub connection_sync_path: Option<String>,
-    pub ai_endpoint: String,
-    pub ai_model: String,
-    pub ai_credential_account: Option<String>,
-    pub ai_keyless: bool,
+    pub ai: AiSettings,
     pub shortcut_overrides: BTreeMap<String, String>,
     pub vim_mode_enabled: bool,
     pub locale: crate::i18n::Locale,
@@ -65,10 +67,7 @@ impl Default for AppSettings {
             result_panel_height: 0,
             editor_font_family: "monospace".into(),
             connection_sync_path: None,
-            ai_endpoint: "https://api.openai.com/v1".into(),
-            ai_model: String::new(),
-            ai_credential_account: None,
-            ai_keyless: false,
+            ai: AiSettings::default(),
             shortcut_overrides: BTreeMap::new(),
             vim_mode_enabled: false,
             locale: crate::i18n::Locale::ZhCn,
@@ -92,7 +91,15 @@ fn load_for_edit() -> Result<AppSettings> {
         });
     }
     let text = read_text(&path, SETTINGS_LIMIT)?;
-    toml::from_str(&text).context(tr("无法解析设置，已保留原文件"))
+    parse(&text).context(tr("无法解析设置，已保留原文件"))
+}
+
+fn parse(text: &str) -> Result<AppSettings> {
+    let mut settings: AppSettings = toml::from_str(text)?;
+    if !toml::from_str::<toml::Table>(text)?.contains_key("ai") {
+        settings.ai = toml::from_str::<LegacyAi>(text)?.into();
+    }
+    Ok(settings)
 }
 
 pub fn load() -> AppSettings {
@@ -142,19 +149,13 @@ pub fn set_connection_sync_path(sync_path: Option<String>) -> Result<()> {
     save_unlocked(&settings)
 }
 
-pub fn set_ai_config(
-    endpoint: String,
-    model: String,
-    account: String,
-    keyless: bool,
-) -> Result<()> {
+/// Changes the saved AI models and returns the new list. Nothing is written if `change` fails.
+pub(super) fn update_ai(change: &mut Change<'_>) -> Result<AiSettings> {
     let _guard = SETTINGS_WRITE_LOCK.get_or_init(|| Mutex::new(())).lock();
     let mut settings = load_for_edit()?;
-    settings.ai_endpoint = endpoint;
-    settings.ai_model = model;
-    settings.ai_credential_account = Some(account);
-    settings.ai_keyless = keyless;
-    save_unlocked(&settings)
+    change(&mut settings.ai)?;
+    save_unlocked(&settings)?;
+    Ok(settings.ai)
 }
 
 pub fn set_shortcut_overrides(overrides: BTreeMap<String, String>) -> Result<()> {
@@ -243,4 +244,68 @@ pub fn save_drafts_if_current(
         return Ok(());
     }
     save_drafts(drafts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ai::Endpoint;
+
+    /// Reads old settings and writes them in the new form.
+    fn migrated(text: &str) -> Result<AiSettings> {
+        let first = parse(text)?;
+        assert_eq!(first.ai, parse(text)?.ai);
+        let written = toml::to_string_pretty(&first)?;
+        assert!(!written.contains("ai_"), "{written}");
+        assert_eq!(parse(&written)?.ai, first.ai);
+        Ok(first.ai)
+    }
+
+    #[test]
+    fn test_should_migrate_the_model_of_older_versions() -> Result<()> {
+        let account = "api-key-cd9b6d42a300453185c7b8d392c12d57c5cfd90c753251cc40a56ce52fbeb34e";
+        let ai = migrated(&format!(
+            "vim_mode_enabled = true\nai_endpoint = \"https://example.org/api/\"\nai_model = \
+             \"one\"\nai_credential_account = \"{account}\"\nai_keyless = false\n"
+        ))?;
+        let profile = ai.default_profile().context("no profile")?;
+        assert_eq!(profile.name, "example.org");
+        let target = profile.target()?;
+        assert_eq!(target.model.as_str(), "one");
+        assert_eq!(
+            target.endpoint,
+            Endpoint::try_from("https://example.org/api")?
+        );
+        // The key was saved under this name, so it is found again.
+        assert_eq!(target.account.as_deref(), Some(account));
+
+        let ai = migrated(
+            "ai_endpoint = \"http://localhost:11434/v1\"\nai_model = \"two\"\nai_keyless = true",
+        )?;
+        let target = ai.default_profile().context("no profile")?.target()?;
+        assert_eq!((target.model.as_str(), target.account), ("two", None));
+        Ok(())
+    }
+
+    #[test]
+    fn test_should_not_lose_incomplete_or_invalid_ai_settings() -> Result<()> {
+        for text in [
+            "",
+            "ai_endpoint = \"https://api.openai.com/v1\"\nai_model = \"\"\nai_keyless = false",
+        ] {
+            assert!(migrated(text)?.profiles().is_empty(), "{text}");
+        }
+        for text in [
+            "ai_endpoint = \"https://example.org\"\nai_model = \"\"",
+            "ai_endpoint = \"not an address\"\nai_model = \"one\"",
+        ] {
+            let ai = migrated(text)?;
+            assert_eq!(ai.profiles().len(), 1, "{text}");
+            assert!(ai.profiles()[0].target().is_err(), "{text}");
+        }
+        // Once there is a list, the old values do not come back.
+        let ai = parse("ai_model = \"one\"\n[ai]\nprofiles = []")?.ai;
+        assert!(ai.profiles().is_empty());
+        Ok(())
+    }
 }

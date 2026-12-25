@@ -10811,6 +10811,7 @@ dependencies = [
  "svg2pdf",
  "sys-locale",
  "tempfile",
+ "thiserror 2.0.21",
  "tiberius",
  "tokio",
  "tokio-rustls",

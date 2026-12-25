@@ -1,3 +1,4 @@
+pub mod ai;
 pub mod connection;
 pub(crate) mod credentials;
 pub(crate) mod dictionary;

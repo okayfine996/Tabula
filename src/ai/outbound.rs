@@ -1,0 +1,313 @@
+//! The text that leaves the computer. [`Outbound::check`] is the only way to make it, so no request
+//! can skip the check for credentials.
+use std::{fmt, sync::LazyLock};
+
+use regex::Regex;
+use serde::Serialize;
+use thiserror::Error;
+
+use crate::{
+    engine::redis::driver::draft_has_credentials,
+    i18n::{tf, tr},
+};
+
+const MAX_CHARS: usize = 64_000;
+
+static SECRET: LazyLock<Result<Regex, regex::Error>> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?ix)
+    \b(?:postgres(?:ql)?|mysql|mariadb|redis[s]?|mongodb(?:\+srv)?|sqlserver|mssql|clickhouses?|odbc|https?)://[^\s:/@]+:[^\s/@]+@
+    | \b(?:(?:ssh[_-]?)?(?:password|passphrase)|passwd|pwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token)\b["']?\s*(?:=|:)\s*["']?[^\s;:'"$?]+
+    | \b(?:password|identified\s+by)\s+['"][^'"]+['"]
+    | \bauthorization:\s*(?:bearer|basic)\s+\S+
+    | -----BEGIN\s+(?:RSA\s+|EC\s+|OPENSSH\s+)?PRIVATE\s+KEY-----
+    "#,
+    )
+});
+
+/// Who wrote a message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    User,
+    Assistant,
+}
+
+/// A message as it is sent.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Message {
+    pub role: Role,
+    pub content: String,
+}
+
+/// Where a part of a message comes from, to tell the user what to change.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PartSource {
+    System,
+    Instruction,
+    Question,
+    Sql,
+    /// The structure of the named table.
+    Table(String),
+    /// The message with this number, counted from 1.
+    History(usize),
+}
+
+impl PartSource {
+    /// Redis commands carry passwords without a name for them. Only text that a person wrote is
+    /// checked for them, because a column can be called `auth`.
+    fn may_hold_commands(&self) -> bool {
+        matches!(self, Self::Instruction | Self::Question | Self::Sql)
+    }
+}
+
+impl fmt::Display for PartSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::System => f.write_str(tr("系统指令")),
+            Self::Instruction => f.write_str(tr("操作指令")),
+            Self::Question => f.write_str(tr("问题")),
+            Self::Sql => f.write_str("SQL"),
+            Self::Table(name) => f.write_str(&tf!("表 {name} 的结构", "The structure of {name}")),
+            Self::History(n) => f.write_str(&tf!("对话历史第 {n} 条", "History message {n}")),
+        }
+    }
+}
+
+/// A piece of a message, with the heading that separates it from the piece before.
+#[derive(Clone, Debug)]
+pub struct Part {
+    source: PartSource,
+    heading: &'static str,
+    text: String,
+}
+
+impl Part {
+    pub fn new(source: PartSource, text: impl Into<String>) -> Self {
+        Self {
+            source,
+            heading: "",
+            text: text.into(),
+        }
+    }
+
+    /// Puts `heading` before the text. It does not count for the line numbers in errors.
+    pub fn after(mut self, heading: &'static str) -> Self {
+        self.heading = heading;
+        self
+    }
+
+    /// The first line that may hold a credential, counted from 1.
+    fn credential_line(&self) -> Option<usize> {
+        credential_line(&self.text, self.source.may_hold_commands())
+    }
+}
+
+/// Why text was not accepted. The messages never repeat the text.
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
+pub enum OutboundError {
+    #[error("{}", tf!(
+        "{part}的第 {line} 行可能包含凭据，请先移除",
+        "{part}, line {line}, may contain a credential. Remove it first"
+    ))]
+    Credential { part: PartSource, line: usize },
+    #[error("{}", tr("发送内容超过 64,000 个字符，请减少表结构或关闭对话历史"))]
+    TooLong,
+    #[error("{}", tr("没有可发送的内容"))]
+    Empty,
+}
+
+/// Checked text, ready to be shown and sent.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Outbound {
+    system: String,
+    messages: Vec<Message>,
+}
+
+impl Outbound {
+    /// Checks every part, then joins the parts of each message.
+    ///
+    /// # Errors
+    /// Returns an error if a part may hold a credential, if the text is longer than 64,000
+    /// characters or if the last message is empty.
+    pub fn check(system: String, messages: Vec<(Role, Vec<Part>)>) -> Result<Self, OutboundError> {
+        let system = Part::new(PartSource::System, system);
+        for part in std::iter::once(&system).chain(messages.iter().flat_map(|(_, parts)| parts)) {
+            if let Some(line) = part.credential_line() {
+                return Err(OutboundError::Credential {
+                    part: part.source.clone(),
+                    line,
+                });
+            }
+        }
+        let messages = messages
+            .into_iter()
+            .map(|(role, parts)| Message {
+                role,
+                content: parts
+                    .iter()
+                    .flat_map(|part| [part.heading, part.text.as_str()])
+                    .collect(),
+            })
+            .collect::<Vec<_>>();
+        if messages.last().is_none_or(|m| m.content.trim().is_empty()) {
+            return Err(OutboundError::Empty);
+        }
+        let length = messages
+            .iter()
+            .map(|m| m.content.chars().count())
+            .sum::<usize>()
+            + system.text.chars().count();
+        if length > MAX_CHARS {
+            return Err(OutboundError::TooLong);
+        }
+        Ok(Self {
+            system: system.text,
+            messages,
+        })
+    }
+
+    pub fn system(&self) -> &str {
+        &self.system
+    }
+
+    pub fn messages(&self) -> &[Message] {
+        &self.messages
+    }
+}
+
+impl fmt::Debug for Outbound {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Outbound")
+            .field("messages", &self.messages.len())
+            .finish_non_exhaustive()
+    }
+}
+
+fn credential_line(text: &str, commands: bool) -> Option<usize> {
+    let named = match SECRET.as_ref() {
+        Ok(pattern) => pattern.find(text).map(|found| found.start()),
+        Err(_) => Some(0),
+    };
+    if let Some(start) = named {
+        let before = text.get(..start).unwrap_or_default();
+        return Some(before.matches('\n').count() + 1);
+    }
+    if !commands {
+        return None;
+    }
+    let line = text.lines().position(|line| {
+        // `HELLO` signs in only with `AUTH`. Without it, the line is a greeting.
+        let words = line.trim_start().to_ascii_lowercase();
+        draft_has_credentials(line) && (!words.starts_with("hello") || words.contains("auth"))
+    });
+    Some(line? + 1)
+}
+
+/// Detect common accidental pastes. The full user review is still required.
+pub fn contains_credential(text: &str) -> bool {
+    credential_line(text, true).is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_should_detect_credentials_but_not_column_names() {
+        for txt in [
+            "AUTH test123",
+            "sshpassword=test",
+            "ssh-passphrase=long",
+            "postgres://app@db/main?sshpassphrase=abc",
+            "clickhouses://reader:token@analytics/web",
+            "odbc://qa:pw@localhost/dsn",
+            "mysql://test:some@local/main",
+            "SET PASSWORD = 'hello'",
+            "CREATE USER test IDENTIFIED BY 'k'",
+            "ALTER ROLE user PASSWORD 'pass'",
+            "Authorization: Bearer private",
+            "api_key: abc",
+        ] {
+            assert!(contains_credential(txt), "{txt}");
+        }
+        assert!(!contains_credential(
+            "SELECT password, secret FROM tbl WHERE api_key = :key"
+        ));
+        assert!(!contains_credential("Hello, which tables hold orders?"));
+        assert!(contains_credential("HELLO 3 AUTH user secret-value"));
+    }
+
+    #[test]
+    fn test_should_name_the_part_and_line_of_a_credential() {
+        use PartSource::{History, Instruction, Question, Sql, System, Table};
+        let secret = "first\nsecond\npassword = hunter2";
+        for source in [Instruction, Question, Sql, Table("t".into()), History(2)] {
+            let part = Part::new(source.clone(), secret).after("\n\nheading\n");
+            let last = Part::new(Question, "hello");
+            let error = Outbound::check(
+                "system".into(),
+                vec![(Role::User, vec![part]), (Role::User, vec![last])],
+            )
+            .err();
+            assert_eq!(
+                error,
+                Some(OutboundError::Credential {
+                    part: source,
+                    line: 3,
+                })
+            );
+            let text = error.map(|e| e.to_string()).unwrap_or_default();
+            assert!(text.contains('3') && !text.contains("hunter2"), "{text}");
+        }
+        let ask = || vec![(Role::User, vec![Part::new(Question, "hello")])];
+        assert!(matches!(
+            Outbound::check(secret.into(), ask()),
+            Err(OutboundError::Credential { part: System, .. })
+        ));
+        assert!(Outbound::check("system".into(), ask()).is_ok());
+    }
+
+    #[test]
+    fn test_should_check_redis_commands_only_in_text_of_a_person() {
+        let check = |source| {
+            let text = "GET a\nAUTH hunter2";
+            Outbound::check(
+                String::new(),
+                vec![(Role::User, vec![Part::new(source, text)])],
+            )
+        };
+        assert_eq!(
+            check(PartSource::Sql).err(),
+            Some(OutboundError::Credential {
+                part: PartSource::Sql,
+                line: 2,
+            })
+        );
+        assert!(check(PartSource::Table("auth".into())).is_ok());
+    }
+
+    #[test]
+    fn test_should_join_parts_and_limit_the_length() -> anyhow::Result<()> {
+        let ask = |text: String| {
+            let parts = vec![
+                Part::new(PartSource::Instruction, "do"),
+                Part::new(PartSource::Question, text).after("\n\n"),
+            ];
+            Outbound::check("ab".into(), vec![(Role::User, parts)])
+        };
+        let sent = ask("this".into())?;
+        assert_eq!(sent.messages()[0].content, "do\n\nthis");
+        assert!(!format!("{sent:?}").contains("this"));
+        assert!(ask("好".repeat(MAX_CHARS - 6)).is_ok());
+        assert_eq!(
+            ask("好".repeat(MAX_CHARS - 5)).err(),
+            Some(OutboundError::TooLong)
+        );
+        assert_eq!(
+            Outbound::check("ab".into(), vec![(Role::User, vec![])]).err(),
+            Some(OutboundError::Empty)
+        );
+        Ok(())
+    }
+}

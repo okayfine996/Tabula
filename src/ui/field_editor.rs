@@ -62,7 +62,12 @@ impl Workspace {
         cx: &Context<Self>,
     ) -> Option<Button> {
         let count = self.uncommented_fields(kind, schema?).len();
-        let service = crate::ai::host_label(&self.settings_snapshot.ai_endpoint).ok()?;
+        let service = self
+            .settings_snapshot
+            .ai
+            .default_profile()
+            .map(|profile| format!("{} · {}", profile.name, profile.host()))
+            .unwrap_or_default();
         let (label, waiting) = match self.ddl_form.suggest {
             Suggest::Idle => (tr("用 AI 补充注释…").to_owned(), false),
             Suggest::Confirm => (
@@ -86,13 +91,17 @@ impl Workspace {
                 .tooltip(tr(
                     "只发送表名、字段名、类型和键，不发送数据。结果会先加入草稿"
                 ))
-                .on_click(cx.listener(|s, _, _, cx| s.suggest_comments(cx)))
+                .on_click(cx.listener(|s, _, w, cx| s.suggest_comments(w, cx)))
         })
     }
 
-    fn suggest_comments(&mut self, cx: &mut Context<Self>) {
+    fn suggest_comments(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         match self.ddl_form.suggest {
             Suggest::Idle => {
+                if self.settings_snapshot.ai.profiles().is_empty() {
+                    self.preferences(3, w, cx);
+                    return;
+                }
                 self.ddl_form.suggest = Suggest::Confirm;
                 cx.notify();
                 return;
@@ -111,12 +120,12 @@ impl Workspace {
             .lock()
             .clone()
             .filter(|s| s.name == table.as_str());
-        let (Some(active), Some(schema)) = (&self.active, schema) else {
+        let profile = self.settings_snapshot.ai.default_profile().cloned();
+        let (Some(active), Some(schema), Some(profile)) = (&self.active, schema, profile) else {
             return;
         };
         let kind = active.config.kind.clone();
         let columns = self.uncommented_fields(&kind, &schema);
-        let settings = self.settings_snapshot.clone();
         let token = tokio_util::sync::CancellationToken::new();
         self.ddl_form.suggest = Suggest::Waiting {
             _cancel: token.clone().drop_guard(),
@@ -129,7 +138,7 @@ impl Workspace {
             let result = runtime
                 .run(async move {
                     let (kind, schema, token) = request;
-                    fill::comments(&kind, &schema, &columns, &settings, &token).await
+                    fill::comments(&kind, &schema, &columns, &profile, &token).await
                 })
                 .await
                 .and_then(|r| r);

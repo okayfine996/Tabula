@@ -6,9 +6,12 @@ use dbtools::{
 
 use super::*;
 use crate::{
-    config::settings::AppSettings,
+    config::ai::{AiSettings, Profile, ProfileId},
     i18n::{tf, tr},
 };
+
+mod live;
+use live::{Live, answer_problem, answer_tabs, receivers};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum View {
@@ -30,10 +33,11 @@ pub(in crate::ui) struct Preset {
 pub(super) struct Assistant {
     preset: Option<Preset>,
     book: Shared,
-    settings: AppSettings,
+    models: AiSettings,
+    /// The first model, or the default one if this one is gone.
+    first: Option<ProfileId>,
+    second: Option<ProfileId>,
     editor: Option<Entity<EditorState>>,
-    model: Entity<InputState>,
-    other: Entity<InputState>,
     question: Entity<TextareaState>,
     compare: bool,
     history: bool,
@@ -45,7 +49,8 @@ pub(super) struct Assistant {
     editing: Option<String>,
     confirm_remove: bool,
     view: View,
-    request: Option<Arc<Request>>,
+    request: Option<Request>,
+    live: Option<Live>,
     turn: usize,
     show_sent: bool,
     reading: Option<(String, Entity<EditorState>)>,
@@ -55,12 +60,11 @@ pub(super) struct Assistant {
 impl Assistant {
     pub(super) fn new(
         book: Shared,
-        settings: AppSettings,
+        models: AiSettings,
         editor: Option<Entity<EditorState>>,
         w: &mut Window,
         cx: &mut Context<Studio>,
     ) -> Self {
-        let model = text_input(tr("模型名称"), &settings.ai_model, w, cx);
         let question =
             cx.new(|cx| TextareaState::new(w, cx).placeholder(tr("输入问题或补充要求…")));
         let instruction = cx.new(|cx| {
@@ -69,12 +73,12 @@ impl Assistant {
         Self {
             preset: None,
             book,
-            settings,
+            models,
+            first: None,
+            second: None,
             editor,
-            model,
             question,
             instruction,
-            other: text_input(tr("第二个模型"), "", w, cx),
             action_name: text_input(tr("操作名称"), "", w, cx),
             compare: false,
             history: true,
@@ -85,12 +89,17 @@ impl Assistant {
             confirm_remove: false,
             view: View::Chat,
             request: None,
+            live: None,
             turn: usize::MAX,
             show_sent: false,
             reading: None,
             clear_input: false,
         }
     }
+    pub(super) fn is_receiving(&self) -> bool {
+        self.live.is_some()
+    }
+
     fn reset_dialog(&mut self) {
         self.turn = usize::MAX;
         self.show_sent = false;
@@ -98,6 +107,17 @@ impl Assistant {
         self.request = None;
         self.reading = None;
     }
+    /// The configurations to ask. The second one is missing if there is only one.
+    fn chosen(&self) -> (Option<&Profile>, Option<&Profile>) {
+        let find = |id: &Option<ProfileId>| id.as_ref().and_then(|id| self.models.get(id));
+        let first = find(&self.first).or_else(|| self.models.default_profile());
+        let other = |profile: &&Profile| first.is_none_or(|first| first.id != profile.id);
+        let second = find(&self.second)
+            .filter(other)
+            .or_else(|| self.models.profiles().iter().find(other));
+        (first, second)
+    }
+
     fn prepare(&self, kind: &DatabaseKind, tables: Vec<String>, cx: &App) -> anyhow::Result<Draft> {
         let instruction = self
             .actions
@@ -106,9 +126,14 @@ impl Assistant {
             .data
             .instruction(&self.action)?
             .to_string();
-        let mut models = vec![self.model.read(cx).value().trim().to_string()];
+        let (first, second) = self.chosen();
+        let mut models = vec![first.context(tr("请先在设置中添加模型配置"))?.clone()];
         if self.compare {
-            models.push(self.other.read(cx).value().trim().to_string());
+            models.push(
+                second
+                    .context(tr("双模型需要两套不同的配置，请在设置中添加"))?
+                    .clone(),
+            );
         }
         let sql = if self.with_sql {
             let editor = self
@@ -177,6 +202,20 @@ impl Assistant {
 }
 
 impl Workspace {
+    /// Offers the saved models in the assistants that are open.
+    pub(in crate::ui) fn offer_ai_models(&self, cx: &mut Context<Self>) {
+        for studio in self
+            .studio
+            .iter()
+            .chain(self.tools.values().map(|t| &t.tool))
+        {
+            studio.update(cx, |s, cx| {
+                s.assistant.models = self.settings_snapshot.ai.clone();
+                cx.notify();
+            });
+        }
+    }
+
     pub(in crate::ui) fn ask_assistant(
         &mut self,
         preset: Preset,
@@ -246,33 +285,11 @@ impl Studio {
             Ok(draft) => draft,
         };
         let db = self.source();
-        let settings = self.assistant.settings.clone();
         self.run(
             tr("正在整理发送内容"),
-            move |cancel| async move { draft.prepare(&db, settings, &cancel).await },
+            move |cancel| async move { draft.prepare(&db, &cancel).await },
             |s, request, _| {
-                s.assistant.request = Some(Arc::new(request));
-            },
-            cx,
-        );
-    }
-    fn send_assistant(&mut self, cx: &mut Context<Self>) {
-        let Some(request) = self.assistant.request.clone() else {
-            return;
-        };
-        self.run(
-            tr("正在等待模型回复"),
-            move |cancel| async move { request.send(&cancel).await },
-            |s, turn, _| {
-                let success = turn.answers.iter().any(|a| !a.failed);
-                s.assistant.book.lock().append(turn);
-                s.assistant.reset_dialog();
-                if success {
-                    s.assistant.clear_input = true;
-                    s.assistant.action = "自由提问".into();
-                    s.assistant.with_sql = false;
-                    s.picker.set(s.objects.clone(), vec![], 20);
-                }
+                s.assistant.request = Some(request);
             },
             cx,
         );
@@ -411,6 +428,13 @@ impl Studio {
         self.message = None;
         cx.notify();
     }
+    fn open_ai_settings(&self, cx: &mut Context<Self>) {
+        self.handoff(cx, |workspace, w, cx| {
+            workspace.preferences(3, w, cx);
+            Ok(())
+        });
+    }
+
     fn assistant_conversations(&self, compact: bool, cx: &Context<Self>) -> Div {
         let book = self.assistant.book.lock();
         let labels = book
@@ -452,21 +476,9 @@ impl Studio {
             )
             .child(div().flex_1())
             .child(
-                caption(
-                    crate::ai::host_label(&self.assistant.settings.ai_endpoint)
-                        .unwrap_or_else(|_| tr("请设置服务地址").into()),
-                )
-                .truncate(),
-            )
-            .child(
                 tool("assistant-server", I::Settings2, tr("AI 设置"))
                     .disabled(busy)
-                    .on_click(cx.listener(|s, _, _, cx| {
-                        s.handoff(cx, |ws, w, cx| {
-                            ws.preferences(3, w, cx);
-                            Ok(())
-                        });
-                    })),
+                    .on_click(cx.listener(|s, _, _, cx| s.open_ai_settings(cx))),
             )
     }
     fn assistant_actions(&self, cx: &Context<Self>) -> Div {
@@ -601,16 +613,16 @@ impl Studio {
         let body = if sent {
             &entry.turn.sent.content
         } else {
-            &answer.text
+            answer.body()
         };
-        let mut snippets = if answer.failed || sent {
-            vec![]
-        } else {
+        let mut snippets = if answer.is_usable() && !sent {
             crate::ai::sql_suggestions(body)
+        } else {
+            vec![]
         };
         let turns = room.turns.len();
-        let copy = body.clone();
-        let mut select = row()
+        let copy = body.to_owned();
+        let select = row()
             .px_3()
             .h(px(38.))
             .flex_shrink_0()
@@ -659,40 +671,23 @@ impl Studio {
                         s.change_dialog(w, cx);
                     })),
             );
-        if answer.failed {
-            select = select.child(caption(tr("请求失败")).text_color(danger()));
-        }
-        let mut models = row().px_4().gap_2().h(px(38.)).flex_shrink_0();
-        for (index, reply) in entry.turn.answers.iter().enumerate() {
-            let label = reply
-                .model
-                .chars()
-                .take(if compact { 16 } else { 27 })
-                .collect::<String>();
-            let current = shown == index;
-            models = models.child(
-                chip(("ai-model-select", index))
-                    .when(current, |v| v.bg(selected()).text_color(accent()))
-                    .child(glyph(
-                        if reply.failed {
-                            I::TriangleAlert
-                        } else if current {
-                            I::CircleDot
-                        } else {
-                            I::Circle
-                        },
-                        13.,
-                    ))
-                    .child(label)
-                    .on_click(cx.listener(move |s, _, _, cx| {
-                        if s.busy.is_none() {
-                            s.assistant.book.lock().choose(i, index);
-                            s.assistant.show_sent = false;
-                            cx.notify();
-                        }
-                    })),
-            );
-        }
+        let mut models = row()
+            .px_4()
+            .gap_2()
+            .h(px(38.))
+            .flex_shrink_0()
+            .children(answer_tabs(
+                &entry.turn.answers,
+                shown,
+                compact,
+                cx,
+                move |s, index, _| {
+                    if s.busy.is_none() {
+                        s.assistant.book.lock().choose(i, index);
+                        s.assistant.show_sent = false;
+                    }
+                },
+            ));
         models = models.child(div().flex_1()).child(
             icon_btn("ai-copy", I::Copy, tr("复制当前内容")).on_click(
                 cx.listener(move |_, _, _, cx| cx.write_to_clipboard(copy.clone().into())),
@@ -737,6 +732,7 @@ impl Studio {
             .min_h_0()
             .child(select)
             .child(self.assistant.reader(body, w, cx))
+            .children((!sent).then(|| answer_problem(answer)).flatten())
             .child(models)
     }
     fn assistant_composer(&self, empty: bool, compact: bool, cx: &Context<Self>) -> Div {
@@ -845,34 +841,63 @@ impl Studio {
                 row()
                     .h(px(38.))
                     .gap_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(Input::new(&a.model).small().aria_label(tr("模型名称"))),
-                    )
-                    .when(a.compare, |r| {
-                        r.child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(Input::new(&a.other).small().aria_label(tr("第二个模型"))),
-                        )
-                    })
-                    .child(
-                        switch("ai-compare", tr("双模型"), a.compare).on_click(cx.listener(
-                            |s, _, _, cx| {
-                                s.assistant.compare = !s.assistant.compare;
-                                cx.notify()
-                            },
-                        )),
-                    )
+                    .children(self.model_choices(compact, cx))
+                    .child(div().flex_1())
                     .child(
                         action_btn("ai-review", I::Eye, tr("预览发送内容"))
                             .disabled(busy || a.actions.is_none())
                             .on_click(cx.listener(|s, _, _, cx| s.review_assistant(cx))),
                     ),
             )
+    }
+
+    fn model_choices(&self, compact: bool, cx: &Context<Self>) -> Vec<AnyElement> {
+        let a = &self.assistant;
+        let profiles = a.models.profiles();
+        let title = |profile: &Profile| format!("{} · {}", profile.name, profile.host());
+        let width = if compact { 150. } else { 220. };
+        let (first, second) = a.chosen();
+        let Some(first) = first else {
+            return vec![
+                tool("ai-add-model", I::Plus, tr("添加模型配置"))
+                    .disabled(self.busy.is_some())
+                    .on_click(cx.listener(|s, _, _, cx| s.open_ai_settings(cx)))
+                    .into_any_element(),
+            ];
+        };
+        let ids = profiles.iter().map(|p| p.id.clone()).collect::<Vec<_>>();
+        let mut choices = vec![choice(
+            "ai-profile",
+            width,
+            title(first),
+            profiles.iter().map(title).collect(),
+            cx,
+            move |s, i, _, _| s.assistant.first = ids.get(i).cloned(),
+        )];
+        if let Some(second) = second.filter(|_| a.compare) {
+            let others = profiles.iter().filter(|p| p.id != first.id);
+            let ids = others.clone().map(|p| p.id.clone()).collect::<Vec<_>>();
+            choices.push(choice(
+                "ai-second-profile",
+                width,
+                title(second),
+                others.map(title).collect(),
+                cx,
+                move |s, i, _, _| s.assistant.second = ids.get(i).cloned(),
+            ));
+        }
+        if profiles.len() > 1 {
+            choices.push(
+                switch("ai-compare", tr("双模型"), a.compare)
+                    .test_support()
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        s.assistant.compare = !s.assistant.compare;
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+            );
+        }
+        choices
     }
 
     pub(super) fn assistant_body(
@@ -888,19 +913,17 @@ impl Studio {
                 .question
                 .update(cx, |t, cx| t.set_value("", w, cx));
         }
-        if let Some(request) = self.assistant.request.clone() {
+        if let Some(request) = &self.assistant.request {
             let preview = request.preview();
+            let (messages, models) = (request.message_count(), request.receivers.len());
+            let receivers = receivers(request).collect::<Vec<_>>();
             return column()
                 .flex_1()
                 .min_h_0()
                 .child(
                     section()
                         .child(heading(I::ShieldCheck, tr("核对发送内容")))
-                        .child(caption(format!(
-                            "{}  ·  {}",
-                            request.service,
-                            request.models.join("  /  ")
-                        )))
+                        .children(receivers)
                         .child(caption(tr(
                             "请检查 SQL 字面值、表名和历史中是否包含敏感信息。"
                         ))),
@@ -909,10 +932,8 @@ impl Studio {
                 .child(
                     footer()
                         .child(caption(tf!(
-                            "{} 条消息 · {} 个模型",
-                            "{} messages · {} models",
-                            request.messages.len() + 1,
-                            request.models.len()
+                            "{messages} 条消息 · {models} 个模型",
+                            "{messages} messages · {models} models"
                         )))
                         .child(div().flex_1())
                         .child(
@@ -977,7 +998,10 @@ impl Studio {
                     .flex_1()
                     .min_h_0()
                     .child(self.assistant_conversations(compact, cx))
-                    .child(self.assistant_chat(&room, compact, w, cx))
+                    .child(match &self.assistant.live {
+                        Some(live) => self.live_chat(live, compact, cx),
+                        None => self.assistant_chat(&room, compact, w, cx),
+                    })
                     .child(self.assistant_composer(room.turns.is_empty(), compact, cx))
             }
         }

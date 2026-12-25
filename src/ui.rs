@@ -54,6 +54,7 @@ mod lifecycle;
 mod session;
 mod style;
 use session::TabSource;
+mod ai_settings;
 mod batch;
 mod catalog;
 mod chrome;
@@ -73,7 +74,6 @@ mod fields;
 mod grid;
 mod imports;
 mod inspector;
-mod integrations;
 mod links;
 mod metadata;
 mod overlays;
@@ -1381,6 +1381,7 @@ fn format_rows_copy_into_with_schema(
 pub struct Workspace {
     fields: fields::Fields,
     settings_snapshot: crate::config::settings::AppSettings,
+    ai_panel: Entity<ai_settings::AiPanel>,
     about: preferences::about::State,
     configs: Vec<ConnectionConfig>,
     collapsed_connection_folders: BTreeSet<String>,
@@ -1590,6 +1591,17 @@ impl Workspace {
         // Load small local configuration before the first frame. Deferring this
         // to an async task can leave GPUI parked on the loading view on startup.
         let settings_snapshot = settings.clone();
+        let runtime = Arc::new(runtime);
+        let ai_panel = {
+            let (saved, runtime) = (settings.ai.clone(), runtime.clone());
+            cx.new(|cx| ai_settings::AiPanel::new(saved, runtime, window, cx))
+        };
+        cx.subscribe(&ai_panel, |s, _, changed: &ai_settings::Changed, cx| {
+            s.settings_snapshot.ai = changed.0.clone();
+            s.offer_ai_models(cx);
+            cx.notify();
+        })
+        .detach();
         let perf_scroll_config = crate::perf_harness::scroll_config();
 
         let mut configs = connection::load_connections().unwrap_or_default();
@@ -1618,11 +1630,12 @@ impl Workspace {
         Self {
             fields: fields::Fields::new(&settings, &editor_font_family, window, cx),
             settings_snapshot,
+            ai_panel,
             about: preferences::about::State::default(),
             configs,
             collapsed_connection_folders: BTreeSet::new(),
             active: None,
-            runtime: Arc::new(runtime),
+            runtime,
             job_hub: crate::studio::jobs::Hub::default(),
             copied_table: None,
             plugin_manager: None,

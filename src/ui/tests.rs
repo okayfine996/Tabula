@@ -25,6 +25,8 @@ use rusqlite::Connection;
 use tempfile::TempDir;
 use tokio::sync::Mutex;
 
+mod assistant;
+
 use super::{ShowAbout, Workspace, initialize_theme, plugins::PLUGIN_PANEL};
 use crate::{
     bind_workspace_keys,
@@ -126,6 +128,7 @@ impl App {
                 return Ok(());
             }
             sleep(Duration::from_millis(10));
+            cx.executor().advance_clock(Duration::from_millis(10));
         }
         let notice = self.notice(cx);
         let shown = self.act(cx, |window, _| {
