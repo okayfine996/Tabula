@@ -1,6 +1,6 @@
 # Survey: AI 助手模式和 Agent 模式怎么做成产品
 
-状态：完成 · 日期：2026-12-25 · 相关：[DBX 研究](study-dbx-database-and-ai.md)
+状态：完成 · 日期：2026-12-25 · 相关：[DBX 研究](study-dbx-database-and-ai.md)、[PRD](../../specs/ai-modes-prd.md)
 
 **问题**：Tabula 准备提供两种 AI 模式，一种是融入现有操作的助手，一种是对话式 Agent。两者各解决什么问题，界面、权限和交付顺序应该怎么定？
 
