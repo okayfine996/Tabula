@@ -425,7 +425,7 @@ pub struct Receiver {
 }
 
 /// Adds the key. It is read for each request, because it may have changed in the meantime.
-async fn service(target: &Target) -> Result<Service> {
+pub async fn service(target: &Target) -> Result<Service> {
     let key = match target.account.clone() {
         None => None,
         Some(account) => {
@@ -437,7 +437,7 @@ async fn service(target: &Target) -> Result<Service> {
     Service::new(target.endpoint.clone(), target.model.clone(), key)
 }
 
-fn engine(kind: &DatabaseKind) -> Result<&'static str> {
+pub fn engine(kind: &DatabaseKind) -> Result<&'static str> {
     let info = kind.info();
     match info.model {
         DataModel::Relational | DataModel::Analytical => Ok(info.name),
@@ -582,7 +582,7 @@ impl Request {
         self.outbound.transcript()
     }
     pub fn message_count(&self) -> usize {
-        self.outbound.messages().len() + 1
+        self.outbound.items().len() + 1
     }
     /// The turn before any news has arrived.
     ///
@@ -593,12 +593,7 @@ impl Request {
             structures: self.structures.clone(),
             reviews: self.receivers.iter().map(|_| OnceLock::new()).collect(),
             question: self.question.clone(),
-            sent: self
-                .outbound
-                .messages()
-                .last()
-                .context(tr("请核对发送内容"))?
-                .clone(),
+            sent: self.outbound.question().context(tr("请核对发送内容"))?,
             answers: self
                 .receivers
                 .iter()

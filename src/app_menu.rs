@@ -42,6 +42,7 @@ pub fn refresh(cx: &App) {
         Menu::new(label("menu.file")).items([
             Item::action(label("menu.new_connection"), ui::NewConnection),
             Item::action(label("menu.new_query"), ui::NewQuery),
+            Item::action(label("menu.new_agent"), ui::NewAgent),
             Item::action(label("menu.open_script"), ui::OpenScript),
             Item::action(label("menu.save_or_commit"), ui::CommitGridChanges),
             Item::separator(),

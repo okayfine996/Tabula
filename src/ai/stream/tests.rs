@@ -1,10 +1,15 @@
+use anyhow::Context;
+use serde_json::{Value, json};
+
 use super::{
     super::{
+        endpoint::Provider,
         outbound::{Part, PartSource, Role},
         testing::{Received, Step, answer, finish, head, reply, serve, text},
     },
     *,
 };
+use crate::ai::wire::ANTHROPIC_MAX_TOKENS;
 
 const CHAT: &str = include_str!("../testdata/chat.sse");
 const ANTHROPIC: &str = include_str!("../testdata/anthropic.sse");
@@ -47,10 +52,10 @@ async fn run(
         (text, active)
     };
     let (end, (text, active)) = tokio::join!(
-        stream_within(limits, service, &outbound, events, stop),
+        converse_within(limits, service, &outbound, events, stop),
         collect
     );
-    (text, active, end)
+    (text, active, end.map(|reply| reply.finish))
 }
 
 const LIMITS: Limits = Limits {
@@ -72,12 +77,12 @@ fn sent(text: &str) -> Vec<Step> {
 
 /// Reads a whole sample without a connection.
 fn parse(provider: Provider, sample: &str) -> Result<(String, Option<Finish>)> {
-    let mut text = String::new();
+    let (mut text, mut reader) = (String::new(), Reader::new(provider));
     for data in Decoder::default()
         .push(sample.as_bytes())
         .map_err(|_| anyhow!("too large"))?
     {
-        let piece = event(provider, &data)?;
+        let piece = reader.event(&data)?;
         text.push_str(&piece.text.unwrap_or_default());
         if piece.finish.is_some() {
             return Ok((text, piece.finish));
@@ -120,7 +125,14 @@ fn test_should_write_the_anthropic_format() -> Result<()> {
     assert_eq!(body["system"], "system");
     assert_eq!(body["stream"], true);
     assert_eq!(body["max_tokens"], ANTHROPIC_MAX_TOKENS);
-    assert_eq!(body["messages"], json!(outbound()?.messages()));
+    assert_eq!(
+        body["messages"],
+        json!([
+            {"role": "user", "content": "earlier"},
+            {"role": "assistant", "content": "earlier"},
+            {"role": "user", "content": "why?"},
+        ])
+    );
     assert!(!format!("{service:?}").contains("test-key"));
     Ok(())
 }
@@ -282,7 +294,7 @@ async fn test_should_accept_a_service_that_does_not_stream() -> Result<()> {
     }
     let body = br#"{"content":[{"type":"thinking","thinking":"x"},{"type":"text","text":"a"},{"type":"text","text":"b"}],"stop_reason":"max_tokens"}"#;
     assert_eq!(
-        whole_reply(Provider::Anthropic, body)?,
+        Reader::new(Provider::Anthropic).whole(body)?,
         Piece {
             text: Some("a\nb".into()),
             finish: Some(Finish::Limit),
@@ -375,10 +387,8 @@ fn test_should_require_a_key_for_a_remote_service() {
 
 #[test]
 fn test_should_read_the_usage_that_a_service_reports() -> Result<()> {
-    let chat = event(
-        Provider::ChatCompletions,
-        r#"{"choices":[],"usage":{"prompt_tokens":7,"completion_tokens":3}}"#,
-    )?;
+    let chat = Reader::new(Provider::ChatCompletions)
+        .event(r#"{"choices":[],"usage":{"prompt_tokens":7,"completion_tokens":3}}"#)?;
     let (input, output) = (Some(7), Some(3));
     assert_eq!(chat.usage, Usage { input, output });
     let mut usage = Usage::default();
@@ -386,10 +396,10 @@ fn test_should_read_the_usage_that_a_service_reports() -> Result<()> {
         r#"{"type":"message_start","message":{"usage":{"input_tokens":5,"cache_read_input_tokens":2,"output_tokens":1}}}"#,
         r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}"#,
     ] {
-        usage.update(event(Provider::Anthropic, data)?.usage);
+        usage.update(Reader::new(Provider::Anthropic).event(data)?.usage);
     }
     assert_eq!(usage, Usage { input, output });
-    let none = event(Provider::ChatCompletions, r#"{"choices":[],"usage":null}"#)?;
+    let none = Reader::new(Provider::ChatCompletions).event(r#"{"choices":[],"usage":null}"#)?;
     assert!(none.usage.is_empty());
     Ok(())
 }

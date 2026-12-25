@@ -6,6 +6,7 @@ use regex::Regex;
 use serde::Serialize;
 use thiserror::Error;
 
+use super::tools::{Call, Original, Tool};
 use crate::{
     engine::redis::driver::draft_has_credentials,
     i18n::{tf, tr},
@@ -40,6 +41,41 @@ pub struct Message {
     pub content: String,
 }
 
+/// A message that is not checked yet.
+#[derive(Clone, Debug)]
+pub enum Say {
+    User(Vec<Part>),
+    /// A reply of the model, with the tools that it asked for.
+    Assistant {
+        text: Vec<Part>,
+        calls: Vec<Call>,
+        original: Option<Original>,
+    },
+    /// The results of the calls in the message before, each with the id of its call.
+    Results(Vec<(String, Part)>),
+}
+
+impl Say {
+    fn parts(&self) -> Vec<&Part> {
+        match self {
+            Self::User(parts) | Self::Assistant { text: parts, .. } => parts.iter().collect(),
+            Self::Results(results) => results.iter().map(|(_, part)| part).collect(),
+        }
+    }
+}
+
+/// A checked message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Item {
+    User(String),
+    Assistant {
+        text: String,
+        calls: Vec<Call>,
+        original: Option<Original>,
+    },
+    Results(Vec<(String, String)>),
+}
+
 /// Where a part of a message comes from, to tell the user what to change.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PartSource {
@@ -55,6 +91,8 @@ pub enum PartSource {
     Plan,
     /// The message with this number, counted from 1.
     History(usize),
+    /// What a step of the agent returned.
+    Step(String),
 }
 
 impl PartSource {
@@ -76,6 +114,7 @@ impl fmt::Display for PartSource {
             Self::Plan => f.write_str(tr("执行计划")),
             Self::Table(name) => f.write_str(&tf!("表 {name} 的结构", "The structure of {name}")),
             Self::History(n) => f.write_str(&tf!("对话历史第 {n} 条", "History message {n}")),
+            Self::Step(name) => f.write_str(&tf!("步骤“{name}”的结果", "The result of “{name}”")),
         }
     }
 }
@@ -108,7 +147,7 @@ impl Part {
     }
 
     /// The first line that may hold a credential, counted from 1.
-    fn credential_line(&self) -> Option<usize> {
+    pub fn credential_line(&self) -> Option<usize> {
         credential_line(&self.text, self.source.may_hold_commands())
     }
 }
@@ -131,7 +170,8 @@ pub enum OutboundError {
 #[derive(Clone, PartialEq, Eq)]
 pub struct Outbound {
     system: String,
-    messages: Vec<Message>,
+    tools: Vec<Tool>,
+    items: Vec<Item>,
     /// Where the parts come from.
     sources: Vec<PartSource>,
 }
@@ -143,8 +183,28 @@ impl Outbound {
     /// Returns an error if a part may hold a credential, if the text is longer than 64,000
     /// characters or if the last message is empty.
     pub fn check(system: String, messages: Vec<(Role, Vec<Part>)>) -> Result<Self, OutboundError> {
+        let says = messages.into_iter().map(|(role, parts)| match role {
+            Role::User => Say::User(parts),
+            Role::Assistant => Say::Assistant {
+                text: parts,
+                calls: Vec::new(),
+                original: None,
+            },
+        });
+        Self::converse(system, Vec::new(), says.collect())
+    }
+
+    /// Checks a conversation in which the model can ask for tools.
+    ///
+    /// # Errors
+    /// The same as [`Outbound::check`].
+    pub fn converse(
+        system: String,
+        tools: Vec<Tool>,
+        says: Vec<Say>,
+    ) -> Result<Self, OutboundError> {
         let system = Part::new(PartSource::System, system);
-        for part in std::iter::once(&system).chain(messages.iter().flat_map(|(_, parts)| parts)) {
+        for part in std::iter::once(&system).chain(says.iter().flat_map(Say::parts)) {
             if let Some(line) = part.credential_line() {
                 return Err(OutboundError::Credential {
                     part: part.source.clone(),
@@ -152,48 +212,80 @@ impl Outbound {
                 });
             }
         }
-        let sources = messages
+        for (number, say) in (1..).zip(&says) {
+            if let Say::Assistant { calls, .. } = say
+                && calls
+                    .iter()
+                    .any(|call| credential_line(&call.arguments, false).is_some())
+            {
+                return Err(OutboundError::Credential {
+                    part: PartSource::History(number),
+                    line: 1,
+                });
+            }
+        }
+        let sources = says
             .iter()
-            .flat_map(|(_, parts)| parts)
+            .flat_map(Say::parts)
             .map(|part| part.source.clone())
             .collect();
-        let messages = messages
-            .into_iter()
-            .map(|(role, parts)| Message {
-                role,
-                content: parts
-                    .iter()
-                    .flat_map(|part| [part.heading, part.text.as_str()])
-                    .collect(),
-            })
-            .collect::<Vec<_>>();
-        if messages.last().is_none_or(|m| m.content.trim().is_empty()) {
+        let items = says.into_iter().map(Item::from).collect::<Vec<_>>();
+        let empty = match items.last() {
+            Some(Item::User(text) | Item::Assistant { text, .. }) => text.trim().is_empty(),
+            Some(Item::Results(results)) => results.is_empty(),
+            None => true,
+        };
+        if empty {
             return Err(OutboundError::Empty);
         }
-        let length = messages
-            .iter()
-            .map(|m| m.content.chars().count())
-            .sum::<usize>()
-            + system.text.chars().count();
-        if length > MAX_CHARS {
+        let checked = Self {
+            system: system.text,
+            tools,
+            items,
+            sources,
+        };
+        if checked.chars() > MAX_CHARS {
             return Err(OutboundError::TooLong);
         }
-        Ok(Self {
-            system: system.text,
-            messages,
-            sources,
-        })
+        Ok(checked)
     }
 
     /// Everything that is sent, for the user to read.
     pub fn transcript(&self) -> String {
         let mut text = tf!("系统指令\n{}", "System instructions\n{}", self.system);
-        for message in &self.messages {
-            text.push_str(match message.role {
-                Role::User => tr("\n\n用户\n"),
-                Role::Assistant => tr("\n\n助手\n"),
-            });
-            text.push_str(&message.content);
+        if !self.tools.is_empty() {
+            text.push_str(tr("\n\n可用工具"));
+            for tool in &self.tools {
+                text.push_str(&format!("\n{}: {}", tool.name, tool.description));
+            }
+        }
+        for item in &self.items {
+            match item {
+                Item::User(content) => {
+                    text.push_str(tr("\n\n用户\n"));
+                    text.push_str(content);
+                }
+                Item::Assistant {
+                    text: content,
+                    calls,
+                    original,
+                } => {
+                    text.push_str(tr("\n\n助手\n"));
+                    text.push_str(content);
+                    for call in calls {
+                        text.push_str(&format!("\n{} {}", call.name, call.sent_arguments()));
+                    }
+                    if original.is_some() {
+                        text.push_str(tr("\n（此回复附带的服务数据原样送回）"));
+                    }
+                }
+                Item::Results(results) => {
+                    for (_, content) in results {
+                        text.push_str(tr("\n\n步骤结果\n"));
+                        text.push_str(content);
+                    }
+                }
+            }
         }
         text
     }
@@ -202,13 +294,17 @@ impl Outbound {
     /// the structure of a table. Instructions that come with the app are left out.
     pub fn contents(&self) -> Vec<String> {
         let mut contents = Vec::new();
-        let mut history = 0_usize;
+        let (mut history, mut steps) = (0_usize, 0_usize);
         for source in &self.sources {
             match source {
                 PartSource::System | PartSource::Instruction => {}
                 PartSource::History(_) => history += 1,
+                PartSource::Step(_) => steps += 1,
                 source => contents.push(source.to_string()),
             }
+        }
+        if steps > 0 {
+            contents.push(tf!("{steps} 个步骤的结果", "Results of steps ({steps})"));
         }
         if history > 0 {
             contents.push(tf!("{history} 条对话历史", "History messages ({history})"));
@@ -217,23 +313,85 @@ impl Outbound {
     }
 
     pub(super) fn chars(&self) -> usize {
-        let messages = self.messages.iter().map(|m| m.content.chars().count());
-        messages.sum::<usize>() + self.system.chars().count()
+        let tools = self.tools.iter().map(|tool| {
+            tool.name.len() + tool.description.chars().count() + tool.arguments.to_string().len()
+        });
+        let items = self.items.iter().map(Item::chars);
+        self.system.chars().count() + tools.chain(items).sum::<usize>()
     }
 
     pub fn system(&self) -> &str {
         &self.system
     }
 
-    pub fn messages(&self) -> &[Message] {
-        &self.messages
+    pub fn tools(&self) -> &[Tool] {
+        &self.tools
+    }
+
+    pub fn items(&self) -> &[Item] {
+        &self.items
+    }
+
+    /// The question as it is sent, if the last message is one.
+    pub fn question(&self) -> Option<Message> {
+        match self.items.last()? {
+            Item::User(content) => Some(Message {
+                role: Role::User,
+                content: content.clone(),
+            }),
+            Item::Assistant { .. } | Item::Results(_) => None,
+        }
+    }
+}
+
+fn join(parts: &[Part]) -> String {
+    parts
+        .iter()
+        .flat_map(|part| [part.heading, part.text.as_str()])
+        .collect()
+}
+
+impl From<Say> for Item {
+    fn from(say: Say) -> Self {
+        match say {
+            Say::User(parts) => Self::User(join(&parts)),
+            Say::Assistant {
+                text,
+                calls,
+                original,
+            } => Self::Assistant {
+                text: join(&text),
+                calls,
+                original,
+            },
+            Say::Results(results) => Self::Results(
+                results
+                    .into_iter()
+                    .map(|(id, part)| (id, join(&[part])))
+                    .collect(),
+            ),
+        }
+    }
+}
+
+impl Item {
+    fn chars(&self) -> usize {
+        match self {
+            Self::User(text) => text.chars().count(),
+            // The thoughts in the original come from the service, which limits them itself.
+            Self::Assistant { text, calls, .. } => {
+                let calls = calls.iter().map(|call| call.arguments.chars().count());
+                text.chars().count() + calls.sum::<usize>()
+            }
+            Self::Results(results) => results.iter().map(|(_, text)| text.chars().count()).sum(),
+        }
     }
 }
 
 impl fmt::Debug for Outbound {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Outbound")
-            .field("messages", &self.messages.len())
+            .field("items", &self.items.len())
             .finish_non_exhaustive()
     }
 }
@@ -351,7 +509,7 @@ mod tests {
             Outbound::check("ab".into(), vec![(Role::User, parts)])
         };
         let sent = ask("this".into())?;
-        assert_eq!(sent.messages()[0].content, "do\n\nthis");
+        assert_eq!(sent.items(), [Item::User("do\n\nthis".into())]);
         assert!(!format!("{sent:?}").contains("this"));
         assert!(ask("好".repeat(MAX_CHARS - 6)).is_ok());
         assert_eq!(

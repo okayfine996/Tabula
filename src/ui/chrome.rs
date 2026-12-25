@@ -428,6 +428,21 @@ impl Workspace {
                     )
                 },
             )
+            .when(self.offers_ai(), |bar| {
+                bar.child(
+                    (if compact {
+                        icon_btn("workspace-agent", I::Bot, tr("新建 Agent 对话"))
+                    } else {
+                        tool("workspace-agent", I::Bot, "Agent")
+                    })
+                    .tooltip(tf!(
+                        "新建 Agent 对话  {}",
+                        "New agent conversation  {}",
+                        self.shortcut_hint("new_agent", cx)
+                    ))
+                    .on_click(cx.listener(|s, _, w, cx| s.open_agent(None, w, cx))),
+                )
+            })
             .child(
                 tool("workspace-new-query", I::Plus, tr("新建查询"))
                     .tooltip(tf!(

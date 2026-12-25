@@ -4,9 +4,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Result, anyhow, bail, ensure};
 use reqwest::{Client, Response, StatusCode, redirect::Policy};
-use serde_json::{Value, json};
 use tokio::{sync::mpsc, time::timeout};
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
@@ -17,12 +16,12 @@ use super::{
     journal::{Entry, Usage},
     outbound::Outbound,
     sse::Decoder,
+    tools::{Call, Original},
+    wire::{Piece, Reader, body},
 };
 use crate::i18n::{tf, tr};
 
 const ANTHROPIC_VERSION: &str = "2023-06-01";
-/// Thinking counts towards this limit, and current models think unless told not to.
-const ANTHROPIC_MAX_TOKENS: u32 = 16_000;
 const MAX_TEXT_BYTES: usize = 1024 * 1024;
 /// The format wraps every few characters in an object, so the reply is far larger than its text.
 const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
@@ -79,6 +78,11 @@ impl Service {
         })
     }
 
+    /// The address and the model, for telling whether two services are the same receiver.
+    pub fn receiver(&self) -> (String, String) {
+        (self.endpoint.label(), self.model.as_str().to_owned())
+    }
+
     fn secret(&self) -> Option<&str> {
         self.key.as_ref().map(|key| key.trim())
     }
@@ -128,6 +132,29 @@ impl Finish {
     }
 }
 
+/// A reply that ended.
+#[derive(Debug)]
+pub struct Reply {
+    pub finish: Finish,
+    /// The tools that a complete reply asks for. An incomplete one asks for none, because its
+    /// last call can be cut off.
+    pub calls: Vec<Call>,
+    /// A complete reply as the service wants it back.
+    pub original: Option<Original>,
+    pub usage: Usage,
+}
+
+impl From<Finish> for Reply {
+    fn from(finish: Finish) -> Self {
+        Self {
+            finish,
+            calls: Vec::new(),
+            original: None,
+            usage: Usage::default(),
+        }
+    }
+}
+
 /// Sends `outbound` once and passes the text on through `events`.
 ///
 /// It never sends again by itself, because a second request costs money and repeats text.
@@ -141,30 +168,57 @@ pub async fn stream(
     events: mpsc::Sender<Event>,
     stop: &CancellationToken,
 ) -> Result<Finish> {
-    stream_within(
-        Limits::of(&service.endpoint),
-        service,
-        outbound,
-        events,
-        stop,
-    )
-    .await
+    Ok(converse(service, outbound, events, stop).await?.finish)
+}
+
+/// The same as [`stream()`], for a request that offers tools.
+///
+/// # Errors
+/// The same as [`stream()`].
+pub async fn converse(
+    service: &Service,
+    outbound: &Outbound,
+    events: mpsc::Sender<Event>,
+    stop: &CancellationToken,
+) -> Result<Reply> {
+    let limits = Limits::of(&service.endpoint);
+    converse_within(limits, service, outbound, events, stop).await
 }
 
 /// Sends the request and keeps a record of it.
-async fn stream_within(
+async fn converse_within(
     limits: Limits,
     service: &Service,
     outbound: &Outbound,
     events: mpsc::Sender<Event>,
     stop: &CancellationToken,
-) -> Result<Finish> {
+) -> Result<Reply> {
     if stop.is_cancelled() {
-        return Ok(Finish::Stopped);
+        return Ok(Finish::Stopped.into());
     }
     let entry = Entry::begin(service.endpoint.label(), service.model.as_str(), outbound);
-    let result = exchange(limits, service, outbound, events, stop, &entry).await;
-    entry.end(&result);
+    let mut sink = Sink {
+        entry: &entry,
+        reader: Reader::new(service.endpoint.provider),
+        usage: Usage::default(),
+        events,
+        started: Instant::now(),
+        bytes: 0,
+        has_text: false,
+    };
+    let result = exchange(limits, service, outbound, &mut sink, stop).await;
+    let (reader, usage) = (sink.reader, sink.usage);
+    let result = result.and_then(|finish| {
+        let mut reply = Reply::from(finish);
+        reply.usage = usage;
+        if reply.finish == Finish::Complete {
+            let (calls, original) = reader.finish()?;
+            reply.calls = calls;
+            reply.original = Some(original);
+        }
+        Ok(reply)
+    });
+    entry.end(result.as_ref().map(|reply| &reply.finish));
     result
 }
 
@@ -172,27 +226,21 @@ async fn exchange(
     limits: Limits,
     service: &Service,
     outbound: &Outbound,
-    events: mpsc::Sender<Event>,
+    sink: &mut Sink<'_>,
     stop: &CancellationToken,
-    entry: &Entry,
 ) -> Result<Finish> {
-    let mut sink = Sink {
-        entry,
-        events,
-        started: Instant::now(),
-        bytes: 0,
-        has_text: false,
-    };
     let ended = tokio::select! {
         biased;
         () = stop.cancelled() => return Ok(Finish::Stopped),
-        ended = timeout(limits.total, receive(limits, service, outbound, &mut sink)) => {
+        ended = timeout(limits.total, receive(limits, service, outbound, sink)) => {
             ended.unwrap_or_else(|_| Err(too_slow(service)))
         }
     };
     debug!(elapsed = ?sink.started.elapsed(), bytes = sink.bytes, "AI reply ended");
     match ended {
-        Ok(Finish::Complete) if !sink.has_text => bail!(tr("模型没有返回可用内容")),
+        Ok(Finish::Complete) if !sink.has_text && !sink.reader.has_calls() => {
+            bail!(tr("模型没有返回可用内容"))
+        }
         Ok(Finish::Interrupted(reason)) if !sink.has_text => bail!(reason),
         Err(error) if sink.has_text => Ok(Finish::Interrupted(error.to_string())),
         ended => ended,
@@ -233,6 +281,8 @@ pub async fn complete(
 /// Counts the text and hands it to the reader.
 struct Sink<'a> {
     entry: &'a Entry,
+    reader: Reader,
+    usage: Usage,
     events: mpsc::Sender<Event>,
     started: Instant,
     bytes: usize,
@@ -243,6 +293,7 @@ impl Sink<'_> {
     /// Returns how the reply ends early, if it does.
     async fn take(&mut self, piece: Piece) -> Result<Option<Finish>> {
         if !piece.usage.is_empty() {
+            self.usage.update(piece.usage);
             self.entry.usage(piece.usage);
         }
         let event = match piece.text {
@@ -264,14 +315,6 @@ impl Sink<'_> {
     }
 }
 
-/// What one event of either format means.
-#[derive(Debug, Default, PartialEq, Eq)]
-struct Piece {
-    text: Option<String>,
-    finish: Option<Finish>,
-    usage: Usage,
-}
-
 async fn receive(
     limits: Limits,
     service: &Service,
@@ -288,14 +331,13 @@ async fn receive(
         // Some gateways echo the request, including its authorization header.
         return Err(status_error(status));
     }
-    let provider = service.endpoint.provider;
     let mut decoder = Decoder::default();
     let mut size = 0_usize;
     while let Some(chunk) = next(limits, service, &mut response).await? {
         // A service that ignores `stream` sends one object. Events never start with a brace.
         if size == 0 && chunk.trim_ascii_start().first() == Some(&b'{') {
             let body = rest(limits, service, &mut response, chunk).await?;
-            let piece = whole_reply(provider, &body)?;
+            let piece = sink.reader.whole(&body)?;
             let finish = piece.finish.clone();
             return Ok(sink
                 .take(piece)
@@ -309,9 +351,10 @@ async fn receive(
             .push(&chunk)
             .map_err(|_| anyhow!(tr("模型回复过大")))?;
         for data in decoded {
-            if let Some(finish) = sink.take(event(provider, &data)?).await? {
+            let piece = sink.reader.event(&data)?;
+            if let Some(finish) = sink.take(piece).await? {
                 if service.endpoint.reports_usage_on_request() {
-                    let rest = late_usage(&mut response, &mut decoder, sink.entry);
+                    let rest = late_usage(&mut response, &mut decoder, sink);
                     // The reply is complete without it.
                     let _ = timeout(USAGE_LIMIT, rest).await;
                 }
@@ -319,23 +362,28 @@ async fn receive(
             }
         }
     }
-    if let Some(data) = decoder.finish()
-        && let Some(finish) = sink.take(event(provider, &data)?).await?
-    {
-        return Ok(finish);
+    if let Some(data) = decoder.finish() {
+        let piece = sink.reader.event(&data)?;
+        if let Some(finish) = sink.take(piece).await? {
+            return Ok(finish);
+        }
     }
     Ok(Finish::Interrupted(tr("连接提前结束").to_owned()))
 }
 
 /// Reads the event with the usage, which comes after the one that ends the text.
-async fn late_usage(response: &mut Response, decoder: &mut Decoder, entry: &Entry) {
+async fn late_usage(response: &mut Response, decoder: &mut Decoder, sink: &mut Sink<'_>) {
     while let Ok(Some(chunk)) = response.chunk().await {
         let Ok(events) = decoder.push(&chunk) else {
             return;
         };
         for data in events {
-            match event(Provider::ChatCompletions, &data) {
-                Ok(piece) if !piece.usage.is_empty() => return entry.usage(piece.usage),
+            match sink.reader.event(&data) {
+                Ok(piece) if !piece.usage.is_empty() => {
+                    sink.usage.update(piece.usage);
+                    sink.entry.usage(piece.usage);
+                    return;
+                }
                 Ok(Piece { finish: None, .. }) => {}
                 _ => return,
             }
@@ -396,177 +444,9 @@ pub(super) fn authorize(
 
 fn request(service: &Service, outbound: &Outbound) -> Result<reqwest::RequestBuilder> {
     let endpoint = &service.endpoint;
-    let model = service.model.as_str();
-    let body = match endpoint.provider {
-        Provider::ChatCompletions => {
-            let mut messages = vec![json!({"role": "system", "content": outbound.system()})];
-            messages.extend(outbound.messages().iter().map(|message| json!(message)));
-            let mut body = json!({"model": model, "stream": true, "messages": messages});
-            // Other services can refuse a request with a field that they do not know.
-            if endpoint.reports_usage_on_request() {
-                body["stream_options"] = json!({"include_usage": true});
-            }
-            body
-        }
-        Provider::Anthropic => json!({
-            "model": model,
-            "stream": true,
-            "max_tokens": ANTHROPIC_MAX_TOKENS,
-            "system": outbound.system(),
-            "messages": outbound.messages(),
-        }),
-    };
+    let body = body(endpoint, service.model.as_str(), outbound);
     let request = client(endpoint)?.post(endpoint.url.clone()).json(&body);
     Ok(authorize(endpoint.provider, request, service.secret()))
-}
-
-fn event(provider: Provider, data: &str) -> Result<Piece> {
-    if provider == Provider::ChatCompletions && data.trim() == "[DONE]" {
-        return Ok(Piece {
-            finish: Some(Finish::Complete),
-            ..Piece::default()
-        });
-    }
-    if data.trim().is_empty() {
-        return Ok(Piece::default());
-    }
-    let value: Value = serde_json::from_str(data).context(tr("AI 服务返回的 JSON 无效"))?;
-    check_error(&value)?;
-    Ok(match provider {
-        Provider::ChatCompletions => Piece {
-            text: text_at(&value, "/choices/0/delta/content"),
-            finish: chat_finish(&value),
-            usage: chat_usage(&value),
-        },
-        Provider::Anthropic => anthropic_event(&value),
-    })
-}
-
-fn anthropic_event(value: &Value) -> Piece {
-    let text = match value.get("type").and_then(Value::as_str) {
-        // Text blocks follow each other without a separator.
-        Some("content_block_start")
-            if value.pointer("/content_block/type").and_then(Value::as_str) == Some("text")
-                && value.get("index").and_then(Value::as_u64) > Some(0) =>
-        {
-            let start = text_at(value, "/content_block/text").unwrap_or_default();
-            Some(format!("\n{start}"))
-        }
-        Some("content_block_delta") => text_at(value, "/delta/text"),
-        _ => None,
-    };
-    Piece {
-        text,
-        finish: value
-            .pointer("/delta/stop_reason")
-            .and_then(Value::as_str)
-            .map(anthropic_finish),
-        // The first event counts the input, the last one the output.
-        usage: value
-            .pointer("/message/usage")
-            .or_else(|| value.get("usage"))
-            .map(anthropic_usage)
-            .unwrap_or_default(),
-    }
-}
-
-fn chat_usage(value: &Value) -> Usage {
-    let count = |name: &str| value.get("usage")?.get(name)?.as_u64();
-    Usage {
-        input: count("prompt_tokens"),
-        output: count("completion_tokens"),
-    }
-}
-
-/// Text that comes from the cache of the service is counted apart, but it was sent too.
-fn anthropic_usage(usage: &Value) -> Usage {
-    let count = |name: &str| usage.get(name).and_then(Value::as_u64);
-    let cached = ["cache_read_input_tokens", "cache_creation_input_tokens"]
-        .iter()
-        .filter_map(|name| count(name))
-        .fold(0_u64, u64::saturating_add);
-    Usage {
-        input: count("input_tokens").map(|input| input.saturating_add(cached)),
-        output: count("output_tokens"),
-    }
-}
-
-/// Reads a reply that came as one object.
-fn whole_reply(provider: Provider, body: &[u8]) -> Result<Piece> {
-    let value: Value = serde_json::from_slice(body).context(tr("AI 服务返回的 JSON 无效"))?;
-    check_error(&value)?;
-    let (text, finish, usage) = match provider {
-        Provider::ChatCompletions => (
-            text_at(&value, "/choices/0/message/content"),
-            chat_finish(&value),
-            chat_usage(&value),
-        ),
-        Provider::Anthropic => (
-            value
-                .get("content")
-                .and_then(Value::as_array)
-                .map(|blocks| {
-                    blocks
-                        .iter()
-                        .filter_map(|block| text_at(block, "/text"))
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                }),
-            value
-                .get("stop_reason")
-                .and_then(Value::as_str)
-                .map(anthropic_finish),
-            value.get("usage").map(anthropic_usage).unwrap_or_default(),
-        ),
-    };
-    Ok(Piece {
-        text,
-        finish,
-        usage,
-    })
-}
-
-fn text_at(value: &Value, pointer: &str) -> Option<String> {
-    value
-        .pointer(pointer)
-        .and_then(Value::as_str)
-        .filter(|text| !text.is_empty())
-        .map(str::to_owned)
-}
-
-fn chat_finish(value: &Value) -> Option<Finish> {
-    Some(match text_at(value, "/choices/0/finish_reason")?.as_str() {
-        "stop" => Finish::Complete,
-        "length" => Finish::Limit,
-        "content_filter" => Finish::Refused,
-        _ => unknown_finish(),
-    })
-}
-
-fn anthropic_finish(reason: &str) -> Finish {
-    match reason {
-        "end_turn" | "stop_sequence" => Finish::Complete,
-        "max_tokens" | "model_context_window_exceeded" => Finish::Limit,
-        "refusal" => Finish::Refused,
-        _ => unknown_finish(),
-    }
-}
-
-fn unknown_finish() -> Finish {
-    Finish::Interrupted(tr("服务没有说明结束原因").to_owned())
-}
-
-/// Fails if the service reports an error inside a successful response. Only the kind of error is
-/// used, because the message can repeat the request.
-fn check_error(value: &Value) -> Result<()> {
-    let Some(error) = value.get("error").filter(|error| !error.is_null()) else {
-        return Ok(());
-    };
-    bail!(match error.get("type").and_then(Value::as_str) {
-        Some("overloaded_error") => tr("AI 服务繁忙，请稍后重试"),
-        Some("rate_limit_error") => tr("请求过多或额度不足，请稍后重试"),
-        _ => tr("AI 服务报告了错误"),
-    })
 }
 
 fn status_error(status: StatusCode) -> anyhow::Error {

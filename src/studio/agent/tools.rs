@@ -1,0 +1,346 @@
+//! What the model can ask for, and what it gets back.
+use std::fmt::Write as _;
+
+use anyhow::{Context, Result, ensure};
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+
+use super::{permission::Operation, session::Open};
+use crate::{
+    ai::{Call, Tool},
+    config::connection::DatabaseKind,
+    db::{
+        explain::{explain_sql, render_plan},
+        schema::TableSchema,
+    },
+    i18n::{tf, tr},
+};
+
+const MAX_TABLES: usize = 10;
+const MAX_NAMES: usize = 500;
+const MAX_COLUMNS: usize = 200;
+const MAX_COMMENT: usize = 200;
+/// The longest name that a tool accepts, in bytes.
+const MAX_NAME: usize = 512;
+const MAX_SQL: usize = 32 * 1024;
+/// The longest result, in characters.
+const MAX_RESULT: usize = 12_000;
+
+/// A call with checked arguments.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Request {
+    Databases,
+    Tables { filter: String },
+    Describe { tables: Vec<String> },
+    Explain { sql: String },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Nothing {}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Filter {
+    #[serde(default)]
+    filter: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Tables {
+    tables: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Sql {
+    sql: String,
+}
+
+/// The tools for a database. They stay the same for a whole conversation.
+pub(super) fn offered(kind: &DatabaseKind) -> Vec<Tool> {
+    let schema = |properties: Value, required: Value| {
+        json!({
+            "type": "object", "properties": properties, "required": required,
+            "additionalProperties": false,
+        })
+    };
+    let mut tools = vec![
+        Tool {
+            name: "list_databases",
+            description: tr("列出此连接上的数据库。只能查看当前数据库中的表。").into(),
+            arguments: schema(json!({}), json!([])),
+        },
+        Tool {
+            name: "list_tables",
+            description: tr("列出当前数据库中的表和视图。filter 只保留名称包含该文字的对象。")
+                .into(),
+            arguments: schema(json!({"filter": {"type": "string"}}), json!([])),
+        },
+        Tool {
+            name: "describe_tables",
+            description: tr("读取表的列、类型、主键、外键、索引和注释。每次最多 10 张表。").into(),
+            arguments: schema(
+                json!({"tables": {"type": "array", "items": {"type": "string"}}}),
+                json!(["tables"]),
+            ),
+        },
+    ];
+    if kind.engine().explain().is_some() {
+        tools.push(Tool {
+            name: "explain_query",
+            description: tr("读取一条 SQL 语句的执行计划。不会执行该语句。").into(),
+            arguments: schema(json!({"sql": {"type": "string"}}), json!(["sql"])),
+        });
+    }
+    tools
+}
+
+impl Request {
+    /// Reads a call. The error is a result for the model.
+    pub(super) fn read(call: &Call, kind: &DatabaseKind) -> Result<Self> {
+        ensure!(
+            offered(kind).iter().any(|tool| tool.name == call.name),
+            tr("没有这个工具")
+        );
+        let arguments = call.object().context(tr("参数不是有效的 JSON 对象"))?;
+        match call.name.as_str() {
+            "list_databases" => arguments_of::<Nothing>(arguments).map(|_| Self::Databases),
+            "list_tables" => {
+                let filter = arguments_of::<Filter>(arguments)?
+                    .filter
+                    .unwrap_or_default();
+                ensure!(filter.len() <= MAX_NAME, tr("参数过长"));
+                Ok(Self::Tables { filter })
+            }
+            "describe_tables" => {
+                let tables = arguments_of::<Tables>(arguments)?.tables;
+                ensure!(
+                    (1..=MAX_TABLES).contains(&tables.len()),
+                    tr("每次请查看 1 到 10 张表")
+                );
+                ensure!(
+                    tables
+                        .iter()
+                        .all(|name| !name.is_empty() && name.len() <= MAX_NAME),
+                    tr("表名为空或过长")
+                );
+                Ok(Self::Describe { tables })
+            }
+            _ => {
+                let sql = arguments_of::<Sql>(arguments)?.sql;
+                ensure!(sql.len() <= MAX_SQL, tr("SQL 过长"));
+                // Refuses more than one statement and anything that could write.
+                explain_sql(kind, &sql, false)?;
+                Ok(Self::Explain { sql })
+            }
+        }
+    }
+
+    pub(super) fn operation(&self) -> Operation {
+        match self {
+            Self::Databases | Self::Tables { .. } | Self::Describe { .. } => Operation::Structure,
+            Self::Explain { .. } => Operation::Plan,
+        }
+    }
+
+    /// What the user reads about the step.
+    pub(super) fn title(&self) -> String {
+        match self {
+            Self::Databases => tr("列出数据库").into(),
+            Self::Tables { filter } if filter.is_empty() => tr("列出表和视图").into(),
+            Self::Tables { filter } => {
+                tf!(
+                    "查找名称包含“{filter}”的表",
+                    "Find tables named like “{filter}”"
+                )
+            }
+            Self::Describe { tables } => tf!(
+                "读取结构：{}",
+                "Read the structure of {}",
+                tables.join(", ")
+            ),
+            Self::Explain { .. } => tr("读取执行计划，不执行语句").into(),
+        }
+    }
+
+    pub(super) fn sql(&self) -> Option<&str> {
+        match self {
+            Self::Explain { sql } => Some(sql),
+            Self::Databases | Self::Tables { .. } | Self::Describe { .. } => None,
+        }
+    }
+
+    /// Reads from the database and writes the result for the model.
+    pub(super) async fn run(&self, open: &Open, kind: &DatabaseKind) -> Result<String> {
+        let text = match self {
+            Self::Databases => databases(open).await?,
+            Self::Tables { filter } => tables(open, filter).await?,
+            Self::Describe { tables } => describe(open, tables).await?,
+            Self::Explain { sql } => {
+                let results = open.driver.explain_query(kind, sql, false).await?;
+                render_plan(kind, &results).context(tr("数据库没有返回可读取的执行计划"))?
+            }
+        };
+        Ok(shorten(&text, MAX_RESULT))
+    }
+}
+
+/// The arguments of a tool. The message of the parser names the field that is wrong.
+fn arguments_of<T: serde::de::DeserializeOwned>(arguments: Map<String, Value>) -> Result<T> {
+    serde_json::from_value(Value::Object(arguments)).context(tr("参数不符合工具的说明"))
+}
+
+/// Cuts a long text and says so, because the model must not take a part for the whole.
+pub(super) fn shorten(text: &str, limit: usize) -> String {
+    match text.char_indices().nth(limit) {
+        Some((end, _)) => format!(
+            "{}\n{}",
+            text.get(..end).unwrap_or_default(),
+            tr("（内容过长，其余部分已省略）")
+        ),
+        None => text.to_owned(),
+    }
+}
+
+/// Names are data that anyone with rights on the database can choose. As JSON strings they cannot
+/// start a new line, so they cannot look like something else than a name.
+fn quoted(name: &str) -> String {
+    json!(name).to_string()
+}
+
+fn names(names: &[String]) -> String {
+    let mut text = names
+        .iter()
+        .take(MAX_NAMES)
+        .map(|name| quoted(name))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if let Some(more) = names.len().checked_sub(MAX_NAMES).filter(|more| *more > 0) {
+        text.push_str(&tf!(
+            "\n（还有 {more} 个未列出，请用 filter 缩小范围）",
+            "\n({more} more are not listed. Use filter to narrow the list.)"
+        ));
+    }
+    text
+}
+
+async fn databases(open: &Open) -> Result<String> {
+    let all = open.driver.list_databases().await?;
+    let current = quoted(&open.namespace);
+    Ok(tf!(
+        "当前：{current}\n数据库（{}）：\n{}",
+        "Current: {current}\nDatabases ({}):\n{}",
+        all.len(),
+        names(&all)
+    ))
+}
+
+async fn tables(open: &Open, filter: &str) -> Result<String> {
+    let filter = filter.to_lowercase();
+    let mut text = String::new();
+    let tables = open.driver.list_tables(&open.namespace).await?;
+    let views = open.driver.list_views(&open.namespace).await?;
+    let tables = tables
+        .into_iter()
+        .filter(|name| !views.contains(name))
+        .collect::<Vec<_>>();
+    for (title, all) in [(tr("表"), tables), (tr("视图"), views)] {
+        let found = all
+            .into_iter()
+            .filter(|name| name.to_lowercase().contains(&filter))
+            .collect::<Vec<_>>();
+        if !found.is_empty() {
+            let _ = writeln!(text, "{title} ({}):\n{}", found.len(), names(&found));
+        }
+    }
+    if text.is_empty() {
+        text.push_str(tr("没有符合条件的表或视图"));
+    }
+    Ok(text)
+}
+
+async fn describe(open: &Open, tables: &[String]) -> Result<String> {
+    let mut parts = Vec::with_capacity(tables.len());
+    for table in tables {
+        let name = quoted(table);
+        let text = match open.driver.describe_table(&open.namespace, table).await {
+            Ok(schema) if !schema.columns.is_empty() => structure(&name, &schema),
+            Ok(_) => tf!(
+                "{name}：当前数据库中没有这张表",
+                "{name}: there is no such table in the current database"
+            ),
+            Err(error) => {
+                let error = shorten(&crate::error_text::error_text(&error), 500);
+                tf!(
+                    "{name}：无法读取：{error}",
+                    "{name}: cannot be read: {error}"
+                )
+            }
+        };
+        parts.push(text);
+    }
+    Ok(parts.join("\n\n"))
+}
+
+/// Defaults are left out, because they can hold values.
+fn structure(name: &str, schema: &TableSchema) -> String {
+    let mut text = tf!("表 {name}", "Table {name}");
+    for column in schema.columns.iter().take(MAX_COLUMNS) {
+        let _ = write!(
+            text,
+            "\n  {} · {}{}{}",
+            quoted(&column.name),
+            column.data_type.replace(char::is_control, " "),
+            if column.primary_key {
+                tr(" · 主键")
+            } else {
+                ""
+            },
+            if column.nullable {
+                ""
+            } else {
+                tr(" · 非空")
+            },
+        );
+        if let Some(comment) = column.comment.as_deref().filter(|c| !c.is_empty()) {
+            let comment = comment.chars().take(MAX_COMMENT).collect::<String>();
+            text.push_str(&tf!(" · 注释 {}", " · comment {}", quoted(&comment)));
+        }
+    }
+    if let Some(more) = schema
+        .columns
+        .len()
+        .checked_sub(MAX_COLUMNS)
+        .filter(|more| *more > 0)
+    {
+        text.push_str(&tf!(
+            "\n  （还有 {more} 列未列出）",
+            "\n  ({more} more columns are not listed)"
+        ));
+    }
+    for key in &schema.foreign_keys {
+        let target = match &key.referenced_schema {
+            Some(schema) => format!("{}.{}", quoted(schema), quoted(&key.referenced_table)),
+            None => quoted(&key.referenced_table),
+        };
+        text.push_str(&tf!(
+            "\n  外键 {} → {target}.{}",
+            "\n  Foreign key {} → {target}.{}",
+            quoted(&key.column),
+            quoted(&key.referenced_column)
+        ));
+    }
+    for index in &schema.indexes {
+        let columns = index.columns.iter().map(|column| quoted(column));
+        text.push_str(&tf!(
+            "\n  索引 {}（{}）{}",
+            "\n  Index {} ({}){}",
+            quoted(&index.name),
+            columns.collect::<Vec<_>>().join(", "),
+            if index.unique { tr(" · 唯一") } else { "" }
+        ));
+    }
+    text
+}

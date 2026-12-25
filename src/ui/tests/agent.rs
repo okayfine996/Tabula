@@ -1,0 +1,245 @@
+//! Conversations with the agent, against a local service and a real SQLite file.
+use gpui_kit::{Entity, TestAppContext, test::TestWindowExt as _};
+use serde_json::json;
+use tokio::sync::oneshot;
+
+use super::{super::agent::Agent, App, assistant::shows, inline::FIXED, with_cities};
+use crate::{
+    ai::{
+        journal,
+        testing::{Step, answer, call, finish, head, reply, text},
+    },
+    config::ai::{self, AiSettings, testing},
+};
+
+const SEEN: &str = "城市在 city 表中。\n```sql\nSELECT name FROM city;\n```";
+
+fn describe() -> Vec<Step> {
+    let arguments = json!({"tables": ["city"]}).to_string();
+    let call = call(0, "describe_tables", &arguments);
+    vec![head("200 OK"), call, finish("tool_calls")]
+}
+
+/// The user has agreed and does not want a preview.
+fn agreed(address: &str, connection: &str, environment: &str) -> anyhow::Result<AiSettings> {
+    let models = testing::quiet(vec![testing::local("本机", address, "model")]);
+    let host = address.trim_end_matches("/v1");
+    Ok(models.agreed_agent(connection, host, environment))
+}
+
+impl App {
+    /// Uses a service with these replies and marks the connection with an environment.
+    fn agent_answers(
+        &self,
+        scripts: Vec<Vec<Step>>,
+        environment: &str,
+        cx: &mut TestAppContext,
+        models: impl FnOnce(&str, &str, &str) -> anyhow::Result<AiSettings>,
+    ) -> anyhow::Result<()> {
+        let address = self.service(scripts, cx)?;
+        let id = self.workspace.read_with(cx, |s, _| {
+            let active = s.active.as_ref();
+            active.map(|a| a.config.id.clone()).unwrap_or_default()
+        });
+        let models = models(&address, &id, environment)?;
+        self.act(cx, |_, cx| {
+            self.workspace.update(cx, |s, cx| {
+                let saved = s.configs.iter_mut().filter(|config| config.id == id);
+                let active = s.active.as_mut().map(|active| &mut active.config);
+                for config in saved.chain(active) {
+                    config.environment = environment.to_owned();
+                }
+                s.settings_snapshot.ai = models;
+                cx.notify();
+            });
+        })
+    }
+
+    fn ask_agent(&self, question: &str, cx: &mut TestAppContext) -> anyhow::Result<()> {
+        self.keys(&["secondary-shift-a"], cx)?;
+        self.go_on(question, cx)
+    }
+
+    fn go_on(&self, question: &str, cx: &mut TestAppContext) -> anyhow::Result<()> {
+        let question = question.to_owned();
+        // Enter does nothing while the agent works.
+        self.wait("the end of the last question", cx, |w, _| {
+            w.try_find("agent-send").is_some()
+        })?;
+        self.act(cx, |w, cx| w.input(&question, cx))?;
+        self.keys(&["enter"], cx)
+    }
+
+    fn agent(&self, cx: &TestAppContext) -> anyhow::Result<Entity<Agent>> {
+        let last = self
+            .workspace
+            .read_with(cx, |s, _| s.agents.last().and_then(|agent| agent.upgrade()));
+        last.ok_or_else(|| anyhow::anyhow!("no conversation is open"))
+    }
+
+    fn agent_input(&self, cx: &TestAppContext) -> anyhow::Result<String> {
+        Ok(self.agent(cx)?.read_with(cx, |s, cx| s.typed(cx)))
+    }
+}
+
+#[gpui_kit::test]
+async fn test_should_answer_about_its_own_connection(cx: &mut TestAppContext) {
+    with_cities(cx, |app, cx| {
+        app.agent_answers(
+            vec![describe(), answer(&[SEEN])],
+            "开发",
+            cx,
+            |address, _, _| {
+                // The agreement goes to the saved settings, so the model has to be there too.
+                ai::save(testing::local("本机", address, "model"), "")?;
+                ai::set_preview(false)
+            },
+        )?;
+        app.ask_agent("城市在哪里？", cx)?;
+        // The first use names the environment, and nothing was sent before the agreement.
+        app.wait_for("环境：开发，按非生产环境处理", cx)?;
+        let sent = |cx: &TestAppContext| {
+            cx.read(|_| journal::records())
+                .iter()
+                .filter_map(|record| Some(record.sent.as_ref()?.transcript()))
+                .filter(|text| text.contains("城市在哪里？"))
+                .count()
+        };
+        assert_eq!(sent(cx), 0);
+        app.click("agent-agree", cx)?;
+        app.wait_for("城市在 city 表中。", cx)?;
+        assert_eq!(sent(cx), 2);
+        // The step opens to what was returned and sent.
+        app.point_at("读取结构：city · 完成", cx, super::click_position)?;
+        app.wait_for("返回并发送给 AI 服务的内容", cx)?;
+        app.wait_for("主键", cx)?;
+        app.point_at("在查询中打开", cx, super::click_position)?;
+        app.wait("the query", cx, |_, cx| {
+            let editor = app.workspace.read(cx).input.clone();
+            editor.is_some_and(|editor| editor.read(cx).value() == "SELECT name FROM city;")
+        })?;
+        // Another connection in the sidebar does not move the conversation.
+        app.open_demo(cx)?;
+        let target = app.agent(cx)?;
+        let path = app.folder.path().join("shop.db");
+        target.read_with(cx, |s, _| {
+            assert_eq!(s.target().sqlite_path.as_deref(), path.to_str());
+        });
+        app.workspace.read_with(cx, |s, _| {
+            assert!(s.active.as_ref().is_some_and(|a| a.config.is_demo));
+        });
+        Ok(())
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn test_should_ask_in_production_and_accept_a_no(cx: &mut TestAppContext) {
+    with_cities(cx, |app, cx| {
+        let scripts = vec![describe(), answer(&["没有权限。"]), describe()];
+        app.agent_answers(scripts, "生产", cx, agreed)?;
+        app.ask_agent("有哪些列？", cx)?;
+        app.wait_for("读取表结构？", cx)?;
+        app.click("agent-deny", cx)?;
+        app.wait_for("没有权限。", cx)?;
+        app.wait_for("读取结构：city · 未允许", cx)?;
+        app.go_on("再试一次", cx)?;
+        app.wait_for("读取表结构？", cx)?;
+        app.keys(&["escape"], cx)?;
+        app.wait_for("读取结构：city · 已停止", cx)?;
+        app.wait("the end", cx, |w, _| w.try_find("agent-send").is_some())
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn test_should_show_each_request_before_it_is_sent(cx: &mut TestAppContext) {
+    with_cities(cx, |app, cx| {
+        app.agent_answers(vec![describe(), answer(&["完成了。"])], "local", cx, agreed)?;
+        app.act(cx, |_, cx| {
+            app.workspace.update(cx, |s, cx| {
+                s.settings_snapshot.ai = s.settings_snapshot.ai.clone().previewed();
+                cx.notify();
+            });
+        })?;
+        app.ask_agent("有哪些城市？", cx)?;
+        app.wait_for("有哪些城市？", cx)?;
+        app.click("agent-allow", cx)?;
+        // The second request holds the structure.
+        app.wait_for("读取结构：city · 完成", cx)?;
+        app.click("agent-allow", cx)?;
+        app.wait_for("完成了。", cx)
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn test_should_give_a_question_back_that_was_not_answered(cx: &mut TestAppContext) {
+    with_cities(cx, |app, cx| {
+        let refused = reply("401 Unauthorized", "{}");
+        app.agent_answers(vec![refused, answer(&["现在可以了。"])], "dev", cx, agreed)?;
+        app.ask_agent("有哪些城市？", cx)?;
+        app.wait("the question", cx, |w, _| {
+            w.try_find("agent-problem").is_some() && w.try_find("agent-send").is_some()
+        })?;
+        assert_eq!(app.agent_input(cx)?, "有哪些城市？");
+        app.click("agent-send", cx)?;
+        app.wait_for("现在可以了。", cx)?;
+        assert_eq!(app.agent_input(cx)?, "");
+        Ok(())
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn test_should_stop_when_the_tab_closes(cx: &mut TestAppContext) {
+    with_cities(cx, |app, cx| {
+        let (done, closed) = oneshot::channel();
+        let script = vec![head("200 OK"), text("正在写"), Step::UntilClosed(done)];
+        app.agent_answers(vec![script], "dev", cx, agreed)?;
+        app.ask_agent("有哪些城市？", cx)?;
+        app.wait_for("正在写", cx)?;
+        let tabs = app.workspace.read_with(cx, |s, _| s.query_tabs.len());
+        app.keys(&["secondary-w"], cx)?;
+        app.wait("the closed tab", cx, |w, _| !shows(w, "正在写"))?;
+        assert!(app.agent(cx).is_err());
+        app.workspace.read_with(cx, |s, _| {
+            assert_eq!(s.query_tabs.len(), tabs);
+        });
+        let runtime = app.workspace.read_with(cx, |s, _| s.runtime.clone());
+        runtime.block_on(closed)?;
+        Ok(())
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn test_should_offer_the_agent_after_two_fixes_that_do_not_help(cx: &mut TestAppContext) {
+    with_cities(cx, |app, cx| {
+        let wrong = FIXED.replace("name", "nam");
+        app.answers(vec![answer(&[&wrong]), answer(&[&wrong])], cx)?;
+        app.write("SELECT nam FROM city", 0, cx)?;
+        for fix in 0..2 {
+            app.keys(&["secondary-enter"], cx)?;
+            app.wait("the error", cx, |w, _| w.try_find("fix-with-ai").is_some())?;
+            assert!(
+                app.act(cx, |w, _| w.try_find("ask-agent").is_none())?,
+                "{fix}"
+            );
+            app.click("fix-with-ai", cx)?;
+            app.click("inline-accept", cx)?;
+        }
+        app.keys(&["secondary-enter"], cx)?;
+        app.click("ask-agent", cx)?;
+        app.wait("the conversation", cx, |w, _| {
+            w.try_find("agent-send").is_some()
+        })?;
+        let question = app.agent_input(cx)?;
+        assert!(question.contains("no such column"), "{question}");
+        assert!(question.contains(&app.sql(cx)), "{question}");
+        app.agent(cx)?
+            .read_with(cx, |s, _| assert!(!s.is_working()));
+        Ok(())
+    })
+    .await;
+}

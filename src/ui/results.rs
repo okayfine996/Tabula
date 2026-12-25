@@ -713,13 +713,13 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Div {
         let copy = text.clone();
+        let ai = self.query_tabs.get(self.active_tab_index).map(|t| &t.ai);
         let fixable = color == danger()
             && self.offers_ai()
-            && self
-                .query_tabs
-                .get(self.active_tab_index)
-                .and_then(|tab| tab.ai.run.as_ref())
+            && ai
+                .and_then(|ai| ai.run.as_ref())
                 .is_some_and(|run| run.failure.is_some());
+        let stuck = fixable && ai.is_some_and(|ai| ai.repairs.is_stuck());
         column().flex_1().overflow_hidden().child(
             column()
                 .p_4()
@@ -734,6 +734,13 @@ impl Workspace {
                         .child(glyph(icon, 16.))
                         .child(title.to_owned())
                         .child(div().flex_1())
+                        .when(stuck, |r| {
+                            r.child(
+                                tool("ask-agent", I::Bot, tr("交给 Agent 查清原因")).on_click(
+                                    cx.listener(|s, _, w, cx| s.investigate_with_agent(w, cx)),
+                                ),
+                            )
+                        })
                         .when(fixable, |r| {
                             r.child(
                                 tool("fix-with-ai", I::Sparkles, tr("用 AI 修复"))

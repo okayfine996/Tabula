@@ -10,12 +10,19 @@ mod sse;
 mod stream;
 #[cfg(test)]
 pub mod testing;
+mod tools;
+mod wire;
 
+#[cfg(test)]
+pub use self::outbound::Item;
 pub use self::{
     endpoint::{Endpoint, ModelName},
     models::list,
-    outbound::{Message, Outbound, Part, PartSource, Role, contains_credential},
-    stream::{EVENT_BUFFER, Event, Finish, Service, complete, stream},
+    outbound::{
+        Message, Outbound, OutboundError, Part, PartSource, Role, Say, contains_credential,
+    },
+    stream::{EVENT_BUFFER, Event, Finish, Reply, Service, complete, converse, stream},
+    tools::{Call, Original, Tool},
 };
 
 /// Only explicit SQL fences become editor actions. A prose mention of a
@@ -49,9 +56,6 @@ pub fn sql_suggestions(response: &str) -> Vec<String> {
     }
     out
 }
-
-#[cfg(test)]
-pub use self::outbound::OutboundError;
 
 #[cfg(test)]
 mod tests {

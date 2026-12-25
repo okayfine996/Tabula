@@ -25,6 +25,7 @@ use rusqlite::Connection;
 use tempfile::TempDir;
 use tokio::sync::Mutex;
 
+mod agent;
 mod assistant;
 mod inline;
 

@@ -124,7 +124,7 @@ impl Entry {
             .change(self.id, |record| record.usage.update(usage));
     }
 
-    pub(super) fn end(mut self, result: &anyhow::Result<Finish>) {
+    pub(super) fn end(mut self, result: Result<&Finish, &anyhow::Error>) {
         self.open = false;
         let outcome = match result {
             Ok(finish) => Outcome::Ended(finish.clone()),

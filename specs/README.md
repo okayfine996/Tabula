@@ -9,4 +9,6 @@
 - [AI Foundation Implementation Plan](ai-foundation-impl-plan.md) (Chinese) — Build order, tasks and exit criteria for AI milestone M1.
 - [AI Inline Assistant Design](ai-inline-design.md) (Chinese) — Design of AI milestone M2: proposals inside the SQL editor and the filter, consent, and the send log.
 - [AI Inline Assistant Implementation Plan](ai-inline-impl-plan.md) (Chinese) — Build order, evidence and open checks for AI milestone M2.
+- [AI Agent Design](ai-agent-design.md) (Chinese) — Design of AI milestone M3: an agent that looks at structures and plans in steps, its permissions, limits and own connection.
+- [AI Agent Implementation Plan](ai-agent-impl-plan.md) (Chinese) — Build order and open checks for AI milestone M3.
 - [AI Foundation Review](ai-foundation-review.md) (Chinese) — Findings of the M1 review, the backlog and what still has to be checked with real services.

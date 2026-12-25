@@ -300,7 +300,11 @@ impl Workspace {
                         .iter()
                         .position(|tab| tab.state.entity_id() == editor_id)
                 }) {
-                    if let Some((run, error)) = s.query_tabs[index].ai.run.as_mut().zip(failure) {
+                    let ai = &mut s.query_tabs[index].ai;
+                    if ai.run.is_some() {
+                        ai.repairs.ran(failure.as_ref().map(error_text).as_deref());
+                    }
+                    if let Some((run, error)) = ai.run.as_mut().zip(failure) {
                         run.failed(&error);
                     }
                     let results = completed_results.take().unwrap_or_default();

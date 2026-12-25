@@ -1,33 +1,6 @@
 //! What the assistant beside an editor shows.
 use super::*;
 
-/// A line of small text that a screen reader announces.
-fn status(id: &'static str, icon: I, color: Rgba, text: impl Into<SharedString>) -> AnyElement {
-    let text = text.into();
-    row()
-        .id(id)
-        .test_support()
-        .role(Role::Status)
-        .aria_label(text.clone())
-        .gap_2()
-        .text_size(px(12.))
-        .text_color(color)
-        .child(glyph(icon, 14.))
-        .child(div().flex_1().min_w_0().child(text))
-        .into_any_element()
-}
-
-fn full_text(id: &'static str, label: &'static str, text: &Entity<EditorState>) -> Stateful<Div> {
-    div().id(id).h(rems(11.)).flex_shrink_0().child(
-        Editor::new(text)
-            .readonly(true)
-            .h(relative(1.))
-            .aria_label(label)
-            .text_size(px(13.))
-            .line_height(relative(1.6)),
-    )
-}
-
 impl Focusable for Inline {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()
@@ -42,43 +15,20 @@ impl Inline {
 
     /// The model that gets the request, and a choice if there are several.
     fn receiver(&self, cx: &Context<Self>) -> AnyElement {
-        let Some(current) = self.profile() else {
-            return tool("inline-add-model", I::Plus, tr("添加模型配置"))
-                .on_click(cx.listener(|_, _, _, cx| cx.emit(Ask::OpenSettings)))
-                .into_any_element();
-        };
-        let title = |profile: &Profile| format!("{} · {}", profile.name, profile.host());
-        let button = Button::new("inline-model")
-            .ghost()
-            .small()
-            .text_size(px(12.))
-            .label(title(current))
-            .tooltip(tr("接收内容的模型"));
-        let profiles = self.models.profiles();
-        if profiles.len() < 2 {
-            return button
-                .on_click(cx.listener(|_, _, _, cx| cx.emit(Ask::OpenSettings)))
-                .into_any_element();
-        }
         let owner = cx.entity();
-        let choices = profiles
-            .iter()
-            .map(|p| (p.id.clone(), title(p), p.id == current.id))
-            .collect::<Vec<_>>();
-        button
-            .dropdown_menu(move |menu, _, _| {
-                choices.iter().cloned().fold(menu, |menu, (id, title, on)| {
-                    let owner = owner.clone();
-                    let choose = move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-                        owner.update(cx, |s, cx| {
-                            s.model = Some(id.clone());
-                            cx.notify();
-                        });
-                    };
-                    menu.item(PopupMenuItem::new(title).checked(on).on_click(choose))
-                })
-            })
-            .into_any_element()
+        let settings = owner.clone();
+        model_menu(
+            "inline",
+            self.profile(),
+            self.models.profiles(),
+            move |id, cx| {
+                owner.update(cx, |s, cx| {
+                    s.model = Some(id);
+                    cx.notify();
+                });
+            },
+            move |cx| settings.update(cx, |_, cx| cx.emit(Ask::OpenSettings)),
+        )
     }
 
     /// The actions that come with the app and those of the user, the pinned ones first.
@@ -433,20 +383,6 @@ impl Inline {
                     ),
             )
     }
-}
-
-/// Small text that a screen reader can read.
-fn caption_text(id: &'static str, text: impl Into<SharedString>) -> AnyElement {
-    let text = text.into();
-    div()
-        .id(id)
-        .test_support()
-        .role(Role::Paragraph)
-        .aria_label(text.clone())
-        .text_size(px(12.))
-        .text_color(muted())
-        .child(text)
-        .into_any_element()
 }
 
 impl Render for Inline {

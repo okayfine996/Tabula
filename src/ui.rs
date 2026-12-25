@@ -55,6 +55,8 @@ mod lifecycle;
 mod session;
 mod style;
 use session::TabSource;
+mod agent;
+mod ai_parts;
 mod ai_settings;
 mod batch;
 mod catalog;
@@ -128,6 +130,7 @@ gpui_kit::actions!([
     ExecuteQuery,
     ExecuteAllQuery,
     EditWithAi,
+    NewAgent,
     CommitGridChanges,
     FindInGrid,
     EditNextCell,
@@ -1533,6 +1536,8 @@ pub struct Workspace {
     workspace_tools_open: bool,
     studio: Option<Entity<studio::Studio>>,
     tools: BTreeMap<EntityId, studio::host::Mounted>,
+    /// The open conversations. Their tabs own them.
+    agents: Vec<WeakEntity<agent::Agent>>,
     model_drafts: studio::Drafts,
     param_prompt: Option<parameters::Prompt>,
     records: Option<Entity<records::Records>>,
@@ -1782,6 +1787,7 @@ impl Workspace {
             workspace_tools_open: false,
             studio: None,
             tools: BTreeMap::new(),
+            agents: Vec::new(),
             model_drafts: Default::default(),
             param_prompt: None,
             records: None,

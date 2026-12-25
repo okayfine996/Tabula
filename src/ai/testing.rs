@@ -113,6 +113,14 @@ pub fn text(piece: &str) -> Step {
     Step::Send(format!("data: {data}\n\n").into_bytes())
 }
 
+/// One event with a whole call of a tool.
+pub fn call(index: usize, name: &str, arguments: &str) -> Step {
+    let function = json!({"name": name, "arguments": arguments});
+    let call = json!({"index": index, "id": format!("call-{index}"), "function": function});
+    let data = json!({"choices": [{"delta": {"tool_calls": [call]}}]});
+    Step::Send(format!("data: {data}\n\n").into_bytes())
+}
+
 /// The event that ends a reply.
 pub fn finish(reason: &str) -> Step {
     let data = json!({"choices": [{"delta": {}, "finish_reason": reason}]});

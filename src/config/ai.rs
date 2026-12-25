@@ -109,6 +109,10 @@ pub struct AiSettings {
 pub struct Consent {
     pub connection: String,
     pub service: String,
+    /// The environment that the user confirmed for the agent. The assistant has none. Another
+    /// name of the environment needs another agreement, because other rules can follow from it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
 }
 
 impl AiSettings {
@@ -419,6 +423,23 @@ pub mod testing {
             self.allowed.insert(Consent {
                 connection: connection.to_owned(),
                 service: service.to_owned(),
+                agent: None,
+            });
+            self
+        }
+
+        /// With a question before each request.
+        pub fn previewed(mut self) -> Self {
+            self.preview = Some(true);
+            self
+        }
+
+        /// With the agreement for the agent in an environment.
+        pub fn agreed_agent(mut self, connection: &str, service: &str, environment: &str) -> Self {
+            self.allowed.insert(Consent {
+                connection: connection.to_owned(),
+                service: service.to_owned(),
+                agent: Some(environment.to_owned()),
             });
             self
         }

@@ -45,6 +45,11 @@ impl Endpoint {
         self.url.host_str() == Some("api.openai.com")
     }
 
+    /// Whether this is the service of Anthropic itself, and not another with the same format.
+    pub(super) fn is_anthropic(&self) -> bool {
+        self.url.host_str() == Some("api.anthropic.com")
+    }
+
     /// The name that the key of this address is stored under.
     pub fn account(&self) -> String {
         format!(

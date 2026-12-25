@@ -12,6 +12,7 @@ pub mod library;
 pub mod parameters;
 
 pub mod access;
+pub mod agent;
 pub mod assistant;
 pub mod charts;
 pub mod collections;

@@ -7,6 +7,51 @@ pub(in crate::ui) struct Slot {
     pub(in crate::ui) panel: Option<Entity<Inline>>,
     /// The last run of this editor.
     pub(in crate::ui) run: Option<LastRun>,
+    pub(in crate::ui) repairs: Repairs,
+}
+
+/// After this many accepted fixes that end in the same error, another way is offered.
+const STUCK_AFTER: usize = 2;
+
+/// Counts the fixes that did not help.
+#[derive(Debug, Default)]
+pub(in crate::ui) struct Repairs {
+    /// The error that the fixes are for.
+    error: Option<String>,
+    /// A fix was accepted and has not run yet.
+    pending: bool,
+    failed: usize,
+}
+
+impl Repairs {
+    /// Line numbers and values can change with a fix, although the cause is the same.
+    fn signature(error: &str) -> String {
+        error.chars().filter(|c| !c.is_ascii_digit()).collect()
+    }
+
+    fn accepted(&mut self, error: &str) {
+        let error = Self::signature(error);
+        if self.error.as_ref() != Some(&error) {
+            *self = Self {
+                error: Some(error),
+                ..Self::default()
+            };
+        }
+        self.pending = true;
+    }
+
+    /// The editor ran, with this error or without one.
+    pub(in crate::ui) fn ran(&mut self, error: Option<&str>) {
+        if error.map(Self::signature) != self.error {
+            *self = Self::default();
+        } else if std::mem::take(&mut self.pending) {
+            self.failed += 1;
+        }
+    }
+
+    pub(in crate::ui) fn is_stuck(&self) -> bool {
+        self.failed >= STUCK_AFTER
+    }
 }
 
 pub(in crate::ui) struct LastRun {
@@ -94,6 +139,22 @@ impl Workspace {
             return;
         };
         self.ai_on_run(Task::Fix(error), &scope, w, cx);
+    }
+
+    /// Opens a conversation about the last error. The user still has to send the question.
+    pub(in crate::ui) fn investigate_with_agent(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let failure = self
+            .sql_tab()
+            .and_then(|tab| tab.ai.run.as_ref()?.failure.as_ref());
+        let Some((scope, error)) = failure else {
+            return;
+        };
+        let sql = scope.sql().unwrap_or_default().trim();
+        let question = tf!(
+            "修复后仍然报同样的错误，请查清原因。\n错误：{error}\nSQL：\n{sql}",
+            "The same error came back after each fix. Find out why.\nError: {error}\nSQL:\n{sql}"
+        );
+        self.open_agent(Some(&question), w, cx);
     }
 
     pub(in crate::ui) fn optimize_with_ai(
@@ -221,12 +282,7 @@ impl Workspace {
             .position(|tab| tab.state.entity_id() == editor);
         match ask {
             Ask::OpenSettings => self.preferences(3, w, cx),
-            Ask::Saved(settings) => {
-                self.settings_snapshot.ai = settings.clone();
-                self.ai_panel
-                    .update(cx, |page, cx| page.reload(settings.clone(), cx));
-                self.offer_ai_models(cx);
-            }
+            Ask::Saved(settings) => self.keep_ai_settings(settings, cx),
             Ask::Close => {
                 if let Some(index) = index {
                     self.close_inline(index, w, cx);
@@ -267,11 +323,23 @@ impl Workspace {
                     true
                 });
                 if done {
+                    if let Task::Fix(error) = &panel.read(cx).task {
+                        self.query_tabs[index].ai.repairs.accepted(error);
+                    }
                     self.say(tr("已更新编辑器，SQL 尚未执行"), cx);
                     self.close_inline(index, w, cx);
                 }
             }
         }
+    }
+
+    /// Takes over settings that are already saved.
+    pub(in crate::ui) fn keep_ai_settings(&mut self, new: &AiSettings, cx: &mut Context<Self>) {
+        self.settings_snapshot.ai = new.clone();
+        self.ai_panel
+            .update(cx, |page, cx| page.reload(new.clone(), cx));
+        self.offer_ai_models(cx);
+        cx.notify();
     }
 
     fn close_inline(&mut self, index: usize, w: &mut Window, cx: &mut Context<Self>) {
@@ -312,5 +380,31 @@ impl Workspace {
     fn say(&self, text: &str, cx: &mut Context<Self>) {
         *self.notice.lock() = text.to_owned();
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Repairs;
+
+    #[test]
+    fn test_should_notice_fixes_that_do_not_help() {
+        let mut repairs = Repairs::default();
+        for line in 1..=2 {
+            assert!(!repairs.is_stuck());
+            repairs.accepted(&format!("syntax error at line {line}"));
+            repairs.ran(Some("syntax error at line 7"));
+        }
+        assert!(repairs.is_stuck());
+        // Running it again without a new fix changes nothing.
+        repairs.ran(Some("syntax error at line 7"));
+        assert!(repairs.is_stuck());
+        repairs.ran(None);
+        assert!(!repairs.is_stuck());
+        repairs.accepted("no such table: a");
+        repairs.ran(Some("no such column: b"));
+        repairs.accepted("no such column: b");
+        repairs.ran(Some("no such column: b"));
+        assert!(!repairs.is_stuck());
     }
 }

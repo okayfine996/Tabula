@@ -42,7 +42,19 @@ Press `⌘ I` (`Ctrl I`) in the editor, or choose **AI**, and say what you want.
 
 The first request for a connection asks whether its structure may be sent to the service. **Settings → AI assistant** has **Preview every request**, and a log of everything that was sent since the app started.
 
-For a longer conversation, use the assistant page:
+### Agent
+
+Press `⌘ ⇧ A` (`Ctrl Shift A`) or choose **Agent** in the toolbar, and ask about the database. The agent looks at tables, columns, keys, indexes and query plans by itself, then answers. It cannot see rows, and it does not run the statements that it plans.
+
+- Each conversation is a tab. It belongs to the connection and the database that were open when you started it. Its header shows the target, the environment and whether the connection is read-only.
+- Each step is one row. Open it to see the SQL, and what was returned and sent to the AI service.
+- If the environment of the connection is production, not set or not known, the agent asks once in a conversation before it reads structures, and each time before it reads a plan.
+- A question can use up to 20 requests, and a step in the database up to 30 seconds. At a limit, the agent sums up what it has found.
+- Press Escape or choose **Stop** at any time. Conversations are in memory only, and are gone when you close the tab.
+
+### Assistant page
+
+On the assistant page you can ask two models at once and choose the tables before you send:
 
 1. Open **SQL assistant** from the toolbar or the command palette, and write a question. You can ask two models at once.
 2. Tabula selects the tables that the current SQL and the question name, up to 20. You can change the selection, and your changes stay until the question is sent.
@@ -92,7 +104,7 @@ To remove everything, uninstall the program, delete these folders, and delete th
 Tabula has no account, no telemetry and no server of its own. It connects only to:
 
 - the databases, proxies and tunnels that you set up;
-- the AI service that you set up, when you send a request, ask for suggested comments or load its list of models. A request holds your words, the SQL that you work on, and the names, types and keys of related tables. Fixing and optimizing also send the error message or the explain plan, which can contain values from your data. Query results are never sent. The send log in the settings shows the full text of each request, and is kept in memory only. Loading the list sends only the key;
+- the AI service that you set up, when you send a request, ask for suggested comments or load its list of models. A request holds your words, the SQL that you work on, and the names, types and keys of related tables. Fixing and optimizing also send the error message or the explain plan, which can contain values from your data. Query results are never sent. The agent also sends the names and comments of the databases, tables, columns and indexes that it reads, and query plans. The send log in the settings shows the full text of each request, and is kept in memory only. Loading the list sends only the key;
 - the mail server and web addresses that you put into a job;
 - `api.github.com`, when you check for updates. The automatic check is off until you turn it on. The request holds the name `Tabula` and nothing else about you. GitHub sees your IP address, as with any request.
 

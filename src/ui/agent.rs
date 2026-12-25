@@ -1,0 +1,537 @@
+//! The tab of a conversation with the agent.
+//!
+//! The conversation belongs to one connection and one database for its whole life. The tab follows
+//! the settings of that connection, but never the connection that the sidebar shows.
+use std::time::Duration;
+
+use dbtools::{
+    agent::{
+        Access, Conversation, End, Limits, News, Question, Setting, Step, StepState,
+        permission::{Level, Operation},
+        run,
+    },
+    assistant::service,
+};
+use gpui_kit::{EventEmitter, component::message_scroller::MessageScrollerState};
+use tokio::sync::{mpsc::channel, oneshot};
+use tokio_util::sync::{CancellationToken, DropGuard};
+
+mod host;
+mod view;
+
+use super::{ai_parts::reader, *};
+use crate::{
+    ai::EVENT_BUFFER,
+    config::ai::{self, AiSettings, Consent, Profile, ProfileId, Target},
+    i18n::{tf, tr},
+    studio as dbtools,
+};
+
+pub(super) const AGENT_PANEL: &str = "tabula_agent";
+const REDRAW: Duration = Duration::from_millis(50);
+const TITLE_CHARS: usize = 24;
+
+/// What the workspace has to do for a conversation.
+pub(super) enum Ask {
+    Close,
+    OpenSettings,
+    OpenSql(String),
+    /// The user agreed to send content, which is part of the settings.
+    Saved(AiSettings),
+}
+
+/// A row of the conversation.
+enum Entry {
+    Question(SharedString),
+    Text(String),
+    Step {
+        step: Step,
+        /// What the step has returned, while the row is open.
+        opened: Option<Entity<EditorState>>,
+    },
+    /// A message of the app. The model has no part in it.
+    Notice(SharedString),
+}
+
+/// The work waits for the user.
+enum Waiting {
+    Confirm {
+        operation: Operation,
+        title: String,
+        sql: Option<String>,
+        answer: oneshot::Sender<bool>,
+    },
+    Preview {
+        text: Entity<EditorState>,
+        answer: oneshot::Sender<bool>,
+    },
+}
+
+struct Work {
+    stop: CancellationToken,
+    /// Closing the tab drops this and ends the work.
+    _guard: DropGuard,
+    status: SharedString,
+    waiting: Option<Waiting>,
+    /// The next piece of text belongs to a new reply.
+    fresh: bool,
+}
+
+enum Phase {
+    Idle,
+    /// The user has not agreed to send content of this connection to this service.
+    Consent(Consent),
+    Saving,
+    Working(Work),
+}
+
+pub(super) struct Agent {
+    access: Access,
+    /// The connection is still in the list.
+    known: bool,
+    conversation: Conversation,
+    level: Level,
+    models: AiSettings,
+    model: Option<ProfileId>,
+    runtime: Arc<AppRuntime>,
+    input: Entity<TextareaState>,
+    entries: Vec<Entry>,
+    scroller: Entity<MessageScrollerState>,
+    phase: Phase,
+    problem: Option<String>,
+    /// The tokens that the service has counted, in and out.
+    usage: (u64, u64),
+    focus: FocusHandle,
+}
+
+impl EventEmitter<Ask> for Agent {}
+
+impl Agent {
+    fn new(
+        access: Access,
+        conversation: Conversation,
+        owner: &Entity<Workspace>,
+        runtime: Arc<AppRuntime>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let input = cx.new(|cx| {
+            TextareaState::new(w, cx)
+                .placeholder(tr("询问这个数据库…"))
+                .auto_grow(2, 8)
+                .submit_on_enter(true)
+        });
+        cx.subscribe_in(&input, w, |s, _, event: &InputEvent, w, cx| {
+            if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
+                s.submit(w, cx);
+            }
+        })
+        .detach();
+        cx.observe(owner, |s, workspace, cx| s.follow(&workspace, cx))
+            .detach();
+        Self {
+            access,
+            known: true,
+            conversation,
+            level: Level::Schema,
+            models: AiSettings::default(),
+            model: None,
+            runtime,
+            input,
+            entries: Vec::new(),
+            scroller: cx.new(|cx| MessageScrollerState::new(0, cx)),
+            phase: Phase::Idle,
+            problem: None,
+            usage: (0, 0),
+            focus: cx.focus_handle(),
+        }
+    }
+
+    /// Takes over the models and what the user has changed about this connection.
+    fn follow(&mut self, workspace: &Entity<Workspace>, cx: &mut Context<Self>) {
+        let workspace = workspace.read(cx);
+        let id = &self.access.config().id;
+        let active = workspace.active.as_ref().map(|active| &active.config);
+        let now = workspace
+            .configs
+            .iter()
+            .chain(active)
+            .find(|config| config.id == *id);
+        let mut changed = self.known != now.is_some();
+        self.known = now.is_some();
+        if let Some(now) = now {
+            changed |= self.access.follow(now);
+        }
+        if self.models != workspace.settings_snapshot.ai {
+            self.models = workspace.settings_snapshot.ai.clone();
+            changed = true;
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn is_working(&self) -> bool {
+        matches!(self.phase, Phase::Working(_))
+    }
+
+    fn title(&self) -> SharedString {
+        let question = self.entries.iter().find_map(|entry| match entry {
+            Entry::Question(text) => text.lines().map(str::trim).find(|line| !line.is_empty()),
+            _ => None,
+        });
+        let Some(question) = question else {
+            return tr("Agent 对话").into();
+        };
+        let mut title = question.chars().take(TITLE_CHARS).collect::<String>();
+        if question.chars().nth(TITLE_CHARS).is_some() {
+            title.push('…');
+        }
+        title.into()
+    }
+
+    fn profile(&self) -> Option<&Profile> {
+        let chosen = self.model.as_ref().and_then(|id| self.models.get(id));
+        chosen.or_else(|| self.models.default_profile())
+    }
+
+    /// Puts text into the input. The user decides whether to send it.
+    fn prefill(&self, text: &str, w: &mut Window, cx: &mut Context<Self>) {
+        self.input.update(cx, |input, cx| {
+            input.set_value(text.to_owned(), w, cx);
+            input.focus(w, cx);
+        });
+        cx.notify();
+    }
+
+    fn fail(&mut self, problem: String, cx: &mut Context<Self>) {
+        self.phase = Phase::Idle;
+        self.problem = Some(problem);
+        cx.notify();
+    }
+
+    /// Sends the question in the input, after the agreement of the user.
+    fn submit(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.phase, Phase::Idle | Phase::Consent(_)) {
+            return;
+        }
+        let text = self.input.read(cx).value().trim().to_owned();
+        self.problem = None;
+        cx.notify();
+        if text.is_empty() {
+            self.fail(tr("请输入问题").to_owned(), cx);
+            return;
+        }
+        if !self.known {
+            self.fail(tr("此对话的连接已删除").to_owned(), cx);
+            return;
+        }
+        let Some(profile) = self.profile().cloned() else {
+            self.fail(tr("请先在设置中添加模型配置").to_owned(), cx);
+            return;
+        };
+        let target = match profile.target() {
+            Ok(target) => target,
+            Err(error) => {
+                self.fail(error_text(&error), cx);
+                return;
+            }
+        };
+        let config = self.access.config();
+        let consent = Consent {
+            connection: config.id.clone(),
+            service: target.endpoint.label(),
+            agent: Some(config.environment.trim().to_owned()),
+        };
+        if !self.models.allows(&consent) {
+            self.phase = Phase::Consent(consent);
+            w.focus(&self.focus, cx);
+            return;
+        }
+        self.begin(text, target, w, cx);
+    }
+
+    fn agree(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Phase::Consent(consent) = &self.phase else {
+            return;
+        };
+        let consent = consent.clone();
+        self.phase = Phase::Saving;
+        let runtime = self.runtime.clone();
+        cx.spawn_in(w, async move |this, cx| {
+            let saved = runtime.run_blocking(move || ai::allow(&consent)).await;
+            let _ = this.update_in(cx, |s, w, cx| match saved {
+                Ok(saved) => {
+                    s.models = saved.clone();
+                    cx.emit(Ask::Saved(saved));
+                    s.phase = Phase::Idle;
+                    s.submit(w, cx);
+                }
+                Err(error) => s.fail(error_text(&error), cx),
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn refuse(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.phase, Phase::Consent(_)) {
+            self.phase = Phase::Idle;
+            self.input.update(cx, |input, cx| input.focus(w, cx));
+            cx.notify();
+        }
+    }
+
+    fn begin(&mut self, text: String, target: Target, w: &mut Window, cx: &mut Context<Self>) {
+        let stop = CancellationToken::new();
+        self.phase = Phase::Working(Work {
+            stop: stop.clone(),
+            _guard: stop.clone().drop_guard(),
+            status: tr("正在准备").into(),
+            waiting: None,
+            fresh: true,
+        });
+        self.push(Entry::Question(text.clone().into()), cx);
+        self.scroller.update(cx, |list, cx| list.scroll_to_end(cx));
+        self.input.update(cx, |input, cx| {
+            input.set_value("", w, cx);
+            input.focus(w, cx);
+        });
+        let conversation = self.conversation.clone();
+        let (access, level) = (self.access.clone(), self.level);
+        let preview = self.models.previews();
+        let (sender, mut news) = channel(EVENT_BUFFER);
+        // It ends on its own: every step has a limit, and closing the tab cancels the token.
+        let work = self.runtime.spawn(async move {
+            let service = match service(&target).await {
+                Ok(service) => service,
+                Err(error) => return (conversation, End::Failed(error_text(&error))),
+            };
+            let setting = Setting {
+                access,
+                service,
+                level,
+                preview,
+                limits: Limits::default(),
+            };
+            let question = Question { text };
+            run(conversation, question, setting, sender, stop).await
+        });
+        cx.spawn_in(w, async move |this, cx| {
+            while let Some(first) = news.recv().await {
+                let mut batch = vec![first];
+                while let Ok(more) = news.try_recv() {
+                    batch.push(more);
+                }
+                let shown = this.update_in(cx, |s, w, cx| {
+                    for news in batch {
+                        s.receive(news, w, cx);
+                    }
+                    cx.notify();
+                });
+                if shown.is_err() {
+                    return;
+                }
+                cx.background_executor().timer(REDRAW).await;
+            }
+            let ended = work.await;
+            let _ = this.update_in(cx, |s, w, cx| {
+                let end = match ended {
+                    Ok((conversation, end)) => {
+                        s.conversation = conversation;
+                        end
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "the work of the agent was lost");
+                        End::Failed(tr("后台任务中断").to_owned())
+                    }
+                };
+                s.finish(end, w, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn push(&mut self, entry: Entry, cx: &mut Context<Self>) {
+        self.entries.push(entry);
+        self.scroller.update(cx, |list, cx| list.append(1, cx));
+    }
+
+    fn remeasure(&self, index: usize, cx: &mut Context<Self>) {
+        self.scroller
+            .update(cx, |list, cx| list.remeasure_items(index..index + 1, cx));
+    }
+
+    fn receive(&mut self, news: News, w: &mut Window, cx: &mut Context<Self>) {
+        let Phase::Working(work) = &mut self.phase else {
+            return;
+        };
+        match news {
+            News::Asking(number) => {
+                work.fresh = true;
+                work.status = tf!(
+                    "正在等待模型回复 · 第 {number} 次请求",
+                    "Waiting for the model · request {number}"
+                )
+                .into();
+            }
+            News::Text(piece) => {
+                work.status = tr("正在生成").into();
+                let fresh = std::mem::take(&mut work.fresh);
+                match self.entries.last_mut() {
+                    Some(Entry::Text(text)) if !fresh => {
+                        text.push_str(&piece);
+                        self.remeasure(self.entries.len() - 1, cx);
+                    }
+                    // A reply can begin with an empty line, which needs no row.
+                    _ if piece.trim().is_empty() => work.fresh = true,
+                    _ => self.push(Entry::Text(piece), cx),
+                }
+            }
+            News::Usage(usage) => {
+                self.usage.0 += usage.input.unwrap_or_default();
+                self.usage.1 += usage.output.unwrap_or_default();
+            }
+            News::Step(step) => {
+                work.status = match step.state {
+                    StepState::Running => tr("正在查看数据库"),
+                    StepState::Asking => tr("正在等待你确认"),
+                    _ => tr("正在准备"),
+                }
+                .into();
+                self.show_step(step, cx);
+            }
+            News::Confirm {
+                operation,
+                title,
+                sql,
+                answer,
+            } => {
+                work.waiting = Some(Waiting::Confirm {
+                    operation,
+                    title,
+                    sql,
+                    answer,
+                });
+            }
+            News::Preview { outbound, answer } => {
+                work.status = tr("正在等待你确认").into();
+                let text = reader(outbound.transcript(), "text", w, cx);
+                work.waiting = Some(Waiting::Preview { text, answer });
+            }
+        }
+    }
+
+    fn show_step(&mut self, new: Step, cx: &mut Context<Self>) {
+        let known = self
+            .entries
+            .iter()
+            .rposition(|entry| matches!(entry, Entry::Step { step, .. } if step.id == new.id));
+        let Some(index) = known else {
+            self.push(
+                Entry::Step {
+                    step: new,
+                    opened: None,
+                },
+                cx,
+            );
+            return;
+        };
+        if let Some(Entry::Step { step, .. }) = self.entries.get_mut(index) {
+            *step = new;
+            self.remeasure(index, cx);
+        }
+    }
+
+    fn toggle_step(&mut self, id: usize, w: &mut Window, cx: &mut Context<Self>) {
+        let entries = self.entries.iter_mut().enumerate();
+        let found = entries.rev().find_map(|(index, entry)| match entry {
+            Entry::Step { step, opened } if step.id == id => Some((index, step, opened)),
+            _ => None,
+        });
+        let Some((index, step, opened)) = found else {
+            return;
+        };
+        *opened = match opened.take() {
+            Some(_) => None,
+            None => Some(reader(step.result.clone(), "text", w, cx)),
+        };
+        self.remeasure(index, cx);
+        cx.notify();
+    }
+
+    /// Passes the decision of the user on. It counts once, because the sender is used up.
+    fn decide(&mut self, yes: bool, w: &mut Window, cx: &mut Context<Self>) {
+        let Phase::Working(work) = &mut self.phase else {
+            return;
+        };
+        let Some(Waiting::Confirm { answer, .. } | Waiting::Preview { answer, .. }) =
+            work.waiting.take()
+        else {
+            return;
+        };
+        work.status = tr("正在准备").into();
+        // Nobody waits any more if the work has ended in the meantime.
+        let _ = answer.send(yes);
+        self.input.update(cx, |input, cx| input.focus(w, cx));
+        cx.notify();
+    }
+
+    fn stop(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        match &mut self.phase {
+            Phase::Working(work) => {
+                work.stop.cancel();
+                work.waiting = None;
+                work.status = tr("正在停止").into();
+                cx.notify();
+            }
+            Phase::Consent(_) => self.refuse(w, cx),
+            Phase::Idle | Phase::Saving => {}
+        }
+    }
+
+    fn finish(&mut self, end: End, w: &mut Window, cx: &mut Context<Self>) {
+        self.phase = Phase::Idle;
+        let problem = match end {
+            End::Done => None,
+            End::Incomplete(problem) => Some(problem),
+            End::Limit(limit) => Some(tf!(
+                "{limit}，Agent 已停止。你可以继续提问。",
+                "{limit}. The agent has stopped. You can go on with another question."
+            )),
+            End::Stopped { confirmed: true } => Some(tr("已停止").to_owned()),
+            End::Stopped { confirmed: false } => {
+                Some(tr("已停止，但无法确认数据库中的操作是否已经结束").to_owned())
+            }
+            End::Failed(error) => Some(error),
+        };
+        if let Some(problem) = problem {
+            let typed = self.input.read(cx).value();
+            // A question that nothing came of goes back to the input.
+            if typed.trim().is_empty()
+                && matches!(self.entries.last(), Some(Entry::Question(_)))
+                && let Some(Entry::Question(question)) = self.entries.pop()
+            {
+                let rows = self.entries.len();
+                self.scroller.update(cx, |list, cx| list.reset(rows, cx));
+                self.input
+                    .update(cx, |input, cx| input.set_value(question, w, cx));
+                self.problem = Some(problem);
+            } else {
+                self.push(Entry::Notice(problem.into()), cx);
+            }
+        }
+        cx.notify();
+    }
+}
+
+#[cfg(test)]
+impl Agent {
+    pub(super) fn typed(&self, cx: &App) -> String {
+        self.input.read(cx).value().to_string()
+    }
+
+    pub(super) fn target(&self) -> &crate::config::connection::ConnectionConfig {
+        self.access.config()
+    }
+}

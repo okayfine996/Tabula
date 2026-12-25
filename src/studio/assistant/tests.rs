@@ -4,7 +4,7 @@ use tokio::time::{Duration, timeout};
 use super::*;
 use crate::{
     ai::{
-        OutboundError,
+        Item, OutboundError,
         testing::{Step, answer, finish, head, reply, serve, text},
     },
     config::{ai::testing::local, connection::DatabaseKind},
@@ -88,7 +88,11 @@ async fn preview_precedes_network_every_message_matches_and_failures_are_indepen
     // Each service answers one request, so an earlier one would leave none for this.
     let turn = follow(&r, &token).await?;
     let mut expected = vec![json!({"role":"system","content":r.outbound.system()})];
-    expected.extend(r.outbound.messages().iter().map(|m| json!(m)));
+    expected.extend(r.outbound.items().iter().map(|item| match item {
+        Item::User(text) => json!({"role": "user", "content": text}),
+        Item::Assistant { text, .. } => json!({"role": "assistant", "content": text}),
+        Item::Results(_) => json!(null),
+    }));
     for (server, model) in [(bad_server, "bad-model"), (good_server, "good-model")] {
         let received = server.await??;
         assert_eq!(received[0].body["model"], model);

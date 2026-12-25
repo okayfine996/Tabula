@@ -637,7 +637,10 @@ impl Render for Workspace {
             .clone();
         let overlay = self.has_overlay();
         if window.focused(cx).is_none()
-            || self.overlay_was_open && !overlay && !self.has_tool_focus(window, cx)
+            || self.overlay_was_open
+                && !overlay
+                && !self.has_tool_focus(window, cx)
+                && !self.has_agent_focus(window, cx)
         {
             window.focus(&focus, cx);
             if !overlay && self.editing_cell.is_some() {
@@ -730,7 +733,9 @@ impl Render for Workspace {
         root = root.on_action(
             cx.listener(|this, _: &ExecuteQuery, window, cx| this.run_current_query(window, cx)),
         );
-        root = root.on_action(cx.listener(|s, _: &EditWithAi, w, cx| s.edit_with_ai(w, cx)));
+        root = root
+            .on_action(cx.listener(|s, _: &EditWithAi, w, cx| s.edit_with_ai(w, cx)))
+            .on_action(cx.listener(|s, _: &NewAgent, w, cx| s.open_agent(None, w, cx)));
         root = root
             .on_action(cx.listener(|this, _: &ExecuteAllQuery, w, cx| this.run_all_query(w, cx)));
         root = root.on_action(cx.listener(|this, _: &CommitGridChanges, _, cx| {

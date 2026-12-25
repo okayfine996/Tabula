@@ -20,11 +20,16 @@ use crate::{
     studio::assistant::{BuiltIn, inline::Task},
 };
 
-const FIXED: &str = "列名写错了。\n```sql\nSELECT name FROM city;\n```";
+pub(super) const FIXED: &str = "列名写错了。\n```sql\nSELECT name FROM city;\n```";
 
 impl App {
     /// Opens a query with this text and puts the cursor at `cursor`.
-    fn write(&self, sql: &str, cursor: usize, cx: &mut TestAppContext) -> anyhow::Result<()> {
+    pub(super) fn write(
+        &self,
+        sql: &str,
+        cursor: usize,
+        cx: &mut TestAppContext,
+    ) -> anyhow::Result<()> {
         self.act(cx, |w, cx| {
             self.workspace.update(cx, |s, cx| {
                 s.new_query_tab(w, cx);
@@ -40,7 +45,7 @@ impl App {
         })
     }
 
-    fn sql(&self, cx: &TestAppContext) -> String {
+    pub(super) fn sql(&self, cx: &TestAppContext) -> String {
         self.workspace.read_with(cx, |s, cx| {
             let editor = s.input.as_ref().map(|editor| editor.read(cx).value());
             editor.unwrap_or_default().to_string()
@@ -48,7 +53,11 @@ impl App {
     }
 
     /// Uses a service with these replies. The user has agreed and does not want a preview.
-    fn answers(&self, scripts: Vec<Vec<Step>>, cx: &mut TestAppContext) -> anyhow::Result<String> {
+    pub(super) fn answers(
+        &self,
+        scripts: Vec<Vec<Step>>,
+        cx: &mut TestAppContext,
+    ) -> anyhow::Result<String> {
         let address = self.service(scripts, cx)?;
         self.act(cx, |_, cx| {
             self.workspace.update(cx, |s, cx| {

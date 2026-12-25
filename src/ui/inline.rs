@@ -23,6 +23,7 @@ mod view;
 pub(super) use host::{LastRun, Slot};
 
 use super::{
+    ai_parts::{caption_text, full_text, model_menu, reader, status},
     studio::{name_checks, reply_problem},
     *,
 };
@@ -153,18 +154,6 @@ impl LineDecorationProvider for Marks {
     fn has_gutter_icons(&self) -> bool {
         true
     }
-}
-
-fn reader(text: String, language: &str, w: &mut Window, cx: &mut App) -> Entity<EditorState> {
-    let language = language.to_owned();
-    cx.new(|cx| {
-        EditorState::new(w, cx)
-            .language(language)
-            .line_number(false)
-            .active_line_only_when_focused(true)
-            .default_value(text)
-            .searchable(true)
-    })
 }
 
 impl Inline {
@@ -358,6 +347,7 @@ impl Inline {
             Ok(target) => Consent {
                 connection: self.setting.connection.0.clone(),
                 service: target.endpoint.label(),
+                agent: None,
             },
             Err(error) => {
                 self.fail(error_text(&error), w, cx);

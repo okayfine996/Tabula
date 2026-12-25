@@ -105,6 +105,13 @@ impl Workspace {
                 "{drafts} model drafts exist only in this session. They are lost if you quit."
             ));
         }
+        let agents = self.agents_at_work(cx);
+        if agents > 0 {
+            messages.push(tf!(
+                "有 {agents} 个 Agent 对话正在工作，退出会停止它们。",
+                "{agents} agent conversations are at work. They stop if you quit."
+            ));
+        }
         let active_jobs = self.job_hub.active();
         if active_jobs > 0 {
             messages.push(tf!(
