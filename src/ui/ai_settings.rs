@@ -1,4 +1,4 @@
-//! The settings page for AI models: the saved configurations and a form for one of them.
+//! The settings page for AI: the saved models, a form for one of them, and the actions.
 //!
 //! The panel owns its inputs and the saved list. It tells the workspace about each change, so that
 //! an open assistant offers the new models.
@@ -17,6 +17,11 @@ use crate::{
     },
     i18n::{tf, tr},
 };
+
+mod actions;
+
+pub(super) use actions::ActionsChanged;
+use actions::ActionsPanel;
 
 const NEW_ENDPOINT: &str = "https://api.openai.com/v1";
 /// A longer list is narrowed by typing.
@@ -65,9 +70,11 @@ pub(super) struct AiPanel {
     focus: FocusHandle,
     /// The record of the log that is open, with its text.
     opened: Option<(u64, Entity<EditorState>)>,
+    actions: Entity<ActionsPanel>,
 }
 
 impl EventEmitter<Changed> for AiPanel {}
+impl EventEmitter<ActionsChanged> for AiPanel {}
 
 impl Focusable for AiPanel {
     fn focus_handle(&self, _: &App) -> FocusHandle {
@@ -103,6 +110,13 @@ impl AiPanel {
             }
         })
         .detach();
+        let actions = cx.new(|cx| ActionsPanel::new(runtime.clone(), w, cx));
+        // Its form takes the whole page.
+        cx.observe(&actions, |_, _, cx| cx.notify()).detach();
+        cx.subscribe(&actions, |_, _, _: &ActionsChanged, cx| {
+            cx.emit(ActionsChanged)
+        })
+        .detach();
         Self {
             saved,
             runtime,
@@ -118,7 +132,14 @@ impl AiPanel {
             confirm_remove: false,
             focus: cx.focus_handle(),
             opened: None,
+            actions,
         }
+    }
+
+    /// Starts at the lists, each time that the settings open.
+    pub(super) fn begin(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.show_list(w, cx);
+        self.actions.update(cx, |actions, cx| actions.reload(cx));
     }
 
     /// Takes over settings that were saved elsewhere.
@@ -128,7 +149,7 @@ impl AiPanel {
     }
 
     /// Goes back to the list and forgets what was typed.
-    pub(super) fn show_list(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    fn show_list(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.form.take().is_some() {
             w.focus(&self.focus, cx);
         }
@@ -409,6 +430,7 @@ impl AiPanel {
                 ),
             )
             .child(self.preview_choice(cx))
+            .child(self.actions.clone())
             .child(self.journal(cx))
     }
 
@@ -693,6 +715,7 @@ impl Render for AiPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let page = match &self.form {
             Some(form) => self.form(form, cx),
+            None if self.actions.read(cx).is_editing() => column().child(self.actions.clone()),
             None => self.profiles(cx),
         };
         page.track_focus(&self.focus)

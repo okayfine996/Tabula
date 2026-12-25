@@ -14,10 +14,7 @@ use crate::{
 
 fn draft(endpoint: &str) -> Draft {
     Draft {
-        models: vec![
-            local("first", endpoint, "bad-model"),
-            local("second", endpoint, "good-model"),
-        ],
+        model: local("first", endpoint, "good-model"),
         action: "审阅 SQL".into(),
         instruction: "审查查询".into(),
         question: "统计每个客户的订单数".into(),
@@ -34,7 +31,7 @@ async fn follow(request: &Request, token: &CancellationToken) -> Result<Turn> {
     let (updates, mut news) = mpsc::channel::<Update>(EVENT_BUFFER);
     let read = async {
         while let Some(update) = news.recv().await {
-            turn.answers[update.index].apply(update.change);
+            turn.answer.apply(update);
         }
     };
     timeout(Duration::from_secs(8), async {
@@ -44,37 +41,13 @@ async fn follow(request: &Request, token: &CancellationToken) -> Result<Turn> {
     Ok(turn)
 }
 
-/// A question without a text is listed by its action, in the language of the interface.
 #[tokio::test]
-async fn test_should_name_a_turn_after_the_translated_action() -> Result<()> {
-    set_current(Locale::EnUs);
-    let db = crate::studio::demo().await?;
-    let draft = Draft {
-        action: BuiltIn::Comment.name().into(),
-        question: String::new(),
-        ..draft("http://localhost:1/v1")
-    };
-    let request = draft.prepare(&db, &CancellationToken::new()).await?;
-    assert_eq!(request.turn()?.question, "Add comments");
-    set_current(Locale::ZhCn);
-    Ok(())
-}
-
-#[tokio::test]
-async fn preview_precedes_network_every_message_matches_and_failures_are_independent() -> Result<()>
-{
+async fn test_should_send_exactly_what_the_preview_shows() -> Result<()> {
     let db = crate::studio::demo().await?;
     let token = CancellationToken::new();
-    let (bad, bad_server) = serve(vec![reply(
-        "503 Service Unavailable",
-        "echo-private-authorization-header",
-    )])
-    .await?;
-    let (good, good_server) = serve(vec![answer(&["good ", "answer"])]).await?;
-    let mut both = draft(&bad);
-    both.models[1].endpoint = good;
-    let r = both.prepare(&db, &token).await?;
-    let preview = r.preview();
+    let (address, server) = serve(vec![answer(&["good ", "answer"])]).await?;
+    let request = draft(&address).prepare(&db, &token).await?;
+    let preview = request.preview();
     assert!(
         preview.contains("统计每个客户")
             && preview.contains("customer_id")
@@ -85,66 +58,59 @@ async fn preview_precedes_network_every_message_matches_and_failures_are_indepen
             && !preview.contains("已支付")
             && !preview.contains("CREATE TABLE")
     );
-    // Each service answers one request, so an earlier one would leave none for this.
-    let turn = follow(&r, &token).await?;
-    let mut expected = vec![json!({"role":"system","content":r.outbound.system()})];
-    expected.extend(r.outbound.items().iter().map(|item| match item {
+    // The service answers one request, so an earlier one would leave none for this.
+    let turn = follow(&request, &token).await?;
+    let mut expected = vec![json!({"role":"system","content":request.outbound.system()})];
+    expected.extend(request.outbound.items().iter().map(|item| match item {
         Item::User(text) => json!({"role": "user", "content": text}),
         Item::Assistant { text, .. } => json!({"role": "assistant", "content": text}),
         Item::Results(_) => json!(null),
     }));
-    for (server, model) in [(bad_server, "bad-model"), (good_server, "good-model")] {
-        let received = server.await??;
-        assert_eq!(received[0].body["model"], model);
-        assert_eq!(received[0].body["messages"], json!(expected));
-        assert!(
-            !received[0]
-                .headers
-                .iter()
-                .any(|(name, _)| name == "authorization")
-        );
+    let received = server.await??;
+    assert_eq!(received[0].body["model"], "good-model");
+    assert_eq!(received[0].body["messages"], json!(expected));
+    assert!(
+        !received[0]
+            .headers
+            .iter()
+            .any(|(name, _)| name == "authorization")
+    );
+    for message in &expected {
+        assert!(preview.contains(message["content"].as_str().context("no content")?));
     }
-    for m in &expected {
-        assert!(preview.contains(m["content"].as_str().context("no content")?));
-    }
-    assert!(turn.answers[0].body().contains("503") && !turn.answers[0].is_usable());
-    assert!(!turn.answers[0].body().contains("echo-private"));
-    assert_eq!(turn.answers[1].text, "good answer");
-    assert_eq!(turn.answers[1].state, AnswerState::Done(Finish::Complete));
-    let mut book = Notebook::default();
-    book.append(turn);
-    assert_eq!(book.room().turns[0].selected, 1);
-    let history = book.room().history();
-    assert_eq!(history.len(), 2);
-    assert_eq!(history[1].content, "good answer");
-    book.new_room(Some(0));
-    book.choose(0, 0);
-    assert!(book.room().history().is_empty());
-    book.remove();
-    assert_eq!(book.room().history(), history);
-    book.remove();
-    assert!(book.room().turns.is_empty());
+    assert_eq!(turn.answer.text, "good answer");
+    assert_eq!(turn.answer.state, AnswerState::Done(Finish::Complete));
     Ok(())
 }
 
 #[tokio::test]
-async fn test_should_keep_what_arrived_from_both_models_when_stopped() -> Result<()> {
+async fn test_should_not_repeat_what_a_failing_service_says() -> Result<()> {
+    let db = crate::studio::demo().await?;
+    let token = CancellationToken::new();
+    let private = "echo-private-authorization-header";
+    let (address, server) = serve(vec![reply("503 Service Unavailable", private)]).await?;
+    let turn = follow(&draft(&address).prepare(&db, &token).await?, &token).await?;
+    server.await??;
+    assert!(turn.answer.body().contains("503") && !turn.answer.is_usable());
+    assert!(!turn.answer.body().contains("echo-private"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_should_keep_what_arrived_when_stopped() -> Result<()> {
     let db = crate::studio::demo().await?;
     let token = CancellationToken::new();
     let (closed, left) = tokio::sync::oneshot::channel();
     let part = vec![head("200 OK"), text("part"), Step::UntilClosed(closed)];
-    let (slow, slow_server) = serve(vec![part]).await?;
-    let (quick, quick_server) = serve(vec![answer(&["whole"])]).await?;
-    let mut both = draft(&slow);
-    both.models[1].endpoint = quick;
-    let request = both.prepare(&db, &token).await?;
+    let (address, server) = serve(vec![part]).await?;
+    let request = draft(&address).prepare(&db, &token).await?;
     let mut turn = request.turn()?;
-    assert!(turn.answers.iter().all(Answer::is_running));
+    assert!(turn.answer.is_running());
     let (updates, mut news) = mpsc::channel::<Update>(EVENT_BUFFER);
     let read = async {
         while let Some(update) = news.recv().await {
-            turn.answers[update.index].apply(update.change);
-            if turn.answers[0].text == "part" && !turn.answers[1].is_running() {
+            turn.answer.apply(update);
+            if turn.answer.text == "part" {
                 token.cancel();
             }
         }
@@ -154,14 +120,10 @@ async fn test_should_keep_what_arrived_from_both_models_when_stopped() -> Result
     })
     .await?;
     left.await?;
-    slow_server.await??;
-    quick_server.await??;
-    assert_eq!(turn.answers[0].state, AnswerState::Done(Finish::Stopped));
-    assert_eq!(turn.answers[0].text, "part");
-    assert_eq!(turn.answers[1].state, AnswerState::Done(Finish::Complete));
-    let mut book = Notebook::default();
-    book.append(turn);
-    assert_eq!(book.room().history()[1].content, "part\n\n（回复不完整）");
+    server.await??;
+    assert_eq!(turn.answer.state, AnswerState::Done(Finish::Stopped));
+    assert_eq!(turn.answer.text, "part");
+    assert!(turn.answer.is_usable() && turn.answer.problem().is_some());
     Ok(())
 }
 
@@ -173,33 +135,32 @@ async fn test_should_not_use_refused_or_empty_replies() -> Result<()> {
     let empty = vec![head("200 OK"), finish("length")];
     let (address, server) = serve(vec![refused, empty]).await?;
     for _ in 0..2 {
-        let mut one = draft(&address);
-        one.models.pop();
-        let turn = follow(&one.prepare(&db, &token).await?, &token).await?;
-        assert!(!turn.answers[0].is_usable() && turn.answers[0].problem().is_some());
+        let turn = follow(&draft(&address).prepare(&db, &token).await?, &token).await?;
+        assert!(!turn.answer.is_usable() && turn.answer.problem().is_some());
     }
     server.await??;
     Ok(())
 }
 
 #[test]
-fn test_should_close_answers_when_the_task_is_lost() {
+fn test_should_close_an_answer_when_the_task_is_lost() {
     let mut turn = Turn {
-        question: String::new(),
         sent: Message {
             role: Role::User,
             content: String::new(),
         },
-        answers: vec![Answer::new("a".into()), Answer::new("b".into())],
+        answer: Answer::default(),
         structures: Structures::default(),
-        reviews: vec![],
+        reviews: OnceLock::new(),
     };
-    turn.answers[0].apply(Change::Event(Event::Active));
-    assert_eq!(turn.answers[0].state, AnswerState::Thinking);
-    turn.answers[1].apply(Change::Event(Event::Text("x".into())));
+    turn.answer.apply(Update::Event(Event::Active));
+    assert_eq!(turn.answer.state, AnswerState::Thinking);
+    let mut started = turn.clone();
+    started.answer.apply(Update::Event(Event::Text("x".into())));
     turn.close("lost");
-    assert_eq!(turn.answers[0].state, AnswerState::Failed("lost".into()));
-    assert!(turn.answers[1].is_usable() && turn.answers[1].problem().is_some());
+    started.close("lost");
+    assert_eq!(turn.answer.state, AnswerState::Failed("lost".into()));
+    assert!(started.answer.is_usable() && started.answer.problem().is_some());
 }
 
 #[tokio::test]
@@ -208,10 +169,7 @@ async fn invalid_input_credentials_and_cancellation_are_stopped_locally() -> Res
     let token = CancellationToken::new();
     let draft = || draft("http://127.0.0.1:9/v1");
     let mut q = draft();
-    q.models[0].model = "good-model".into();
-    assert!(q.prepare(&db, &token).await.is_err());
-    let mut q = draft();
-    q.models.clear();
+    q.model.model = String::new();
     assert!(q.prepare(&db, &token).await.is_err());
     let mut q = draft();
     q.question = "q".repeat(64000);
@@ -234,15 +192,14 @@ async fn invalid_input_credentials_and_cancellation_are_stopped_locally() -> Res
     let error = q.prepare(&db, &token).await.err().context("must fail")?;
     assert!(error.to_string().contains("对话历史第 1 条"), "{error}");
     let mut remote = draft();
-    remote.models.pop();
-    remote.models[0].endpoint = "https://example.org/v1".into();
+    remote.model.endpoint = "https://example.org/v1".into();
     ::keyring::set_default_credential_builder(::keyring::mock::default_credential_builder());
     let turn = follow(&remote.prepare(&db, &token).await?, &token).await?;
-    assert!(turn.answers[0].body().contains("未找到此服务的密钥"));
+    assert!(turn.answer.body().contains("未找到此服务的密钥"));
     let req = draft().prepare(&db, &token).await?;
     token.cancel();
     let turn = follow(&req, &token).await?;
-    assert_eq!(turn.answers[0].state, AnswerState::Done(Finish::Stopped));
+    assert_eq!(turn.answer.state, AnswerState::Done(Finish::Stopped));
     assert!(draft().prepare(&db, &token).await.is_err());
     Ok(())
 }
@@ -261,6 +218,25 @@ fn pinned_custom_prompts_round_trip_without_storing_history() -> Result<()> {
     let saved = lib.load::<Actions>()?.data;
     assert_eq!(saved.names()[0], "新建索引");
     assert_eq!(saved.instruction("新建索引")?, "根据字段类型和查询设计索引");
+    Ok(())
+}
+
+#[test]
+fn test_should_rename_an_action_without_touching_another() -> Result<()> {
+    let mut actions = Actions::default();
+    actions.replace(None, "索引", "设计索引")?;
+    actions.replace(None, "命名", "检查命名")?;
+    actions.pinned.insert("索引".into());
+    assert!(actions.replace(None, "命名", "x").is_err());
+    assert!(actions.replace(Some("索引"), " 命名 ", "x").is_err());
+    assert!(actions.replace(Some("索引"), "新索引", "").is_err());
+    assert_eq!(actions.instruction("索引")?, "设计索引");
+    actions.replace(Some("索引"), "新索引", "设计新索引")?;
+    assert!(!actions.custom.contains_key("索引") && !actions.pinned.contains("索引"));
+    assert_eq!(actions.names()[0], "新索引");
+    actions.replace(Some("新索引"), "新索引", "再改")?;
+    assert_eq!(actions.instruction("新索引")?, "再改");
+    assert_eq!(actions.instruction("命名")?, "检查命名");
     Ok(())
 }
 
@@ -415,13 +391,12 @@ async fn test_should_send_a_question_quickly() -> Result<()> {
     let mut times = Vec::new();
     for _ in 0..count {
         let mut draft = draft(&address);
-        draft.models.truncate(1);
         draft.tables.clear();
         draft.sql = Some(format!("SELECT '{}'", "x".repeat(20_000)));
         let started = Instant::now();
         let turn = follow(&draft.prepare(&db, &token).await?, &token).await?;
         times.push(started.elapsed());
-        assert!(turn.answers[0].is_usable());
+        assert!(turn.answer.is_usable());
     }
     times.sort();
     eprintln!(

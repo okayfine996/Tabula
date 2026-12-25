@@ -228,12 +228,6 @@ impl Workspace {
                         I::Sparkles,
                         |s, w, cx| s.ai_task(Task::Explain, w, cx),
                     ))
-                    .item(item(
-                        &owner,
-                        tr("SQL 助手…"),
-                        I::Sparkles,
-                        |s, w, cx| s.show_tool(studio::Page::Assistant, None, w, cx),
-                    ))
                 })
                 .item(
                     item(&owner, tr("Vim 模式"), I::Keyboard, |s, _, cx| {

@@ -26,7 +26,7 @@ use tempfile::TempDir;
 use tokio::sync::Mutex;
 
 mod agent;
-mod assistant;
+mod ai_settings;
 mod inline;
 
 use super::{ShowAbout, Workspace, initialize_theme, plugins::PLUGIN_PANEL};

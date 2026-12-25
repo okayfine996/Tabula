@@ -39,8 +39,22 @@ Press `⌘ I` (`Ctrl I`) in the editor, or choose **AI**, and say what you want.
 - **Explain statement with AI** is in the menu of the editor.
 - In a table, the button beside the filter turns a description into a condition. It is applied when you choose **Filter**.
 - The menu of a table writes comments, sample data and suggestions for its structure in a new query.
+- **Choose an action** in the AI bar lists actions such as review and format. In **Settings → AI assistant** you can write your own and pin those that you use most.
+- Tabula selects the tables that the SQL and your request name, up to 20. Choose a table to remove it. Content that looks like it holds a key is refused, and Tabula says where it is.
 
 The first request for a connection asks whether its structure may be sent to the service. **Settings → AI assistant** has **Preview every request**, and a log of everything that was sent since the app started.
+
+### Check of names
+
+Tabula compares the tables and columns of a proposal in the editor with the connected database:
+
+| Message | Meaning |
+| --- | --- |
+| All tables and columns were found | The names exist. **The SQL can still be wrong** |
+| Names not found | They can be misspelled, or your account may not see them |
+| Names not checked | They come from a subquery or another schema, for example, or a transaction is open |
+
+This works with PostgreSQL, MySQL, MariaDB and SQLite. Other databases say that names cannot be checked yet.
 
 ### Agent
 
@@ -71,25 +85,6 @@ Writes work with PostgreSQL, MySQL, MariaDB and SQLite, and not on read-only con
 The expected number does not include rows that triggers or cascading foreign keys change.
 
 A read-only session cannot prevent every side effect, such as a function that calls another service. For important databases, use an account that can only read.
-
-### Assistant page
-
-On the assistant page you can ask two models at once and choose the tables before you send:
-
-1. Open **SQL assistant** from the toolbar or the command palette, and write a question. You can ask two models at once.
-2. Tabula selects the tables that the current SQL and the question name, up to 20. You can change the selection, and your changes stay until the question is sent.
-3. Choose **Preview request** or press `⌘ Enter` (`Ctrl Enter`), check the content and confirm. It holds the instructions, the question, names, types and keys of tables and columns, and the SQL and earlier messages that you attach. Rows, defaults and comments are not sent. Content that looks like it holds a key is refused, and Tabula says where it is.
-4. The reply appears while it is written, and you can stop it at any time. The assistant never runs SQL. Open it in a query, read it, and run it yourself.
-
-Tabula compares the tables and columns in the SQL of a reply with the connected database:
-
-| Message | Meaning |
-| --- | --- |
-| All tables and columns were found | The names exist. **The SQL can still be wrong** |
-| Names not found | They can be misspelled, or your account may not see them |
-| Names not checked | They come from a subquery or another schema, for example, or a transaction is open |
-
-This works with PostgreSQL, MySQL, MariaDB and SQLite. Other databases say that names cannot be checked yet.
 
 ## Run jobs without a window
 

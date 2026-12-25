@@ -8,7 +8,7 @@ use tokio::sync::oneshot;
 use super::{
     super::{QueryTab, inline::LastRun},
     App,
-    assistant::shows,
+    ai_settings::shows,
     with_cities,
 };
 use crate::{

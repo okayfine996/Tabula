@@ -1590,7 +1590,6 @@ pub struct Workspace {
     connection_persist_revision: Arc<AtomicU64>,
     sync_monitor_started: bool,
     sync_file_stamp: Arc<Mutex<Option<crate::config::sync::FileStamp>>>,
-    assistant: crate::studio::assistant::Shared,
     draft_subscription: Option<Subscription>,
     filter_subscription: Option<Subscription>,
     restored_drafts: Vec<String>,
@@ -1614,6 +1613,10 @@ impl Workspace {
             s.settings_snapshot.ai = changed.0.clone();
             s.offer_ai_models(cx);
             cx.notify();
+        })
+        .detach();
+        cx.subscribe(&ai_panel, |s, _, _: &ai_settings::ActionsChanged, cx| {
+            s.offer_ai_actions(cx);
         })
         .detach();
         let perf_scroll_config = crate::perf_harness::scroll_config();
@@ -1845,7 +1848,6 @@ impl Workspace {
             connection_persist_revision: Arc::new(AtomicU64::new(0)),
             sync_monitor_started: false,
             sync_file_stamp: Arc::new(Mutex::new(None)),
-            assistant: Default::default(),
             draft_subscription: None,
             filter_subscription: None,
             restored_drafts,

@@ -69,9 +69,7 @@ impl LastRun {
 impl Workspace {
     /// Whether the assistant works with this connection.
     pub(in crate::ui) fn offers_ai(&self) -> bool {
-        self.active
-            .as_ref()
-            .is_some_and(|a| studio::Page::Assistant.supported(&a.config.kind))
+        self.active.as_ref().is_some_and(|a| a.config.kind.is_sql())
     }
 
     fn sql_tab(&self) -> Option<&QueryTab> {
@@ -236,7 +234,7 @@ impl Workspace {
             return;
         };
         if !self.offers_ai() {
-            self.say(tr("此连接暂不支持 SQL 助手"), cx);
+            self.say(tr("此连接暂不支持 AI 助手"), cx);
             return;
         }
         if let Some(panel) = &tab.ai.panel {
@@ -340,6 +338,22 @@ impl Workspace {
             .update(cx, |page, cx| page.reload(new.clone(), cx));
         self.offer_ai_models(cx);
         cx.notify();
+    }
+
+    /// Offers the saved models in the assistants that are open.
+    pub(in crate::ui) fn offer_ai_models(&self, cx: &mut Context<Self>) {
+        for panel in self.query_tabs.iter().filter_map(|t| t.ai.panel.as_ref()) {
+            panel.update(cx, |panel, cx| {
+                panel.offer_models(self.settings_snapshot.ai.clone(), cx);
+            });
+        }
+    }
+
+    /// The same for the actions of the user.
+    pub(in crate::ui) fn offer_ai_actions(&self, cx: &mut Context<Self>) {
+        for panel in self.query_tabs.iter().filter_map(|t| t.ai.panel.as_ref()) {
+            panel.update(cx, |panel, cx| panel.load_actions(cx));
+        }
     }
 
     fn close_inline(&mut self, index: usize, w: &mut Window, cx: &mut Context<Self>) {

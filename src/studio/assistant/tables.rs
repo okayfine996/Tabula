@@ -254,14 +254,9 @@ impl Selection {
             .collect()
     }
 
-    /// How many tables the SQL refers to, if they are more than one question can have.
-    pub fn too_many(&self) -> Option<usize> {
-        Some(self.suggested.referenced).filter(|count| *count > MAX_TABLES)
-    }
-
     /// Whether the user has chosen as many tables as one question can have. Suggestions make
     /// room for them.
-    pub fn is_full(&self) -> bool {
+    fn is_full(&self) -> bool {
         self.added.len() >= MAX_TABLES
     }
 
@@ -276,12 +271,6 @@ impl Selection {
                 self.added.insert(table.clone());
             }
         }
-    }
-
-    /// Drops every table, and the current suggestions do not come back.
-    pub fn clear(&mut self) {
-        self.added.clear();
-        self.removed.extend(self.suggested.tables.iter().cloned());
     }
 }
 
@@ -435,15 +424,13 @@ mod tests {
         enum Step {
             Add(&'static str),
             Remove(&'static str),
-            Clear,
             Suggest(&'static [&'static str]),
         }
-        const STEPS: [Step; 7] = [
+        const STEPS: [Step; 6] = [
             Step::Add("a"),
             Step::Add("b"),
             Step::Remove("a"),
             Step::Remove("b"),
-            Step::Clear,
             Step::Suggest(&["a", "b"]),
             Step::Suggest(&["b"]),
         ];
@@ -464,11 +451,6 @@ mod tests {
                     Step::Remove(name) => {
                         selection.edit(&names(&[name]), false);
                         wish.insert(name, false);
-                    }
-                    Step::Clear => {
-                        selection.clear();
-                        wish.retain(|_, chosen| !*chosen);
-                        wish.extend(suggested.iter().map(|name| (*name, false)));
                     }
                     Step::Suggest(tables) => {
                         suggested = tables;
@@ -498,7 +480,6 @@ mod tests {
         });
         let chosen = selection.tables();
         assert_eq!((chosen.len(), chosen[0].as_str()), (MAX_TABLES, "mine"));
-        assert_eq!(selection.too_many(), Some(27));
         selection.edit(&names(&["t26"]), true);
         let chosen = selection.tables();
         assert_eq!((chosen.len(), chosen[1].as_str()), (MAX_TABLES, "t26"));
@@ -508,8 +489,6 @@ mod tests {
         let chosen = selection.tables();
         assert_eq!(chosen.len(), MAX_TABLES);
         assert!(chosen.contains(&"mine".into()) && !chosen.contains(&"x18".into()));
-        selection.clear();
-        assert!(selection.tables().is_empty());
     }
 
     #[test]

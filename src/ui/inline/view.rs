@@ -1,4 +1,7 @@
 //! What the assistant beside an editor shows.
+use dbtools::assistant::review::Verdict;
+use gpui_kit::component::tooltip::Tooltip;
+
 use super::*;
 
 impl Focusable for Inline {
@@ -55,7 +58,7 @@ impl Inline {
             .accessibility_label(tr("选择操作"))
             .tooltip(tr("选择操作"))
             .dropdown_menu(move |menu, _, _| {
-                actions.iter().cloned().fold(menu, |menu, task| {
+                let menu = actions.iter().cloned().fold(menu, |menu, task| {
                     let owner = owner.clone();
                     let title = Actions::title(task.action()).to_owned();
                     menu.item(PopupMenuItem::new(title).on_click(move |_, w, cx| {
@@ -64,7 +67,14 @@ impl Inline {
                             s.submit(w, cx);
                         });
                     }))
-                })
+                });
+                let owner = owner.clone();
+                menu.separator()
+                    .item(
+                        PopupMenuItem::new(tr("管理操作…")).on_click(move |_, _, cx| {
+                            owner.update(cx, |_, cx| cx.emit(Ask::OpenSettings));
+                        }),
+                    )
             })
     }
 
@@ -205,18 +215,16 @@ impl Inline {
     }
 
     fn preview(&self, request: &Request, text: &Entity<EditorState>, cx: &Context<Self>) -> Div {
-        let receiver = request.receivers.iter().map(|receiver| {
-            tf!(
-                "发送到 {} · {} · {}",
-                "To {} · {} · {}",
-                receiver.name,
-                receiver.target.endpoint.label(),
-                receiver.target.model
-            )
-        });
+        let receiver = tf!(
+            "发送到 {} · {} · {}",
+            "To {} · {} · {}",
+            request.receiver.name,
+            request.receiver.target.endpoint.label(),
+            request.receiver.target.model
+        );
         column()
             .gap_2()
-            .children(receiver.map(|text| status("inline-receiver", I::Eye, subtext(), text)))
+            .child(status("inline-receiver", I::Eye, subtext(), receiver))
             .child(full_text("inline-preview", tr("将发送的全文"), text))
             .child(
                 row()
@@ -281,7 +289,7 @@ impl Inline {
         let stale = ending.proposal.is_some() && !filter && self.diff(cx).is_none();
         let ready = ending.proposal.is_some() && !stale;
         let explained = ending.proposal.is_none() && self.task.only_explains();
-        let problem = ending.turn.answers.first().and_then(reply_problem);
+        let problem = answer_problem(&ending.turn.answer);
         let failed = problem.is_some();
         let copied = ending
             .proposal
@@ -329,7 +337,7 @@ impl Inline {
                 },
             )
             .when(ready && !filter, |body| {
-                body.children(name_checks(&ending.turn, 0))
+                body.children(name_checks(&ending.turn))
             })
             .child(
                 row()
@@ -392,7 +400,7 @@ impl Render for Inline {
             State::Consent(consent) => self.consent(consent, cx),
             State::Preparing => self.busy(None, cx),
             State::Preview(request, text) => self.preview(request, text, cx),
-            State::Receiving(turn) => self.busy(turn.answers.first(), cx),
+            State::Receiving(turn) => self.busy(Some(&turn.answer), cx),
             State::Ended(ending) => self.ended(ending, cx),
         };
         column()
@@ -417,4 +425,84 @@ impl Render for Inline {
             )
             .child(body)
     }
+}
+
+/// Says why a reply is missing or incomplete.
+fn answer_problem(answer: &Answer) -> Option<AnyElement> {
+    let text = answer.problem()?;
+    let color = match answer.state {
+        AnswerState::Failed(_) => danger(),
+        _ => warning(),
+    };
+    Some(
+        row()
+            .id("ai-problem")
+            .test_support()
+            .role(Role::Status)
+            .aria_label(text.clone())
+            .px_4()
+            .py_1()
+            .gap_2()
+            .flex_shrink_0()
+            .text_size(px(12.))
+            .text_color(color)
+            .child(glyph(I::TriangleAlert, 14.))
+            .child(div().flex_1().min_w_0().child(text))
+            .into_any_element(),
+    )
+}
+
+/// Says whether the names in the SQL of a reply exist, with one line for each piece of SQL.
+/// The wrong names come first, and a long list scrolls so that the reply keeps its room.
+fn name_checks(turn: &Turn) -> Option<impl IntoElement> {
+    let reviews = turn.reviews.get()?;
+    let many = reviews.len() > 1;
+    let mut results = reviews
+        .iter()
+        .enumerate()
+        .filter_map(|(index, review)| review.summary().map(|result| (index, result)))
+        .collect::<Vec<_>>();
+    if results.is_empty() {
+        return None;
+    }
+    results.sort_by_key(|(_, (verdict, _))| *verdict);
+    let rows = results
+        .into_iter()
+        .map(|(index, (verdict, text))| {
+            let text = if many {
+                format!("SQL {} · {text}", index + 1)
+            } else {
+                text
+            };
+            let (icon, color) = match verdict {
+                Verdict::Passed => (I::CircleCheck, muted()),
+                Verdict::Unverified => (I::Info, muted()),
+                Verdict::Missing => (I::TriangleAlert, warning()),
+            };
+            row()
+                .id(("ai-names", index))
+                .test_support()
+                .role(Role::Status)
+                .aria_label(text.clone())
+                .tooltip(|w, cx| Tooltip::new(tr("只核对表名和列名，不表示 SQL 正确")).build(w, cx))
+                .px_4()
+                .py_1()
+                .gap_2()
+                .flex_shrink_0()
+                .text_size(px(12.))
+                .text_color(color)
+                .child(glyph(icon, 14.))
+                .child(div().flex_1().min_w_0().child(text))
+        })
+        .collect::<Vec<_>>();
+    Some(
+        div()
+            .id("ai-name-checks")
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .max_h(px(84.))
+            .overflow_y_scroll()
+            .children(rows),
+    )
 }

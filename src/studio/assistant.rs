@@ -1,4 +1,4 @@
-//! Session-only conversations. No query is executed and no transcript is
+//! Questions about SQL to one model. No query is executed and no transcript is
 //! written to disk. Outgoing text is assembled once for review and sending.
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -8,8 +8,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use futures_util::{StreamExt, TryStreamExt, future::join_all, stream};
-use parking_lot::Mutex;
+use futures_util::{StreamExt, TryStreamExt, stream};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -131,7 +130,7 @@ impl Actions {
             .or_else(|| self.custom.get(name).map(String::as_str))
             .context(tr("请先选择一个操作"))
     }
-    pub fn save(&mut self, name: &str, prompt: &str) -> Result<()> {
+    fn save(&mut self, name: &str, prompt: &str) -> Result<()> {
         let name = name.trim();
         let prompt = prompt.trim();
         ensure!(
@@ -155,12 +154,31 @@ impl Actions {
         self.custom.insert(name.to_owned(), prompt.to_owned());
         Ok(())
     }
+
+    /// Saves an action that had the name `old`, or a new one. A new name keeps the pin.
+    ///
+    /// # Errors
+    /// Returns an error if the name or the instruction cannot be used, or if another action has
+    /// this name.
+    pub fn replace(&mut self, old: Option<&str>, name: &str, prompt: &str) -> Result<()> {
+        let name = name.trim();
+        ensure!(
+            old == Some(name) || !self.custom.contains_key(name),
+            tr("同名操作已经存在，请选择其他名称")
+        );
+        self.save(name, prompt)?;
+        if let Some(old) = old.filter(|old| *old != name) {
+            self.custom.remove(old);
+            if self.pinned.remove(old) {
+                self.pinned.insert(name.to_owned());
+            }
+        }
+        Ok(())
+    }
 }
 
 /// How many structures are read at the same time.
 const SCHEMA_READS: usize = 4;
-
-pub type Shared = Arc<Mutex<Notebook>>;
 
 /// How far the reply of a model is.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -176,26 +194,25 @@ pub enum AnswerState {
 
 #[derive(Clone, Debug)]
 pub struct Answer {
-    /// The name of the configuration.
-    pub model: String,
     pub text: String,
     pub state: AnswerState,
 }
 
-impl Answer {
-    fn new(model: String) -> Self {
+impl Default for Answer {
+    fn default() -> Self {
         Self {
-            model,
             text: String::new(),
             state: AnswerState::Waiting,
         }
     }
+}
 
+impl Answer {
     pub fn is_running(&self) -> bool {
         !matches!(self.state, AnswerState::Done(_) | AnswerState::Failed(_))
     }
 
-    /// Whether the text can be used further: in the history and for its SQL.
+    /// Whether the text can be used further: in the next request and for its SQL.
     pub fn is_usable(&self) -> bool {
         matches!(&self.state, AnswerState::Done(finish) if *finish != Finish::Refused)
             && !self.text.trim().is_empty()
@@ -220,75 +237,58 @@ impl Answer {
         }
     }
 
-    pub fn apply(&mut self, change: Change) {
-        match change {
-            Change::Event(Event::Active) if self.state == AnswerState::Waiting => {
+    pub fn apply(&mut self, update: Update) {
+        match update {
+            Update::Event(Event::Active) if self.state == AnswerState::Waiting => {
                 self.state = AnswerState::Thinking;
             }
-            Change::Event(Event::Active) => {}
-            Change::Event(Event::Text(piece)) => {
+            Update::Event(Event::Active) => {}
+            Update::Event(Event::Text(piece)) => {
                 self.text.push_str(&piece);
                 self.state = AnswerState::Streaming;
             }
-            Change::End(Ok(finish)) => self.state = AnswerState::Done(finish),
-            Change::End(Err(reason)) => self.state = AnswerState::Failed(reason),
+            Update::End(Ok(finish)) => self.state = AnswerState::Done(finish),
+            Update::End(Err(reason)) => self.state = AnswerState::Failed(reason),
         }
     }
 }
 
-/// News about the reply of the model with this position in the request.
+/// News about a reply.
 #[derive(Debug)]
-pub struct Update {
-    pub index: usize,
-    pub change: Change,
-}
-
-#[derive(Debug)]
-pub enum Change {
+pub enum Update {
     Event(Event),
     End(Result<Finish, String>),
 }
 
 #[derive(Clone, Debug)]
 pub struct Turn {
-    pub question: String,
     pub sent: Message,
-    pub answers: Vec<Answer>,
+    pub answer: Answer,
     pub structures: Structures,
-    /// What was found out about the SQL of each answer, once it is known. Every conversation
-    /// that contains this turn shares it.
-    pub reviews: Vec<OnceLock<Vec<Review>>>,
+    /// What was found out about the SQL of the answer, once it is known.
+    pub reviews: OnceLock<Vec<Review>>,
 }
 impl Turn {
-    pub fn first_valid(&self) -> usize {
-        self.answers
-            .iter()
-            .position(Answer::is_usable)
-            .unwrap_or_default()
-    }
-
-    /// Compares the SQL of every answer with the database and keeps the result.
+    /// Compares the SQL of the answer with the database and keeps the result.
     pub async fn check(&self, checker: &Checker) {
-        for (answer, review) in self.answers.iter().zip(&self.reviews) {
-            let sql = if answer.is_usable() {
-                sql_suggestions(answer.body())
-            } else {
-                Vec::new()
-            };
-            let found = if sql.is_empty() {
-                Vec::new()
-            } else {
-                checker.check(sql).await
-            };
-            // Only this method sets it, once for each turn.
-            let _ = review.set(found);
-        }
+        let sql = if self.answer.is_usable() {
+            sql_suggestions(self.answer.body())
+        } else {
+            Vec::new()
+        };
+        let found = if sql.is_empty() {
+            Vec::new()
+        } else {
+            checker.check(sql).await
+        };
+        // Only this method sets it, once for each turn.
+        let _ = self.reviews.set(found);
     }
 
-    /// Ends the answers that are still running, when no more news can arrive.
+    /// Ends the answer if it is still running, when no more news can arrive.
     pub fn close(&mut self, reason: &str) {
-        for answer in self.answers.iter_mut().filter(|answer| answer.is_running()) {
-            answer.state = if answer.text.is_empty() {
+        if self.answer.is_running() {
+            self.answer.state = if self.answer.text.is_empty() {
                 AnswerState::Failed(reason.to_owned())
             } else {
                 AnswerState::Done(Finish::Interrupted(reason.to_owned()))
@@ -297,106 +297,8 @@ impl Turn {
     }
 }
 
-#[derive(Clone)]
-pub struct Entry {
-    pub turn: Arc<Turn>,
-    pub selected: usize,
-}
-
-#[derive(Clone, Default)]
-pub struct Room {
-    pub turns: Vec<Entry>,
-}
-impl Room {
-    pub fn title(&self, i: usize) -> String {
-        let title = self
-            .turns
-            .first()
-            .map(|e| {
-                e.turn
-                    .question
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            })
-            .unwrap_or_else(|| tr("新对话").into());
-        format!("{} · {}", i + 1, title.chars().take(28).collect::<String>())
-    }
-    pub fn history(&self) -> Vec<Message> {
-        let mut messages = vec![];
-        for entry in &self.turns {
-            let Some(answer) = entry.turn.answers.get(entry.selected) else {
-                continue;
-            };
-            if !answer.is_usable() {
-                continue;
-            }
-            let mut content = answer.text.trim().to_owned();
-            if answer.problem().is_some() {
-                content.push_str("\n\n");
-                content.push_str(tr("（回复不完整）"));
-            }
-            messages.push(entry.turn.sent.clone());
-            messages.push(Message {
-                role: Role::Assistant,
-                content,
-            });
-        }
-        messages
-    }
-}
-
-pub struct Notebook {
-    pub rooms: Vec<Room>,
-    pub current: usize,
-}
-impl Default for Notebook {
-    fn default() -> Self {
-        Self {
-            rooms: vec![Room::default()],
-            current: 0,
-        }
-    }
-}
-impl Notebook {
-    pub fn room(&self) -> &Room {
-        &self.rooms[self.current]
-    }
-    /// Adds a turn that has ended, and returns it so that its SQL can be checked.
-    pub fn append(&mut self, turn: Turn) -> Arc<Turn> {
-        let selected = turn.first_valid();
-        let turn = Arc::new(turn);
-        self.rooms[self.current].turns.push(Entry {
-            turn: turn.clone(),
-            selected,
-        });
-        turn
-    }
-    pub fn remove(&mut self) {
-        self.rooms.remove(self.current);
-        if self.rooms.is_empty() {
-            self.rooms.push(Room::default());
-        }
-        self.current = self.current.min(self.rooms.len() - 1);
-    }
-    pub fn new_room(&mut self, fork: Option<usize>) {
-        let turns = fork.map_or_else(Vec::new, |i| {
-            self.room().turns.iter().take(i + 1).cloned().collect()
-        });
-        self.current = self.rooms.len();
-        self.rooms.push(Room { turns });
-    }
-    pub fn choose(&mut self, turn: usize, index: usize) {
-        if let Some(entry) = self.rooms[self.current].turns.get_mut(turn)
-            && index < entry.turn.answers.len()
-        {
-            entry.selected = index;
-        }
-    }
-}
-
 pub struct Draft {
-    pub models: Vec<Profile>,
+    pub model: Profile,
     pub action: String,
     pub instruction: String,
     pub question: String,
@@ -407,10 +309,9 @@ pub struct Draft {
     pub material: Vec<Part>,
 }
 
-/// A checked draft. Exactly this text is sent, to exactly these services.
+/// A checked draft. Exactly this text is sent, to exactly this service.
 pub struct Request {
-    pub receivers: Vec<Receiver>,
-    pub question: String,
+    pub receiver: Receiver,
     outbound: Outbound,
     /// What was read for the question. The reply is compared with it.
     structures: Structures,
@@ -443,7 +344,7 @@ pub fn engine(kind: &DatabaseKind) -> Result<&'static str> {
         DataModel::Relational | DataModel::Analytical => Ok(info.name),
         DataModel::Bridge => Ok(tr("ODBC 通用 SQL")),
         DataModel::Document | DataModel::KeyValue => {
-            anyhow::bail!(tr("此连接暂不支持 SQL 助手"))
+            anyhow::bail!(tr("此连接暂不支持 AI 助手"))
         }
     }
 }
@@ -475,27 +376,10 @@ fn table_part(table: &str, schema: &TableSchema) -> Result<Part> {
 impl Draft {
     pub async fn prepare(self, db: &Source, token: &CancellationToken) -> Result<Request> {
         let started = Instant::now();
-        ensure!(
-            (1..=2).contains(&self.models.len()),
-            tr("请先在设置中添加模型配置")
-        );
-        let receivers = self
-            .models
-            .into_iter()
-            .map(|profile| {
-                Ok(Receiver {
-                    target: profile.target()?,
-                    name: profile.name,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        ensure!(
-            receivers
-                .first()
-                .zip(receivers.get(1))
-                .is_none_or(|(one, other)| one.target != other.target),
-            tr("请选择两个不同的模型")
-        );
+        let receiver = Receiver {
+            target: self.model.target()?,
+            name: self.model.name,
+        };
         ensure!(
             self.tables.len() <= tables::MAX_TABLES,
             tr("每次最多附加 20 张表")
@@ -547,11 +431,6 @@ impl Draft {
             parts.push(table_part(table, schema)?);
         }
         check_cancel(token)?;
-        let question = if self.question.trim().is_empty() {
-            Actions::title(&self.action).to_owned()
-        } else {
-            self.question
-        };
         let mut messages = self
             .history
             .into_iter()
@@ -570,8 +449,7 @@ impl Draft {
         );
         Ok(Request {
             structures: Arc::new(schemas.into_iter().collect()),
-            receivers,
-            question,
+            receiver,
             outbound: Outbound::check(system, messages)?,
         })
     }
@@ -581,9 +459,6 @@ impl Request {
     pub fn preview(&self) -> String {
         self.outbound.transcript()
     }
-    pub fn message_count(&self) -> usize {
-        self.outbound.items().len() + 1
-    }
     /// The turn before any news has arrived.
     ///
     /// # Errors
@@ -591,45 +466,29 @@ impl Request {
     pub fn turn(&self) -> Result<Turn> {
         Ok(Turn {
             structures: self.structures.clone(),
-            reviews: self.receivers.iter().map(|_| OnceLock::new()).collect(),
-            question: self.question.clone(),
+            reviews: OnceLock::new(),
             sent: self.outbound.question().context(tr("请核对发送内容"))?,
-            answers: self
-                .receivers
-                .iter()
-                .map(|receiver| Answer::new(receiver.name.clone()))
-                .collect(),
+            answer: Answer::default(),
         })
     }
 
-    /// Asks every model at once and passes on what arrives. Each answer ends with one
-    /// [`Change::End`], and a failure of one does not affect the other.
+    /// Asks the model and passes on what arrives. The last news is always one [`Update::End`].
     pub async fn send(&self, updates: mpsc::Sender<Update>, token: &CancellationToken) {
-        let calls = self.receivers.iter().enumerate().map(|(index, receiver)| {
-            let updates = updates.clone();
-            async move {
-                let end = self
-                    .ask(index, &receiver.target, updates.clone(), token)
-                    .await;
-                let change = Change::End(end.map_err(|error| error_text(&error)));
-                // The panel was closed if nobody listens.
-                let _ = updates.send(Update { index, change }).await;
-            }
-        });
-        join_all(calls).await;
+        let end = self.ask(updates.clone(), token).await;
+        let end = Update::End(end.map_err(|error| error_text(&error)));
+        // The panel was closed if nobody listens.
+        let _ = updates.send(end).await;
     }
 
     async fn ask(
         &self,
-        index: usize,
-        target: &Target,
         updates: mpsc::Sender<Update>,
         token: &CancellationToken,
     ) -> Result<Finish> {
         // The system can ask the user to unlock the keychain first.
         let service = tokio::select! {
             () = token.cancelled() => return Ok(Finish::Stopped),
-            service = service(target) => service?,
+            service = service(&self.receiver.target) => service?,
         };
         let (events, mut received) = mpsc::channel(EVENT_BUFFER);
         let started = Instant::now();
@@ -643,10 +502,9 @@ impl Request {
                 if !mem::replace(seen, true) {
                     let has_text = matches!(event, Event::Text(_));
                     let elapsed_ms = started.elapsed().as_millis();
-                    tracing::debug!(index, has_text, elapsed_ms, "a reply has started");
+                    tracing::debug!(has_text, elapsed_ms, "a reply has started");
                 }
-                let change = Change::Event(event);
-                if updates.send(Update { index, change }).await.is_err() {
+                if updates.send(Update::Event(event)).await.is_err() {
                     break;
                 }
             }

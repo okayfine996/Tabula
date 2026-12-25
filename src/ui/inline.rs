@@ -24,7 +24,6 @@ pub(super) use host::{LastRun, Slot};
 
 use super::{
     ai_parts::{caption_text, full_text, model_menu, reader, status},
-    studio::{name_checks, reply_problem},
     *,
 };
 use crate::{
@@ -202,7 +201,8 @@ impl Inline {
         inline
     }
 
-    fn load_actions(&self, cx: &mut Context<Self>) {
+    /// Reads the actions of the user, also after they have changed in the settings.
+    pub(super) fn load_actions(&self, cx: &mut Context<Self>) {
         let runtime = self.runtime.clone();
         cx.spawn(async move |this, cx| {
             let read = || Library::local("ai-actions.json")?.load::<Actions>();
@@ -417,7 +417,7 @@ impl Inline {
     fn draft(&self, profile: Profile, cx: &App) -> Draft {
         let sql = self.scope.sql().map(str::to_owned);
         Draft {
-            models: vec![profile],
+            model: profile,
             action: self.task.action().to_owned(),
             instruction: self
                 .task
@@ -533,10 +533,8 @@ impl Inline {
         if self.revision != revision {
             return false;
         }
-        for Update { index, change } in batch {
-            if let Some(answer) = turn.answers.get_mut(index) {
-                answer.apply(change);
-            }
+        for update in batch {
+            turn.answer.apply(update);
         }
         cx.notify();
         true
@@ -552,11 +550,8 @@ impl Inline {
         };
         self.stop = None;
         turn.close(tr("后台任务中断"));
-        let answer = turn.answers.first();
-        let complete = answer.is_some_and(|a| a.state == AnswerState::Done(Finish::Complete));
-        let text = answer
-            .map(|a| a.body().trim().to_owned())
-            .unwrap_or_default();
+        let complete = turn.answer.state == AnswerState::Done(Finish::Complete);
+        let text = turn.answer.body().trim().to_owned();
         let read = if complete && !self.task.only_explains() {
             Proposal::read(&text, self.scope.sql())
         } else {
@@ -697,7 +692,8 @@ impl Inline {
         let State::Ended(ending) = &self.state else {
             return;
         };
-        if let Some(answer) = ending.turn.answers.first().filter(|a| a.is_usable()) {
+        let answer = &ending.turn.answer;
+        if answer.is_usable() {
             self.history.push(ending.turn.sent.clone());
             self.history.push(Message {
                 role: crate::ai::Role::Assistant,

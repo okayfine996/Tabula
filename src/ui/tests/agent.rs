@@ -3,7 +3,7 @@ use gpui_kit::{Entity, TestAppContext, test::TestWindowExt as _};
 use serde_json::json;
 use tokio::sync::oneshot;
 
-use super::{super::agent::Agent, App, assistant::shows, inline::FIXED, with_cities};
+use super::{super::agent::Agent, App, ai_settings::shows, inline::FIXED, with_cities};
 use crate::{
     ai::{
         journal,

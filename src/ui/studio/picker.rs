@@ -59,10 +59,6 @@ impl TablePicker {
         self.page = 0;
         self.scroll.set_offset(point(px(0.), px(0.)));
     }
-    /// Shows other tables as selected, and keeps the filter and the page.
-    pub(super) fn show(&mut self, tables: Vec<String>) {
-        self.selected = tables.into_iter().collect();
-    }
     fn apply(&mut self, values: &[String], checked: bool) {
         if checked {
             for n in values {
@@ -79,19 +75,7 @@ impl TablePicker {
     }
 }
 impl Studio {
-    /// The user changed the selection. The assistant also remembers what the user removed.
-    fn pick(&mut self, tables: &[String], chosen: bool) {
-        if self.page == Page::Assistant {
-            self.assistant.tables.edit(tables, chosen);
-            self.picker.show(self.assistant.tables.tables());
-        } else {
-            self.picker.apply(tables, chosen);
-        }
-    }
     fn clear_picks(&mut self) {
-        if self.page == Page::Assistant {
-            self.assistant.tables.clear();
-        }
         self.picker.selected.clear();
         self.picker.only_selected = false;
         self.picker.reset_page();
@@ -117,11 +101,7 @@ impl Studio {
             .cloned()
             .collect::<Vec<_>>();
         let full = !visible.is_empty() && visible.iter().all(|v| p.selected.contains(v));
-        let no_room = if self.page == Page::Assistant {
-            self.assistant.tables.is_full()
-        } else {
-            p.selected.len() >= p.cap
-        };
+        let no_room = p.selected.len() >= p.cap;
         let mut body = column().w_full();
         for (i, name) in visible.iter().enumerate() {
             let on = p.selected.contains(name);
@@ -140,7 +120,7 @@ impl Studio {
                         .child(cell(0., name.clone()))
                         .on_click(cx.listener(move |s, _, _, cx| {
                             if enabled && s.busy.is_none() {
-                                s.pick(std::slice::from_ref(&name), !on);
+                                s.picker.apply(std::slice::from_ref(&name), !on);
                                 cx.notify()
                             }
                         })),
@@ -174,7 +154,7 @@ impl Studio {
             .child(switch("pick-all", tr("本页"), full).on_click(cx.listener(
                 move |s, _, _, cx| {
                     if s.busy.is_none() {
-                        s.pick(&visible, !full);
+                        s.picker.apply(&visible, !full);
                         cx.notify()
                     }
                 },

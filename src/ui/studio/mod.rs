@@ -22,10 +22,8 @@ mod object;
 mod picker;
 mod profile;
 mod review;
-pub(super) use assistant::{name_checks, reply_problem};
 pub(super) use model::Drafts;
 pub(super) use transfer::CopiedTable;
-mod assistant;
 mod bulk;
 mod debugger;
 mod documents;
@@ -68,7 +66,6 @@ pub(super) enum Page {
     Jobs,
     Refactor,
     Groups,
-    Assistant,
     External,
     Debugger,
     Search,
@@ -105,7 +102,6 @@ impl Page {
         Self::MongoDesign,
         Self::GridFs,
         Self::Query,
-        Self::Assistant,
         Self::Dictionary,
         Self::Profile,
         Self::Transfer,
@@ -256,11 +252,6 @@ impl Page {
                 I::Star,
                 "对象收藏 虚拟分组 favorites groups folders",
             ),
-            Self::Assistant => (
-                tr("SQL 助手"),
-                I::Sparkles,
-                "AI chat 对话 解释 优化 多模型 审阅 生成 智能",
-            ),
             Self::External => (
                 tr("ODBC 导入"),
                 I::Plug,
@@ -288,7 +279,6 @@ impl Page {
         match self {
             Self::Profile | Self::Groups | Self::Charts | Self::Dashboard | Self::Monitor => true,
             Self::Dictionary => model != DataModel::KeyValue,
-            Self::Assistant => kind.is_sql(),
             Self::Query | Self::Search => kind.has_tables(),
             Self::Maintenance | Self::Jobs => model != DataModel::Bridge,
             Self::Transfer
@@ -359,7 +349,6 @@ pub(super) struct Studio {
     jobs: jobs::Jobs,
     refactor: refactor::Refactor,
     groups: groups::Groups,
-    assistant: assistant::Assistant,
     external: external::External,
     debugger: debugger::Debugger,
     search: search::Search,
@@ -478,16 +467,6 @@ impl Workspace {
                     cx,
                 ),
                 groups: groups::Groups::new(w, cx),
-                assistant: assistant::Assistant::new(
-                    self.assistant.clone(),
-                    self.settings_snapshot.ai.clone(),
-                    self.query_tabs
-                        .get(self.active_tab_index)
-                        .filter(|t| t.is_sql())
-                        .map(|t| t.state.clone()),
-                    w,
-                    cx,
-                ),
                 external: external::External::new(w, cx),
                 debugger: Default::default(),
                 search: search::Search::new(w, cx),
@@ -642,7 +621,6 @@ impl Studio {
             Page::Jobs => self.init_jobs(w, cx),
             Page::Refactor => self.init_refactor(w, cx),
             Page::Groups => self.init_groups(w, cx),
-            Page::Assistant => self.init_assistant(w, cx),
             Page::External => self.init_external(cx),
             Page::Debugger => self.init_debugger(cx),
             Page::Search => self.search.focus(w, cx),
@@ -884,7 +862,6 @@ impl Render for Studio {
                 Page::Jobs => self.jobs_body(compact, w, cx),
                 Page::Refactor => self.refactor_body(compact, w, cx),
                 Page::Groups => self.groups_body(compact, cx),
-                Page::Assistant => self.assistant_body(compact, w, cx),
                 Page::External => self.external_body(compact, cx),
                 Page::Debugger => self.debugger_body(compact, w, cx),
                 Page::Search => self.search_body(compact, cx),
@@ -928,9 +905,7 @@ impl Render for Studio {
                             tool(
                                 "cancel-task",
                                 I::CircleStop,
-                                if self.assistant.is_receiving() {
-                                    tr("停止生成")
-                                } else if self.can_pause_transfer() {
+                                if self.can_pause_transfer() {
                                     tr("暂停")
                                 } else {
                                     tr("停止")

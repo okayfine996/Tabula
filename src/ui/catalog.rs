@@ -11,7 +11,6 @@ impl Workspace {
         self.structure_request_revision
             .fetch_add(1, Ordering::Relaxed);
         self.er_diagram_revision.fetch_add(1, Ordering::Relaxed);
-        self.assistant = Default::default();
         *self.schema.lock() = None;
         *self.er_diagram.lock() = None;
         self.views_expanded = false;

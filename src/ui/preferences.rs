@@ -20,7 +20,7 @@ const PAGES: [(I, &str); 7] = [
 impl Workspace {
     pub(super) fn preferences(&mut self, page: usize, w: &mut Window, cx: &mut Context<Self>) {
         if !self.workspace_tools_open {
-            self.ai_panel.update(cx, |panel, cx| panel.show_list(w, cx));
+            self.ai_panel.update(cx, |panel, cx| panel.begin(w, cx));
             self.shortcut_draft
                 .clone_from(&self.settings_snapshot.shortcut_overrides);
         }
