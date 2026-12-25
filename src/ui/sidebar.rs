@@ -1398,9 +1398,9 @@ impl Workspace {
                 let name = table.clone();
                 move |mut submenu, _, _| {
                     for (label, action) in [
-                        (tr("补充注释…"), tr("补充注释")),
-                        (tr("生成样例数据…"), tr("生成样例数据")),
-                        (tr("审查表结构…"), tr("设计表结构")),
+                        (tr("补充注释…"), studio::BuiltIn::Comment),
+                        (tr("生成样例数据…"), studio::BuiltIn::SampleData),
+                        (tr("审查表结构…"), studio::BuiltIn::DesignTable),
                     ] {
                         let name = name.clone();
                         submenu =

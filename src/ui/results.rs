@@ -762,7 +762,7 @@ impl Workspace {
                                     cx.listener(move |s, _, w, cx| {
                                         s.ask_assistant(
                                             studio::Preset {
-                                                action: "排查报错",
+                                                action: studio::BuiltIn::Diagnose,
                                                 tables: vec![],
                                                 question: failure.clone(),
                                                 with_sql: true,
