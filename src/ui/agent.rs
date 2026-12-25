@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use dbtools::{
     agent::{
-        Access, Conversation, End, Limits, News, Question, Setting, Step, StepState,
-        permission::{Level, Operation},
+        Access, Conversation, End, Kept, Limits, News, Question, Setting, Step, StepState,
+        permission::{Dial, Level, Operation, Verdict},
         run,
     },
     assistant::service,
@@ -17,13 +17,18 @@ use tokio::sync::{mpsc::channel, oneshot};
 use tokio_util::sync::{CancellationToken, DropGuard};
 
 mod host;
+mod saved;
 mod view;
 
 use super::{ai_parts::reader, *};
 use crate::{
     ai::EVENT_BUFFER,
-    config::ai::{self, AiSettings, Consent, Profile, ProfileId, Target},
+    config::{
+        ai::{self, AiSettings, Consent, Profile, ProfileId, Rule, Target},
+        environment::Environment,
+    },
     i18n::{tf, tr},
+    state::SavedTitle,
     studio as dbtools,
 };
 
@@ -57,9 +62,12 @@ enum Entry {
 enum Waiting {
     Confirm {
         operation: Operation,
+        rule: Rule,
         title: String,
         sql: Option<String>,
-        answer: oneshot::Sender<bool>,
+        /// Who gets the result.
+        service: String,
+        answer: oneshot::Sender<Verdict>,
     },
     Preview {
         text: Entity<EditorState>,
@@ -72,6 +80,7 @@ struct Work {
     /// Closing the tab drops this and ends the work.
     _guard: DropGuard,
     status: SharedString,
+    service: String,
     waiting: Option<Waiting>,
     /// The next piece of text belongs to a new reply.
     fresh: bool,
@@ -82,6 +91,10 @@ enum Phase {
     /// The user has not agreed to send content of this connection to this service.
     Consent(Consent),
     Saving,
+    /// The user has not agreed to keep a copy of the conversation.
+    Keep,
+    /// The user has not confirmed that a saved copy goes.
+    Forget(SavedTitle),
     Working(Work),
 }
 
@@ -90,7 +103,7 @@ pub(super) struct Agent {
     /// The connection is still in the list.
     known: bool,
     conversation: Conversation,
-    level: Level,
+    level: Dial,
     models: AiSettings,
     model: Option<ProfileId>,
     runtime: Arc<AppRuntime>,
@@ -98,6 +111,12 @@ pub(super) struct Agent {
     entries: Vec<Entry>,
     scroller: Entity<MessageScrollerState>,
     phase: Phase,
+    /// The saved conversations about the same database.
+    saved: Vec<SavedTitle>,
+    /// The saved copy of this conversation.
+    kept: Option<i64>,
+    /// Whether that copy lacks something.
+    unsaved: bool,
     problem: Option<String>,
     /// The tokens that the service has counted, in and out.
     usage: (u64, u64),
@@ -129,11 +148,12 @@ impl Agent {
         .detach();
         cx.observe(owner, |s, workspace, cx| s.follow(&workspace, cx))
             .detach();
-        Self {
+        let level = Dial::new(access.usual_level());
+        let agent = Self {
             access,
             known: true,
             conversation,
-            level: Level::Schema,
+            level,
             models: AiSettings::default(),
             model: None,
             runtime,
@@ -141,16 +161,22 @@ impl Agent {
             entries: Vec::new(),
             scroller: cx.new(|cx| MessageScrollerState::new(0, cx)),
             phase: Phase::Idle,
+            saved: Vec::new(),
+            kept: None,
+            unsaved: true,
             problem: None,
             usage: (0, 0),
             focus: cx.focus_handle(),
-        }
+        };
+        agent.list_saved(w, cx);
+        agent
     }
 
     /// Takes over the models and what the user has changed about this connection.
     fn follow(&mut self, workspace: &Entity<Workspace>, cx: &mut Context<Self>) {
         let workspace = workspace.read(cx);
-        let id = &self.access.config().id;
+        let config = self.access.config();
+        let (id, usual) = (&config.id, self.access.usual_level());
         let active = workspace.active.as_ref().map(|active| &active.config);
         let now = workspace
             .configs
@@ -161,6 +187,13 @@ impl Agent {
         self.known = now.is_some();
         if let Some(now) = now {
             changed |= self.access.follow(now);
+            // A connection that is protected now takes back what the user chose before.
+            let guarded = Environment::is_guarded(&self.access.config().environment);
+            self.level.set_guarded(guarded);
+            let now = self.access.usual_level();
+            if now < usual || self.access.blocked(self.level.get()).is_some() {
+                self.set_level(now);
+            }
         }
         if self.models != workspace.settings_snapshot.ai {
             self.models = workspace.settings_snapshot.ai.clone();
@@ -168,6 +201,19 @@ impl Agent {
         }
         if changed {
             cx.notify();
+        }
+    }
+
+    /// Counts from the next step on. What waits for a confirmation and is beyond the new level
+    /// does not run.
+    fn set_level(&mut self, level: Level) {
+        self.level.set(level);
+        if let Phase::Working(work) = &mut self.phase
+            && matches!(&work.waiting, Some(Waiting::Confirm { operation, .. })
+                if operation.level() > level)
+        {
+            // The sender goes with it, which counts as a refusal.
+            work.waiting = None;
         }
     }
 
@@ -212,10 +258,11 @@ impl Agent {
 
     /// Sends the question in the input, after the agreement of the user.
     fn submit(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if !matches!(self.phase, Phase::Idle | Phase::Consent(_)) {
+        if matches!(self.phase, Phase::Saving | Phase::Working(_)) {
             return;
         }
         let text = self.input.read(cx).value().trim().to_owned();
+        self.phase = Phase::Idle;
         self.problem = None;
         cx.notify();
         if text.is_empty() {
@@ -275,7 +322,10 @@ impl Agent {
     }
 
     fn refuse(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if matches!(self.phase, Phase::Consent(_)) {
+        if matches!(
+            self.phase,
+            Phase::Consent(_) | Phase::Keep | Phase::Forget(_)
+        ) {
             self.phase = Phase::Idle;
             self.input.update(cx, |input, cx| input.focus(w, cx));
             cx.notify();
@@ -288,6 +338,7 @@ impl Agent {
             stop: stop.clone(),
             _guard: stop.clone().drop_guard(),
             status: tr("正在准备").into(),
+            service: target.endpoint.label(),
             waiting: None,
             fresh: true,
         });
@@ -298,7 +349,8 @@ impl Agent {
             input.focus(w, cx);
         });
         let conversation = self.conversation.clone();
-        let (access, level) = (self.access.clone(), self.level);
+        let (access, level) = (self.access.clone(), self.level.clone());
+        let rules = self.models.agent_rules(&self.access.config().id);
         let preview = self.models.previews();
         let (sender, mut news) = channel(EVENT_BUFFER);
         // It ends on its own: every step has a limit, and closing the tab cancels the token.
@@ -311,6 +363,7 @@ impl Agent {
                 access,
                 service,
                 level,
+                rules,
                 preview,
                 limits: Limits::default(),
             };
@@ -354,6 +407,7 @@ impl Agent {
 
     fn push(&mut self, entry: Entry, cx: &mut Context<Self>) {
         self.entries.push(entry);
+        self.unsaved = true;
         self.scroller.update(cx, |list, cx| list.append(1, cx));
     }
 
@@ -401,16 +455,23 @@ impl Agent {
                 .into();
                 self.show_step(step, cx);
             }
+            News::Compacted => {
+                let text = tr("对话较长，已压缩较早的内容。你的问题完整保留，权限不受影响。");
+                self.push(Entry::Notice(text.into()), cx);
+            }
             News::Confirm {
                 operation,
+                rule,
                 title,
                 sql,
                 answer,
             } => {
                 work.waiting = Some(Waiting::Confirm {
                     operation,
+                    rule,
                     title,
                     sql,
+                    service: work.service.clone(),
                     answer,
                 });
             }
@@ -461,18 +522,19 @@ impl Agent {
     }
 
     /// Passes the decision of the user on. It counts once, because the sender is used up.
-    fn decide(&mut self, yes: bool, w: &mut Window, cx: &mut Context<Self>) {
+    fn decide(&mut self, verdict: Verdict, w: &mut Window, cx: &mut Context<Self>) {
         let Phase::Working(work) = &mut self.phase else {
             return;
         };
-        let Some(Waiting::Confirm { answer, .. } | Waiting::Preview { answer, .. }) =
-            work.waiting.take()
-        else {
+        let Some(waiting) = work.waiting.take() else {
             return;
         };
         work.status = tr("正在准备").into();
         // Nobody waits any more if the work has ended in the meantime.
-        let _ = answer.send(yes);
+        match waiting {
+            Waiting::Confirm { answer, .. } => drop(answer.send(verdict)),
+            Waiting::Preview { answer, .. } => drop(answer.send(verdict != Verdict::Refuse)),
+        }
         self.input.update(cx, |input, cx| input.focus(w, cx));
         cx.notify();
     }
@@ -485,7 +547,7 @@ impl Agent {
                 work.status = tr("正在停止").into();
                 cx.notify();
             }
-            Phase::Consent(_) => self.refuse(w, cx),
+            Phase::Consent(_) | Phase::Keep | Phase::Forget(_) => self.refuse(w, cx),
             Phase::Idle | Phase::Saving => {}
         }
     }
@@ -508,10 +570,16 @@ impl Agent {
         if let Some(problem) = problem {
             let typed = self.input.read(cx).value();
             // A question that nothing came of goes back to the input.
+            let last = self
+                .entries
+                .iter()
+                .rposition(|entry| !matches!(entry, Entry::Notice(_)));
             if typed.trim().is_empty()
-                && matches!(self.entries.last(), Some(Entry::Question(_)))
-                && let Some(Entry::Question(question)) = self.entries.pop()
+                && let Some(last) = last
+                && let Some(Entry::Question(question)) = self.entries.get(last)
             {
+                let question = question.clone();
+                self.entries.remove(last);
                 let rows = self.entries.len();
                 self.scroller.update(cx, |list, cx| list.reset(rows, cx));
                 self.input

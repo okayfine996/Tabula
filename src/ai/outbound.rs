@@ -140,6 +140,10 @@ impl Part {
         &self.source
     }
 
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
     /// Puts `heading` before the text. It does not count for the line numbers in errors.
     pub fn after(mut self, heading: &'static str) -> Self {
         self.heading = heading;

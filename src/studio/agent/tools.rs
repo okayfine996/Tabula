@@ -10,8 +10,11 @@ use crate::{
     ai::{Call, Tool},
     config::connection::DatabaseKind,
     db::{
+        QueryResultSet,
         explain::{explain_sql, render_plan},
+        reading::read_statement,
         schema::TableSchema,
+        value::DbValue,
     },
     i18n::{tf, tr},
 };
@@ -22,6 +25,11 @@ const MAX_COLUMNS: usize = 200;
 const MAX_COMMENT: usize = 200;
 /// The longest name that a tool accepts, in bytes.
 const MAX_NAME: usize = 512;
+const MAX_ROWS: usize = 50;
+/// The longest value of a row, in characters.
+const MAX_CELL: usize = 200;
+/// The longest plan, in rows.
+const MAX_PLAN: usize = 2_000;
 const MAX_SQL: usize = 32 * 1024;
 /// The longest result, in characters.
 const MAX_RESULT: usize = 12_000;
@@ -33,6 +41,13 @@ pub(super) enum Request {
     Tables { filter: String },
     Describe { tables: Vec<String> },
     Explain { sql: String },
+    Query { sql: String },
+}
+
+/// What the model gets for a call, and how many rows it holds.
+pub(super) struct Found {
+    pub text: String,
+    pub rows: u64,
 }
 
 #[derive(Deserialize)]
@@ -94,6 +109,17 @@ pub(super) fn offered(kind: &DatabaseKind) -> Vec<Tool> {
             arguments: schema(json!({"sql": {"type": "string"}}), json!(["sql"])),
         });
     }
+    // It stays here at every level, because the tools of a conversation never change.
+    if kind.engine().read_only() {
+        let description = tr("运行一条只读查询，返回前 50 \
+                              行。需要“只读”或更高权限。数据库会拒绝写入。请先查看表结构，\
+                              并尽量在 SQL 中汇总，不要读取明细。");
+        tools.push(Tool {
+            name: "run_query",
+            description: description.into(),
+            arguments: schema(json!({"sql": {"type": "string"}}), json!(["sql"])),
+        });
+    }
     tools
 }
 
@@ -128,6 +154,13 @@ impl Request {
                 );
                 Ok(Self::Describe { tables })
             }
+            "run_query" => {
+                let sql = arguments_of::<Sql>(arguments)?.sql;
+                ensure!(sql.len() <= MAX_SQL, tr("SQL 过长"));
+                Ok(Self::Query {
+                    sql: read_statement(kind, &sql)?,
+                })
+            }
             _ => {
                 let sql = arguments_of::<Sql>(arguments)?.sql;
                 ensure!(sql.len() <= MAX_SQL, tr("SQL 过长"));
@@ -142,6 +175,7 @@ impl Request {
         match self {
             Self::Databases | Self::Tables { .. } | Self::Describe { .. } => Operation::Structure,
             Self::Explain { .. } => Operation::Plan,
+            Self::Query { .. } => Operation::Query,
         }
     }
 
@@ -162,28 +196,45 @@ impl Request {
                 tables.join(", ")
             ),
             Self::Explain { .. } => tr("读取执行计划，不执行语句").into(),
+            Self::Query { sql } => tf!("查询：{}", "Query: {}", first_words(sql)),
         }
     }
 
     pub(super) fn sql(&self) -> Option<&str> {
         match self {
-            Self::Explain { sql } => Some(sql),
+            Self::Explain { sql } | Self::Query { sql } => Some(sql),
             Self::Databases | Self::Tables { .. } | Self::Describe { .. } => None,
         }
     }
 
     /// Reads from the database and writes the result for the model.
-    pub(super) async fn run(&self, open: &Open, kind: &DatabaseKind) -> Result<String> {
+    pub(super) async fn run(&self, open: &Open, kind: &DatabaseKind) -> Result<Found> {
         let text = match self {
             Self::Databases => databases(open).await?,
             Self::Tables { filter } => tables(open, filter).await?,
             Self::Describe { tables } => describe(open, tables).await?,
+            Self::Query { sql } => {
+                let (set, more) = open.driver.read_only_query(sql, MAX_ROWS).await?;
+                return Ok(Found {
+                    text: rows(&set, more),
+                    rows: u64::try_from(set.rows.len())?,
+                });
+            }
             Self::Explain { sql } => {
-                let results = open.driver.explain_query(kind, sql, false).await?;
+                // A function can run while a plan is made, so this also has to be unable to write.
+                let results = if kind.engine().read_only() {
+                    let command = explain_sql(kind, sql, false)?;
+                    vec![open.driver.read_only_query(&command, MAX_PLAN).await?.0]
+                } else {
+                    open.driver.explain_query(kind, sql, false).await?
+                };
                 render_plan(kind, &results).context(tr("数据库没有返回可读取的执行计划"))?
             }
         };
-        Ok(shorten(&text, MAX_RESULT))
+        Ok(Found {
+            text: shorten(&text, MAX_RESULT),
+            rows: 0,
+        })
     }
 }
 
@@ -193,6 +244,21 @@ fn arguments_of<T: serde::de::DeserializeOwned>(arguments: Map<String, Value>) -
 }
 
 /// Cuts a long text and says so, because the model must not take a part for the whole.
+/// The start of a statement on one line, for a title.
+fn first_words(sql: &str) -> String {
+    const MAX_TITLE: usize = 80;
+    let mut line = String::new();
+    for word in sql.split_whitespace() {
+        if line.chars().count() + word.chars().count() > MAX_TITLE {
+            line.push('…');
+            break;
+        }
+        line.push_str(if line.is_empty() { "" } else { " " });
+        line.push_str(word);
+    }
+    line
+}
+
 pub(super) fn shorten(text: &str, limit: usize) -> String {
     match text.char_indices().nth(limit) {
         Some((end, _)) => format!(
@@ -201,6 +267,54 @@ pub(super) fn shorten(text: &str, limit: usize) -> String {
             tr("（内容过长，其余部分已省略）")
         ),
         None => text.to_owned(),
+    }
+}
+
+/// The rows as JSON, one on each line. It always says whether there are more, because a part of a
+/// result leads to wrong answers when it is taken for the whole.
+fn rows(set: &QueryResultSet, more: bool) -> String {
+    let names = set.columns.iter().map(|column| json!(column.name));
+    let mut text = tf!("列：{}", "Columns: {}", Value::Array(names.collect()));
+    let mut length = text.chars().count();
+    let mut shown = 0;
+    for row in set.rows.iter() {
+        let line = Value::Array(row.iter().map(cell).collect()).to_string();
+        length += line.chars().count() + 1;
+        if length > MAX_RESULT {
+            break;
+        }
+        text.push('\n');
+        text.push_str(&line);
+        shown += 1;
+    }
+    text.push('\n');
+    text.push_str(&if more || shown < set.rows.len() {
+        tf!(
+            "（只有前 {shown} 行，还有更多行没有返回）",
+            "(Only the first {shown} rows. There are more that were not returned.)"
+        )
+    } else {
+        tf!("（共 {shown} 行）", "({shown} rows in total)")
+    });
+    text
+}
+
+fn cell(value: &DbValue) -> Value {
+    let text = match value {
+        DbValue::Null => return Value::Null,
+        DbValue::Bool(value) => return json!(value),
+        DbValue::Int(value) => return json!(value),
+        DbValue::Float(value) if value.is_finite() => return json!(value),
+        DbValue::Bytes(bytes) => {
+            return json!(tf!("（二进制，{} 字节）", "({} bytes)", bytes.len()));
+        }
+        DbValue::Float(_) | DbValue::Text(_) | DbValue::Json(_) | DbValue::DateTime(_) => {
+            value.display()
+        }
+    };
+    match text.char_indices().nth(MAX_CELL) {
+        Some((end, _)) => json!(format!("{}…", text.get(..end).unwrap_or_default())),
+        None => json!(text),
     }
 }
 

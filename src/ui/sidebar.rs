@@ -1674,7 +1674,11 @@ impl Workspace {
                                 .text_size(px(11.))
                                 .text_color(muted())
                                 .truncate()
-                                .child(entry.created_at.clone()),
+                                .child(if entry.by_agent {
+                                    format!("Agent · {}", entry.created_at)
+                                } else {
+                                    entry.created_at.clone()
+                                }),
                         )
                         .on_click(cx.listener(move |s, _, w, cx| s.open_sql_copy(&sql, w, cx)))
                 }));

@@ -3,11 +3,17 @@
 use std::{fmt, sync::Arc, time::Duration};
 
 use anyhow::Result;
-use tokio::{sync::OnceCell, time::timeout};
+use tokio::{sync::OnceCell, task::spawn_blocking, time::timeout};
 use zeroize::Zeroizing;
 
+use super::permission::Level;
 use crate::{
-    config::connection::ConnectionConfig, db::DatabaseDriver, engine, state::RawQueryLogger, studio,
+    config::{connection::ConnectionConfig, environment::Environment},
+    db::DatabaseDriver,
+    engine,
+    i18n::tr,
+    state::{AppState, QueryOutcome, Ran},
+    studio,
 };
 
 /// How long to wait for the database to confirm that it stopped a query.
@@ -18,7 +24,7 @@ const CANCEL_WAIT: Duration = Duration::from_secs(5);
 pub struct Access {
     config: ConnectionConfig,
     password: Option<Zeroizing<String>>,
-    logger: RawQueryLogger,
+    state: AppState,
     /// The driver of the editor, for a database that only exists inside that connection.
     shared: Option<Arc<dyn DatabaseDriver>>,
 }
@@ -29,20 +35,44 @@ impl Access {
     pub fn new(
         config: ConnectionConfig,
         password: Option<Zeroizing<String>>,
-        logger: RawQueryLogger,
+        state: AppState,
         driver: Arc<dyn DatabaseDriver>,
     ) -> Self {
         let shared = (config.is_demo || config.is_in_memory()).then_some(driver);
         Self {
             config,
             password,
-            logger,
+            state,
             shared,
         }
     }
 
     pub fn config(&self) -> &ConnectionConfig {
         &self.config
+    }
+
+    pub fn state(&self) -> &AppState {
+        &self.state
+    }
+
+    /// Why nobody can choose this level for the connection.
+    pub fn blocked(&self, level: Level) -> Option<&'static str> {
+        match level {
+            Level::Schema => None,
+            _ if !self.config.kind.engine().read_only() => {
+                Some(tr("尚未验证这种数据库能阻止写入，只能查看结构"))
+            }
+            Level::Read => None,
+            Level::Write => Some(tr("此版本尚未提供")),
+        }
+    }
+
+    /// The level of a new conversation.
+    pub fn usual_level(&self) -> Level {
+        let careful = self.config.read_only
+            || Environment::is_guarded(&self.config.environment)
+            || self.blocked(Level::Read).is_some();
+        if careful { Level::Schema } else { Level::Read }
     }
 
     /// Takes over what the user has said about the connection in the meantime: its name, its
@@ -91,6 +121,8 @@ impl Session {
     pub(super) fn new(mut access: Access, limit: Duration) -> Self {
         let own = access.config.query_timeout_secs.map(u64::from);
         let limit = own.map_or(limit, |own| limit.min(Duration::from_secs(own)));
+        // An engine that can refuse writes does so from the start.
+        access.config.read_only |= access.config.kind.engine().read_only();
         access.config.query_timeout_secs = u16::try_from(limit.as_secs().max(1)).ok();
         Self {
             access,
@@ -111,13 +143,32 @@ impl Session {
                     Some(driver) => driver.clone(),
                     None => {
                         let password = self.access.password.clone();
-                        engine::open(config, password, true, self.access.logger.clone()).await?
+                        let logger = self.access.state.raw_query_logger(config.name.clone());
+                        engine::open(config, password, true, logger).await?
                     }
                 };
                 let namespace = studio::namespace(config, driver.as_ref()).await?;
                 Ok(Open { driver, namespace })
             })
             .await
+    }
+
+    /// Adds a statement of the agent to the history of queries.
+    pub(super) async fn record(&self, sql: &str, elapsed: Duration, outcome: QueryOutcome) {
+        let config = &self.access.config;
+        let ran = Ran {
+            connection: config.name.clone(),
+            database: config.catalog_namespace().to_owned(),
+            sql: sql.to_owned(),
+            elapsed_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+            outcome,
+            by_agent: true,
+        };
+        let state = self.access.state.clone();
+        let saved = spawn_blocking(move || state.record(&ran)).await;
+        if let Err(error) = saved.map_err(anyhow::Error::from).and_then(|saved| saved) {
+            tracing::warn!(%error, "cannot save a query of the agent in the history");
+        }
     }
 
     /// Asks the database to stop what it does for this conversation, and waits for `work` to come

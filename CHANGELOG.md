@@ -16,7 +16,7 @@ All notable changes to this project will be documented in this file. See [conven
 - Chinese and English interface, which follows the language of the system.
 - SQL assistant with several saved models, replies that appear while they are written, automatic selection of the relevant tables, and a check of the table and column names in the SQL of a reply (PostgreSQL, MySQL, MariaDB and SQLite).
 - AI in the SQL editor: write, change, fix, explain and optimize a statement in place, review the change as a comparison, describe a filter in words, and look up everything that was sent in the send log.
-- Agent: ask about a database in a tab of its own. It reads structures and query plans in steps that you can follow, asks first in production, and never reads rows.
+- Agent: ask about a database in a tab of its own. It reads structures and query plans in steps that you can follow, and asks first in production. With your permission it also runs read-only queries on PostgreSQL, MySQL, MariaDB, ClickHouse and SQLite, where the database refuses writes, and sends up to 50 rows of each to the AI service. You can save a conversation and go on with it later.
 - About page with version, licenses, update check, and access to logs and crash reports. Nothing is uploaded, and the check at launch is off until you turn it on.
 
 ### Upgrade notes

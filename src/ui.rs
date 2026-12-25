@@ -31,6 +31,7 @@ use parking_lot::Mutex;
 
 use crate::{
     config::{
+        ai::AgentRules,
         connection::{self, ConnectionConfig, DatabaseKind},
         keyring,
     },
@@ -1438,6 +1439,8 @@ pub struct Workspace {
     snowflake_form: Option<connections::SnowflakeForm>,
     connection_ssl_mode: u8,
     connection_form_read_only: bool,
+    /// When the agent asks before it uses the connection in the form.
+    agent_rules: AgentRules,
     editing_connection_id: Option<String>,
     login_request: Option<connections::LoginRequest>,
     prompt_password: bool,
@@ -1689,6 +1692,7 @@ impl Workspace {
             snowflake_form: None,
             connection_ssl_mode: 0,
             connection_form_read_only: false,
+            agent_rules: AgentRules::default(),
             editing_connection_id: None,
             login_request: None,
             prompt_password: false,

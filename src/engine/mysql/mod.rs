@@ -119,6 +119,10 @@ impl Engine for MySql {
         Some(self.objects)
     }
 
+    fn read_only(&self) -> bool {
+        true
+    }
+
     async fn connect(&self, context: ConnectContext<'_>) -> Result<Arc<dyn DatabaseDriver>> {
         connect_network(context).await
     }

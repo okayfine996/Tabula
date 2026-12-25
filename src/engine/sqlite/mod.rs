@@ -91,6 +91,10 @@ impl Engine for Sqlite {
         Some(&objects::Catalog)
     }
 
+    fn read_only(&self) -> bool {
+        true
+    }
+
     async fn connect(&self, context: ConnectContext<'_>) -> Result<Arc<dyn DatabaseDriver>> {
         let config = context.config;
         let driver = if config.is_demo {

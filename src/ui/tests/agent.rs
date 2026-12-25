@@ -243,3 +243,116 @@ async fn test_should_offer_the_agent_after_two_fixes_that_do_not_help(cx: &mut T
     })
     .await;
 }
+
+/// A reply that asks for one query.
+fn query() -> Vec<Step> {
+    let arguments = json!({"sql": "SELECT name FROM city ORDER BY name LIMIT 1"}).to_string();
+    let call = call(0, "run_query", &arguments);
+    vec![head("200 OK"), call, finish("tool_calls")]
+}
+
+#[gpui_kit::test]
+async fn test_should_query_rows_after_a_yes_and_keep_the_conversation(cx: &mut TestAppContext) {
+    with_cities(cx, |app, cx| {
+        let scripts = vec![query(), answer(&["查到了。"]), answer(&["继续了。"])];
+        app.agent_answers(scripts, "dev", cx, agreed)?;
+        app.ask_agent("第一个城市？", cx)?;
+        app.wait_for("以只读方式执行，数据库会拒绝写入", cx)?;
+        app.click("agent-allow-all", cx)?;
+        app.wait_for("查到了。", cx)?;
+        app.point_at(
+            "查询：SELECT name FROM city ORDER BY name LIMIT 1 · 完成",
+            cx,
+            super::click_position,
+        )?;
+        app.wait_for("返回并发送给 AI 服务的内容", cx)?;
+
+        // Saving needs a yes the first time, and Escape is a no.
+        app.click("agent-keep", cx)?;
+        app.wait_for("其中可能有数据库中的数据", cx)?;
+        app.keys(&["escape"], cx)?;
+        app.wait("the closed card", cx, |w, _| {
+            w.try_find("agent-keep-yes").is_none()
+        })?;
+        app.click("agent-keep", cx)?;
+        app.click("agent-keep-yes", cx)?;
+        app.wait("the saved copy", cx, |w, _| {
+            w.try_find("agent-forget").is_some()
+        })?;
+
+        // A new conversation offers the saved one, which goes on without its permissions.
+        app.keys(&["secondary-w"], cx)?;
+        app.keys(&["secondary-shift-a"], cx)?;
+        app.wait_for("继续对话“第一个城市？”", cx)?;
+        app.point_at("继续对话“第一个城市？”", cx, super::click_position)?;
+        app.wait_for("查到了。", cx)?;
+        app.go_on("然后呢？", cx)?;
+        app.wait_for("继续了。", cx)?;
+        app.click("agent-forget", cx)?;
+        app.click("agent-forget-yes", cx)?;
+        app.wait("the deleted copy", cx, |w, _| {
+            w.try_find("agent-forget").is_none()
+        })?;
+        // The history tells who ran the query.
+        let state = app.workspace.read_with(cx, |s, _| s.state.clone());
+        let entries = state.search_history("LIMIT 1", 9)?;
+        assert_eq!(entries.len(), 1);
+        assert!(entries.iter().all(|entry| entry.by_agent));
+        Ok(())
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn test_should_take_a_level_back_when_the_connection_is_protected(cx: &mut TestAppContext) {
+    with_cities(cx, |app, cx| {
+        app.agent_answers(vec![query(), answer(&["没有权限。"])], "dev", cx, agreed)?;
+        app.ask_agent("第一个城市？", cx)?;
+        app.wait("the question", cx, |w, _| {
+            w.try_find("agent-allow-all").is_some()
+        })?;
+        app.act(cx, |_, cx| {
+            app.workspace.update(cx, |s, cx| {
+                let active = s.active.as_mut().map(|active| &mut active.config);
+                for config in s.configs.iter_mut().chain(active) {
+                    config.environment = "生产".to_owned();
+                }
+                cx.notify();
+            });
+        })?;
+        app.wait_for(
+            "查询：SELECT name FROM city ORDER BY name LIMIT 1 · 未允许",
+            cx,
+        )?;
+        app.wait_for("没有权限。", cx)?;
+        app.wait_for("权限：仅结构", cx)
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn test_should_save_when_the_agent_has_to_ask(cx: &mut TestAppContext) {
+    with_cities(cx, |app, cx| {
+        let id = app.workspace.read_with(cx, |s, _| {
+            let active = s.active.as_ref();
+            active.map(|a| a.config.id.clone()).unwrap_or_default()
+        });
+        app.act(cx, |w, cx| {
+            app.workspace.update(cx, |s, cx| {
+                let config = s.configs.iter().find(|config| config.id == id).cloned();
+                if let Some(mut config) = config {
+                    config.environment = "dev".into();
+                    s.edit_connection(&config, w, cx);
+                }
+            });
+        })?;
+        app.point_at("Agent 权限", cx, super::click_position)?;
+        app.point_at("运行只读查询 · 每次询问", cx, super::click_position)?;
+        app.click("save-connection", cx)?;
+        app.wait("the saved rule", cx, |_, cx| {
+            let ai = &app.workspace.read(cx).settings_snapshot.ai;
+            ai.agent_rules(&id).query == Some(ai::Rule::EveryTime)
+        })
+    })
+    .await;
+}

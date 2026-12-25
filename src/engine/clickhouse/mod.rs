@@ -98,6 +98,10 @@ impl Engine for ClickHouse {
         Some(&objects::Catalog)
     }
 
+    fn read_only(&self) -> bool {
+        true
+    }
+
     async fn connect(&self, context: ConnectContext<'_>) -> Result<Arc<dyn DatabaseDriver>> {
         let driver = ClickHouseDriver::connect_with_transport(
             context.config,

@@ -13,12 +13,13 @@
 //! and who receives the result are decided here and by the user, never by text from the model or
 //! from the database.
 pub mod permission;
+mod recap;
 mod run;
 mod session;
 mod tools;
 
 pub use self::{
-    run::{Conversation, End, Limits, News, Question, Setting, Step, StepState, run},
+    run::{Conversation, End, Kept, Limits, News, Question, Setting, Step, StepState, run},
     session::Access,
 };
 

@@ -64,7 +64,7 @@ fn state_look(state: &StepState) -> (I, Rgba, &'static str) {
 
 impl Agent {
     /// The target of the conversation. It is always visible.
-    fn header(&self) -> impl IntoElement {
+    fn header(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let config = self.access.config();
         let environment = match config.environment.trim() {
             "" => tr("未设置环境").to_owned(),
@@ -113,13 +113,56 @@ impl Agent {
             .when(!self.known, |bar| {
                 bar.child(div().text_color(danger()).child(tr("连接已删除")))
             })
+            .child(div().flex_1())
+            .when(!self.entries.is_empty(), |bar| {
+                let current = self.kept.is_some() && !self.unsaved;
+                let name = if current {
+                    tr("对话已保存")
+                } else {
+                    tr("保存对话")
+                };
+                bar.child(
+                    icon_btn("agent-keep", I::Save, name)
+                        .disabled(current || !matches!(self.phase, Phase::Idle))
+                        .on_click(cx.listener(|s, _, w, cx| s.keep(w, cx))),
+                )
+            })
+            .when_some(self.kept, |bar, id| {
+                let saved = SavedTitle {
+                    id,
+                    title: Self::title(self).to_string(),
+                    saved_at: String::new(),
+                };
+                bar.child(
+                    icon_btn("agent-forget", I::Trash, tr("删除已保存的对话"))
+                        .disabled(!matches!(self.phase, Phase::Idle))
+                        .on_click(
+                            cx.listener(move |s, _, w, cx| s.ask_to_forget(saved.clone(), w, cx)),
+                        ),
+                )
+            })
     }
 
     fn empty(&self, cx: &Context<Self>) -> Div {
-        let examples = [
-            ("agent-example-relation", tr("订单和发票是怎么关联的？")),
-            ("agent-example-index", tr("这条查询为什么没有用到索引？")),
-        ];
+        let (intro, examples) = match self.level.get() {
+            Level::Schema => (
+                tr("Agent 会自己查看表、列、键、索引和执行计划，然后回答。它看不到数据行。"),
+                [
+                    ("agent-example-relation", tr("订单和发票是怎么关联的？")),
+                    ("agent-example-index", tr("这条查询为什么没有用到索引？")),
+                ],
+            ),
+            Level::Read | Level::Write => (
+                tr("Agent 会查看结构并运行只读查询，然后回答。查询结果会发送给 AI 服务。"),
+                [
+                    (
+                        "agent-example-refunds",
+                        tr("上个月退款最多的 10 个客户是谁？"),
+                    ),
+                    ("agent-example-orphans", tr("有没有订单没有对应客户？")),
+                ],
+            ),
+        };
         column()
             .flex_1()
             .items_center()
@@ -133,14 +176,65 @@ impl Agent {
                     .font_semibold()
                     .child(tr("了解这个数据库")),
             )
-            .child(caption_text(
-                "agent-intro",
-                tr("Agent 会自己查看表、列、键、索引和执行计划，然后回答。它看不到数据行。"),
-            ))
+            .child(caption_text("agent-intro", intro))
             .children(examples.map(|(id, text)| {
                 tool(id, I::MessageSquare, text)
                     .on_click(cx.listener(move |s, _, w, cx| s.prefill(text, w, cx)))
             }))
+            .when(!self.saved.is_empty(), |page| {
+                page.child(self.saved_list(cx))
+            })
+    }
+
+    fn saved_list(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let rows = self.saved.iter().map(|saved| {
+            let (id, copy) = (saved.id, saved.clone());
+            let open = tf!("继续对话“{}”", "Go on with “{}”", saved.title);
+            row()
+                .w_full()
+                .gap_2()
+                .child(
+                    chip(("agent-saved", id.unsigned_abs()))
+                        .test_support()
+                        .role(Role::Button)
+                        .aria_label(open)
+                        .flex_1()
+                        .min_w_0()
+                        .child(glyph(I::MessagesSquare, 14.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .child(saved.title.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(muted())
+                                .child(saved.saved_at.clone()),
+                        )
+                        .on_click(cx.listener(move |s, _, w, cx| s.open_saved(id, w, cx))),
+                )
+                .child(
+                    icon_btn(
+                        ("agent-forget", id.unsigned_abs()),
+                        I::Trash,
+                        tr("删除已保存的对话"),
+                    )
+                    .on_click(cx.listener(move |s, _, w, cx| s.ask_to_forget(copy.clone(), w, cx))),
+                )
+        });
+        column()
+            .id("agent-saved-list")
+            .w_full()
+            .max_w(rems(32.))
+            .max_h(rems(14.))
+            .mt_3()
+            .gap_1()
+            .overflow_y_scroll()
+            .child(caption_text("agent-saved-title", tr("已保存的对话")))
+            .children(rows)
     }
 
     fn row(&self, index: usize, cx: &Context<Self>) -> AnyElement {
@@ -289,15 +383,31 @@ impl Agent {
                         .pr_2()
                         .pb_2()
                         .when_some(step.sql.as_ref(), |body, sql| {
-                            body.child(caption_text("agent-step-sql", "SQL")).child(
-                                div()
-                                    .id(("agent-step-text", id))
-                                    .test_support()
-                                    .aria_label(sql.clone())
-                                    .font_family(mono_font())
-                                    .text_size(px(12.))
-                                    .child(lines(sql)),
-                            )
+                            body.child(caption_text("agent-step-sql", "SQL"))
+                                .child(
+                                    div()
+                                        .id(("agent-step-text", id))
+                                        .test_support()
+                                        .aria_label(sql.clone())
+                                        .font_family(mono_font())
+                                        .text_size(px(12.))
+                                        .child(lines(sql)),
+                                )
+                                .child(
+                                    row().child(
+                                        tool(
+                                            ("agent-step-open", id),
+                                            I::SquareTerminal,
+                                            tr("在查询中打开"),
+                                        )
+                                        .on_click({
+                                            let sql = sql.clone();
+                                            cx.listener(move |_, _, _, cx| {
+                                                cx.emit(Ask::OpenSql(sql.clone()));
+                                            })
+                                        }),
+                                    ),
+                                )
                         })
                         .child(caption_text("agent-step-caption", caption))
                         .child(full_text("agent-step-result", caption, text)),
@@ -321,17 +431,17 @@ impl Agent {
         let rules = if crate::config::environment::Environment::is_guarded(&config.environment) {
             tf!(
                 "环境：{environment}，按生产环境处理。每个对话首次读取结构时询问，\
-                 每次读取执行计划前都询问。",
+                 每次读取执行计划和查询数据前都询问。",
                 "Environment: {environment}. It is treated as production: you are asked once per \
-                 conversation before it reads structures, and before every plan."
+                 conversation before it reads structures, and before every plan and query."
             )
         } else {
             tf!(
-                "环境：{environment}，按非生产环境处理。读取结构和执行计划时不再询问。如果这不对，\
-                 请先在连接设置中修改环境。",
+                "环境：{environment}，按非生产环境处理。读取结构和执行计划时不再询问，\
+                 首次查询数据时询问。如果这不对，请先在连接设置中修改环境。",
                 "Environment: {environment}. It is not treated as production: you are not asked \
-                 again before it reads structures and plans. If this is wrong, change the \
-                 environment in the connection settings first."
+                 again before it reads structures and plans, but before the first query of data. \
+                 If this is wrong, change the environment in the connection settings first."
             )
         };
         column()
@@ -342,7 +452,8 @@ impl Agent {
                 tr(
                     "Agent 会自己决定查看哪些表。发送的内容包括你的问题，库、表、列、\
                      键和索引的名称，类型、注释和执行计划。错误信息和执行计划可能包含数据值。\
-                     不会读取数据行，也不会执行计划中的语句。",
+                     不会执行计划中的语句。权限为“只读”时，Agent \
+                     还可以查询数据行，每条查询最多发送 50 行。你可以随时把权限改为“仅结构”。",
                 ),
             ))
             .child(caption_text("agent-rules", rules))
@@ -361,40 +472,64 @@ impl Agent {
     }
 
     fn waiting(&self, waiting: &Waiting, cx: &Context<Self>) -> Div {
-        let choice = |yes, no| {
+        let choice = |yes, more: Option<Button>, no| {
             row()
                 .gap_2()
+                .flex_wrap()
                 .child(
                     action_btn("agent-allow", I::Check, yes)
-                        .on_click(cx.listener(|s, _, w, cx| s.decide(true, w, cx))),
+                        .on_click(cx.listener(|s, _, w, cx| s.decide(Verdict::Once, w, cx))),
                 )
+                .children(more)
                 .child(
                     tool("agent-deny", I::X, no)
-                        .on_click(cx.listener(|s, _, w, cx| s.decide(false, w, cx))),
+                        .on_click(cx.listener(|s, _, w, cx| s.decide(Verdict::Refuse, w, cx))),
                 )
         };
         match waiting {
             Waiting::Confirm {
                 operation,
+                rule,
                 title,
                 sql,
+                service,
                 ..
             } => {
                 let config = self.access.config();
                 let question = tf!(
-                    "允许在“{}”上{}？",
-                    "Allow this on “{}”: {}?",
+                    "允许在“{} · {}”上{}？",
+                    "Allow this on “{} · {}”: {}?",
                     config.name,
+                    config.catalog_namespace(),
                     operation.name()
                 );
-                let scope = match operation {
-                    Operation::Structure => tr("允许后，此对话中不再询问读取表结构。"),
-                    Operation::Plan => tr("只允许这一次。计划可能包含数据值，不会执行该语句。"),
+                let sent = match operation {
+                    Operation::Structure => tf!(
+                        "名称、类型、键、索引和注释会发送到 {service}。",
+                        "Names, types, keys, indexes and comments go to {service}."
+                    ),
+                    Operation::Plan => tf!(
+                        "不会执行该语句。计划会发送到 {service}，其中可能包含数据值。",
+                        "The statement does not run. The plan goes to {service} and may hold \
+                         values from the data."
+                    ),
+                    Operation::Query => tf!(
+                        "以只读方式执行，数据库会拒绝写入。最多 50 行结果会发送到 {service}。",
+                        "It runs read-only: the database refuses writes. Up to 50 rows of the \
+                         result go to {service}."
+                    ),
                 };
+                let whole = (*rule == Rule::OncePerConversation).then(|| {
+                    tool("agent-allow-all", I::ShieldCheck, tr("本次对话允许"))
+                        .tooltip(tr("在此对话中不再询问同类操作"))
+                        .on_click(cx.listener(|s, _, w, cx| s.decide(Verdict::Conversation, w, cx)))
+                });
                 column()
                     .gap_2()
                     .child(status("agent-confirm", I::ShieldCheck, ink(), question))
-                    .child(caption_text("agent-confirm-title", title.clone()))
+                    .when(sql.is_none(), |card| {
+                        card.child(caption_text("agent-confirm-title", title.clone()))
+                    })
                     .when_some(sql.as_ref(), |card, sql| {
                         card.child(
                             div()
@@ -409,8 +544,8 @@ impl Agent {
                                 .child(lines(sql)),
                         )
                     })
-                    .child(caption_text("agent-confirm-scope", scope))
-                    .child(choice(tr("允许"), tr("拒绝")))
+                    .child(caption_text("agent-confirm-scope", sent))
+                    .child(choice(tr("允许这一次"), whole, tr("拒绝")))
             }
             Waiting::Preview { text, .. } => column()
                 .gap_2()
@@ -421,14 +556,60 @@ impl Agent {
                     tr("即将发送以下内容"),
                 ))
                 .child(full_text("agent-preview", tr("将发送的全文"), text))
-                .child(choice(tr("发送"), tr("停止"))),
+                .child(choice(tr("发送"), None, tr("停止"))),
         }
+    }
+
+    fn question(
+        title: impl Into<SharedString>,
+        detail: &'static str,
+        yes: Button,
+        cx: &Context<Self>,
+    ) -> Div {
+        column()
+            .gap_2()
+            .child(status(
+                "agent-question-title",
+                I::CircleQuestionMark,
+                ink(),
+                title,
+            ))
+            .child(caption_text("agent-question-detail", detail))
+            .child(
+                row().gap_2().child(yes).child(
+                    tool("agent-question-no", I::X, tr("取消"))
+                        .on_click(cx.listener(|s, _, w, cx| s.refuse(w, cx))),
+                ),
+            )
     }
 
     fn card(&self, cx: &Context<Self>) -> Option<Div> {
         let body = match &self.phase {
             Phase::Consent(consent) => self.consent(consent, cx),
             Phase::Working(work) => self.waiting(work.waiting.as_ref()?, cx),
+            Phase::Keep => Self::question(
+                tr("把此对话保存到这台电脑？"),
+                tr("保存的内容包括问题、回复、SQL \
+                    和查询结果，其中可能有数据库中的数据。内容不加密，也不会同步。"),
+                action_btn("agent-keep-yes", I::Save, tr("保存对话"))
+                    .on_click(cx.listener(|s, _, w, cx| s.keep(w, cx))),
+                cx,
+            ),
+            Phase::Forget(saved) => Self::question(
+                tf!(
+                    "删除已保存的对话“{}”？",
+                    "Delete the saved conversation “{}”?",
+                    saved.title
+                ),
+                tr("无法恢复。已在标签页中打开的内容会保留到关闭标签页。"),
+                Button::new("agent-forget-yes")
+                    .danger()
+                    .small()
+                    .icon(glyph(I::Trash, 15.))
+                    .label(tr("删除对话"))
+                    .on_click(cx.listener(|s, _, w, cx| s.forget(w, cx))),
+                cx,
+            ),
             Phase::Idle | Phase::Saving => return None,
         };
         Some(
@@ -445,7 +626,8 @@ impl Agent {
 
     fn level_menu(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let owner = cx.entity();
-        let current = self.level;
+        let current = self.level.get();
+        let blocked = Level::ALL.map(|level| (level, self.access.blocked(level)));
         Button::new("agent-level")
             .ghost()
             .small()
@@ -455,16 +637,15 @@ impl Agent {
             .accessibility_label(tf!("权限：{}", "Permission: {}", current.name()))
             .tooltip(tf!("权限：{}", "Permission: {}", current.explanation()))
             .dropdown_menu(move |menu, _, _| {
-                Level::ALL.into_iter().fold(menu, |menu, level| {
+                blocked.into_iter().fold(menu, |menu, (level, missing)| {
                     let owner = owner.clone();
-                    let missing = level.missing();
                     let detail = missing.unwrap_or_else(|| level.explanation());
                     let item = PopupMenuItem::new(format!("{} — {detail}", level.name()))
                         .checked(level == current)
                         .disabled(missing.is_some());
                     menu.item(item.on_click(move |_, _, cx| {
                         owner.update(cx, |s, cx| {
-                            s.level = level;
+                            s.set_level(level);
                             cx.notify();
                         });
                     }))
@@ -496,7 +677,7 @@ impl Agent {
                 .on_click(cx.listener(|s, _, w, cx| s.stop(w, cx)))
                 .into_any_element(),
             None => action_btn("agent-send", I::ArrowUp, tr("发送"))
-                .disabled(!matches!(self.phase, Phase::Idle))
+                .disabled(matches!(self.phase, Phase::Consent(_) | Phase::Saving))
                 .on_click(cx.listener(|s, _, w, cx| s.submit(w, cx)))
                 .into_any_element(),
         };
@@ -584,7 +765,7 @@ impl Render for Agent {
             .size_full()
             .bg(paper())
             .text_color(ink())
-            .child(self.header())
+            .child(self.header(cx))
             .child(body)
             .children(card)
             .child(self.composer(cx))

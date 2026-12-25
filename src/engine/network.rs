@@ -1035,6 +1035,10 @@ impl DatabaseDriver for NetworkDriver {
         self.execute_in_session(sql, console::Target::Editor).await
     }
 
+    async fn read_only_query(&self, sql: &str, limit: usize) -> Result<(QueryResultSet, bool)> {
+        self.read_in_own_session(sql, limit).await
+    }
+
     async fn execute_object_sql(&self, sql: &str) -> Result<Vec<QueryResultSet>> {
         self.execute_in_session(sql, console::Target::Browser).await
     }

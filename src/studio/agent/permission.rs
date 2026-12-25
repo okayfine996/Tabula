@@ -1,8 +1,14 @@
 //! What the agent may do, and when it has to ask first. The model never takes part in this: it
 //! names a tool, and everything here follows from the tool, the connection and the user.
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, sync::Arc};
 
-use crate::{db::sql_splitter, i18n::tr};
+use parking_lot::Mutex;
+
+use crate::{
+    config::ai::{AgentRules, Rule},
+    db::sql_splitter,
+    i18n::tr,
+};
 
 /// How far the agent may go in a conversation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -33,13 +39,42 @@ impl Level {
             Self::Write => tr("还能执行写入，每一次都要你确认"),
         }
     }
+}
 
-    /// Why nobody can choose this level.
-    pub fn missing(self) -> Option<&'static str> {
-        match self {
-            Self::Schema => None,
-            Self::Read | Self::Write => Some(tr("此版本尚未提供")),
-        }
+/// The level of a conversation. The user can change it while the agent works, and it counts for
+/// everything that has not run yet.
+#[derive(Clone, Debug)]
+pub struct Dial(Arc<Mutex<Limit>>);
+
+#[derive(Clone, Copy, Debug)]
+struct Limit {
+    level: Level,
+    /// Whether the connection has become production while the agent works.
+    guarded: bool,
+}
+
+impl Dial {
+    pub fn new(level: Level) -> Self {
+        Self(Arc::new(Mutex::new(Limit {
+            level,
+            guarded: false,
+        })))
+    }
+
+    pub fn get(&self) -> Level {
+        self.0.lock().level
+    }
+
+    pub fn set(&self, level: Level) {
+        self.0.lock().level = level;
+    }
+
+    pub fn is_guarded(&self) -> bool {
+        self.0.lock().guarded
+    }
+
+    pub fn set_guarded(&self, guarded: bool) {
+        self.0.lock().guarded = guarded;
     }
 }
 
@@ -48,14 +83,15 @@ impl Level {
 pub enum Operation {
     Structure,
     Plan,
+    Query,
 }
 
-/// When an operation needs a confirmation.
+/// An answer of the user to a confirmation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Rule {
-    Allowed,
-    OncePerConversation,
-    EveryTime,
+pub enum Verdict {
+    Refuse,
+    Once,
+    Conversation,
 }
 
 impl Operation {
@@ -63,16 +99,30 @@ impl Operation {
         match self {
             Self::Structure => tr("读取表结构"),
             Self::Plan => tr("读取执行计划"),
+            Self::Query => tr("运行只读查询"),
         }
     }
 
-    /// `guarded` tells whether the environment is production or unknown.
-    pub fn rule(self, guarded: bool) -> Rule {
-        match (guarded, self) {
-            (false, _) => Rule::Allowed,
-            (true, Self::Structure) => Rule::OncePerConversation,
-            (true, Self::Plan) => Rule::EveryTime,
+    /// The lowest level with this operation.
+    pub fn level(self) -> Level {
+        match self {
+            Self::Structure | Self::Plan => Level::Schema,
+            Self::Query => Level::Read,
         }
+    }
+
+    /// When to ask. `guarded` tells whether the environment is production or unknown. The user can
+    /// make a rule stricter. Only queries outside of production can also go without a question.
+    pub fn rule(self, guarded: bool, chosen: AgentRules) -> Rule {
+        let (usual, chosen) = match (self, guarded) {
+            (Self::Structure, false) => (Rule::Allowed, chosen.structure),
+            (Self::Structure, true) => (Rule::OncePerConversation, chosen.structure),
+            (Self::Plan, false) => (Rule::Allowed, chosen.plan),
+            (Self::Plan, true) => (Rule::EveryTime, chosen.plan),
+            (Self::Query, false) => return chosen.query.unwrap_or(Rule::OncePerConversation),
+            (Self::Query, true) => (Rule::EveryTime, chosen.query),
+        };
+        chosen.map_or(usual, |chosen| chosen.max(usual))
     }
 }
 
@@ -90,8 +140,8 @@ pub struct Decisions {
 }
 
 impl Decisions {
-    pub fn is_allowed(&self, operation: Operation, guarded: bool) -> bool {
-        match operation.rule(guarded) {
+    pub fn is_allowed(&self, operation: Operation, rule: Rule) -> bool {
+        match rule {
             Rule::Allowed => true,
             Rule::OncePerConversation => self.allowed.contains(&operation),
             Rule::EveryTime => false,
@@ -134,18 +184,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_should_ask_in_production_only() {
+    fn test_should_ask_as_the_environment_and_the_user_want() {
+        use Operation::{Plan, Query, Structure};
+        use Rule::{Allowed, EveryTime, OncePerConversation};
+        let usual = AgentRules::default();
+        let rules = |guarded, chosen| {
+            [Structure, Plan, Query].map(|kind: Operation| kind.rule(guarded, chosen))
+        };
+        let production = [OncePerConversation, EveryTime, EveryTime];
+        assert_eq!(rules(false, usual), [Allowed, Allowed, OncePerConversation]);
+        assert_eq!(rules(true, usual), production);
+        let all = |rule| AgentRules {
+            structure: Some(rule),
+            plan: Some(rule),
+            query: Some(rule),
+        };
+        assert_eq!(rules(false, all(Allowed)), [Allowed; 3]);
+        // Nothing makes production less strict.
+        assert_eq!(rules(true, all(Allowed)), production);
+        assert_eq!(rules(false, all(EveryTime)), [EveryTime; 3]);
+        assert_eq!(rules(true, all(EveryTime)), [EveryTime; 3]);
+    }
+
+    #[test]
+    fn test_should_remember_an_operation_only_where_that_counts() {
         let mut decisions = Decisions::default();
-        for operation in [Operation::Structure, Operation::Plan] {
-            assert!(decisions.is_allowed(operation, false));
-            assert!(!decisions.is_allowed(operation, true));
-            decisions.allow(operation);
-        }
-        assert!(decisions.is_allowed(Operation::Structure, true));
-        // A plan is confirmed every time, whatever was allowed before.
-        assert!(!decisions.is_allowed(Operation::Plan, true));
+        assert!(!decisions.is_allowed(Operation::Query, Rule::OncePerConversation));
+        decisions.allow(Operation::Query);
+        assert!(decisions.is_allowed(Operation::Query, Rule::OncePerConversation));
+        assert!(!decisions.is_allowed(Operation::Structure, Rule::OncePerConversation));
+        assert!(!decisions.is_allowed(Operation::Query, Rule::EveryTime));
         decisions.change_service();
-        assert!(!decisions.is_allowed(Operation::Structure, true));
+        assert!(!decisions.is_allowed(Operation::Query, Rule::OncePerConversation));
     }
 
     #[test]

@@ -59,6 +59,38 @@ impl SqliteDriver {
         }
     }
 }
+/// Runs one statement that cannot write. SQLite also refuses writes itself then, but
+/// `query_only` alone allows statements that write to another file, such as VACUUM INTO.
+fn first_rows(c: &Connection, sql: &str, limit: usize) -> Result<(QueryResultSet, bool)> {
+    let mut stmt = c.prepare(sql)?;
+    anyhow::ensure!(stmt.readonly(), tr("SQLite 判断该语句会写入"));
+    let columns = stmt
+        .column_names()
+        .map(|name| Column {
+            name: name.to_string(),
+        })
+        .collect::<Vec<_>>();
+    let mut found = stmt.query([])?;
+    let mut rows = Vec::new();
+    let mut more = false;
+    while let Some(row) = found.next()? {
+        if rows.len() >= limit {
+            more = true;
+            break;
+        }
+        rows.push(
+            (0..columns.len())
+                .map(|index| row.get(index).map(convert))
+                .collect::<rusqlite::Result<Vec<_>>>()?,
+        );
+    }
+    let set = QueryResultSet {
+        columns,
+        rows: std::sync::Arc::new(rows),
+        affected_rows: 0,
+    };
+    Ok((set, more))
+}
 fn convert(v: Value) -> DbValue {
     match v {
         Value::Null => DbValue::Null,
@@ -411,6 +443,21 @@ impl DatabaseDriver for SqliteDriver {
             })
             .await
     }
+    async fn read_only_query(&self, sql: &str, limit: usize) -> Result<(QueryResultSet, bool)> {
+        let started = std::time::Instant::now();
+        let text = sql.to_owned();
+        let work = self.worker.call_or_interrupt(move |c| {
+            let before: bool = c.pragma_query_value(None, "query_only", |row| row.get(0))?;
+            c.pragma_update(None, "query_only", true)?;
+            let result = first_rows(c, &text, limit);
+            c.pragma_update(None, "query_only", before)?;
+            result
+        });
+        let result = work.await;
+        let rows = result.as_ref().map_or(0, |(set, _)| set.rows.len() as u64);
+        self.log_query(sql, started, rows, &result);
+        result
+    }
     async fn execute_transaction(&self, statements: &[String]) -> Result<u64> {
         let logger = self.logger.clone();
         let statements = statements.to_vec();
@@ -546,6 +593,56 @@ mod tests {
         };
         assert!(error.downcast_ref::<crate::db::ResultTooLarge>().is_some());
         assert_eq!(driver.execute_sql("SELECT 1").await?.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_should_not_write_in_a_read_only_query() -> anyhow::Result<()> {
+        let folder = tempfile::tempdir()?;
+        let path = folder.path().join("shop.sqlite").display().to_string();
+        let copy = folder.path().join("copy.sqlite");
+        for driver in [SqliteDriver::open(":memory:")?, SqliteDriver::open(&path)?] {
+            let make = "CREATE TABLE t(id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1), (2), (3)";
+            driver.execute_sql(make).await?;
+            let into = format!("VACUUM INTO '{}'", copy.display());
+            for sql in [
+                "INSERT INTO t VALUES (100)",
+                "INSERT INTO t VALUES (100) RETURNING id",
+                "WITH x AS (SELECT 100 AS n) INSERT INTO t SELECT n FROM x",
+                "SELECT 1; INSERT INTO t VALUES (100)",
+                "DROP TABLE t",
+                "CREATE TEMP TABLE u(id INTEGER)",
+                "PRAGMA user_version = 5",
+                &into,
+            ] {
+                let result = driver.read_only_query(sql, 10).await;
+                assert!(result.is_err(), "{sql}: {result:?}");
+            }
+            assert!(!copy.exists());
+            let (rows, more) = driver
+                .read_only_query("SELECT id FROM t ORDER BY id", 2)
+                .await?;
+            assert_eq!(rows.rows.len(), 2);
+            assert!(more);
+            let plan = "EXPLAIN QUERY PLAN SELECT * FROM t WHERE id = 1";
+            assert_eq!(driver.read_only_query(plan, 9).await?.0.rows.len(), 1);
+            // The connection can still write for the user.
+            driver.execute_sql("INSERT INTO t VALUES (4)").await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_should_free_the_connection_when_nobody_waits() -> anyhow::Result<()> {
+        let driver = SqliteDriver::open(":memory:")?;
+        let endless = "WITH RECURSIVE n(v) AS (SELECT 1 UNION ALL SELECT v + 1 FROM n) SELECT v \
+                       FROM n WHERE v < 0";
+        let limit = std::time::Duration::from_millis(200);
+        let query = driver.read_only_query(endless, 1);
+        assert!(tokio::time::timeout(limit, query).await.is_err());
+        let next = driver.execute_sql("SELECT 1");
+        let limit = std::time::Duration::from_secs(5);
+        assert_eq!(tokio::time::timeout(limit, next).await??.len(), 1);
         Ok(())
     }
 

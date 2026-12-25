@@ -6,3 +6,4 @@
 - [AI 助手模式和 Agent 模式怎么做成产品](research/survey-ai-product-modes.md)：竞品做法、两种模式的定义、界面、权限、隐私影响和交付顺序。
 - [编辑器能否显示行内差异](research/spike-inline-diff.md)：用只读的合并文本和行装饰显示差异，一次撤销可以还原。结论：可行。
 - [AI 服务的工具循环](research/spike-ai-tool-loop.md)：两种协议都能完成多步工具请求，服务的附加数据必须原样送回。结论：可行。
+- [各引擎能否由数据库拒绝写入](research/spike-readonly-session.md)：PostgreSQL、MySQL、MariaDB、ClickHouse 和 SQLite 通过测试，并列出剩余风险。结论：可行。

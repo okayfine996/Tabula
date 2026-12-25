@@ -1,7 +1,10 @@
 //! SSH forwarding and TLS settings for the network connection dialog.
 use super::*;
 use crate::{
-    config::ssh::{SshAuth, SshTunnelConfig},
+    config::{
+        ai::AgentRules,
+        ssh::{SshAuth, SshTunnelConfig},
+    },
     i18n::{tf, tr},
 };
 
@@ -13,6 +16,7 @@ pub(in crate::ui) enum ConnectionPage {
     Tls,
     Tunnel,
     Advanced,
+    Agent,
 }
 
 #[derive(Debug)]
@@ -270,49 +274,59 @@ impl Workspace {
         cx.notify();
     }
 
-    pub(super) fn connection_tabs(&self, cx: &mut Context<Self>) -> Div {
+    /// The pages other than the general one are only for connections over a network, except for
+    /// the rules of the agent.
+    pub(super) fn connection_tabs(&self, network: bool, cx: &mut Context<Self>) -> Div {
+        let relational = self.connection_form_kind.is_relational();
         row()
             .px_4()
-            .gap_2()
-            .h(px(43.))
+            .gap_1()
+            .min_h(px(43.))
+            .py_1p5()
+            .flex_wrap()
             .flex_shrink_0()
             .border_b_1()
             .border_color(line())
             .children(
                 [
-                    (ConnectionPage::General, I::Database, tr("常规"), false),
-                    (
-                        ConnectionPage::Ssh,
-                        I::Network,
-                        tr("SSH 隧道"),
-                        self.ssh_form.enabled,
-                    ),
+                    (ConnectionPage::General, tr("常规"), false),
+                    (ConnectionPage::Ssh, tr("SSH 隧道"), self.ssh_form.enabled),
                     (
                         ConnectionPage::Tls,
-                        I::ShieldCheck,
                         "SSL / TLS",
                         matches!(self.connection_ssl_mode, 1..=3 | 5),
                     ),
                     (
                         ConnectionPage::Tunnel,
-                        I::Globe,
                         tr("隧道与代理"),
                         self.tunnel_form.has_transport(),
                     ),
                     (
                         ConnectionPage::Advanced,
-                        I::SlidersHorizontal,
                         tr("高级"),
                         self.tunnel_form.has_custom_color(cx),
+                    ),
+                    (
+                        ConnectionPage::Agent,
+                        tr("Agent 权限"),
+                        self.agent_rules != AgentRules::default(),
                     ),
                 ]
                 .into_iter()
                 .enumerate()
-                .map(|(ix, (page, icon, label, on))| {
+                .filter(move |(_, (page, ..))| match page {
+                    ConnectionPage::General => true,
+                    ConnectionPage::Agent => relational,
+                    _ => network,
+                })
+                .map(|(ix, (page, label, on))| {
                     let active = page == self.connection_page;
                     chip(("connection-page", ix))
+                        .test_support()
+                        .role(Role::Tab)
+                        .aria_label(label)
+                        .aria_selected(active)
                         .when(active, |chip| chip.bg(selected()).text_color(accent()))
-                        .child(glyph(icon, 15.))
                         .child(label)
                         .when(on, |chip| {
                             chip.child(dot(

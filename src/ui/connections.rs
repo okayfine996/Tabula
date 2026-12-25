@@ -8,6 +8,7 @@ use crate::{
     engine::{self, FormKind, SshAccess, open_with_access},
     i18n::{list_separator, tf, tr},
 };
+mod agent_form;
 mod odbc_form;
 mod redis_form;
 mod service_form;
@@ -862,11 +863,13 @@ impl Workspace {
                     })),
                 ),
         );
-        if network {
+        let tabs = !uri && (network || kind.is_relational());
+        if tabs {
             form = match self.connection_page {
                 ConnectionPage::General => form,
                 ConnectionPage::Ssh => self.ssh_form.fields(edit, cx),
                 ConnectionPage::Tls => self.tls_fields(cx),
+                ConnectionPage::Agent => self.agent_fields(cx),
                 ConnectionPage::Tunnel => self.tunnel_form.tunnel_fields(cx),
                 ConnectionPage::Advanced => {
                     let typed = uri
@@ -916,7 +919,7 @@ impl Workspace {
                             .flex_1()
                             .h_full()
                             .min_w_0()
-                            .when(network, |col| col.child(self.connection_tabs(cx)))
+                            .when(tabs, |col| col.child(self.connection_tabs(network, cx)))
                             .child(div().flex_1().min_h_0().child(form.overflow_y_scrollbar())),
                     ),
             )

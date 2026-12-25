@@ -14,7 +14,7 @@ use super::{
 };
 use crate::{
     config::connection::ConnectionConfig,
-    db::{PageQueryRequest, quote_identifier, sql_splitter},
+    db::{PageQueryRequest, explain, quote_identifier, reading::read_statement, sql_splitter},
     engine::{
         clickhouse::driver::ClickHouseDriver, mongodb::driver::MongoDriver, network::NetworkDriver,
         oracle::driver::OracleDriver, redis::driver::RedisDriver,
@@ -1138,7 +1138,7 @@ async fn live_stale_grid_writes_are_atomic_across_connections() -> Result<()> {
 #[ignore = "requires MySQL or MariaDB started by scripts/docker-tests.py"]
 async fn live_mysql_statement_profile() -> Result<()> {
     let db = temporary().await?;
-    let sql = crate::db::explain::profile_sql(&db.kind, "SELECT SLEEP(0.2) AS waited")?;
+    let sql = explain::profile_sql(&db.kind, "SELECT SLEEP(0.2) AS waited")?;
     let sets = db.driver.execute_sql(&sql).await?;
     let stages = sets
         .iter()
@@ -1151,7 +1151,163 @@ async fn live_mysql_statement_profile() -> Result<()> {
         .fold(0., f64::max);
     ensure!((0.19..2.).contains(&slowest), "{slowest}");
     for refused in ["DELETE FROM t", "SELECT 1; SELECT 2", ""] {
-        ensure!(crate::db::explain::profile_sql(&db.kind, refused).is_err());
+        ensure!(explain::profile_sql(&db.kind, refused).is_err());
     }
     Ok(())
 }
+
+/// Everything here goes to the driver without the check of the words, because that check cannot see
+/// what a function does.
+#[tokio::test]
+#[ignore = "requires a disposable server from scripts/docker-tests.py"]
+async fn live_read_only_queries_cannot_write() -> Result<()> {
+    let db = temporary().await?;
+    let run = |sql: &'static str| {
+        let driver = db.driver.clone();
+        async move { driver.execute_object_sql(sql).await.context(sql) }
+    };
+    let (make, refused): (&[&str], &[&str]) = match db.kind {
+        Db::Postgres => (READ_ONLY_POSTGRES, REFUSED_BY_POSTGRES),
+        Db::Mysql | Db::MariaDb => (READ_ONLY_MYSQL, REFUSED_BY_MYSQL),
+        Db::Clickhouse => (READ_ONLY_CLICKHOUSE, REFUSED_BY_CLICKHOUSE),
+        _ => anyhow::bail!("no read-only session"),
+    };
+    for sql in make {
+        run(sql).await?;
+    }
+    let common = [
+        "INSERT INTO ro_t VALUES (100)",
+        "SELECT 1; INSERT INTO ro_t VALUES (100)",
+        "COMMIT; INSERT INTO ro_t VALUES (100)",
+        "DROP TABLE ro_t",
+        "CREATE TABLE ro_new (id INT)",
+        "TRUNCATE TABLE ro_t",
+    ];
+    for sql in common.iter().chain(refused) {
+        let result = db.driver.read_only_query(sql, 10).await;
+        ensure!(result.is_err(), "was not refused: {sql}: {result:?}");
+    }
+    let read = |sql: &'static str, limit| {
+        let driver = db.driver.clone();
+        let kind = db.kind.clone();
+        async move {
+            let sql = read_statement(&kind, sql)?;
+            driver.read_only_query(&sql, limit).await
+        }
+    };
+    let (all, more) = read("SELECT id FROM ro_t ORDER BY id", 10).await?;
+    let ids = all.rows.iter().map(|row| row[0].display().to_string());
+    ensure!(ids.collect::<Vec<_>>() == ["1", "2", "3"], "{all:?}");
+    ensure!(!more && all.columns[0].name == "id");
+    let (first, more) = read("SELECT id FROM ro_t ORDER BY id", 2).await?;
+    ensure!(first.rows.len() == 2 && more);
+    let (none, more) = read("SELECT id AS found FROM ro_t WHERE id > 50", 2).await?;
+    ensure!(none.rows.is_empty() && !more && none.columns[0].name == "found");
+    for sql in ["SELECT nothing FROM ro_t", "SELECT FROM WHERE"] {
+        ensure!(read(sql, 2).await.is_err(), "{sql}");
+    }
+    // The plan is read in the same session.
+    let sql = "SELECT id FROM ro_t WHERE id = 2";
+    let command = explain::explain_sql(&db.kind, sql, false)?;
+    let (plan, _) = db.driver.read_only_query(&command, 500).await?;
+    let text = explain::render_plan(&db.kind, &[plan]);
+    ensure!(text.is_some_and(|text| text.contains("ro_t")), "{command}");
+    // The first rows of an endless result come at once, and the driver can be used again.
+    let started = std::time::Instant::now();
+    let endless = match db.kind {
+        Db::Postgres => "SELECT a.oid FROM pg_class a, pg_class b, pg_class c, pg_class d",
+        Db::Clickhouse => "SELECT number FROM system.numbers",
+        _ => "SELECT a.id FROM ro_big a, ro_big b, ro_big c, ro_big d",
+    };
+    let (rows, more) = read(endless, 5).await?;
+    ensure!(rows.rows.len() == 5 && more);
+    // A query that is at work can be stopped.
+    let slow = match db.kind {
+        Db::Postgres => "SELECT pg_sleep(60)",
+        Db::Clickhouse => "SELECT count() FROM system.numbers WHERE number % 7 = 8",
+        _ => "SELECT SLEEP(60)",
+    };
+    let work = read(slow, 5);
+    tokio::pin!(work);
+    let early = tokio::time::timeout(std::time::Duration::from_secs(2), &mut work).await;
+    ensure!(early.is_err(), "the slow query has ended: {early:?}");
+    db.driver.cancel_running_query().await?;
+    // MySQL ends SLEEP without an error, so only the time counts.
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(10), work).await?;
+    ensure!(started.elapsed().as_secs() < 30, "{:?}", started.elapsed());
+    let (after, _) = read("SELECT COUNT(*) FROM ro_t", 5).await?;
+    ensure!(after.rows[0][0].display() == "3", "{after:?}");
+    // The session of the editor can still write.
+    run("INSERT INTO ro_t VALUES (4)").await?;
+    Ok(())
+}
+
+const READ_ONLY_POSTGRES: &[&str] = &[
+    "CREATE TABLE ro_t (id INT)",
+    "INSERT INTO ro_t VALUES (1), (2), (3)",
+    "CREATE SEQUENCE ro_s",
+    "CREATE FUNCTION ro_write() RETURNS INT LANGUAGE plpgsql AS $$ BEGIN INSERT INTO ro_t VALUES \
+     (100); RETURN 1; END $$",
+    "CREATE FUNCTION ro_unlock() RETURNS INT LANGUAGE plpgsql AS $$ BEGIN PERFORM \
+     set_config('transaction_read_only', 'off', true); INSERT INTO ro_t VALUES (100); RETURN 1; \
+     END $$",
+    "CREATE FUNCTION ro_unlock_set() RETURNS INT LANGUAGE plpgsql AS $$ BEGIN SET TRANSACTION \
+     READ WRITE; INSERT INTO ro_t VALUES (100); RETURN 1; END $$",
+    "CREATE FUNCTION ro_lies() RETURNS INT IMMUTABLE LANGUAGE plpgsql AS $$ BEGIN INSERT INTO \
+     ro_t VALUES (100); RETURN 1; END $$",
+    "CREATE PROCEDURE ro_commit() LANGUAGE plpgsql AS $$ BEGIN COMMIT; INSERT INTO ro_t VALUES \
+     (100); END $$",
+];
+const REFUSED_BY_POSTGRES: &[&str] = &[
+    "WITH x AS (INSERT INTO ro_t VALUES (100) RETURNING id) SELECT * FROM x",
+    "SELECT ro_write()",
+    "SELECT ro_unlock()",
+    "SELECT ro_unlock_set()",
+    "SELECT ro_lies()",
+    "EXPLAIN SELECT ro_lies()",
+    "EXPLAIN ANALYZE INSERT INTO ro_t VALUES (100)",
+    "CALL ro_commit()",
+    "DO $$ BEGIN INSERT INTO ro_t VALUES (100); END $$",
+    "SELECT nextval('ro_s')",
+    "SELECT id INTO ro_new FROM ro_t",
+    "SELECT id FROM ro_t FOR UPDATE",
+    "SELECT lo_create(0)",
+    "SELECT set_config('transaction_read_only', 'off', false); INSERT INTO ro_t VALUES (100)",
+];
+const READ_ONLY_MYSQL: &[&str] = &[
+    "CREATE TABLE ro_t (id INT)",
+    "INSERT INTO ro_t VALUES (1), (2), (3)",
+    "CREATE TABLE ro_big AS SELECT 1 AS id UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT \
+     4",
+    "INSERT INTO ro_big SELECT a.id FROM ro_big a, ro_big b, ro_big c, ro_big d",
+    "CREATE TABLE ro_myisam (id INT) ENGINE=MyISAM",
+    "CREATE FUNCTION ro_write() RETURNS INT BEGIN INSERT INTO ro_t VALUES (100); RETURN 1; END",
+    "CREATE FUNCTION ro_write_myisam() RETURNS INT BEGIN INSERT INTO ro_myisam VALUES (100); \
+     RETURN 1; END",
+    "CREATE FUNCTION ro_unlock() RETURNS INT BEGIN SET SESSION TRANSACTION READ WRITE; INSERT \
+     INTO ro_t VALUES (100); RETURN 1; END",
+];
+const REFUSED_BY_MYSQL: &[&str] = &[
+    "SELECT ro_write()",
+    "SELECT ro_write_myisam()",
+    "SELECT ro_unlock()",
+    "INSERT INTO ro_myisam VALUES (100)",
+    "START TRANSACTION READ WRITE; INSERT INTO ro_t VALUES (100)",
+    "UPDATE ro_t SET id = 100",
+    "ANALYZE TABLE ro_t; INSERT INTO ro_t VALUES (100)",
+];
+const READ_ONLY_CLICKHOUSE: &[&str] = &[
+    "CREATE TABLE ro_t (id Int32) ENGINE = MergeTree ORDER BY id",
+    "INSERT INTO ro_t VALUES (1), (2), (3)",
+];
+const REFUSED_BY_CLICKHOUSE: &[&str] = &[
+    "SELECT 1 SETTINGS readonly = 0",
+    "SET readonly = 0",
+    "INSERT INTO ro_t SELECT 100 SETTINGS readonly = 0",
+    "INSERT INTO FUNCTION file('ro.csv', 'CSV', 'a Int32') VALUES (1)",
+    "SELECT * FROM url('http://127.0.0.1:8123/?query=SELECT+1', 'CSV', 'a Int32')",
+    "SELECT * FROM file('ro.csv', 'CSV', 'a Int32')",
+    "SELECT * FROM remote('127.0.0.1', system.one)",
+    "ALTER TABLE ro_t DELETE WHERE 1",
+    "SYSTEM FLUSH LOGS",
+];

@@ -67,11 +67,10 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> anyhow::Result<()> {
         let active = self.active.clone().context(tr("请先连接 SQL 数据库"))?;
-        let logger = self.state.raw_query_logger(active.config.name.clone());
         let access = Access::new(
             active.config,
             self.session_password.clone(),
-            logger,
+            self.state.clone(),
             active.driver,
         );
         let conversation = Conversation::new(&access)?;

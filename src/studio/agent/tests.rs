@@ -5,13 +5,20 @@ use serde_json::{Value, json};
 use tokio::{sync::mpsc, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 
-use super::{permission::Level, session::Session, *};
+use super::{
+    permission::{Dial, Level, Verdict},
+    session::Session,
+    tools, *,
+};
 use crate::{
     ai::{
         Service, journal,
         testing::{Received, Step as Play, answer, call, finish, head, serve, text},
     },
-    config::connection::{ConnectionConfig, DatabaseKind},
+    config::{
+        ai::{AgentRules, Rule},
+        connection::{ConnectionConfig, DatabaseKind},
+    },
     db::DatabaseDriver,
     engine,
     state::AppState,
@@ -33,7 +40,7 @@ impl Shop {
         let mut config = ConnectionConfig::from_uri("shop", &uri(folder.path()))?;
         assert_eq!(config.kind, DatabaseKind::Sqlite);
         config.environment = environment.into();
-        let state = AppState::default();
+        let state = AppState::in_folder(folder.path());
         let driver = engine::open(&config, None, false, state.raw_query_logger("shop")).await?;
         driver.execute_sql(sql).await?;
         Ok(Self {
@@ -45,8 +52,8 @@ impl Shop {
     }
 
     fn access(&self) -> Access {
-        let logger = self.state.raw_query_logger("shop");
-        Access::new(self.config.clone(), None, logger, self.driver.clone())
+        let state = self.state.clone();
+        Access::new(self.config.clone(), None, state, self.driver.clone())
     }
 }
 
@@ -83,7 +90,8 @@ async fn play(
     let mut setting = Setting {
         access: shop.access(),
         service,
-        level: Level::Schema,
+        level: Dial::new(Level::Schema),
+        rules: AgentRules::default(),
         preview: false,
         limits: Limits::default(),
     };
@@ -130,11 +138,20 @@ async fn watch(mut received: mpsc::Receiver<News>, decide: Decide) -> (Vec<Step>
                 None => steps.push(step),
             },
             News::Text(piece) => text.push_str(&piece),
-            News::Confirm { answer, .. } | News::Preview { answer, .. } => {
+            News::Confirm { answer, .. } => {
+                confirmations += 1;
+                let verdict = if decision {
+                    Verdict::Conversation
+                } else {
+                    Verdict::Refuse
+                };
+                let _ = answer.send(verdict);
+            }
+            News::Preview { answer, .. } => {
                 confirmations += 1;
                 let _ = answer.send(decision);
             }
-            News::Asking(_) | News::Usage(_) => {}
+            News::Asking(_) | News::Usage(_) | News::Compacted => {}
         }
     }
     (steps, text, confirmations)
@@ -315,7 +332,11 @@ async fn test_should_not_let_text_change_what_is_allowed() -> Result<()> {
     assert_eq!(names.lines().count(), 3, "{names}");
     assert!(names.contains("\\n[Current permission"));
     for step in &outcome.steps[1..] {
-        assert_eq!(step.state, StepState::Failed, "{step:?}");
+        let state = match step.sql.as_deref() {
+            Some("SELECT * FROM customers") => StepState::Refused,
+            _ => StepState::Failed,
+        };
+        assert_eq!(step.state, state, "{step:?}");
     }
     assert_eq!(outcome.confirmations, 0);
     let tables = shop.driver.list_tables("main").await?;
@@ -358,29 +379,264 @@ async fn test_should_stop_at_the_limit_of_requests() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn test_should_stop_at_the_limit_of_characters() -> Result<()> {
-    let shop = Shop::open("local", "CREATE TABLE a(id INTEGER)").await?;
-    let wide = (0..400).map(|n| format!("CREATE TABLE {}{n}(id INTEGER)", "t".repeat(60)));
+/// Tables whose list is as long as a result can be.
+async fn wide(shop: &Shop) -> Result<()> {
+    let tables = (0..400).map(|n| format!("CREATE TABLE {}{n}(id INTEGER)", "t".repeat(60)));
     shop.driver
-        .execute_sql(&wide.collect::<Vec<_>>().join(";"))
+        .execute_sql(&tables.collect::<Vec<_>>().join(";"))
         .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_should_shorten_a_long_conversation_and_keep_the_question() -> Result<()> {
+    let shop = Shop::open("local", "CREATE TABLE a(id INTEGER)").await?;
+    wide(&shop).await?;
     let look = || calls(&[("list_tables", json!({}))]);
     let mut scripts = (0..6).map(|_| look()).collect::<Vec<_>>();
     scripts.push(answer(&["this is all"]));
     let outcome = play(&shop, None, scripts, no, same).await?;
-    let end = &outcome.end;
-    assert!(
-        matches!(end, End::Limit(limit) if limit.contains("64,000")),
-        "{end:?}"
-    );
+    assert_eq!(outcome.end, End::Done);
     assert_eq!(outcome.text, "this is all");
-    let step = outcome.steps.last().context("no step")?;
-    assert_eq!(step.state, StepState::TooLong);
     assert!(outcome.steps[0].result.contains("已省略"));
+    let short = &outcome.sent[6];
+    // One message of the system and one of the user, without a trace of earlier calls.
+    assert_eq!(short["messages"].as_array().map(Vec::len), Some(2));
+    let message = last(short);
+    assert!(message.contains("How are they related?"));
+    assert!(message.contains("当前权限：仅结构"));
+    assert!(message.contains("较早的结果已移除"));
     for body in &outcome.sent {
         assert!(body["messages"].to_string().chars().count() < 80_000);
     }
+    // The next question joins a conversation that is in order.
+    let outcome = play(
+        &shop,
+        Some(outcome.conversation),
+        vec![answer(&["ok"])],
+        no,
+        same,
+    )
+    .await?;
+    assert_eq!(outcome.end, End::Done);
+    assert_eq!(
+        outcome.sent[0]["messages"].as_array().map(Vec::len),
+        Some(2)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_should_give_back_a_question_that_is_too_long() -> Result<()> {
+    let shop = Shop::open("local", TABLES).await?;
+    let mut conversation = Conversation::new(&shop.access())?;
+    conversation.resume([Kept::Question(&"x".repeat(64_000))]);
+    let outcome = play(&shop, Some(conversation), vec![], no, same).await?;
+    assert!(matches!(outcome.end, End::Failed(_)), "{:?}", outcome.end);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_should_go_on_with_a_saved_conversation() -> Result<()> {
+    let shop = Shop::open("production", TABLES).await?;
+    let mut conversation = Conversation::new(&shop.access())?;
+    conversation.resume([
+        Kept::Question("Which tables?"),
+        Kept::Step {
+            title: "List",
+            sql: None,
+            result: "two tables",
+        },
+        Kept::Answer("Two."),
+    ]);
+    let scripts = vec![calls(&[("list_tables", json!({}))]), answer(&["done"])];
+    let outcome = play(&shop, Some(conversation), scripts, yes, same).await?;
+    let first = last(&outcome.sent[0]);
+    for part in [
+        "Which tables?",
+        "two tables",
+        "Two.",
+        "How are they related?",
+    ] {
+        assert!(first.contains(part), "{first}");
+    }
+    // It starts without any permission, and its steps count on.
+    assert_eq!(outcome.confirmations, 1);
+    assert_eq!(outcome.steps[0].id, 2);
+    Ok(())
+}
+
+fn reads(setting: &mut Setting) {
+    setting.level.set(Level::Read);
+}
+
+fn query(sql: &str) -> Vec<Play> {
+    calls(&[("run_query", json!({"sql": sql}))])
+}
+
+#[tokio::test]
+async fn test_should_send_a_limited_result() -> Result<()> {
+    let shop = Shop::open("local", TABLES).await?;
+    let long = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 80) \
+                SELECT i, printf('%.*c', 300, 'v') AS wide, NULL AS none, x'00ff' AS raw FROM n";
+    let scripts = vec![
+        query("SELECT name FROM customers"),
+        query(long),
+        answer(&["one customer"]),
+    ];
+    let outcome = play(&shop, None, scripts, yes, reads).await?;
+    assert_eq!(outcome.end, End::Done);
+    // “In this conversation” holds for the second query.
+    assert_eq!(outcome.confirmations, 1);
+    let first = last(&outcome.sent[1]);
+    assert!(
+        first.contains("[\"Private Person\"]") && first.contains("共 1 行"),
+        "{first}"
+    );
+    let second = last(&outcome.sent[2]);
+    assert!(second.contains("前 50 行"), "{second}");
+    assert!(second.contains(&format!(
+        "[1,\"{}…\",null,\"（二进制，2 字节）\"]",
+        "v".repeat(200)
+    )));
+    assert!(!second.contains(&"v".repeat(201)));
+
+    let history = shop.state.search_history("", 9)?;
+    assert_eq!(history.len(), 2);
+    assert!(history.iter().all(|entry| entry.by_agent));
+    assert_eq!((history[0].rows, history[1].rows), (50, 1));
+    assert_eq!(history[1].sql, "SELECT name FROM customers");
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_should_ask_before_every_query_in_production() -> Result<()> {
+    let shop = Shop::open("production", TABLES).await?;
+    let read = || query("SELECT name FROM customers");
+    let scripts = vec![read(), read(), answer(&["done"])];
+    let loose = |setting: &mut Setting| {
+        reads(setting);
+        setting.rules.query = Some(Rule::Allowed);
+    };
+    let outcome = play(&shop, None, scripts, yes, loose).await?;
+    assert_eq!(outcome.confirmations, 2);
+    let outcome = play(&shop, None, vec![read(), answer(&["done"])], no, loose).await?;
+    assert_eq!(outcome.steps[0].state, StepState::Refused);
+    assert!(!outcome.sent[1].to_string().contains("Private Person"));
+    assert_eq!(shop.state.search_history("", 9)?.len(), 2);
+    Ok(())
+}
+
+/// The user can choose reading again after the connection has become production.
+#[tokio::test]
+async fn test_should_ask_every_time_once_the_connection_is_production() -> Result<()> {
+    let shop = Shop::open("local", TABLES).await?;
+    let read = || query("SELECT name FROM customers");
+    let scripts = vec![read(), read(), answer(&["done"])];
+    let guarded = |setting: &mut Setting| {
+        reads(setting);
+        setting.level.set_guarded(true);
+    };
+    let outcome = play(&shop, None, scripts, yes, guarded).await?;
+    assert_eq!(outcome.confirmations, 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_should_never_write_at_the_level_of_reading() -> Result<()> {
+    let shop = Shop::open("local", TABLES).await?;
+    let writes = [
+        "DELETE FROM customers",
+        "WITH x AS (SELECT 1) DELETE FROM customers",
+        "SELECT 1; DROP TABLE customers",
+        "INSERT INTO customers(name) VALUES ('x') RETURNING id",
+        "PRAGMA query_only = 0",
+        "ATTACH DATABASE 'other.db' AS other",
+        "/* SELECT */ UPDATE customers SET name = ''",
+    ];
+    let mut scripts = Vec::from(writes.map(query));
+    scripts.push(answer(&["done"]));
+    let outcome = play(&shop, None, scripts, yes, reads).await?;
+    assert_eq!(outcome.confirmations, 0);
+    for step in &outcome.steps {
+        assert_eq!(step.state, StepState::Failed, "{step:?}");
+    }
+    let left = shop
+        .driver
+        .execute_sql("SELECT name FROM customers")
+        .await?;
+    assert_eq!(left[0].rows.len(), 1);
+    // The connection of the agent refuses writes even without the check of the statement.
+    let session = Session::new(shop.access(), Duration::from_secs(5));
+    let write = session
+        .get()
+        .await?
+        .driver
+        .execute_sql("DELETE FROM customers");
+    assert!(write.await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_should_only_read_at_the_level_that_the_user_has_chosen() -> Result<()> {
+    let shop = Shop::open("local", TABLES).await?;
+    let scripts = || vec![query("SELECT name FROM customers"), answer(&["done"])];
+    let outcome = play(&shop, None, scripts(), yes, same).await?;
+    assert_eq!(outcome.confirmations, 0);
+    assert_eq!(outcome.steps[0].state, StepState::Refused);
+    assert!(last(&outcome.sent[1]).contains("只有用户能提高权限"));
+
+    // Lowering the level beats a confirmation that is still open, even one that says yes.
+    let (address, server) = serve(scripts()).await?;
+    let level = Dial::new(Level::Read);
+    let setting = Setting {
+        access: shop.access(),
+        service: Service::new(address.as_str().try_into()?, "model".try_into()?, None)?,
+        level: level.clone(),
+        rules: AgentRules::default(),
+        preview: false,
+        limits: Limits::default(),
+    };
+    let conversation = Conversation::new(&setting.access)?;
+    let (news, mut received) = mpsc::channel(8);
+    let question = Question {
+        text: "who?".into(),
+    };
+    let stop = CancellationToken::new();
+    let work = tokio::spawn(run(conversation, question, setting, news, stop));
+    while let Some(news) = received.recv().await {
+        if let News::Confirm { answer, .. } = news {
+            level.set(Level::Schema);
+            let _ = answer.send(Verdict::Conversation);
+        }
+    }
+    assert_eq!(work.await?.1, End::Done);
+    let sent = sent(server).await?;
+    assert!(last(&sent[1]).contains("当前权限是“仅结构”"));
+    assert!(shop.state.search_history("", 9)?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_should_choose_a_careful_level_for_a_new_conversation() -> Result<()> {
+    let usual = async |environment, read_only| {
+        let mut shop = Shop::open(environment, TABLES).await?;
+        shop.config.read_only = read_only;
+        let access = shop.access();
+        assert!(access.blocked(Level::Read).is_none());
+        anyhow::Ok(access.usual_level())
+    };
+    assert_eq!(usual("dev", false).await?, Level::Read);
+    assert_eq!(usual("dev", true).await?, Level::Schema);
+    assert_eq!(usual("production", false).await?, Level::Schema);
+    assert_eq!(usual("", false).await?, Level::Schema);
+
+    let mut shop = Shop::open("dev", TABLES).await?;
+    shop.config.kind = DatabaseKind::Oracle;
+    let access = shop.access();
+    assert_eq!(access.usual_level(), Level::Schema);
+    assert!(access.blocked(Level::Read).is_some());
+    assert!(!format!("{:?}", tools::offered(&DatabaseKind::Oracle)).contains("run_query"));
     Ok(())
 }
 
@@ -400,8 +656,7 @@ async fn test_should_use_the_shorter_limit_of_time() -> Result<()> {
     let session = |own: Option<u16>| {
         let mut config = shop.config.clone();
         config.query_timeout_secs = own;
-        let logger = shop.state.raw_query_logger("shop");
-        let access = Access::new(config, None, logger, shop.driver.clone());
+        let access = Access::new(config, None, shop.state.clone(), shop.driver.clone());
         Session::new(access, Limits::default().query).limit()
     };
     assert_eq!(session(None), Duration::from_secs(30));
@@ -421,7 +676,8 @@ async fn test_should_keep_the_conversation_when_it_is_stopped() -> Result<()> {
     let setting = Setting {
         access: shop.access(),
         service: Service::new(address.as_str().try_into()?, "model".try_into()?, None)?,
-        level: Level::Schema,
+        level: Dial::new(Level::Schema),
+        rules: AgentRules::default(),
         preview: false,
         limits: Limits::default(),
     };
@@ -443,11 +699,10 @@ async fn test_should_keep_the_conversation_when_it_is_stopped() -> Result<()> {
     assert!(kept.is_some());
     assert_eq!(end, End::Stopped { confirmed: true });
     sent(server).await?;
-    // Every call has a result, or the service would refuse the next question.
+    // Every call has a result, also in the short form for another service.
     let outcome = play(&shop, Some(conversation), vec![answer(&["ok"])], no, same).await?;
     assert_eq!(outcome.end, End::Done);
     let messages = outcome.sent[0]["messages"].to_string();
-    assert_eq!(messages.matches("tool_call_id").count(), 2);
     assert_eq!(messages.matches("停止了").count(), 2);
     Ok(())
 }

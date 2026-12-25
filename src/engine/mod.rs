@@ -135,6 +135,13 @@ pub trait Engine: Send + Sync {
         None
     }
 
+    /// Whether [`DatabaseDriver::read_only_query`] works. The server has to refuse every write in
+    /// it: plain ones, several statements, writing CTEs and functions, and statements that end
+    /// the read-only state. `live_read_only_queries_cannot_write` has to pass first.
+    fn read_only(&self) -> bool {
+        false
+    }
+
     /// Opens a driver. Secrets are resolved and the forwarder of an HTTP tunnel or a proxy is
     /// already running. An engine never reads the keyring.
     async fn connect(&self, context: ConnectContext<'_>) -> Result<Arc<dyn DatabaseDriver>>;

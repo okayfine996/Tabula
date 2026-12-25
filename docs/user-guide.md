@@ -44,13 +44,20 @@ The first request for a connection asks whether its structure may be sent to the
 
 ### Agent
 
-Press `⌘ ⇧ A` (`Ctrl Shift A`) or choose **Agent** in the toolbar, and ask about the database. The agent looks at tables, columns, keys, indexes and query plans by itself, then answers. It cannot see rows, and it does not run the statements that it plans.
+Press `⌘ ⇧ A` (`Ctrl Shift A`) or choose **Agent** in the toolbar, and ask about the database. The agent looks at tables, columns, keys, indexes and query plans by itself, then answers. With the permission **Read-only**, it can also run read-only queries. If something has to be written, it only gives you the SQL to run yourself.
 
+- **Permission**: choose **Structure only** or **Read-only** below the input. Only you can raise it. A new conversation starts with **Read-only** in a development database, and with **Structure only** in production, in an unknown environment and on a read-only connection. Lowering it counts at once.
+- Queries run in a read-only session, in which the database refuses writes. This works with PostgreSQL, MySQL, MariaDB, ClickHouse and SQLite. With other databases, the agent can only look at the structure.
+- Up to 50 rows of each query go to the AI service, with up to 200 characters for each value. The queries are also in the query history, marked “Agent”.
 - Each conversation is a tab. It belongs to the connection and the database that were open when you started it. Its header shows the target, the environment and whether the connection is read-only.
 - Each step is one row. Open it to see the SQL, and what was returned and sent to the AI service.
-- If the environment of the connection is production, not set or not known, the agent asks once in a conversation before it reads structures, and each time before it reads a plan.
+- If the environment of the connection is production, not set or not known, the agent asks once in a conversation before it reads structures, and each time before it reads a plan or queries data. In other environments it asks before the first query, and you can allow the rest of the conversation. You can change these rules under **Agent access** when you edit the connection.
 - A question can use up to 20 requests, and a step in the database up to 30 seconds. At a limit, the agent sums up what it has found.
-- Press Escape or choose **Stop** at any time. Conversations are in memory only, and are gone when you close the tab.
+- Press Escape or choose **Stop** at any time.
+- Conversations are not saved on their own. **Save conversation** in the header keeps a copy on this computer, and an empty conversation offers it again. The copy may hold data from the database and is not encrypted. You can delete it at any time.
+- When a conversation gets long, Tabula shortens its older part and tells you. Your questions are kept in full.
+
+A read-only session cannot prevent every side effect, such as a function that calls another service. For important databases, use an account that can only read.
 
 ### Assistant page
 
@@ -104,7 +111,7 @@ To remove everything, uninstall the program, delete these folders, and delete th
 Tabula has no account, no telemetry and no server of its own. It connects only to:
 
 - the databases, proxies and tunnels that you set up;
-- the AI service that you set up, when you send a request, ask for suggested comments or load its list of models. A request holds your words, the SQL that you work on, and the names, types and keys of related tables. Fixing and optimizing also send the error message or the explain plan, which can contain values from your data. Query results are never sent. The agent also sends the names and comments of the databases, tables, columns and indexes that it reads, and query plans. The send log in the settings shows the full text of each request, and is kept in memory only. Loading the list sends only the key;
+- the AI service that you set up, when you send a request, ask for suggested comments or load its list of models. A request holds your words, the SQL that you work on, and the names, types and keys of related tables. Fixing and optimizing also send the error message or the explain plan, which can contain values from your data. The assistant never sends query results. The agent also sends the names and comments of the databases, tables, columns and indexes that it reads, and query plans. With the permission **Read-only**, it also sends query results, up to 50 rows for each query. The send log in the settings shows the full text of each request, and is kept in memory only. Loading the list sends only the key;
 - the mail server and web addresses that you put into a job;
 - `api.github.com`, when you check for updates. The automatic check is off until you turn it on. The request holds the name `Tabula` and nothing else about you. GitHub sees your IP address, as with any request.
 

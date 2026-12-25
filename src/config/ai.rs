@@ -2,7 +2,10 @@
 //!
 //! Keys are not part of the settings. The keychain holds one key for each service address, so two
 //! configurations with the same address share it.
-use std::{collections::BTreeSet, fmt};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+};
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -101,6 +104,41 @@ pub struct AiSettings {
     /// The connections and services for which the user has agreed to what is sent.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     allowed: BTreeSet<Consent>,
+    /// What the user has chosen for the agent, by the id of the connection. It stays here and not
+    /// with the connection, so that an imported connection never brings its own rules.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    agent: BTreeMap<String, AgentRules>,
+}
+
+/// When the agent has to ask before it reads. Later ones are stricter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Rule {
+    Allowed,
+    OncePerConversation,
+    EveryTime,
+}
+
+impl Rule {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Allowed => tr("不询问"),
+            Self::OncePerConversation => tr("每个对话询问一次"),
+            Self::EveryTime => tr("每次询问"),
+        }
+    }
+}
+
+/// The rules of one connection. A missing one follows the environment.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AgentRules {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub structure: Option<Rule>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan: Option<Rule>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub query: Option<Rule>,
 }
 
 /// The agreement to send the structure of one connection to one service.
@@ -140,6 +178,10 @@ impl AiSettings {
 
     pub fn allows(&self, consent: &Consent) -> bool {
         self.allowed.contains(consent)
+    }
+
+    pub fn agent_rules(&self, connection: &str) -> AgentRules {
+        self.agent.get(connection).copied().unwrap_or_default()
     }
 
     /// Whether removing this configuration leaves its key without a use.
@@ -391,6 +433,21 @@ pub fn allow(consent: &Consent) -> Result<AiSettings> {
             ai.allowed.clear();
         }
         ai.allowed.insert(consent.clone());
+        Ok(())
+    })
+}
+
+/// Keeps the rules of the agent for a connection. This blocks.
+///
+/// # Errors
+/// Returns an error if the settings cannot be written.
+pub fn set_agent_rules(connection: &str, rules: AgentRules) -> Result<AiSettings> {
+    settings::update_ai(&mut |ai| {
+        if rules == AgentRules::default() {
+            ai.agent.remove(connection);
+        } else {
+            ai.agent.insert(connection.to_owned(), rules);
+        }
         Ok(())
     })
 }
