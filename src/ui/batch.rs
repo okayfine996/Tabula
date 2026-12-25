@@ -64,7 +64,7 @@ impl BatchReport {
             });
         }
         let mut summary = if matched {
-            tf!("已执行 {} 条语句", "Ran {} statements", steps.len())
+            tf!("已执行 {} 条语句", "Statements run: {}", steps.len())
         } else {
             tf!("已接收 {} 项结果", "Received {} results", steps.len())
         };
@@ -212,6 +212,7 @@ impl BatchReport {
                         )
                         .when_some(step.table, |r, n| {
                             r.cursor_pointer()
+                                .map(pressable)
                                 .hover(|s| s.bg(hover()))
                                 .child(
                                     row()
@@ -221,7 +222,7 @@ impl BatchReport {
                                         .child(glyph(I::Table2, 14.))
                                         .child(tf!(
                                             "结果 {n} · {} 行",
-                                            "Result {n} · {} rows",
+                                            "Result {n} · Rows: {}",
                                             step.rows
                                         ))
                                         .child(glyph(I::ChevronRight, 14.)),
@@ -233,7 +234,7 @@ impl BatchReport {
                         .when(step.table.is_none(), |r| {
                             r.child(div().text_color(muted()).flex_shrink_0().child(tf!(
                                 "影响 {} 行",
-                                "{} rows affected",
+                                "Rows affected: {}",
                                 step.rows
                             )))
                         })

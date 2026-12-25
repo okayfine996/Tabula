@@ -121,7 +121,8 @@ impl Code {
                         .pr_5()
                         .when(active, |b| b.bg(selected()))
                         .when(can_toggle, |b| {
-                            b.cursor_pointer()
+                            b.map(pressable)
+                                .cursor_pointer()
                                 .when(!active, |r| r.hover(|r| r.bg(hover())))
                                 .on_click(move |_, _, app| {
                                     let _ = owner.update(app, |s, cx| s.debug_break(n, cx));

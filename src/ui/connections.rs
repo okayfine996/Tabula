@@ -6,7 +6,7 @@ use super::*;
 use crate::{
     config::connection::ConnectionInput,
     engine::{self, FormKind, SshAccess, open_with_access},
-    i18n::{list_separator, tf, tr},
+    i18n::{by_locale, list_separator, tf, tr},
 };
 mod odbc_form;
 mod redis_form;
@@ -50,7 +50,7 @@ pub(super) fn field(title: &'static str, input: &Entity<InputState>) -> Div {
                 .text_color(subtext())
                 .child(title),
         )
-        .child(Input::new(input).h(px(32.)).aria_label(title))
+        .child(Input::new(input).aria_label(title))
 }
 fn value(input: &Entity<InputState>, cx: &App) -> String {
     input.read(cx).value().to_string()
@@ -130,9 +130,9 @@ impl Workspace {
             set(
                 &self.fields.connection_environment,
                 if info.form == FormKind::File {
-                    "Local"
+                    tr("本地")
                 } else {
-                    "Development"
+                    tr("开发")
                 },
                 w,
                 cx,
@@ -478,9 +478,9 @@ impl Workspace {
             let text = match result {
                 Ok(None) => return,
                 Ok(Some(Ok(Ok(info)))) => tf!(
-                    "连接成功 · {} ms · {}",
-                    "Connection successful · {} ms · {}",
-                    started.elapsed().as_millis(),
+                    "连接成功 · {} · {}",
+                    "Connection successful · {} · {}",
+                    duration_label(started.elapsed().as_millis()),
                     info.version
                         .split(" on ")
                         .next()
@@ -675,14 +675,11 @@ impl Workspace {
             )
             .children(engine::ALL.iter().map(|engine| {
                 let name = engine.info().name;
-                chip(format!("engine-{name}"))
+                choice_chip(format!("engine-{name}"), !uri && kind == engine)
                     .test_support()
                     .aria_label(name)
                     .h(px(if h < 645. { 30. } else { 35. }))
                     .gap_2()
-                    .when(!uri && kind == engine, |b| {
-                        b.bg(selected()).text_color(accent())
-                    })
                     .child(engine_icon(engine))
                     .child(name)
                     .on_click(cx.listener(move |s, _, w, cx| {
@@ -701,10 +698,9 @@ impl Workspace {
             }))
             .when(!edit, |e| {
                 e.child(rule().my_2()).child(
-                    chip("use-uri")
+                    choice_chip("use-uri", uri)
                         .h(px(if h < 645. { 30. } else { 35. }))
                         .gap_2()
-                        .when(uri, |b| b.bg(selected()).text_color(accent()))
                         .child(glyph(I::Link, 16.))
                         .child(tr("连接 URI"))
                         .on_click(cx.listener(|s, _, w, cx| {
@@ -842,25 +838,36 @@ impl Workspace {
                 .items_end()
                 .gap_3()
                 .child(field(tr("环境标签"), &self.fields.connection_environment))
-                .when(!sqlite || uri, |r| {
-                    r.child(
-                        check_chip("session-only", tr("每次输入密码"), self.prompt_password)
-                            .on_click(cx.listener(|s, _, _, cx| {
-                                s.prompt_password = !s.prompt_password;
-                                s.connection_settings_changed(cx);
-                            })),
-                    )
-                })
                 .child(
-                    check_chip(
-                        "connection-readonly",
-                        tr("只读连接"),
-                        self.connection_form_read_only,
-                    )
-                    .on_click(cx.listener(|s, _, _, cx| {
-                        s.connection_form_read_only = !s.connection_form_read_only;
-                        cx.notify();
-                    })),
+                    row()
+                        .flex_1()
+                        .h(px(32.))
+                        .when(!sqlite || uri, |r| {
+                            r.child(
+                                check_chip(
+                                    "session-only",
+                                    tr("每次输入密码"),
+                                    self.prompt_password,
+                                )
+                                .on_click(cx.listener(
+                                    |s, _, _, cx| {
+                                        s.prompt_password = !s.prompt_password;
+                                        s.connection_settings_changed(cx);
+                                    },
+                                )),
+                            )
+                        })
+                        .child(
+                            check_chip(
+                                "connection-readonly",
+                                tr("只读连接"),
+                                self.connection_form_read_only,
+                            )
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                s.connection_form_read_only = !s.connection_form_read_only;
+                                cx.notify();
+                            })),
+                        ),
                 ),
         );
         if network {
@@ -1093,7 +1100,7 @@ impl Workspace {
                             if request.test {
                                 tr("测试连接")
                             } else {
-                                tr("连接")
+                                by_locale(tr("连接"), "Connect")
                             },
                         )
                         .on_click(cx.listener(|s, _, w, cx| s.confirm_login(w, cx))),

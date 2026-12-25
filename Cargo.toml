@@ -10,6 +10,10 @@ repository = "https://github.com/okayfine996/Tabula"
 keywords = ["database", "sql", "gui", "gpui", "client"]
 categories = ["database", "gui", "development-tools"]
 
+[features]
+# Lets a debug build be driven through `GPUI_KIT_DRIVER`, to check the UI with screenshots.
+driver = ["gpui-kit/driver"]
+
 [dependencies]
 anyhow = "1"
 aes-gcm = "0.11"

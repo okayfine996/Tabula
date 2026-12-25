@@ -183,7 +183,7 @@ impl Workspace {
                         div()
                             .flex_1()
                             .when(ty.editable(), |d| {
-                                d.child(Input::new(input).small().aria_label(name.clone()))
+                                d.child(text_field(input).aria_label(name.clone()))
                             })
                             .when(!ty.editable(), |d| d.text_color(muted()).child(ty.label())),
                     ),
@@ -240,10 +240,18 @@ impl Workspace {
                         .pt_1()
                         .pb_3()
                         .bg(panel())
-                        .font_family(mono_font())
                         .text_size(px(12.))
-                        .text_color(if disabled { danger() } else { subtext() })
-                        .child(preview),
+                        .map(|block| {
+                            if disabled {
+                                block.text_color(danger()).child(preview)
+                            } else {
+                                block.text_color(ink()).child(SqlText::new(
+                                    "parameter-sql",
+                                    self.session.language(),
+                                    preview,
+                                ))
+                            }
+                        }),
                 ),
             )
             .child(

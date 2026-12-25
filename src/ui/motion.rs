@@ -265,7 +265,8 @@ pub(super) fn reveal(
     MotionReveal::new(
         ElementId::NamedChild(id.into(), "clip".into()),
         progress,
-        content.opacity(progress).into_any_element(),
+        // The clip lays its content out on its own, where a row is only as wide as what it holds.
+        content.w_full().opacity(progress).into_any_element(),
     )
     .into_any_element()
 }

@@ -11,7 +11,7 @@ use super::{
 };
 use crate::{
     db::value::hex_bytes,
-    i18n::{tf, tr},
+    i18n::{by_locale, tf, tr},
 };
 mod archive;
 mod channel;
@@ -270,7 +270,7 @@ impl Studio {
                             .toggled(!folded)
                             .accessibility_label(tf!(
                                 "{} {label} · {} 个键",
-                                "{} {label} · {} keys",
+                                "{} {label} · Keys: {}",
                                 if folded { tr("展开") } else { tr("折叠") },
                                 items.len()
                             ))
@@ -332,7 +332,7 @@ impl Studio {
                                 s.scan_redis(prev, -1, None, None, cx)
                             })),
                     )
-                    .child(cell(0., tf!("{count} 个键", "{count} keys")).text_center())
+                    .child(cell(0., tf!("{count} 个键", "Keys: {count}")).text_center())
                     .child(
                         icon_btn(
                             "redis-tree-toggle",
@@ -360,7 +360,7 @@ impl Studio {
             .when(hidden > 0, |col| {
                 col.child(table_header().child(caption(tf!(
                     "{hidden} 个键仅支持备份",
-                    "{hidden} keys can only be backed up"
+                    "Keys that can only be backed up: {hidden}"
                 ))))
             })
     }
@@ -471,7 +471,7 @@ impl Studio {
                     "Type" => tr("类型"),
                     "Member" => tr("成员"),
                     "Score" => tr("分数"),
-                    "Fields" => tr("字段"),
+                    "Fields" => by_locale(tr("字段"), "Fields"),
                     "Field" => tr("字段名"),
                     other => other,
                 }

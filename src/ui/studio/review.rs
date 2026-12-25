@@ -78,7 +78,7 @@ impl Studio {
             |p| {
                 tf!(
                     "已分 {} 批写入 {} 行",
-                    "{} batches with {} rows written",
+                    "Batches written: {} · Rows: {}",
                     p.batches(),
                     p.rows
                 )
@@ -213,7 +213,7 @@ impl Studio {
                     I::ListChecks,
                     tf!(
                         "共 {} 行 · 每批 {} 行 · {} 批",
-                        "{} rows · {} rows per batch · {} batches",
+                        "Rows: {} · {} rows per batch · Batches: {}",
                         stream.rows,
                         stream.batch(),
                         stream.batches()
@@ -389,7 +389,13 @@ impl Studio {
                 })
                 .when(
                     !r.sql && !r.confirm && plan.statements.len() > plan.differences.len(),
-                    |b| b.child(caption(tr("差异预览最多显示 200 行，长字段仅显示摘要。"))),
+                    |b| {
+                        b.child(
+                            caption(tr("差异预览最多显示 200 行，长字段仅显示摘要。"))
+                                .min_w_0()
+                                .truncate(),
+                        )
+                    },
                 )
                 .child(div().flex_1())
                 .when(r.confirm, |b| {

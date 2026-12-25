@@ -319,7 +319,7 @@ impl Workspace {
             .into_owned();
         let stats = tf!(
             "{} 行 · {} 列",
-            "{} rows · {} columns",
+            "Rows: {} · Columns: {}",
             proposal.data.rows.len(),
             proposal.data.columns.len()
         );
@@ -372,8 +372,11 @@ impl Workspace {
                             .p_3()
                             .bg(panel())
                             .text_size(px(13.))
-                            .font_family(mono_font())
-                            .child(ddl.clone()),
+                            .child(SqlText::new(
+                                "proposal-sql",
+                                self.session.language(),
+                                ddl.clone(),
+                            )),
                     ),
             );
         exchange::with_actions(

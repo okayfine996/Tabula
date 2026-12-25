@@ -58,6 +58,24 @@ impl Scale {
         }
     }
 
+    /// A scale from zero with four round steps, level with the quarters of a percentage axis.
+    pub(super) fn quarters(high: f64) -> Self {
+        let raw = high / 4.;
+        if !raw.is_normal() || raw < 0. {
+            return Self::new(0., 1., true);
+        }
+        let magnitude = 10_f64.powf(raw.log10().floor());
+        let multiple = [1., 1.2, 1.5, 2., 2.5, 3., 4., 5., 6., 8.]
+            .into_iter()
+            .find(|&m| magnitude * m >= raw)
+            .unwrap_or(10.);
+        Self {
+            low: 0.,
+            high: magnitude * multiple * 4.,
+            steps: 4,
+        }
+    }
+
     pub(super) fn y(self, value: f64, top: f32) -> f32 {
         BOTTOM - (BOTTOM - top) * ((value - self.low) / (self.high - self.low)).clamp(0., 1.) as f32
     }
@@ -302,5 +320,17 @@ mod tests {
         let axis = Scale::new(0., 78_020., true);
         assert_eq!(axis.at(1), 20_000.);
         assert_eq!(axis.high, 80_000.);
+    }
+
+    #[test]
+    fn test_should_give_a_percentage_axis_round_steps_that_cover_the_data() {
+        let scale = Scale::quarters(45_948.5);
+        assert_eq!((scale.low, scale.high, scale.steps), (0., 48_000., 4));
+        assert_eq!(scale.at(1), 12_000.);
+        for high in [0.003, 1., 7.9, 99.5, 1e12] {
+            let scale = Scale::quarters(high);
+            assert!(scale.high >= high && scale.high <= high * 1.3, "{high}");
+        }
+        assert!(Scale::quarters(0.).high > 0.);
     }
 }

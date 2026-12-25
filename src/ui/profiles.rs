@@ -439,7 +439,7 @@ impl Workspace {
         );
         set(
             &self.fields.connection_environment,
-            config.environment.clone(),
+            environment_label(&config.environment).to_string(),
         );
         set(&self.fields.uri, String::new());
         set(
@@ -448,11 +448,7 @@ impl Workspace {
         );
         set(
             &self.fields.connection_host,
-            if form == FormKind::Dsn {
-                config.schema.clone().unwrap_or_default()
-            } else {
-                config.host.clone().unwrap_or_default()
-            },
+            config.host.clone().unwrap_or_default(),
         );
         set(
             &self.fields.connection_port,

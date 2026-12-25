@@ -423,14 +423,16 @@ impl Workspace {
                     (Choice::Local, "local-version", tr("保留暂存值")),
                 ] {
                     controls = controls.child(
-                        chip((id, i))
-                            .h(px(25.))
-                            .text_size(px(12.))
-                            .when(choice == Some(side), |r| {
-                                r.bg(selected())
-                                    .text_color(accent())
-                                    .child(glyph(I::Check, 13.))
+                        choice_chip((id, i), choice == Some(side))
+                            .h(px(26.))
+                            .border_1()
+                            .border_color(if choice == Some(side) {
+                                accent()
+                            } else {
+                                line()
                             })
+                            .text_size(px(12.))
+                            .when(choice == Some(side), |r| r.child(glyph(I::Check, 13.)))
                             .child(label)
                             .on_click(cx.listener(move |s, _, _, cx| {
                                 if let Some(d) = s.grid_conflict.as_mut() {

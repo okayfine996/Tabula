@@ -210,7 +210,7 @@ impl Workspace {
                     *diagram_state.lock() = Some(diagram);
                     *notice.lock() = tf!(
                         "关系图 · {table_count} 张表，{relation_count} 条关系",
-                        "Diagram · {table_count} tables, {relation_count} relationships"
+                        "Diagram · Tables: {table_count} · Relationships: {relation_count}"
                     );
                 }
                 Ok(Err(error)) | Err(error) => {

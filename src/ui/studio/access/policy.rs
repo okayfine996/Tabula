@@ -574,8 +574,7 @@ impl Studio {
         };
         let foot = footer()
             .child(heading(I::User, table.role.label()).truncate())
-            .child(caption(tr("仅编辑单独分配给此角色的策略")).truncate())
-            .child(div().flex_1())
+            .child(footer_note(tr("仅编辑单独分配给此角色的策略")))
             .when(total > 10, |bar| {
                 bar.child(
                     icon_btn("policy-prev", I::ChevronLeft, tr("上一页"))

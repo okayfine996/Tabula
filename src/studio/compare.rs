@@ -49,7 +49,7 @@ impl Report {
     pub fn text(&self) -> String {
         let mut out = tf!(
             "{}\n{} 项差异 · {} 个对象相同\n\n",
-            "{}\n{} differences · {} matching objects\n\n",
+            "{}\nDifferences: {} · Matching objects: {}\n\n",
             self.label,
             self.deltas.len(),
             self.equal

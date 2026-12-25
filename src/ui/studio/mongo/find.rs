@@ -1,5 +1,5 @@
 use super::*;
-use crate::i18n::tr;
+use crate::i18n::{by_locale, tr};
 
 impl Studio {
     fn add_criterion(&mut self, w: &mut Window, cx: &mut Context<Self>) {
@@ -122,7 +122,7 @@ impl Studio {
             .child(heading(I::Braces, tr("查询选项")));
         for (label, input, hint) in [
             (tr("筛选"), &m.filter, "filter"),
-            (tr("字段"), &m.fields, "projection"),
+            (by_locale(tr("字段"), "Fields"), &m.fields, "projection"),
             (tr("排序"), &m.sort, "sort"),
         ] {
             advanced = advanced.child(

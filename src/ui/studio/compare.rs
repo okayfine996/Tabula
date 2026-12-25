@@ -5,7 +5,7 @@ use dbtools::{
 };
 
 use super::{transfer::connection_label, *};
-use crate::i18n::{tf, tr};
+use crate::i18n::{by_locale, tf, tr};
 
 #[derive(Default)]
 pub(super) struct Compare {
@@ -180,7 +180,7 @@ impl Studio {
         let ready = self.transfer.target.is_some()
             && (d.all || !self.transfer.existing.is_empty() && !self.transfer.from.is_empty())
             && self.busy.is_none();
-        let top = toolbar()
+        let top = wrapping_toolbar()
             .child(
                 switch("compare-all", tr("全部对象"), d.all).on_click(cx.listener(
                     |s, _, _, cx| {
@@ -193,13 +193,13 @@ impl Studio {
                 )),
             )
             .child(
-                tool("choose-snapshot", I::FileUp, tr("打开 JSON 快照"))
+                compact_tool("choose-snapshot", I::FileUp, tr("打开 JSON 快照"), compact)
                     .disabled(self.busy.is_some())
                     .on_click(cx.listener(|s, _, _, cx| s.choose_snapshot(cx))),
             )
             .when(external, |r| {
                 r.child(
-                    tool("clear-snapshot", I::X, tr("移除快照"))
+                    compact_tool("clear-snapshot", I::X, tr("移除快照"), compact)
                         .disabled(self.busy.is_some())
                         .on_click(cx.listener(|s, _, _, cx| {
                             s.compare.snapshot = None;
@@ -248,7 +248,7 @@ impl Studio {
                     tr("核对结构差异"),
                     tr("比较两张表、两个连接，或将本地字典快照与目标库比较。"),
                 ))
-                .child(footer().child(caption(tr(
+                .child(footer().child(footer_note(tr(
                     "比较只读。可选择要新增的表、字段和索引，审核 SQL 后再同步。"
                 ))));
         };
@@ -291,7 +291,7 @@ impl Studio {
                     0.,
                     tf!(
                         "差异对象 {} · 一致 {} · 跳过 {}",
-                        "{} objects differ · {} match · {} skipped",
+                        "Different: {} · matching: {} · skipped: {}",
                         report.deltas.len(),
                         report.equal,
                         report.warnings.len()
@@ -311,15 +311,16 @@ impl Studio {
         .child(scroll_body(list))
         .child(
             footer()
-                .child(
-                    caption(if compact {
-                        tr("请核对生成的 SQL")
+                .child(footer_note(if compact {
+                    // The English commands of a comparison with changes leave no room for the note.
+                    if any_sql {
+                        by_locale(tr("请核对生成的 SQL"), "")
                     } else {
-                        tr("完整迁移 SQL 请按报告复核")
-                    })
-                    .flex_1()
-                    .truncate(),
-                )
+                        tr("请核对生成的 SQL")
+                    }
+                } else {
+                    tr("完整迁移 SQL 请按报告复核")
+                }))
                 .child(
                     tool("save-delta", I::FileDown, tr("差异报告")).on_click(cx.listener(
                         |s, _, _, cx| {

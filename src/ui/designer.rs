@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     engine::Conflicts,
-    i18n::{tf, tr},
+    i18n::{by_locale, tf, tr},
     local_file::write_atomic,
 };
 
@@ -11,6 +11,51 @@ fn caption(text: impl Into<SharedString>) -> Div {
         .font_medium()
         .text_color(subtext())
         .child(text.into())
+}
+
+/// Adds what the form above it describes to the draft. It stays quieter than the command of the
+/// dialog.
+fn add_button(id: &'static str, label: &'static str) -> Button {
+    Button::new(id)
+        .small()
+        .h(px(32.))
+        .icon(glyph(I::Plus, 14.))
+        .label(label)
+}
+
+/// Picks what a foreign key does when the referenced row changes.
+fn fk_action_menu(
+    id: &'static str,
+    event: &'static str,
+    current: usize,
+    set: fn(&mut ddl::DdlDesignerForm, usize),
+    cx: &Context<Workspace>,
+) -> impl IntoElement {
+    let owner = cx.entity();
+    let name = ddl::FK_ACTIONS.get(current).copied().unwrap_or_default();
+    Button::new(id)
+        .small()
+        .h(px(32.))
+        .label(format!("{event} · {name}"))
+        .dropdown_caret(true)
+        .dropdown_menu(move |menu, _, _| {
+            ddl::FK_ACTIONS
+                .iter()
+                .enumerate()
+                .fold(menu, |menu, (action, name)| {
+                    let owner = owner.clone();
+                    menu.item(
+                        PopupMenuItem::new(*name)
+                            .checked(action == current)
+                            .on_click(move |_, _, app| {
+                                owner.update(app, |s, cx| {
+                                    set(&mut s.ddl_form, action);
+                                    cx.notify();
+                                });
+                            }),
+                    )
+                })
+        })
 }
 
 impl Workspace {
@@ -95,12 +140,9 @@ impl Workspace {
                 .into_iter()
                 .enumerate()
                 .map(|(ix, (strategy, label))| {
-                    chip(("import-strategy", ix))
+                    choice_chip(("import-strategy", ix), current == strategy)
                         .h(px(24.))
                         .rounded(px(4.))
-                        .when(current == strategy, |b| {
-                            b.bg(selected()).text_color(accent())
-                        })
                         .child(label)
                         .on_click(cx.listener(move |s, _, _, cx| {
                             if !s.is_importing && s.import_conflict != strategy {
@@ -156,26 +198,18 @@ impl Workspace {
                                         .max_h(px(300.))
                                         .scrollable(true)
                                         .item(
-                                            item(
-                                                &owner,
-                                                tr("跳过"),
-                                                I::Minus,
-                                                move |s, _, cx| s.import_mapping(ix, None, cx),
-                                            )
+                                            option_item(&owner, tr("跳过"), move |s, _, cx| {
+                                                s.import_mapping(ix, None, cx)
+                                            })
                                             .checked(mapping.is_none()),
                                         )
                                         .separator();
                                     for field in fields.iter() {
                                         let name = field.clone();
                                         m = m.item(
-                                            item(
-                                                &owner,
-                                                field.clone(),
-                                                I::Columns2,
-                                                move |s, _, cx| {
-                                                    s.import_mapping(ix, Some(name.clone()), cx)
-                                                },
-                                            )
+                                            option_item(&owner, field.clone(), move |s, _, cx| {
+                                                s.import_mapping(ix, Some(name.clone()), cx)
+                                            })
                                             .checked(mapping.as_ref() == Some(field)),
                                         );
                                     }
@@ -225,7 +259,7 @@ impl Workspace {
                     )
                     .child(div().text_xs().text_color(muted()).child(tf!(
                         "{row_count} 行 · 已映射 {mapped} / {} 列",
-                        "{row_count} rows · {mapped} / {} columns mapped",
+                        "Rows: {row_count} · {mapped} / {} columns mapped",
                         preview.mapping.len()
                     ))),
             )
@@ -551,7 +585,7 @@ impl Workspace {
                         .child(
                             div()
                                 .w(px(190.))
-                                .child(Input::new(&self.ddl_form.col_comment).small()),
+                                .child(text_field(&self.ddl_form.col_comment)),
                         )
                         .child(div().flex_1())
                         .child(
@@ -604,6 +638,8 @@ impl Workspace {
                                                 div().w(px(158.)).truncate().child(name.to_owned()),
                                             )
                                             .child(div().flex_1().truncate().child(def.to_owned()))
+                                            // The color alone would not tell a new field apart.
+                                            .child(caption(tr("新字段")))
                                             .child(
                                                 icon_btn(
                                                     ("remove-added", ix),
@@ -792,9 +828,8 @@ impl Workspace {
                     .items_end()
                     .child(connections::field(tr("索引名"), &self.fields.ddl_index))
                     .child(
-                        chip("unique-index")
+                        choice_chip("unique-index", unique)
                             .h(px(32.))
-                            .when(unique, |c| c.bg(selected()).text_color(accent()))
                             .child(glyph(if unique { I::SquareCheck } else { I::Square }, 15.))
                             .child(tr("唯一索引"))
                             .on_click(cx.listener(|s, _, _, cx| {
@@ -803,12 +838,8 @@ impl Workspace {
                             })),
                     )
                     .child(
-                        Button::new("add-index")
-                            .small()
-                            .h(px(32.))
+                        add_button("add-index", tr("添加索引"))
                             .disabled(!ready)
-                            .icon(glyph(I::Plus, 14.))
-                            .label(tr("添加索引"))
                             .on_click(cx.listener(|s, _, w, cx| {
                                 match s.add_ddl_index(cx) {
                                     Ok(()) => {
@@ -846,20 +877,15 @@ impl Workspace {
                                 fields.into_iter().enumerate().map(|(ix, name)| {
                                     let pos =
                                         self.ddl_index_columns.iter().position(|n| *n == name);
-                                    chip(("index-col", ix))
+                                    choice_chip(("index-col", ix), pos.is_some())
                                         .h(px(29.))
                                         .max_w(px(280.))
                                         .border_1()
                                         .border_color(line())
                                         .when_some(pos, |c, i| {
-                                            c.bg(selected())
-                                                .border_color(accent())
-                                                .text_color(accent())
-                                                .child(
-                                                    div()
-                                                        .font_semibold()
-                                                        .child((i + 1).to_string()),
-                                                )
+                                            c.border_color(accent()).child(
+                                                div().font_semibold().child((i + 1).to_string()),
+                                            )
                                         })
                                         .when(pos.is_none(), |c| {
                                             c.child(glyph(I::Plus, 13.).text_color(muted()))
@@ -905,8 +931,6 @@ impl Workspace {
     }
 
     fn design_foreign_keys(&self, cx: &mut Context<Self>) -> Div {
-        let on_update = ddl::FK_ACTIONS[self.ddl_form.fk_on_update % ddl::FK_ACTIONS.len()];
-        let on_delete = ddl::FK_ACTIONS[self.ddl_form.fk_on_delete % ddl::FK_ACTIONS.len()];
         let existing = if self.ddl_new_table {
             Vec::new()
         } else {
@@ -921,66 +945,91 @@ impl Workspace {
             .child(
                 row()
                     .gap_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .child(Input::new(&self.ddl_form.fk_name).small()),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .child(Input::new(&self.ddl_form.fk_col).small()),
-                    ),
-            )
-            .child(
-                row()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .child(Input::new(&self.ddl_form.fk_ref_table).small()),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .child(Input::new(&self.ddl_form.fk_ref_col).small()),
-                    ),
-            )
-            .child(
-                row()
-                    .gap_2()
-                    .child(
-                        chip("fk-on-update")
-                            .border_1()
-                            .border_color(line())
-                            .child(format!("ON UPDATE: {on_update}"))
-                            .on_click(cx.listener(|s, _, _, cx| {
-                                s.ddl_form.fk_on_update =
-                                    (s.ddl_form.fk_on_update + 1) % ddl::FK_ACTIONS.len();
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        chip("fk-on-delete")
-                            .border_1()
-                            .border_color(line())
-                            .child(format!("ON DELETE: {on_delete}"))
-                            .on_click(cx.listener(|s, _, _, cx| {
-                                s.ddl_form.fk_on_delete =
-                                    (s.ddl_form.fk_on_delete + 1) % ddl::FK_ACTIONS.len();
-                                cx.notify();
-                            })),
-                    )
-                    .child(div().flex_1())
-                    .child(action_btn("add-ddl-fk", I::Plus, tr("添加外键")).on_click(
-                        cx.listener(|s, _, _, cx| {
-                            if let Err(err) = s.add_ddl_foreign_key(cx) {
-                                s.overlay_feedback = Some(err.to_string());
-                            }
-                            cx.notify();
-                        }),
+                    .child(connections::field(tr("外键名称"), &self.ddl_form.fk_name))
+                    .child(connections::field(
+                        tr("当前表字段（逗号分隔）"),
+                        &self.ddl_form.fk_col,
                     )),
+            )
+            .child(
+                row()
+                    .gap_2()
+                    .child(connections::field(
+                        tr("引用表"),
+                        &self.ddl_form.fk_ref_table,
+                    ))
+                    .child(connections::field(
+                        tr("目标表字段（逗号分隔）"),
+                        &self.ddl_form.fk_ref_col,
+                    )),
+            )
+            .child(
+                row()
+                    .gap_2()
+                    .child(fk_action_menu(
+                        "fk-on-update",
+                        "ON UPDATE",
+                        self.ddl_form.fk_on_update,
+                        |form, action| form.fk_on_update = action,
+                        cx,
+                    ))
+                    .child(fk_action_menu(
+                        "fk-on-delete",
+                        "ON DELETE",
+                        self.ddl_form.fk_on_delete,
+                        |form, action| form.fk_on_delete = action,
+                        cx,
+                    ))
+                    .child(div().flex_1())
+                    .child(
+                        add_button("add-ddl-fk", tr("添加外键")).on_click(cx.listener(
+                            |s, _, _, cx| {
+                                match s.add_ddl_foreign_key(cx) {
+                                    Ok(()) => *s.notice.lock() = tr("已添加外键草稿").into(),
+                                    Err(err) => s.overlay_feedback = Some(err.to_string()),
+                                }
+                                cx.notify();
+                            },
+                        )),
+                    ),
             );
+        if !self.ddl_draft.foreign_keys.is_empty() {
+            body =
+                body.child(
+                    column()
+                        .gap_1()
+                        .children(self.ddl_draft.foreign_keys.iter().enumerate().map(
+                            |(ix, fk)| {
+                                row()
+                                    .px_3()
+                                    .h(px(30.))
+                                    .gap_2()
+                                    .bg(selected())
+                                    .rounded_md()
+                                    .child(div().flex_1().truncate().text_color(accent()).child(
+                                        tf!(
+                                            "新增 {} ({}) → {} ({})",
+                                            "Add {} ({}) → {} ({})",
+                                            fk.name,
+                                            fk.columns.join(", "),
+                                            fk.referenced_table,
+                                            fk.referenced_columns.join(", ")
+                                        ),
+                                    ))
+                                    .child(
+                                        icon_btn(("rm-draft-fk", ix), I::X, tr("移除")).on_click(
+                                            cx.listener(move |s, _, _, cx| {
+                                                if ix < s.ddl_draft.foreign_keys.len() {
+                                                    s.ddl_draft.foreign_keys.remove(ix);
+                                                    cx.notify();
+                                                }
+                                            }),
+                                        ),
+                                    )
+                            },
+                        )),
+                );
+        }
         if !existing.is_empty() {
             body = body.child(
                 column()
@@ -1034,43 +1083,6 @@ impl Workspace {
                     })),
             );
         }
-        if !self.ddl_draft.foreign_keys.is_empty() {
-            body =
-                body.child(
-                    column()
-                        .gap_1()
-                        .children(self.ddl_draft.foreign_keys.iter().enumerate().map(
-                            |(ix, fk)| {
-                                row()
-                                    .px_3()
-                                    .h(px(30.))
-                                    .gap_2()
-                                    .bg(selected())
-                                    .rounded_md()
-                                    .child(div().flex_1().truncate().text_color(accent()).child(
-                                        tf!(
-                                            "新增 {} ({}) → {} ({})",
-                                            "Add {} ({}) → {} ({})",
-                                            fk.name,
-                                            fk.columns.join(", "),
-                                            fk.referenced_table,
-                                            fk.referenced_columns.join(", ")
-                                        ),
-                                    ))
-                                    .child(
-                                        icon_btn(("rm-draft-fk", ix), I::X, tr("移除")).on_click(
-                                            cx.listener(move |s, _, _, cx| {
-                                                if ix < s.ddl_draft.foreign_keys.len() {
-                                                    s.ddl_draft.foreign_keys.remove(ix);
-                                                    cx.notify();
-                                                }
-                                            }),
-                                        ),
-                                    )
-                            },
-                        )),
-                );
-        }
         body
     }
 
@@ -1078,21 +1090,22 @@ impl Workspace {
         let mut body = column().gap_3().child(
             row()
                 .gap_2()
+                .items_end()
                 .child(
-                    div()
+                    row()
                         .w(px(210.))
-                        .child(Input::new(&self.ddl_form.check_name).small()),
+                        .child(connections::field(tr("约束名"), &self.ddl_form.check_name)),
                 )
+                .child(connections::field(
+                    tr("约束表达式"),
+                    &self.ddl_form.check_expr,
+                ))
                 .child(
-                    div()
-                        .flex_1()
-                        .child(Input::new(&self.ddl_form.check_expr).small()),
-                )
-                .child(
-                    action_btn("add-ddl-check", I::Plus, tr("添加约束")).on_click(cx.listener(
+                    add_button("add-ddl-check", tr("添加约束")).on_click(cx.listener(
                         |s, _, _, cx| {
-                            if let Err(err) = s.add_ddl_check(cx) {
-                                s.overlay_feedback = Some(err.to_string());
+                            match s.add_ddl_check(cx) {
+                                Ok(()) => *s.notice.lock() = tr("已添加约束草稿").into(),
+                                Err(err) => s.overlay_feedback = Some(err.to_string()),
                             }
                             cx.notify();
                         },
@@ -1203,7 +1216,6 @@ impl Workspace {
                     column().gap_1().child(caption(tr("表名"))).child(
                         Input::new(&self.fields.ddl_table)
                             .readonly(!creating)
-                            .h(px(32.))
                             .aria_label(tr("表名")),
                     ),
                 ),
@@ -1226,9 +1238,9 @@ impl Workspace {
             .and_then(|a| a.config.kind.engine().design())
             .is_some_and(|design| design.rules().has_keys);
         let design_items = [
-            (0usize, I::Columns3, tr("字段")),
-            (1, I::ListOrdered, tr("索引")),
-            (2, I::Link2, tr("外键")),
+            (0usize, I::Columns3, by_locale(tr("字段"), "Columns")),
+            (1, I::ListOrdered, by_locale(tr("索引"), "Indexes")),
+            (2, I::Link2, by_locale(tr("外键"), "Foreign keys")),
             (3, I::ShieldCheck, tr("检查约束")),
             (4, I::SlidersHorizontal, tr("表选项")),
             (5, I::FileCode, tr("SQL 预览")),
@@ -1241,10 +1253,7 @@ impl Workspace {
             .map(|(ix, _, _)| *ix)
             .collect::<Vec<_>>();
         let design_selected = design_map.iter().position(|&ix| ix == section).unwrap_or(0);
-        let tabs = TabBar::new("ddl-design-tabs")
-            .underline()
-            .small()
-            .h(px(36.))
+        let tabs = tab_strip("ddl-design-tabs")
             .bg(paper())
             .selected_index(design_selected)
             .on_click(cx.listener(move |s, pos: &usize, _, cx| {
@@ -1255,6 +1264,9 @@ impl Workspace {
                     s.sync_ddl_options(cx);
                 }
                 s.ddl_section = ix;
+                // A message about the last section does not describe this one.
+                s.overlay_feedback = None;
+                *s.notice.lock() = ddl::draft_hint().into();
                 cx.notify();
             }))
             .children(
@@ -1262,74 +1274,75 @@ impl Workspace {
                     .into_iter()
                     .map(|(_, icon, title)| Tab::new().prefix(glyph(icon, 14.)).label(title)),
             );
-        let content = match section {
-            0 => self.design_fields(list_height, cx),
-            1 => self.design_indexes(cx),
-            2 => self.design_foreign_keys(cx),
-            3 => self.design_checks(cx),
-            4 => self.design_options(cx),
-            _ => column()
-                .gap_2()
-                .when_some(self.overlay_feedback.clone(), |c, message| {
-                    c.child(
-                        div()
-                            .rounded_md()
-                            .bg(faint_danger())
-                            .p_2()
-                            .text_color(danger())
-                            .child(tf!(
-                                "上次执行未完成 · {message}",
-                                "The last run did not finish · {message}"
-                            )),
+        let content =
+            match section {
+                0 => self.design_fields(list_height, cx),
+                1 => self.design_indexes(cx),
+                2 => self.design_foreign_keys(cx),
+                3 => self.design_checks(cx),
+                4 => self.design_options(cx),
+                _ => column()
+                    .gap_2()
+                    .when_some(self.overlay_feedback.clone(), |c, message| {
+                        c.child(
+                            div()
+                                .rounded_md()
+                                .bg(faint_danger())
+                                .p_2()
+                                .text_color(danger())
+                                .child(tf!(
+                                    "上次执行未完成 · {message}",
+                                    "The last run did not finish · {message}"
+                                )),
+                        )
+                    })
+                    .child(
+                        row()
+                            .gap_2()
+                            .text_xs()
+                            .text_color(subtext())
+                            .child(glyph(I::Database, 14.).text_color(accent()))
+                            .child(
+                                if self
+                                    .session
+                                    .active
+                                    .as_ref()
+                                    .is_some_and(|a| a.config.kind.info().transactional_ddl)
+                                {
+                                    tr("本次变更将在同一事务中执行。")
+                                } else {
+                                    tr("多条语句可能只执行一部分，请先备份并核对顺序。")
+                                },
+                            ),
                     )
-                })
-                .child(
-                    row()
-                        .gap_2()
-                        .text_xs()
-                        .text_color(subtext())
-                        .child(glyph(I::Database, 14.).text_color(accent()))
-                        .child(
-                            if self
-                                .session
-                                .active
-                                .as_ref()
-                                .is_some_and(|a| a.config.kind.info().transactional_ddl)
-                            {
-                                tr("本次变更将在同一事务中执行。")
-                            } else {
-                                tr("多条语句可能只执行一部分，请先备份并核对顺序。")
+                    .child(div().max_h(px(255.)).overflow_scrollbar().child(
+                        div().bg(panel()).p_3().text_size(px(13.)).map(
+                            |block| match preview.clone() {
+                                Some(sql) => block.child(SqlText::new(
+                                    "design-sql",
+                                    self.session.language(),
+                                    sql,
+                                )),
+                                None => block.child(preview_error.unwrap_or_else(|| {
+                                    tr("请填写表名并至少添加一个字段或变更。").into()
+                                })),
                             },
                         ),
-                )
-                .child(
-                    div().max_h(px(255.)).overflow_scrollbar().child(
-                        div()
-                            .bg(panel())
-                            .p_3()
-                            .text_size(px(13.))
-                            .font_family(mono_font())
-                            .child(preview.clone().unwrap_or_else(|| {
-                                preview_error.unwrap_or_else(|| {
-                                    tr("请填写表名并至少添加一个字段或变更。").into()
-                                })
-                            })),
+                    ))
+                    .when(
+                        !self.ddl_draft.drop_columns.is_empty()
+                            || !self.ddl_draft.drop_indexes.is_empty(),
+                        |c| {
+                            c.child(
+                                row()
+                                    .text_color(danger())
+                                    .gap_2()
+                                    .child(glyph(I::TriangleAlert, 15.))
+                                    .child(tr("包含删除操作，请确认目标和备份。")),
+                            )
+                        },
                     ),
-                )
-                .when(
-                    !self.ddl_draft.drop_columns.is_empty()
-                        || !self.ddl_draft.drop_indexes.is_empty(),
-                    |c| {
-                        c.child(
-                            row()
-                                .text_color(danger())
-                                .gap_2()
-                                .child(glyph(I::TriangleAlert, 15.))
-                                .child(tr("包含删除操作，请确认目标和备份。")),
-                        )
-                    },
-                ),
-        };
+            };
         let footer = row()
             .gap_2()
             .border_t_1()
@@ -1379,10 +1392,17 @@ impl Workspace {
             .child(top.flex_shrink_0())
             .child(tabs.flex_shrink_0())
             .child(
+                // The scroll area clips its content, so leave room for the focus rings at its
+                // edges.
                 div()
+                    .mx(px(-FOCUS_RING_ROOM))
                     .h(px(list_height + 141.))
-                    .overflow_y_scrollbar()
-                    .child(content),
+                    .child(
+                        div()
+                            .size_full()
+                            .overflow_y_scrollbar()
+                            .child(div().px(px(FOCUS_RING_ROOM)).child(content)),
+                    ),
             )
             .child(footer.flex_shrink_0())
     }

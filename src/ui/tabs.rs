@@ -78,6 +78,8 @@ impl Workspace {
             cx.observe(&source, |_, _, cx| cx.notify()).detach();
             SqlEditorDockPanel {
                 panel_size: None,
+                alone_in_group: false,
+                _group_changes: None,
                 script_path: None,
                 connection: None,
                 title,
@@ -244,7 +246,7 @@ impl Workspace {
         self.capture_active_grid_session(cx);
         self.capture_active_structure_tab();
         match &connection {
-            Some(id) => self.bring_to_front(id),
+            Some(id) => self.switch_connection(id),
             // An unbound query joins the connection in front, except for the sample query, which
             // only runs on the sample store.
             None => {

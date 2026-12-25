@@ -258,7 +258,7 @@ impl Render for Records {
                 .child(
                     note(tf!(
                         "放弃表单中的 {} 处修改？",
-                        "Discard {} changes in the form?",
+                        "Discard the changes in the form ({})?",
                         self.changes.len()
                     ))
                     .text_color(warning()),
@@ -280,7 +280,7 @@ impl Render for Records {
             let text = if self.dirty() {
                 tf!(
                     "{} 处修改 · 暂存后可在表格中预览并提交",
-                    "{} changes · preview and commit them in the table after staging",
+                    "Changes: {} · preview and commit them in the table after staging",
                     self.changes.len()
                 )
             } else if self.page.writable {

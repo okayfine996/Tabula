@@ -109,13 +109,7 @@ impl DockPanel for CellInspectorDockPanel {
         Some(tr("检查器").into())
     }
     fn title(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        row()
-            .gap_2()
-            .px_1()
-            .font_medium()
-            .text_size(px(13.))
-            .child(glyph(I::PanelRight, 14.).text_color(accent()))
-            .child(tr("单元格检查器"))
+        dock_title(I::PanelRight, tr("单元格检查器"))
     }
     fn title_bar(&self, _: &App) -> bool {
         true
@@ -195,12 +189,16 @@ impl Render for CellInspectorDockPanel {
                 .child(div().text_xs().child(tr("在这里查看完整内容")));
             return motion::panel_enter(
                 "inspector-panel-enter",
-                div().size_full().child(motion::enter_surface(
-                    ("inspector-state", 0usize),
-                    empty,
-                    window,
-                    cx,
-                )),
+                column()
+                    .size_full()
+                    .bg(paper())
+                    .child(dock_title_end())
+                    .child(div().flex_1().min_h_0().child(motion::enter_surface(
+                        ("inspector-state", 0usize),
+                        empty,
+                        window,
+                        cx,
+                    ))),
                 px(24.),
                 px(0.),
                 cx,
@@ -554,12 +552,16 @@ impl Render for CellInspectorDockPanel {
             });
         motion::panel_enter(
             "inspector-panel-enter",
-            div().size_full().child(motion::enter_surface(
-                ("inspector-state", 1usize),
-                populated,
-                window,
-                cx,
-            )),
+            column()
+                .size_full()
+                .bg(paper())
+                .child(dock_title_end())
+                .child(div().flex_1().min_h_0().child(motion::enter_surface(
+                    ("inspector-state", 1usize),
+                    populated,
+                    window,
+                    cx,
+                ))),
             px(24.),
             px(0.),
             cx,
@@ -695,6 +697,7 @@ fn render_json_inspector(
         .pl(left)
         .cursor_pointer()
         .id(format!("inspector-json-fold-{path}"))
+        .map(pressable)
         .on_click(move |_: &ClickEvent, _: &mut Window, app: &mut App| {
             let path = toggle_path.clone();
             let _ = toggle_panel.update(app, |panel, cx| {

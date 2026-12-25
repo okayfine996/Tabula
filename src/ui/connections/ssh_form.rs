@@ -2,7 +2,7 @@
 use super::*;
 use crate::{
     config::ssh::{SshAuth, SshTunnelConfig},
-    i18n::{tf, tr},
+    i18n::{by_locale, tf, tr},
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -123,10 +123,9 @@ impl SshForm {
             row()
                 .gap_2()
                 .child(
-                    chip("ssh-enabled")
+                    choice_chip("ssh-enabled", enabled)
                         .border_1()
                         .border_color(line())
-                        .when(enabled, |chip| chip.bg(selected()).text_color(accent()))
                         .child(glyph(if enabled { I::SquareCheck } else { I::Square }, 15.))
                         .child(tr("启用 SSH 隧道"))
                         .on_click(cx.listener(|s, _, w, cx| {
@@ -188,10 +187,9 @@ impl SshForm {
                     .into_iter()
                     .enumerate()
                     .map(|(ix, (mode, label))| {
-                        chip(("ssh-auth", ix))
+                        choice_chip(("ssh-auth", ix), auth == mode)
                             .border_1()
                             .border_color(line())
-                            .when(auth == mode, |b| b.bg(selected()).text_color(accent()))
                             .child(label)
                             .on_click(cx.listener(move |s, _, w, cx| {
                                 if s.ssh_form.auth != mode {
@@ -284,7 +282,7 @@ impl Workspace {
                     (
                         ConnectionPage::Ssh,
                         I::Network,
-                        tr("SSH 隧道"),
+                        by_locale(tr("SSH 隧道"), "SSH"),
                         self.ssh_form.enabled,
                     ),
                     (
@@ -310,8 +308,7 @@ impl Workspace {
                 .enumerate()
                 .map(|(ix, (page, icon, label, on))| {
                     let active = page == self.connection_page;
-                    chip(("connection-page", ix))
-                        .when(active, |chip| chip.bg(selected()).text_color(accent()))
+                    choice_chip(("connection-page", ix), active)
                         .child(glyph(icon, 15.))
                         .child(label)
                         .when(on, |chip| {

@@ -78,7 +78,7 @@ impl Studio {
         self.run(
             tf!(
                 "正在搜索 {} 个对象",
-                "Searching {} objects",
+                "Searching objects ({})",
                 req.objects.len()
             ),
             move |cancel| async move { req.run(&source, &cancel).await },
@@ -93,11 +93,8 @@ impl Studio {
         let mut bar = toolbar();
         for (i, (mode, label)) in MODES.into_iter().enumerate() {
             bar = bar.child(
-                chip(("search-mode", i))
+                choice_chip(("search-mode", i), mode == search.mode)
                     .child(tr(label))
-                    .when(mode == search.mode, |c| {
-                        c.bg(selected()).text_color(accent())
-                    })
                     .on_click(cx.listener(move |s, _, w, cx| {
                         if s.busy.is_none() {
                             s.search.mode = mode;
@@ -281,7 +278,7 @@ impl Studio {
         .child(scroll_body(list))
         .child(
             footer()
-                .child(caption(summary).flex_1().truncate())
+                .child(footer_note(summary))
                 .when(!result.hits.is_empty(), |r| {
                     r.child(
                         tool("export-search-csv", I::FileSpreadsheet, tr("导出 CSV")).on_click(

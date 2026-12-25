@@ -63,19 +63,7 @@ fn render_plot(
     let metrics = g.metrics();
     let keep_ratio = matches!(
         g.spec.kind,
-        Kind::Radar
-            | Kind::Pie
-            | Kind::Ring
-            | Kind::Gauge
-            | Kind::Polar
-            | Kind::Bubble
-            | Kind::Scatter
-            | Kind::Treemap
-            | Kind::Heat
-            | Kind::Score
-            | Kind::Funnel
-            | Kind::Pyramid
-            | Kind::Lollipop
+        Kind::Radar | Kind::Pie | Kind::Ring | Kind::Gauge | Kind::Polar | Kind::Score
     );
     div()
         .id(("chart-plot", g.identity))
@@ -145,7 +133,12 @@ fn paint_scene(
         return;
     }
     let p = |(x, y): Coordinate| bounds.origin + point(px(sx * x), px(sy * y));
+    let marker = sx.min(sy);
     for path in &scene.paths {
+        let p = |at: Coordinate| match path.center {
+            Some(c) => p(c) + point(px(marker * (at.0 - c.0)), px(marker * (at.1 - c.1))),
+            None => p(at),
+        };
         let Some((first, rest)) = path.points.split_first() else {
             continue;
         };
@@ -218,7 +211,7 @@ fn paint_readout(
     } else {
         tf!(
             "{}  ·  {} 行",
-            "{}  ·  {} rows",
+            "{}  ·  Rows: {}",
             short(&d.label, 26),
             d.count
         )
@@ -368,7 +361,7 @@ pub(super) fn data_table(graph: &Graph) -> Div {
     if graph.series.is_empty() {
         return table;
     }
-    let width = 10. + (graph.series.len() as f32 + 2.) * 4.75;
+    let width = 7.5 + (graph.series.len() as f32 + 2.) * 4.75;
     column().flex_shrink_0().child(
         div()
             .id(("series-table", graph.identity))

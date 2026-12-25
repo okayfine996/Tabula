@@ -271,7 +271,7 @@ impl Workspace {
                 self.focus_grid(w, cx);
                 *self.notice.lock() = tf!(
                     "已粘贴 {} 个单元格 · 尚未提交",
-                    "{} cells pasted · not committed yet",
+                    "Cells pasted: {} · not committed yet",
                     pasted.count
                 );
             }

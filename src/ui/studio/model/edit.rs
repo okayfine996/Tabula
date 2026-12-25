@@ -283,7 +283,7 @@ impl Studio {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
-        let width = if compact { 124. } else { 158. };
+        let width = if compact { 118. } else { 158. };
         let current = |values: &[String], index| {
             values
                 .get(index)
@@ -503,6 +503,8 @@ impl Studio {
                 color_row = color_row.child(
                     div()
                         .id(SharedString::from(format!("entity-color-{hex}")))
+                        .map(pressable)
+                        .aria_label(hex)
                         .size(px(18.))
                         .rounded_full()
                         .bg(fill_color)
@@ -521,9 +523,8 @@ impl Studio {
                 );
             }
             color_row = color_row.child(
-                chip("entity-color-clear")
+                choice_chip("entity-color-clear", e.color.is_none())
                     .child(tr("默认"))
-                    .when(e.color.is_none(), |c| c.bg(selected()).text_color(accent()))
                     .on_click(cx.listener(move |s, _, _, cx| {
                         s.revise(
                             |d| {

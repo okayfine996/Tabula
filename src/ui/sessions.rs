@@ -285,6 +285,22 @@ impl Workspace {
         self.object_cursor = None;
     }
 
+    /// Brings a connection to the front for another tab. The table selected on the previous one
+    /// means nothing here, even when this database has a table with the same name.
+    pub(super) fn switch_connection(&mut self, id: &str) {
+        if self.session.id() == Some(id) {
+            return;
+        }
+        self.bring_to_front(id);
+        for revision in [&self.structure_request_revision, &self.er_diagram_revision] {
+            revision.fetch_add(1, Ordering::Relaxed);
+        }
+        *self.schema.lock() = None;
+        *self.er_diagram.lock() = None;
+        *self.selected_table.lock() = None;
+        self.selected_table_is_view = false;
+    }
+
     /// Returns to the connection of the selected tab after a tool brought its own to the front.
     pub(super) fn follow_selected_tab(&mut self) {
         if let Some(id) = self
@@ -440,7 +456,7 @@ impl Workspace {
             }
             None => {
                 self.capture_active_grid_session(cx);
-                self.bring_to_front(&id);
+                self.switch_connection(&id);
                 self.new_query_tab(window, cx);
             }
         }

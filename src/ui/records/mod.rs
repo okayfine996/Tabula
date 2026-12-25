@@ -293,7 +293,7 @@ impl Records {
                     s.grid_sql_preview = None;
                     *s.notice.lock() = tf!(
                         "已暂存 {} 个字段 · 尚未提交",
-                        "{} fields staged · not committed yet",
+                        "Fields staged: {} · not committed yet",
                         self.changes.len()
                     );
                 }
