@@ -139,6 +139,22 @@ impl App {
         anyhow::bail!("timed out waiting for {goal}; the app says {notice:?} and shows {shown}")
     }
 
+    /// Waits for the element with the label and passes its center to the action.
+    fn point_at(
+        &self,
+        label: &str,
+        cx: &mut TestAppContext,
+        action: impl FnOnce(&mut Window, Point<Pixels>, &mut gpui_kit::App),
+    ) -> anyhow::Result<()> {
+        self.wait(label, cx, |window, _| {
+            window.try_find_by_label(label).is_some_and(|e| e.visible())
+        })?;
+        self.act(cx, |window, cx| {
+            let place = window.find_by_label(label).bounds().center();
+            action(window, place, cx);
+        })
+    }
+
     fn notice(&self, cx: &TestAppContext) -> String {
         self.workspace
             .read_with(cx, |workspace, _| workspace.notice.lock().clone())
@@ -772,6 +788,38 @@ async fn test_should_show_the_sample_store_in_the_chosen_language(cx: &mut TestA
         });
         assert!(kept);
         app.open_demo(cx)
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn test_should_choose_the_assistant_action_of_the_table_menu_in_english(
+    cx: &mut TestAppContext,
+) {
+    with_cities(cx, |app, cx| {
+        app.speak(Locale::EnUs, cx)?;
+        for (item, action) in [
+            ("Add comments…", "Add comments"),
+            ("Generate sample data…", "Generate sample data"),
+            ("Review table structure…", "Design table"),
+        ] {
+            app.point_at("city", cx, |window, place, cx| {
+                window.pointer_down(place, MouseButton::Right, cx);
+                window.pointer_up(place, MouseButton::Right, cx);
+            })?;
+            app.point_at("AI assistant", cx, |window, place, cx| {
+                window.pointer_move(place, None, cx);
+            })?;
+            app.point_at(item, cx, click_position)?;
+            // An action that does not resolve is replaced once the stored actions are read.
+            app.wait(action, cx, |window, _| {
+                window
+                    .try_find("ai-options")
+                    .is_some_and(|chosen| chosen.label() == Some(action))
+            })?;
+            app.click("close-studio", cx)?;
+        }
+        Ok(())
     })
     .await;
 }
