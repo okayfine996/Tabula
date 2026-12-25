@@ -117,7 +117,7 @@ impl Workspace {
             self.warn_about_transaction(cx);
             return;
         }
-        let Some(active) = self.active.as_ref() else {
+        let Some(active) = self.session.active.as_ref() else {
             return;
         };
         let config = active.config.clone();
@@ -148,7 +148,7 @@ impl Workspace {
                 let Some(path) = path else {
                     return;
                 };
-                if !s.active.as_ref().is_some_and(|a| {
+                if !s.session.active.as_ref().is_some_and(|a| {
                     a.config.id == config.id
                         && a.config.schema == config.schema
                         && a.config.database == config.database
@@ -171,9 +171,9 @@ impl Workspace {
     }
 
     pub(super) fn grid_locked(&self) -> bool {
-        self.is_running
+        self.session.is_running
             || self.is_importing
-            || self.export_cancel.is_some()
+            || self.session.export_cancel.is_some()
             || self.editing_cell.is_some()
             || self.has_grid_drafts()
     }
@@ -183,9 +183,14 @@ impl Workspace {
         let ready = !self.grid_locked();
         let writable = ready
             && !self.editor_transaction().is_open()
-            && self.active.as_ref().is_some_and(|a| !a.config.read_only);
+            && self
+                .session
+                .active
+                .as_ref()
+                .is_some_and(|a| !a.config.read_only);
         let create = writable
             && self
+                .session
                 .active
                 .as_ref()
                 .is_some_and(|a| a.driver.supports_transactions());
@@ -243,13 +248,22 @@ impl Workspace {
         let owner = cx.entity();
         let ready = !self.grid_locked();
         let writable = ready && !self.grid_is_read_only();
-        let relational = self.active.as_ref().is_some_and(|a| a.config.kind.is_sql());
+        let relational = self
+            .session
+            .active
+            .as_ref()
+            .is_some_and(|a| a.config.kind.is_sql());
         let can_write_db = relational
             && ready
             && !self.editor_transaction().is_open()
-            && self.active.as_ref().is_some_and(|a| !a.config.read_only);
+            && self
+                .session
+                .active
+                .as_ref()
+                .is_some_and(|a| !a.config.read_only);
         let create = can_write_db
             && self
+                .session
                 .active
                 .as_ref()
                 .is_some_and(|a| a.driver.supports_transactions());
@@ -261,6 +275,7 @@ impl Workspace {
                 if !relational
                     && let Some(kind) = owner
                         .read(cx)
+                        .session
                         .active
                         .as_ref()
                         .map(|a| a.config.kind.clone())
@@ -331,7 +346,8 @@ impl Workspace {
 
     fn grid_actions(&self, width: f32, cx: &mut Context<Self>) -> Div {
         let read_only = self.grid_is_read_only();
-        let busy = self.is_running || self.is_importing || self.export_cancel.is_some();
+        let busy =
+            self.session.is_running || self.is_importing || self.session.export_cancel.is_some();
         let locked = self.grid_locked();
         let editing = self.editing_cell.is_some();
         let editable = self.grid_query && !read_only && !busy && !editing;
@@ -359,6 +375,7 @@ impl Workspace {
             .overflow_hidden()
             .child(
                 icon_btn("refresh-table", I::RefreshCw, tr("重新加载当前页"))
+                    .loading(self.session.is_running)
                     .disabled(locked)
                     .on_click(cx.listener(|s, _, _, cx| s.apply_filter(cx))),
             )
@@ -415,13 +432,14 @@ impl Workspace {
     }
 
     pub(super) fn grid_kind(&self) -> DatabaseKind {
-        self.active
+        self.session
+            .active
             .as_ref()
             .map(|active| active.config.kind.clone())
             .unwrap_or_default()
     }
 
-    fn grid_filters(&self, width: f32, cx: &mut Context<Self>) -> Option<Div> {
+    fn grid_filters(&self, width: f32, window: &mut Window, cx: &mut Context<Self>) -> Option<Div> {
         let kind = self.grid_kind();
         let language = kind.row_filter()?;
         let sql = kind.is_sql();
@@ -437,7 +455,6 @@ impl Workspace {
         let mut body = column()
             .flex_shrink_0()
             .px_3()
-            .gap_2()
             .py_2()
             .border_b_1()
             .border_color(line())
@@ -446,9 +463,7 @@ impl Workspace {
                     .gap_2()
                     .child(
                         div().min_w_0().flex_1().child(
-                            Input::new(filter)
-                                .small()
-                                .h(px(30.))
+                            text_field(filter)
                                 .disabled(locked)
                                 .aria_label(tf!("{language} 条件", "{language} filter"))
                                 .prefix(
@@ -475,6 +490,8 @@ impl Workspace {
                     .child(
                         Button::new("run-filter")
                             .small()
+                            .h(px(30.))
+                            .text_size(px(13.))
                             .icon(glyph(I::Funnel, 14.))
                             .label(tr("筛选"))
                             .disabled(locked)
@@ -493,7 +510,7 @@ impl Workspace {
                     }))
                     .child(self.saved_filter_menu(cx)),
             );
-        if expanded {
+        if sql {
             let fields = self
                 .results
                 .lock()
@@ -520,13 +537,13 @@ impl Workspace {
                 .small()
                 .max_w(px((width * 0.27).clamp(106., 230.)))
                 .label(field.clone())
-                .icon(glyph(I::ChevronDown, 13.))
+                .dropdown_caret(true)
                 .dropdown_menu(move |mut menu, _, _| {
                     for name in &fields {
                         let name = name.clone();
                         let checked = name == field;
                         menu = menu.item(
-                            item(&owner, name.clone(), I::Columns2, move |s, _, cx| {
+                            option_item(&owner, name.clone(), move |s, _, cx| {
                                 s.condition_column = Some(name.clone());
                                 cx.notify();
                             })
@@ -538,11 +555,11 @@ impl Workspace {
             let op_picker = Button::new("filter-operator")
                 .small()
                 .label(OPERATORS[op])
-                .icon(glyph(I::ChevronDown, 13.))
+                .dropdown_caret(true)
                 .dropdown_menu(move |mut menu, _, _| {
                     for (ix, name) in OPERATORS.into_iter().enumerate() {
                         menu = menu.item(
-                            item(&op_owner, name, I::ListFilter, move |s, _, cx| {
+                            option_item(&op_owner, name, move |s, _, cx| {
                                 s.condition_operator = ix;
                                 cx.notify();
                             })
@@ -551,32 +568,39 @@ impl Workspace {
                     }
                     menu
                 });
-            body = body.child(
-                row()
-                    .gap_2()
-                    .child(field_picker)
-                    .child(op_picker)
-                    .child(div().min_w_0().flex_1().when(op < 11, |r| {
-                        r.child(
-                            Input::new(&self.fields.condition_value)
-                                .small()
-                                .disabled(locked)
-                                .aria_label(if op == 10 {
-                                    tr("最小值, 最大值")
-                                } else {
-                                    tr("比较值")
-                                }),
-                        )
-                    }))
-                    .child(
-                        tool("add-condition", I::Plus, tr("添加条件"))
+            // The space above belongs to the row, so it goes away when the row is collapsed.
+            let condition_row = row()
+                .pt_2()
+                .gap_2()
+                .child(field_picker)
+                .child(op_picker)
+                .child(div().min_w_0().flex_1().when(op < 11, |r| {
+                    r.child(
+                        text_field(&self.fields.condition_value)
                             .disabled(locked)
-                            .on_click(cx.listener(|s, _, _, cx| s.add_visual_condition(cx))),
-                    ),
-            );
+                            .aria_label(if op == 10 {
+                                tr("最小值, 最大值")
+                            } else {
+                                tr("比较值")
+                            }),
+                    )
+                }))
+                .child(
+                    tool("add-condition", I::Plus, tr("添加条件"))
+                        .disabled(locked)
+                        .on_click(cx.listener(|s, _, _, cx| s.add_visual_condition(cx))),
+                );
+            let tab_id = self.query_tabs[self.active_tab_index].state.entity_id();
+            body = body.child(motion::reveal(
+                ("grid-conditions", tab_id),
+                expanded,
+                condition_row,
+                window,
+                cx,
+            ));
         }
         if !self.visual_conditions.is_empty() {
-            body = body.child(row().gap_1().flex_wrap().children(
+            body = body.child(row().pt_2().gap_1().flex_wrap().children(
                 self.visual_conditions.iter().enumerate().map(|(i, cond)| {
                     row()
                         .gap_1()
@@ -669,28 +693,23 @@ impl Workspace {
             .ghost()
             .small()
             .label(tf!("每页 {size} 行", "{size} rows per page"))
-            .icon(glyph(I::ChevronDown, 13.))
+            .dropdown_caret(true)
             .disabled(locked)
             .dropdown_menu_with_anchor(Anchor::BottomRight, move |mut m, _, _| {
                 for n in [50, 100, 200, 500, 1000] {
                     m = m.item(
-                        item(
-                            &owner,
-                            tf!("{n} 行", "{n} rows"),
-                            I::Table2,
-                            move |s, _, cx| {
-                                if !s.grid_locked() {
-                                    s.page_size = n;
-                                    s.page_offset = 0;
-                                    s.apply_filter(cx);
-                                }
-                            },
-                        )
+                        option_item(&owner, tf!("{n} 行", "{n} rows"), move |s, _, cx| {
+                            if !s.grid_locked() {
+                                s.page_size = n;
+                                s.page_offset = 0;
+                                s.apply_filter(cx);
+                            }
+                        })
                         .checked(n == size),
                     );
                 }
                 m.separator().item(
-                    item(&owner, tr("精确统计总数"), I::Hash, |s, _, cx| {
+                    option_item(&owner, tr("精确统计总数"), |s, _, cx| {
                         if !s.grid_locked() {
                             s.estimated_count = !s.estimated_count;
                             s.apply_filter(cx);
@@ -831,7 +850,7 @@ impl Workspace {
             bar.child(glyph(I::CircleDot, 16.))
                 .child(div().flex_1().truncate().child(tf!(
                     "已暂存 {changed} 行修改",
-                    "{changed} changed rows staged"
+                    "Changed rows staged: {changed}"
                 )))
                 .child(
                     icon_btn("undo-grid", I::Undo2, tr("撤销最近的修改"))
@@ -860,11 +879,15 @@ impl Workspace {
         h: f32,
         cx: &mut Context<Self>,
     ) -> Div {
-        let active = self.active.as_ref().map_or("", |a| a.config.name.as_str());
+        let active = self
+            .session
+            .active
+            .as_ref()
+            .map_or("", |a| a.config.name.as_str());
         let table = self.selected_table.lock().clone().unwrap_or_default();
         let summary = tf!(
             "{active}  /  {table}     ·     新增 {}    更新 {}    删除 {}",
-            "{active}  /  {table}     ·     inserted {}    updated {}    deleted {}",
+            "{active}  /  {table}     ·     Inserted {}    Updated {}    Deleted {}",
             self.staged_row_inserts.len(),
             self.staged_row_edits.len(),
             self.staged_row_deletions.len()
@@ -879,7 +902,7 @@ impl Workspace {
                     .p_5()
                     .gap_3()
                     .child(div().text_sm().font_medium().child(summary))
-                    .child(sql.body(h, cx))
+                    .child(sql.body(h, self.session.language(), cx))
                     .child(
                         div()
                             .text_color(if reads_as_failure(&self.notice.lock()) {
@@ -923,28 +946,38 @@ impl Workspace {
             )
     }
 
-    pub(super) fn render_data_grid_dock(&self, width: f32, cx: &mut Context<Self>) -> Div {
+    pub(super) fn render_data_grid_dock(
+        &self,
+        width: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let active_tab = &self.query_tabs[self.active_tab_index];
+        let tab_id = active_tab.state.entity_id();
+        let show_draft_bar = self.editing_cell.is_some()
+            || self.has_grid_drafts()
+            || active_tab.edit_history.can_redo();
         column()
             .size_full()
             .bg(paper())
             .overflow_hidden()
             .child(self.grid_actions(width, cx))
-            .children(self.grid_filters(width, cx))
+            .children(self.grid_filters(width, window, cx))
             .child(
                 div()
                     .flex_1()
                     .min_h_0()
                     .overflow_hidden()
-                    .child(self.render_results(&self.query_tabs[self.active_tab_index], width, cx)),
+                    .child(self.render_results(active_tab, width, window, cx)),
             )
-            .when(
-                self.editing_cell.is_some()
-                    || self.has_grid_drafts()
-                    || self.query_tabs[self.active_tab_index]
-                        .edit_history
-                        .can_redo(),
-                |c| c.child(self.draft_bar(cx)),
-            )
+            .when(show_draft_bar, |c| {
+                c.child(motion::enter_surface(
+                    ("grid-draft-bar", tab_id),
+                    self.draft_bar(cx),
+                    window,
+                    cx,
+                ))
+            })
             .child(self.grid_footer(width, cx))
     }
     pub(super) fn selected_rows_for_copy(&self) -> Option<(Vec<String>, Vec<Vec<DbValue>>)> {
@@ -995,6 +1028,7 @@ impl Workspace {
     fn saved_filter_menu(&self, cx: &mut Context<Self>) -> AnyElement {
         let owner = cx.entity();
         let conn_id = self
+            .session
             .active
             .as_ref()
             .map(|a| a.config.id.clone())

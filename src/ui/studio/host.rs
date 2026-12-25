@@ -139,17 +139,48 @@ impl Workspace {
         })
     }
 
+    /// Whether a tool of the connection in front has work that must not be cut off.
     pub(in crate::ui) fn tools_in_use(&self, cx: &App) -> bool {
+        self.all_tools()
+            .map(|tool| tool.read(cx))
+            .any(|tool| self.session.uses(&tool.active.driver) && !tool.may_close())
+    }
+
+    pub(in crate::ui) fn any_tool_in_use(&self, cx: &App) -> bool {
+        self.all_tools().any(|tool| !tool.read(cx).may_close())
+    }
+
+    fn all_tools(&self) -> impl Iterator<Item = &Entity<Studio>> {
         self.studio
             .iter()
-            .chain(self.tools.values().map(|t| &t.tool))
-            .any(|t| !t.read(cx).may_close())
+            .chain(self.tools.values().map(|entry| &entry.tool))
+    }
+
+    /// Brings the connection of a tool to the front, for a command that the tool hands over.
+    fn show_tool_connection(
+        &mut self,
+        driver: &Arc<dyn DatabaseDriver>,
+        cx: &Context<Self>,
+    ) -> anyhow::Result<()> {
+        if self.session.uses(driver) {
+            return Ok(());
+        }
+        let id = self
+            .open_sessions()
+            .find(|session| session.uses(driver))
+            .and_then(|session| session.id())
+            .map(str::to_owned)
+            .context(tr("工具所属的连接已关闭，请重新打开工具"))?;
+        if let Some(reason) = self.switch_blocker() {
+            anyhow::bail!(reason);
+        }
+        self.capture_active_grid_session(cx);
+        self.bring_to_front(&id);
+        Ok(())
     }
 
     pub(in crate::ui) fn stop_debuggers(&self, cx: &App) -> Vec<CancellationToken> {
-        self.studio
-            .iter()
-            .chain(self.tools.values().map(|t| &t.tool))
+        self.all_tools()
             .filter_map(|t| t.read(cx).stop_debugger())
             .collect()
     }
@@ -165,12 +196,17 @@ impl Workspace {
         });
     }
 
+    /// Closes the tools of the connection in front.
     pub(in crate::ui) fn release_tools(&mut self, cx: &mut Context<Self>) {
-        self.studio = None;
-        if self.tools.is_empty() {
-            return;
+        let session = &self.session;
+        let belongs = |tool: &Entity<Studio>| session.uses(&tool.read(cx).active.driver);
+        if self.studio.as_ref().is_some_and(belongs) {
+            self.studio = None;
         }
-        let entries = mem::take(&mut self.tools);
+        let (entries, kept): (BTreeMap<_, _>, BTreeMap<_, _>) = mem::take(&mut self.tools)
+            .into_iter()
+            .partition(|(_, entry)| belongs(&entry.tool));
+        self.tools = kept;
         let Some(home) = entries.values().next().map(|m| m.tool.read(cx).home) else {
             return;
         };
@@ -207,10 +243,9 @@ impl Workspace {
             tr("请先关闭主窗口中的对话框")
         );
         anyhow::ensure!(
-            self.active
-                .as_ref()
-                .is_some_and(|a| Arc::ptr_eq(&a.driver, &tool.read(cx).active.driver)),
-            tr("当前连接已经切换")
+            self.open_sessions()
+                .any(|session| session.uses(&tool.read(cx).active.driver)),
+            tr("工具所属的连接已关闭，请重新打开工具")
         );
         Ok(tool)
     }
@@ -363,14 +398,11 @@ impl Studio {
                     let quick = ws.quick_tool(id);
                     anyhow::ensure!(quick || ws.tools.contains_key(&id), tr("工具已关闭"));
                     anyhow::ensure!(quick || !ws.has_overlay(), tr("请先关闭主窗口中的对话框"));
-                    anyhow::ensure!(
-                        ws.active
-                            .as_ref()
-                            .is_some_and(|a| Arc::ptr_eq(&a.driver, &driver)),
-                        tr("连接已经切换，请重新打开工具")
-                    );
+                    ws.show_tool_connection(&driver, cx)?;
                     let modal = if quick { ws.studio.take() } else { None };
-                    if let Err(e) = action(ws, w, cx) {
+                    let done = action(ws, w, cx);
+                    ws.follow_selected_tab();
+                    if let Err(e) = done {
                         if quick {
                             ws.studio = modal;
                         }

@@ -241,7 +241,7 @@ impl Studio {
         );
         let mut root = column().flex_1().overflow_hidden().child(scroll_body(body));
         if active {
-            root = root.child(footer().child(caption(tr("请先提交或回滚 SQL 事务。"))))
+            root = root.child(footer().child(footer_note(tr("请先提交或回滚 SQL 事务。"))))
         }
         root
     }
@@ -257,20 +257,21 @@ impl Studio {
             ("db-maintain", tr("检查与维护"), View::Checks),
             ("db-backups", tr("备份与恢复"), View::Backup),
         ] {
-            header = header.child(switch(id, label, view == target).on_click(cx.listener(
-                move |s, _, _, cx| {
+            header = header.child(choice_chip(id, view == target).child(label).on_click(
+                cx.listener(move |s, _, _, cx| {
                     if s.busy.is_none() {
                         s.maintenance.view = target;
                         s.message = None;
                         s.error = None;
                         cx.notify()
                     }
-                },
-            )));
+                }),
+            ));
         }
         if !dbtools::server_backup::Action::available(self.kind()).is_empty() {
             header = header.child(
-                switch("db-server-backups", tr("服务器备份"), view == View::Server)
+                choice_chip("db-server-backups", view == View::Server)
+                    .child(tr("服务器备份"))
                     .on_click(cx.listener(|s, _, w, cx| s.open_server_backup(w, cx))),
             );
         }

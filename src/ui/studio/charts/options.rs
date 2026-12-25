@@ -13,6 +13,11 @@ struct Options<'a> {
     cx: &'a Context<'a, Studio>,
 }
 
+/// A row of pickers that continues on a second line when the page is narrow.
+fn control_row() -> Div {
+    toolbar().h_auto().min_h_11().py(px(6.)).flex_wrap()
+}
+
 impl Options<'_> {
     fn select(
         &self,
@@ -32,7 +37,7 @@ impl Options<'_> {
         let button = Button::new(id)
             .small()
             .w(rems(width))
-            .h_8()
+            .h(px(30.))
             .accessibility_label(format!("{label} · {selected}"))
             .when(selected.chars().count() > 8, |b| {
                 b.tooltip(selected.to_owned())
@@ -114,12 +119,11 @@ impl Options<'_> {
         let fields = self.fields.clone();
         let group_fields = fields.clone();
         let width = if self.compact { 7.7 } else { 10.5 };
-        let by = toolbar()
-            .h_11()
+        let by = control_row()
             .child(self.select(
                 "chart-kind",
                 tr("图表类型"),
-                6.7,
+                by_locale(6.7, 9.6),
                 p.kind.label(),
                 Kind::labels(),
                 move |spec, i| {
@@ -150,7 +154,7 @@ impl Options<'_> {
             .child(self.select(
                 "chart-bucket",
                 tr("分组方式"),
-                5.9,
+                by_locale(5.9, 6.9),
                 p.bucket.label(),
                 Bucket::labels(),
                 |spec, i| {
@@ -188,7 +192,7 @@ impl Options<'_> {
             r.child(
                 Button::new("edit-chart-formula")
                     .small()
-                    .h_8()
+                    .h(px(30.))
                     .w(rems(width))
                     .label(format!(
                         "ƒx  {}",
@@ -229,8 +233,7 @@ impl Options<'_> {
                     }
                 })
             }));
-        toolbar()
-            .h_11()
+        control_row()
             .child(caption(if matches!(p.kind, Kind::Pivot | Kind::Matrix) {
                 tr("列字段")
             } else {
@@ -258,14 +261,14 @@ impl Options<'_> {
                 } else {
                     tr("最多 10 个系列 · 空白表示无数据")
                 })
+                .flex_1()
                 .truncate(),
             )
     }
 
     fn secondary(&self) -> Div {
         let axis = self.spec.secondary_axis();
-        toolbar()
-            .h_11()
+        control_row()
             .child(caption(tr("右轴 · 折线")))
             .child(self.metric(true))
             .when(axis.metric != Metric::Count, |r| {
@@ -306,10 +309,10 @@ impl Options<'_> {
         } else {
             Vec::new()
         };
-        let mut row = toolbar().h_11().child(self.select(
+        let mut row = control_row().child(self.select(
             "chart-price-mode",
             tr("价格来源"),
-            6.6,
+            by_locale(6.6, 7.8),
             available,
             modes,
             move |spec, i| {
@@ -377,8 +380,7 @@ impl Options<'_> {
                 tf!("前 {n} 组", "First {n}")
             }
         };
-        toolbar()
-            .h_11()
+        control_row()
             .child(self.select(
                 "chart-order",
                 tr("排列"),
@@ -418,17 +420,15 @@ impl Options<'_> {
                     })),
             )
             .child(
-                div().flex_1().min_w_0().child(
-                    Input::new(&charts.filter)
-                        .small()
+                div().flex_1().min_w(px(128.)).child(
+                    text_field(&charts.filter)
                         .disabled(self.busy)
                         .aria_label(tr("筛选分组值")),
                 ),
             )
             .child(
-                div().flex_1().min_w_0().child(
-                    Input::new(&charts.title)
-                        .small()
+                div().flex_1().min_w(px(128.)).child(
+                    text_field(&charts.title)
                         .disabled(self.busy)
                         .aria_label(tr("图表标题")),
                 ),

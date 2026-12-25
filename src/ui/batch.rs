@@ -64,7 +64,7 @@ impl BatchReport {
             });
         }
         let mut summary = if matched {
-            tf!("已执行 {} 条语句", "Ran {} statements", steps.len())
+            tf!("已执行 {} 条语句", "Statements run: {}", steps.len())
         } else {
             tf!("已接收 {} 项结果", "Received {} results", steps.len())
         };
@@ -91,6 +91,7 @@ impl BatchReport {
         selected_index: usize,
         messages: bool,
         width: f32,
+        window: &mut Window,
         cx: &mut Context<Workspace>,
     ) -> Div {
         let count = self.tables.len();
@@ -131,7 +132,7 @@ impl BatchReport {
             let active = !messages && selected_index == index;
             if compact {
                 tabs = tabs.child(
-                    result_switch(("result", index), active, I::Table2, title)
+                    result_switch(("result", index), active, I::Table2, title, window, cx)
                         .on_click(cx.listener(move |s, _, _, cx| s.select_result(index, cx))),
                 );
             } else {
@@ -140,6 +141,7 @@ impl BatchReport {
                     title,
                     self.steps[index].rows,
                     active,
+                    window,
                     cx,
                 ));
             }
@@ -161,8 +163,15 @@ impl BatchReport {
             )
         } else {
             tabs.child(
-                result_switch("batch-report", messages, I::ListChecks, tr("执行记录"))
-                    .on_click(cx.listener(|s, _, _, cx| s.open_messages(cx))),
+                result_switch(
+                    "batch-report",
+                    messages,
+                    I::ListChecks,
+                    tr("执行记录"),
+                    window,
+                    cx,
+                )
+                .on_click(cx.listener(|s, _, _, cx| s.open_messages(cx))),
             )
         }
     }
@@ -203,6 +212,7 @@ impl BatchReport {
                         )
                         .when_some(step.table, |r, n| {
                             r.cursor_pointer()
+                                .map(pressable)
                                 .hover(|s| s.bg(hover()))
                                 .child(
                                     row()
@@ -212,7 +222,7 @@ impl BatchReport {
                                         .child(glyph(I::Table2, 14.))
                                         .child(tf!(
                                             "结果 {n} · {} 行",
-                                            "Result {n} · {} rows",
+                                            "Result {n} · Rows: {}",
                                             step.rows
                                         ))
                                         .child(glyph(I::ChevronRight, 14.)),
@@ -224,7 +234,7 @@ impl BatchReport {
                         .when(step.table.is_none(), |r| {
                             r.child(div().text_color(muted()).flex_shrink_0().child(tf!(
                                 "影响 {} 行",
-                                "{} rows affected",
+                                "Rows affected: {}",
                                 step.rows
                             )))
                         })

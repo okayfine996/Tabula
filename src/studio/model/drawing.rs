@@ -332,7 +332,7 @@ impl Document {
                         column: None,
                         name: tf!(
                             "还有 {} 个字段",
-                            "{} more columns",
+                            "More columns: {}",
                             t.columns.len() - MAX_LABEL_ROWS
                         ),
                         label: String::new(),

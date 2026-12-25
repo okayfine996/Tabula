@@ -559,7 +559,7 @@ impl Graph {
     pub fn annotation(&self) -> String {
         tf!(
             "{} · {} 行参与 · 显示 {} / {} 组",
-            "{} · {} rows used · {} / {} groups shown",
+            "{} · Rows used: {} · {} / {} groups shown",
             self.source,
             self.used,
             self.points.len(),

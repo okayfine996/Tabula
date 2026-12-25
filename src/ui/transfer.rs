@@ -30,12 +30,16 @@ impl Workspace {
         cx: &mut Context<Self>,
         launch: impl FnOnce(&mut Workspace, PathBuf, &mut Context<Workspace>) + 'static,
     ) {
-        if self.is_running || self.is_importing || self.export_cancel.is_some() {
+        if self.session.is_running || self.is_importing || self.session.export_cancel.is_some() {
             *self.notice.lock() = tr("请等待当前操作完成").into();
             cx.notify();
             return;
         }
-        let revision = self.connection_revision.load(Ordering::Relaxed);
+        let source = self
+            .session
+            .active
+            .as_ref()
+            .map(|active| active.driver.clone());
         let selection = self.input.as_ref().map(|i| i.entity_id());
         let index = self.selected_result;
         let prompt = cx.prompt_for_new_path(
@@ -57,7 +61,7 @@ impl Workspace {
                         return;
                     }
                 };
-                if revision != s.connection_revision.load(Ordering::Relaxed)
+                if source.is_some_and(|driver| !s.session.uses(&driver))
                     || s.input.as_ref().map(|i| i.entity_id()) != selection
                     || s.selected_result != index
                 {
@@ -140,7 +144,11 @@ impl Workspace {
     ) -> PopupMenu {
         let s = owner.read(cx);
         let ready = !s.grid_locked();
-        let relational = s.active.as_ref().is_some_and(|a| a.config.kind.is_sql());
+        let relational = s
+            .session
+            .active
+            .as_ref()
+            .is_some_and(|a| a.config.kind.is_sql());
         let name = table.to_owned();
         menu = menu.max_h(px(398.)).scrollable(true).item(
             item(
@@ -178,7 +186,7 @@ impl Workspace {
         menu
     }
     pub(super) fn export_database_dump(&self, cx: &mut Context<Self>) {
-        let Some(active) = &self.active else {
+        let Some(active) = &self.session.active else {
             return;
         };
         let label = format!(
@@ -211,7 +219,7 @@ impl Workspace {
         options: import::FileOptions,
         cx: &mut Context<Self>,
     ) {
-        let Some(active) = &self.active else {
+        let Some(active) = &self.session.active else {
             return;
         };
         if active.config.read_only || !active.driver.supports_transactions() || self.grid_locked() {
@@ -261,6 +269,7 @@ impl Workspace {
             let _ = this.update(cx, |s, cx| {
                 s.is_importing = false;
                 if !s
+                    .session
                     .active
                     .as_ref()
                     .is_some_and(|a| Arc::ptr_eq(&a.driver, &origin))
@@ -300,8 +309,8 @@ impl Workspace {
         let name = &self.fields.ddl_table;
         let target = name.read(cx).value().trim().to_owned();
         let ddl = proposal.schema.sql(&target);
-        let existing = self.objects.lock().contains(&target);
-        let busy = self.is_importing || self.is_running;
+        let existing = self.session.objects.lock().contains(&target);
+        let busy = self.is_importing || self.session.is_running;
         let input = proposal
             .path
             .file_name()
@@ -310,7 +319,7 @@ impl Workspace {
             .into_owned();
         let stats = tf!(
             "{} 行 · {} 列",
-            "{} rows · {} columns",
+            "Rows: {} · Columns: {}",
             proposal.data.rows.len(),
             proposal.data.columns.len()
         );
@@ -363,8 +372,11 @@ impl Workspace {
                             .p_3()
                             .bg(panel())
                             .text_size(px(13.))
-                            .font_family(mono_font())
-                            .child(ddl.clone()),
+                            .child(SqlText::new(
+                                "proposal-sql",
+                                self.session.language(),
+                                ddl.clone(),
+                            )),
                     ),
             );
         exchange::with_actions(

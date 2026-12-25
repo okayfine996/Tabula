@@ -69,7 +69,12 @@ impl GridPreview {
                 .floor_char_boundary((start + PAGE_BYTES).min(self.sql.len()))]
     }
 
-    pub(in crate::ui) fn body(&self, h: f32, cx: &mut Context<Workspace>) -> Div {
+    pub(in crate::ui) fn body(
+        &self,
+        h: f32,
+        language: &'static str,
+        cx: &mut Context<Workspace>,
+    ) -> Div {
         let pages = self.pages();
         let current = self.current;
         column()
@@ -133,7 +138,15 @@ impl GridPreview {
                             .text_color(ink())
                             .text_size(px(13.))
                             .font_family(mono_font())
-                            .child(self.section().to_owned()),
+                            // A later page can start inside a literal, where colors would mislead.
+                            .map(|block| {
+                                let sql = self.section().to_owned();
+                                if pages > 1 {
+                                    block.child(sql)
+                                } else {
+                                    block.child(SqlText::new("grid-change-sql", language, sql))
+                                }
+                            }),
                     ),
             )
     }

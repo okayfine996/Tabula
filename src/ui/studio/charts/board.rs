@@ -4,7 +4,7 @@ use dbtools::charts::{
 };
 
 use super::*;
-use crate::i18n::{tf, tr};
+use crate::i18n::{by_locale, tf, tr};
 
 pub(super) fn library(config: &ConnectionConfig) -> anyhow::Result<Library> {
     Library::scoped("dashboards.json", config)
@@ -170,8 +170,7 @@ impl Studio {
             ))
             .child(
                 div().flex_1().child(
-                    Input::new(&c.page_name)
-                        .small()
+                    text_field(&c.page_name)
                         .disabled(busy)
                         .aria_label(tr("输入新页面名，留空加入左侧看板")),
                 ),
@@ -257,7 +256,7 @@ impl Studio {
                 if !automatically {
                     s.message = Some(tf!(
                         "已刷新 {n} 幅图表，快照保持原样",
-                        "{n} charts refreshed. Snapshots stay the same"
+                        "Charts refreshed: {n}. Snapshots stay the same"
                     ));
                 }
             },
@@ -488,7 +487,7 @@ impl Studio {
         let linked = c.current_page().map_or(0, |page| page.linked(g));
         let desc = tf!(
             "{} · {} · {} 行{} · {}",
-            "{} · {} · {} rows{} · {}",
+            "{} · {} · Rows: {}{} · {}",
             g.spec.kind.label(),
             g.origin()
                 .map_or_else(|| tr("查询快照").to_owned(), |o| o.label().to_owned()),
@@ -645,6 +644,13 @@ impl Studio {
             }
         };
         let intervals = [0, 15, 30, 60, 120, 300];
+        // The English labels do not fit a narrow page, so two commands keep only their icon.
+        let tight = compact && !c.presenting && by_locale(false, true);
+        let present = cx.listener(|s: &mut Studio, _: &ClickEvent, _, cx| {
+            s.charts.presenting = !s.charts.presenting;
+            s.charts.deleting = None;
+            cx.notify()
+        });
         let head = toolbar()
             .child(choice(
                 "board-choice",
@@ -669,7 +675,7 @@ impl Studio {
             })
             .when(live > 0, |r| {
                 r.child(
-                    tool("board-filter", I::ListFilter, tr("筛选"))
+                    compact_tool("board-filter", I::ListFilter, tr("筛选"), tight)
                         .disabled(busy)
                         .when(c.editing_controls(), |b| b.text_color(accent()))
                         .on_click(cx.listener(|s, _, w, cx| s.edit_filter(None, w, cx))),
@@ -716,7 +722,11 @@ impl Studio {
             .when(!c.presenting, |r| {
                 r.child(reload).child(Output::Dashboard.menu(self, cx))
             })
-            .child(
+            .child(if tight {
+                icon_btn("board-present", I::Play, tr("演示"))
+                    .on_click(present)
+                    .into_any_element()
+            } else {
                 switch(
                     "board-present",
                     if c.presenting {
@@ -726,12 +736,9 @@ impl Studio {
                     },
                     c.presenting,
                 )
-                .on_click(cx.listener(|s, _, _, cx| {
-                    s.charts.presenting = !s.charts.presenting;
-                    s.charts.deleting = None;
-                    cx.notify()
-                })),
-            );
+                .on_click(present)
+                .into_any_element()
+            });
         let cards = page.charts.len();
         // Fit a single chart in the visible page. A dense grid uses the
         // chart aspect ratio so both cells in each row stay aligned.
@@ -788,13 +795,12 @@ impl Studio {
                 r.child(
                     footer()
                         .h(px(38.))
-                        .child(caption(tf!(
+                        .child(footer_note(tf!(
                             "{} 页 · 本页 {live} 幅实时图表 · {} 幅快照",
-                            "{} pages · {live} live charts on this page · {} snapshots",
+                            "Pages: {} · live charts on this page: {live} · snapshots: {}",
                             pages.len(),
                             cards - live
                         )))
-                        .child(div().flex_1())
                         .child(caption(if c.controls.preview.is_some() {
                             tr("预览尚未保存")
                         } else if c.interval > 0 {

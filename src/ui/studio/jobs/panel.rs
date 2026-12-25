@@ -1,6 +1,9 @@
 use super::*;
 use crate::i18n::{list_separator, tf, tr};
 
+/// Keeps the name and output fields of a job on one left edge.
+const FIELD_TITLE_WIDTH: f32 = 40.;
+
 impl Studio {
     pub(in crate::ui::studio) fn jobs_body(
         &self,
@@ -141,9 +144,9 @@ impl Studio {
         };
         let mut first = row()
             .gap_2()
-            .child(caption(tr("名称")))
+            .child(caption(tr("名称")).w(px(FIELD_TITLE_WIDTH)).flex_shrink_0())
             .child(name)
-            .child(caption(tr("计划")));
+            .child(caption(tr("运行计划")));
         if blocked {
             first = first.child(caption(job.schedule.label()).text_color(accent()));
         } else {
@@ -187,7 +190,7 @@ impl Studio {
         };
         let output = row()
             .gap_2()
-            .child(caption(tr("输出")))
+            .child(caption(tr("输出")).w(px(FIELD_TITLE_WIDTH)).flex_shrink_0())
             .child(folder)
             .child(
                 tool("job-dir", I::FolderOpen, tr("浏览"))
@@ -332,8 +335,7 @@ impl Studio {
                         .disabled(blocked || job.steps.len() >= 64)
                         .on_click(cx.listener(|s, _, w, cx| s.edit_job_step(None, w, cx))),
                 )
-                .child(caption(tf!("共 {} 步", "{} steps", job.steps.len())))
-                .child(div().flex_1())
+                .child(footer_note(tf!("共 {} 步", "Steps: {}", job.steps.len())))
                 .when(status.active, |r| r.child(self.stop_button(&job.id, cx)))
                 .when(!status.active, |r| {
                     r.when(jobs.mode != 0, |b| {

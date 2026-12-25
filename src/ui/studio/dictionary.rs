@@ -6,7 +6,7 @@ use crate::{
         dictionary::{Part, Template, Theme},
         settings,
     },
-    i18n::{tf, tr},
+    i18n::{by_locale, tf, tr},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -217,7 +217,7 @@ impl Studio {
                     .child(
                         div()
                             .flex_1()
-                            .child(Input::new(&d.title).small().aria_label(tr("文档标题"))),
+                            .child(text_field(&d.title).aria_label(tr("文档标题"))),
                     )
                     .child(caption(tr("配色")))
                     .child(choice(
@@ -238,11 +238,9 @@ impl Studio {
                     .gap_2()
                     .items_start()
                     .child(caption(tr("说明")))
-                    .child(
-                        div()
-                            .flex_1()
-                            .child(Textarea::new(&d.note).h(px(56.)).aria_label(tr("文档说明"))),
-                    ),
+                    .child(div().flex_1().child(prose_area(
+                        Textarea::new(&d.note).h(px(56.)).aria_label(tr("文档说明")),
+                    ))),
             )
             .child(parts)
             .child(
@@ -264,11 +262,11 @@ impl Studio {
         let ddl = schema.ddl.clone();
         let mut content = column().child(
             toolbar()
-                .child(glyph(if view { I::Eye } else { I::Table2 }, 16.).text_color(accent()))
+                .child(glyph(table_icon(view), 16.).text_color(accent()))
                 .child(cell(0., schema.name.clone()).font_semibold())
                 .child(caption(tf!(
                     "{} 个字段",
-                    "{} columns",
+                    "Columns: {}",
                     schema.columns.len()
                 )))
                 .child(
@@ -345,7 +343,7 @@ impl Studio {
                             .text_color(info())
                             .child(c.data_type.clone()),
                     )
-                    .child(caption(label).flex_1()),
+                    .child(caption(label).flex_1().min_w_0()),
             );
         }
         if !schema.indexes.is_empty() {
@@ -354,7 +352,8 @@ impl Studio {
                 section = section.child(
                     row()
                         .gap_2()
-                        .child(cell(name_width, ix.name.clone()).font_medium())
+                        // As wide as the name and the type of a column above.
+                        .child(cell(name_width + type_width + 8., ix.name.clone()).font_medium())
                         .child(
                             caption(format!(
                                 "{}{}  ({})",
@@ -464,20 +463,10 @@ impl Studio {
                 continue;
             }
             list = list.child(
-                chip(("dict-object", i))
+                choice_chip(("dict-object", i), Some(i) == selected_index && !d.failures)
                     .w_full()
                     .h(px(31.))
-                    .when(Some(i) == selected_index && !d.failures, |r| {
-                        r.bg(selected()).text_color(accent())
-                    })
-                    .child(glyph(
-                        if dict.views.contains(&o.name) {
-                            I::Eye
-                        } else {
-                            I::Table2
-                        },
-                        14.,
-                    ))
+                    .child(glyph(table_icon(dict.views.contains(&o.name)), 14.))
                     .child(cell(0., o.name.clone()))
                     .on_click(cx.listener(move |s, _, _, cx| {
                         s.dictionary.index = i;
@@ -506,8 +495,8 @@ impl Studio {
                 toolbar()
                     .child(
                         div()
-                            .w(px(if compact { 148. } else { 195. }))
-                            .child(Input::new(&d.filter).small().aria_label(tr("筛选字典"))),
+                            .w(px(if compact { by_locale(148., 188.) } else { 195. }))
+                            .child(text_field(&d.filter).aria_label(tr("筛选字典"))),
                     )
                     .child(caption(dict.stats()).flex_1().truncate())
                     .when(!dict.failures.is_empty(), |r| {
@@ -562,11 +551,11 @@ impl Studio {
             )
             .child(
                 footer()
-                    .child(
-                        caption(tf!("快照 · {}", "Snapshot · {}", dict.captured))
-                            .flex_1()
-                            .truncate(),
-                    )
+                    .child(footer_note(tf!(
+                        "快照 · {}",
+                        "Snapshot · {}",
+                        dict.captured
+                    )))
                     .child(
                         tool("save-json-dict", I::Braces, "JSON").on_click(
                             cx.listener(|s, _, _, cx| s.export_dictionary(Format::Json, cx)),

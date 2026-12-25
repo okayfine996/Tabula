@@ -499,18 +499,14 @@ impl Studio {
                     .p_4()
                     .gap_2()
                     .child(caption(tr("名称")))
-                    .child(
-                        Input::new(&a.action_name)
-                            .small()
-                            .aria_label(tr("操作名称")),
-                    )
+                    .child(text_field(&a.action_name).aria_label(tr("操作名称")))
                     .child(caption(tr("指令")))
-                    .child(
+                    .child(prose_area(
                         Textarea::new(&a.instruction)
                             .small()
                             .h(px(148.))
                             .aria_label(tr("指令")),
-                    )
+                    ))
                     .child(caption(tr(
                         "指令保存在本机，每次会和你填写的问题一起发送。请勿保存密钥或密码。",
                     ))),
@@ -670,8 +666,7 @@ impl Studio {
                 .collect::<String>();
             let current = shown == index;
             models = models.child(
-                chip(("ai-model-select", index))
-                    .when(current, |v| v.bg(selected()).text_color(accent()))
+                choice_chip(("ai-model-select", index), current)
                     .child(glyph(
                         if reply.failed {
                             I::TriangleAlert
@@ -834,12 +829,12 @@ impl Studio {
             .border_t_1()
             .border_color(line())
             .child(bar)
-            .child(
+            .child(prose_area(
                 Textarea::new(&a.question)
                     .small()
                     .h(px(if compact { 56. } else { 74. }))
                     .aria_label(tr("助手问题")),
-            )
+            ))
             .child(
                 row()
                     .h(px(38.))
@@ -848,14 +843,14 @@ impl Studio {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .child(Input::new(&a.model).small().aria_label(tr("模型名称"))),
+                            .child(text_field(&a.model).aria_label(tr("模型名称"))),
                     )
                     .when(a.compare, |r| {
                         r.child(
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .child(Input::new(&a.other).small().aria_label(tr("第二个模型"))),
+                                .child(text_field(&a.other).aria_label(tr("第二个模型"))),
                         )
                     })
                     .child(
@@ -907,13 +902,12 @@ impl Studio {
                 .child(self.assistant.reader(&preview, w, cx))
                 .child(
                     footer()
-                        .child(caption(tf!(
+                        .child(footer_note(tf!(
                             "{} 条消息 · {} 个模型",
-                            "{} messages · {} models",
+                            "Messages: {} · Models: {}",
                             request.messages.len() + 1,
                             request.models.len()
                         )))
-                        .child(div().flex_1())
                         .child(
                             tool("ai-back", I::ArrowLeft, tr("修改"))
                                 .disabled(busy)

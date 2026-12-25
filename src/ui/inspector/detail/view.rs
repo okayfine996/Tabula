@@ -71,8 +71,7 @@ impl CellDetail {
             .gap_1()
             .when(self.image.is_some() || self.loading, |bar| {
                 bar.child(
-                    chip("detail-picture")
-                        .when(picture, |c| c.bg(selected()).text_color(accent()))
+                    choice_chip("detail-picture", picture)
                         .child(tr("图片"))
                         .on_click(cx.listener(|s, _, _, cx| {
                             if s.mode != Mode::Edit {
@@ -83,8 +82,7 @@ impl CellDetail {
                         })),
                 )
                 .child(
-                    chip("detail-hex")
-                        .when(!picture, |c| c.bg(selected()).text_color(accent()))
+                    choice_chip("detail-hex", !picture)
                         .child(tr("十六进制"))
                         .on_click(cx.listener(|s, _, _, cx| {
                             if s.mode != Mode::Edit {
@@ -98,11 +96,9 @@ impl CellDetail {
             })
             .when(!picture && !editing, |bar| {
                 bar.child(
-                    div().w(px(238.)).child(
-                        Input::new(&self.query)
-                            .small()
-                            .aria_label(tr("查找完整内容")),
-                    ),
+                    div()
+                        .w(px(238.))
+                        .child(text_field(&self.query).aria_label(tr("查找完整内容"))),
                 )
                 .child(
                     icon_btn("detail-match-prev", I::ArrowUp, tr("上一个匹配 · ⇧↩"))
@@ -375,11 +371,9 @@ impl CellDetail {
                         })),
                 )
                 .child(
-                    div().w(px(65.)).child(
-                        Input::new(&self.page_number)
-                            .small()
-                            .aria_label(tr("输入页码后按回车")),
-                    ),
+                    div()
+                        .w(px(65.))
+                        .child(text_field(&self.page_number).aria_label(tr("输入页码后按回车"))),
                 )
                 .child(
                     div()

@@ -116,7 +116,7 @@ impl Workspace {
         .detach();
     }
 
-    fn display_settings(&self, cx: &mut Context<Self>) -> Div {
+    fn display_settings(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let current = if self.follow_system_theme {
             0
         } else if self.light_theme {
@@ -158,7 +158,7 @@ impl Workspace {
                         || (name == "monospace"
                             && active_font.eq_ignore_ascii_case(mono_font().as_ref()));
                     menu = menu.item(
-                        item(&owner, title, I::Type, move |s, w, cx| {
+                        option_item(&owner, title, move |s, w, cx| {
                             s.fields
                                 .font_family
                                 .update(cx, |input, cx| input.set_value(name.clone(), w, cx));
@@ -170,76 +170,85 @@ impl Workspace {
                 menu
             });
         let locale = self.settings_snapshot.locale;
+        let locale_ix = crate::i18n::Locale::ALL
+            .iter()
+            .position(|&c| c == locale)
+            .unwrap_or(0);
         column()
             .gap_3()
-            .child(div().font_medium().child(tr("主题")))
-            .child(
-                row().gap_2().children(
-                    [
-                        (I::Monitor, tr("跟随系统")),
-                        (I::Sun, tr("浅色")),
-                        (I::Moon, tr("深色")),
-                    ]
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, (icon, text))| {
-                        chip(("theme", i))
-                            .h(px(38.))
-                            .flex_1()
-                            .justify_center()
-                            .border_1()
-                            .border_color(line())
-                            .when(i == current, |s| {
-                                s.text_color(accent()).bg(selected()).border_color(accent())
-                            })
-                            .child(glyph(icon, 16.))
-                            .child(text)
-                            .on_click(cx.listener(move |s, _, _, cx| {
-                                if i == 0 {
-                                    s.use_system_theme(cx);
-                                } else {
-                                    s.light_theme = i == 1;
-                                    s.follow_system_theme = false;
-                                    apply_theme(s.light_theme, cx);
-                                    s.save_display_settings(false, tr("无法保存主题"), cx);
-                                    cx.notify();
-                                }
-                            }))
-                    }),
-                ),
-            )
-            .child(div().font_medium().child(tr("语言 / Language")))
-            .child(
-                row()
-                    .gap_2()
-                    .children(crate::i18n::Locale::ALL.into_iter().enumerate().map(
-                        |(i, choice)| {
-                            chip(("locale", i))
-                                .h(px(34.))
-                                .flex_1()
-                                .justify_center()
-                                .border_1()
-                                .border_color(line())
-                                .when(choice == locale, |s| {
-                                    s.text_color(accent()).bg(selected()).border_color(accent())
-                                })
-                                .child(choice.label())
-                                .on_click(cx.listener(move |s, _, window, cx| {
-                                    s.settings_snapshot.locale = choice;
-                                    crate::i18n::set_current(choice);
-                                    #[cfg(target_os = "macos")]
-                                    crate::app_menu::refresh(cx);
-                                    s.save_display_settings(
-                                        s.follow_system_theme,
-                                        tr("无法保存语言设置"),
-                                        cx,
-                                    );
-                                    s.translate_demo(window, cx);
-                                    cx.refresh_windows();
-                                }))
-                        },
-                    )),
-            )
+            .child(setting_row(
+                tr("主题"),
+                TabBar::new("pref-theme-tabs")
+                    .segmented()
+                    .small()
+                    .selected_index(current)
+                    .on_click(cx.listener(|s, i: &usize, _, cx| {
+                        if *i == 0 {
+                            s.use_system_theme(cx);
+                        } else {
+                            s.light_theme = *i == 1;
+                            s.follow_system_theme = false;
+                            apply_theme(s.light_theme, cx);
+                            s.save_display_settings(false, tr("无法保存主题"), cx);
+                            cx.notify();
+                        }
+                    }))
+                    .children(
+                        [
+                            (I::Monitor, tr("跟随系统")),
+                            (I::Sun, tr("浅色")),
+                            (I::Moon, tr("深色")),
+                        ]
+                        .into_iter()
+                        .map(|(icon, text)| {
+                            Tab::new()
+                                .aria_label(text)
+                                .child(row().gap(px(6.)).child(glyph(icon, 14.)).child(text))
+                        }),
+                    ),
+            ))
+            .child(setting_choices(
+                tr("动态效果"),
+                match self.settings_snapshot.motion {
+                    crate::config::settings::MotionPreference::System => 0,
+                    crate::config::settings::MotionPreference::Standard => 1,
+                    crate::config::settings::MotionPreference::Reduced => 2,
+                },
+                &[(0, tr("跟随系统")), (1, tr("标准")), (2, tr("减弱"))],
+                |s, v| {
+                    s.settings_snapshot.motion = match v {
+                        1 => crate::config::settings::MotionPreference::Standard,
+                        2 => crate::config::settings::MotionPreference::Reduced,
+                        _ => crate::config::settings::MotionPreference::System,
+                    };
+                },
+                window,
+                cx,
+            ))
+            .child(setting_row(
+                tr("语言 / Language"),
+                TabBar::new("pref-locale-tabs")
+                    .segmented()
+                    .small()
+                    .selected_index(locale_ix)
+                    .on_click(cx.listener(|s, i: &usize, window, cx| {
+                        let Some(&choice) = crate::i18n::Locale::ALL.get(*i) else {
+                            return;
+                        };
+                        s.settings_snapshot.locale = choice;
+                        crate::i18n::set_current(choice);
+                        #[cfg(target_os = "macos")]
+                        crate::app_menu::refresh(cx);
+                        s.save_display_settings(s.follow_system_theme, tr("无法保存语言设置"), cx);
+                        s.translate_demo(window, cx);
+                        cx.refresh_windows();
+                    }))
+                    .children(
+                        crate::i18n::Locale::ALL
+                            .into_iter()
+                            .map(|choice| Tab::new().label(choice.label())),
+                    ),
+            ))
             .child(
                 div()
                     .text_xs()
@@ -280,6 +289,7 @@ impl Workspace {
                     (18, "18"),
                 ],
                 |s, v| s.editor_font_size = v,
+                window,
                 cx,
             ))
             .child(setting_choices(
@@ -287,6 +297,7 @@ impl Workspace {
                 self.grid_row_height,
                 &[(28, tr("紧凑")), (36, tr("标准")), (44, tr("宽松"))],
                 |s, v| s.grid_row_height = v,
+                window,
                 cx,
             ))
             .child(rule().my_1())
@@ -296,6 +307,7 @@ impl Workspace {
                 u8::from(self.formatter_lowercase_keywords),
                 &[(0, tr("大写")), (1, tr("小写"))],
                 |s, v| s.formatter_lowercase_keywords = v > 0,
+                window,
                 cx,
             ))
             .child(setting_choices(
@@ -307,6 +319,7 @@ impl Workspace {
                     (8, tr("8 个空格")),
                 ],
                 |s, v| s.formatter_indent_width = v,
+                window,
                 cx,
             ))
     }
@@ -418,7 +431,7 @@ impl Workspace {
                 .text_size(px(13.))
                 .child(div().flex_1().child(tr(entry.label)))
                 .child(
-                    chip(("record-shortcut", i))
+                    choice_chip(("record-shortcut", i), customized || recording)
                         .h(px(26.))
                         .min_w(px(85.))
                         .justify_center()
@@ -427,9 +440,6 @@ impl Workspace {
                         .border_color(line())
                         .font_medium()
                         .text_size(px(12.))
-                        .when(customized || recording, |d| {
-                            d.text_color(accent()).bg(selected())
-                        })
                         .when(recording, |d| d.border_color(accent()))
                         .child(label)
                         .on_click(cx.listener(move |s, _, w, cx| s.start_recording(i, w, cx))),
@@ -492,7 +502,12 @@ impl Workspace {
             )
     }
 
-    pub(super) fn settings_dialog(&self, h: f32, cx: &mut Context<Self>) -> Div {
+    pub(super) fn settings_dialog(
+        &self,
+        h: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let page = self.preferences_page;
         let content = match page {
             1 => self.shortcut_list(cx),
@@ -654,7 +669,7 @@ impl Workspace {
                 })),
             5 => self.color_settings(cx),
             about::PAGE => self.about_page(cx),
-            _ => self.display_settings(cx),
+            _ => self.display_settings(window, cx),
         };
         column()
             .w(px(686.))
@@ -663,8 +678,15 @@ impl Workspace {
                 row()
                     .items_start()
                     .h(px((h - 146.).clamp(340., 452.)))
-                    .child(
+                    .child({
+                        let nav_y = motion::spring_px(
+                            "settings-nav-y",
+                            px(12.0 + page as f32 * 39.0),
+                            window,
+                            cx,
+                        );
                         column()
+                            .relative()
                             .w(px(168.))
                             .h_full()
                             .bg(panel())
@@ -675,26 +697,46 @@ impl Workspace {
                             .border_color(line())
                             .gap_1()
                             .p_3()
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left(px(12.))
+                                    .right(px(12.))
+                                    .top(nav_y)
+                                    .h(px(35.))
+                                    .rounded(px(6.))
+                                    .bg(selected()),
+                            )
                             .children(PAGES.iter().enumerate().map(|(ix, (icon, name))| {
+                                let t = motion::progress_bool(
+                                    ("settings-nav", ix),
+                                    page == ix,
+                                    window,
+                                    cx,
+                                );
                                 chip(("settings-page", ix))
+                                    .relative()
                                     .h(px(35.))
                                     .gap_2()
+                                    .text_color(motion::mix_rgba(subtext(), accent(), t))
                                     .child(glyph(*icon, 16.))
                                     .child(tr(name))
-                                    .when(page == ix, |item| {
-                                        item.text_color(accent()).bg(selected())
-                                    })
                                     .on_click(
                                         cx.listener(move |s, _, w, cx| s.preferences(ix, w, cx)),
                                     )
-                            })),
-                    )
+                            }))
+                    })
                     .child(
-                        div()
+                        column()
                             .flex_1()
                             .min_w_0()
                             .h_full()
-                            .child(content.p_5().overflow_y_scrollbar()),
+                            .child(motion::enter_surface(
+                                ("settings-page-body", page),
+                                content.p_5().overflow_y_scrollbar(),
+                                window,
+                                cx,
+                            )),
                     ),
             )
             .when(page == 1, |d| d.child(self.shortcut_footer(cx)))
@@ -719,47 +761,50 @@ impl Workspace {
     }
 }
 
+/// A setting with its name on the left edge and its control on the right edge.
+fn setting_row(title: &'static str, control: impl IntoElement) -> Div {
+    row()
+        .justify_between()
+        .gap_4()
+        .text_size(px(13.))
+        .child(title)
+        .child(control)
+}
+
 fn setting_choices(
     title: &'static str,
     selected_value: u8,
     options: &[(u8, &'static str)],
     update: fn(&mut Workspace, u8),
+    _window: &mut Window,
     cx: &mut Context<Workspace>,
 ) -> Div {
-    row()
-        .justify_between()
-        .text_size(px(13.))
-        .child(title)
-        .child(
-            row()
-                .rounded(px(7.))
-                .bg(panel())
-                .p(px(3.))
-                .gap(px(2.))
-                .children(options.iter().map(|&(value, label)| {
-                    chip((title, value as usize))
-                        .h(px(26.))
-                        .min_w(px(32.))
-                        .justify_center()
-                        .text_size(px(12.))
-                        .rounded(px(5.))
-                        .border_1()
-                        .border_color(rgba(0))
-                        .when(value == selected_value, |b| {
-                            b.bg(paper()).border_color(line()).text_color(accent())
-                        })
-                        .child(label)
-                        .on_click(cx.listener(move |s, _, _, cx| {
-                            update(s, value);
-                            s.save_display_settings(
-                                s.follow_system_theme,
-                                tr("无法保存外观设置"),
-                                cx,
-                            );
-                            cx.notify();
-                        }))
-                })),
-        )
+    let selected_ix = options
+        .iter()
+        .position(|&(value, _)| value == selected_value)
+        .unwrap_or(0);
+    let values = options.iter().map(|&(value, _)| value).collect::<Vec<_>>();
+    setting_row(
+        title,
+        TabBar::new(title)
+            .segmented()
+            .small()
+            .selected_index(selected_ix)
+            .on_click(cx.listener(move |s, ix: &usize, _, cx| {
+                let Some(&value) = values.get(*ix) else {
+                    return;
+                };
+                update(s, value);
+                motion::apply_motion_preference(s.settings_snapshot.motion, cx);
+                s.save_display_settings(s.follow_system_theme, tr("无法保存外观设置"), cx);
+                cx.notify();
+            }))
+            .children(options.iter().map(|&(_, label)| {
+                Tab::new()
+                    .label(label)
+                    .aria_label(format!("{title} {label}"))
+            })),
+    )
 }
 
 impl Workspace {

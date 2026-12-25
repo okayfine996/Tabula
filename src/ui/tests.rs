@@ -18,14 +18,15 @@ use std::{
 use anyhow::Context as _;
 use gpui_kit::{
     AnyWindowHandle, AppContext as _, Bounds, Entity, InputEvent as _, MouseButton, Pixels, Point,
-    ScrollDelta, ScrollEvent, TestAppContext, Window, WindowBounds, WindowOptions, point, px, size,
+    Role, ScrollDelta, ScrollEvent, Task, TestAppContext, Window, WindowBounds, WindowOptions,
+    point, px, size,
     test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _},
 };
 use rusqlite::Connection;
 use tempfile::TempDir;
 use tokio::sync::Mutex;
 
-use super::{ShowAbout, Workspace, initialize_theme, plugins::PLUGIN_PANEL};
+use super::{ShowAbout, ToggleCommandPalette, Workspace, initialize_theme, plugins::PLUGIN_PANEL};
 use crate::{
     bind_workspace_keys,
     config::{connection::load_connections, dirs::project_dirs, settings::AppSettings},
@@ -35,6 +36,7 @@ use crate::{
     },
     i18n::{Locale, set_current},
     runtime::AppRuntime,
+    shortcuts,
     update::Finding,
 };
 
@@ -60,6 +62,9 @@ impl App {
             let mut settings = AppSettings::default();
             initialize_theme(cx.window_appearance(), &mut settings, cx);
             bind_workspace_keys(cx);
+            if let Err(error) = shortcuts::install(&settings.shortcut_overrides, cx) {
+                return Task::ready(Err(error));
+            }
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::new(
                     Point::default(),
@@ -166,14 +171,84 @@ impl App {
             .read_with(cx, |workspace, _| names(workspace))
     }
 
+    /// Creates a database with one city and connects to it, beside the open connections.
+    fn add_archive(&self, cx: &mut TestAppContext) -> anyhow::Result<()> {
+        let path = self.folder.path().join("archive.db");
+        Connection::open(&path)?.execute_batch(
+            "CREATE TABLE city (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE);
+             INSERT INTO city VALUES (1, '长安');",
+        )?;
+        self.submit_connection(&path, cx)?;
+        self.wait_for_front("archive.db", cx)
+    }
+
+    /// Waits until this connection is in front and its objects are loaded.
+    fn wait_for_front(&self, name: &str, cx: &mut TestAppContext) -> anyhow::Result<()> {
+        self.wait(name, cx, |_, cx| {
+            let workspace = self.workspace.read(cx);
+            front(workspace) == Some(name)
+                && !workspace.session.object_catalog_loading
+                && workspace.wanted_connection.is_none()
+        })
+    }
+
+    /// Opens a new query and types into it.
+    fn write_query(&self, sql: &str, cx: &mut TestAppContext) -> anyhow::Result<()> {
+        self.click("workspace-new-query", cx)?;
+        self.act(cx, |window, cx| {
+            window.input(sql, cx);
+            window.press("escape", cx);
+        })
+    }
+
+    fn select_tab(&self, title: &str, cx: &mut TestAppContext) -> anyhow::Result<()> {
+        self.act(cx, |window, cx| {
+            self.workspace.update(cx, |workspace, cx| {
+                let index = workspace.query_tabs.iter().position(|t| t.title == title);
+                let index = index.with_context(|| format!("no tab {title}"))?;
+                workspace.select_tab(index, window, cx);
+                anyhow::Ok(())
+            })
+        })?
+    }
+
+    /// Clicks a connection in the sidebar.
+    fn click_connection(&self, name: &'static str, cx: &mut TestAppContext) -> anyhow::Result<()> {
+        self.act(cx, |window, cx| {
+            let configs = &self.workspace.read(cx).configs;
+            let index = configs.iter().position(|config| config.name == name);
+            let index = index.with_context(|| format!("no connection {name}"))?;
+            window.click(("connection", index), cx);
+            anyhow::Ok(())
+        })?
+    }
+
+    fn selected_title(&self, cx: &TestAppContext) -> String {
+        self.workspace.read_with(cx, |workspace, _| {
+            workspace.query_tabs[workspace.active_tab_index]
+                .title
+                .clone()
+        })
+    }
+
     fn connect(&self, path: &Path, cx: &mut TestAppContext) -> anyhow::Result<()> {
-        // The app opens the sample at launch and runs a query. It does not switch connections
-        // until that query is done.
+        // The app opens the sample at launch and runs a query.
         let workspace = self.workspace.clone();
         self.wait("the sample", cx, move |_, cx| {
             let workspace = workspace.read(cx);
-            workspace.active.is_some() && !workspace.is_running
+            workspace.session.active.is_some() && !workspace.session.is_running
         })?;
+        self.submit_connection(path, cx)?;
+        let path = path.to_string_lossy().into_owned();
+        let workspace = self.workspace.clone();
+        self.wait("the connection", cx, move |_, cx| {
+            let active = workspace.read(cx).session.active.as_ref();
+            active.is_some_and(|active| active.config.sqlite_path.as_deref() == Some(&path))
+        })
+    }
+
+    /// Fills in the form for a SQLite file and connects.
+    fn submit_connection(&self, path: &Path, cx: &mut TestAppContext) -> anyhow::Result<()> {
         self.click("new-connection", cx)?;
         self.click("engine-SQLite", cx)?;
         let path = path.to_string_lossy().into_owned();
@@ -183,12 +258,7 @@ impl App {
             window.press("secondary-a", cx);
             window.input(&path, cx);
         })?;
-        self.click("connect-now", cx)?;
-        let workspace = self.workspace.clone();
-        self.wait("the connection", cx, move |_, cx| {
-            let active = workspace.read(cx).active.as_ref();
-            active.is_some_and(|active| active.config.sqlite_path.as_deref() == Some(&path))
-        })
+        self.click("connect-now", cx)
     }
 
     /// Opens the sample store and waits for the rows of the starter query.
@@ -204,9 +274,9 @@ impl App {
         let workspace = self.workspace.clone();
         self.wait("the sample store", cx, move |_, cx| {
             let workspace = workspace.read(cx);
-            let active = workspace.active.as_ref();
+            let active = workspace.session.active.as_ref();
             active.is_some_and(|active| active.config.is_current_demo())
-                && !workspace.is_running
+                && !workspace.session.is_running
                 && names(workspace).len() == 50
         })
     }
@@ -239,7 +309,7 @@ impl App {
         let workspace = self.workspace.clone();
         self.wait("the rows", cx, move |_, cx| {
             let workspace = workspace.read(cx);
-            !workspace.is_running && workspace.grid_query && !names(workspace).is_empty()
+            !workspace.session.is_running && workspace.grid_query && !names(workspace).is_empty()
         })
     }
 
@@ -288,6 +358,12 @@ async fn with_cities(
 fn click_position(window: &mut Window, place: Point<Pixels>, cx: &mut gpui_kit::App) {
     window.pointer_down(place, MouseButton::Left, cx);
     window.pointer_up(place, MouseButton::Left, cx);
+}
+
+/// The name of the connection in front.
+fn front(workspace: &Workspace) -> Option<&str> {
+    let active = workspace.session.active.as_ref();
+    active.map(|active| active.config.name.as_str())
 }
 
 fn names(workspace: &Workspace) -> Vec<String> {
@@ -591,11 +667,11 @@ async fn test_should_refresh_again_while_the_objects_load(cx: &mut TestAppContex
         app.act(cx, |_, cx| {
             app.workspace.update(cx, |workspace, cx| {
                 workspace.refresh_objects(cx);
-                let first = workspace.catalog_revision;
-                assert!(workspace.object_catalog_loading);
+                let first = workspace.session.catalog_revision;
+                assert!(workspace.session.object_catalog_loading);
                 database.execute_batch("CREATE TABLE street (id INTEGER PRIMARY KEY)")?;
                 workspace.refresh_objects(cx);
-                assert_ne!(workspace.catalog_revision, first);
+                assert_ne!(workspace.session.catalog_revision, first);
                 anyhow::Ok(())
             })
         })??;
@@ -768,6 +844,7 @@ async fn test_should_show_the_sample_store_in_the_chosen_language(cx: &mut TestA
         // A store with changes stays until the user opens it again.
         let active = app.workspace.read_with(cx, |workspace, _| {
             workspace
+                .session
                 .active
                 .as_ref()
                 .map(|active| active.driver.clone())
@@ -783,11 +860,575 @@ async fn test_should_show_the_sample_store_in_the_chosen_language(cx: &mut TestA
                 .contains("示例商店有修改")
         })?;
         let kept = app.workspace.read_with(cx, |workspace, _| {
-            let active = workspace.active.as_ref();
+            let active = workspace.session.active.as_ref();
             active.is_some_and(|active| Arc::ptr_eq(&active.driver, &driver))
         });
         assert!(kept);
         app.open_demo(cx)
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn test_should_dismiss_overlay_without_occluding_the_workspace(cx: &mut TestAppContext) {
+    with_cities(cx, |app, cx| {
+        app.act(cx, |window, cx| {
+            window.dispatch_action(Box::new(ToggleCommandPalette), cx)
+        })?;
+        app.act(cx, |_, cx| assert!(app.workspace.read(cx).has_overlay()))?;
+        // Dismiss with Escape and immediately click a control behind the fading backdrop.
+        app.act(cx, |window, cx| window.press("escape", cx))?;
+        app.act(cx, |_, cx| assert!(!app.workspace.read(cx).has_overlay()))?;
+        app.click("preferences", cx)?;
+        app.act(cx, |_, cx| {
+            assert!(app.workspace.read(cx).workspace_tools_open)
+        })?;
+        app.act(cx, |window, cx| window.press("escape", cx))?;
+        app.act(cx, |_, cx| {
+            assert!(!app.workspace.read(cx).workspace_tools_open)
+        })
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn test_should_reveal_and_collapse_find_and_grid_condition_bars(cx: &mut TestAppContext) {
+    with_cities(cx, |app, cx| {
+        // SQL editor Find & Replace bar.
+        app.click("editor-find", cx)?;
+        cx.executor().advance_clock(Duration::from_millis(500));
+        app.wait("find bar opens", cx, |window, _| {
+            window.try_find("find-next").is_some_and(|e| e.visible())
+        })?;
+        app.click("close-find", cx)?;
+        cx.executor().advance_clock(Duration::from_millis(500));
+        app.wait("find bar collapses", cx, |window, _| {
+            window.try_find("find-next").is_none()
+        })?;
+
+        // Data grid condition builder bar.
+        app.open_table("city", cx)?;
+        app.click("toggle-filter", cx)?;
+        cx.executor().advance_clock(Duration::from_millis(500));
+        app.wait("condition builder opens", cx, |window, _| {
+            window
+                .try_find("add-condition")
+                .is_some_and(|e| e.visible())
+        })?;
+        let value = app.act(cx, |window, _| {
+            window.find_by_label("比较值").bounds().size.width
+        })?;
+        assert!(value > px(200.), "no room to type a value: {value:?}");
+        app.click("toggle-filter", cx)?;
+        cx.executor().advance_clock(Duration::from_millis(500));
+        app.wait("condition builder collapses", cx, |window, _| {
+            window.try_find("add-condition").is_none()
+        })
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn test_should_apply_motion_preference_setting(cx: &mut TestAppContext) {
+    with_cities(cx, |app, cx| {
+        app.click("preferences", cx)?;
+        app.wait("motion setting", cx, |window, _| {
+            window.try_find_by_label("动态效果 减弱").is_some()
+        })?;
+        app.act(cx, |window, cx| {
+            let reduced = window.find_by_label("动态效果 减弱").bounds().center();
+            click_position(window, reduced, cx);
+        })?;
+        app.act(cx, |_, cx| {
+            assert_eq!(
+                app.workspace.read(cx).settings_snapshot.motion,
+                crate::config::settings::MotionPreference::Reduced
+            );
+            assert!(cx.reduce_motion());
+        })?;
+        app.act(cx, |window, cx| {
+            let standard = window.find_by_label("动态效果 标准").bounds().center();
+            click_position(window, standard, cx);
+        })?;
+        app.act(cx, |_, cx| {
+            assert_eq!(
+                app.workspace.read(cx).settings_snapshot.motion,
+                crate::config::settings::MotionPreference::Standard
+            );
+            assert!(!cx.reduce_motion());
+        })?;
+        // Under reduced motion, opening and closing an overlay settles immediately.
+        app.act(cx, |window, cx| {
+            let reduced = window.find_by_label("动态效果 减弱").bounds().center();
+            click_position(window, reduced, cx);
+        })?;
+        app.act(cx, |window, cx| window.press("escape", cx))?;
+        app.act(cx, |_, cx| assert!(!app.workspace.read(cx).has_overlay()))
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn test_should_keep_several_connections_open_with_their_own_tabs(cx: &mut TestAppContext) {
+    with_cities(cx, |app, cx| {
+        app.write_query("SELECT id, name FROM city ORDER BY id", cx)?;
+        let shop = app.selected_title(cx);
+        app.add_archive(cx)?;
+        app.write_query("SELECT id, name FROM city ORDER BY id", cx)?;
+        let archive = app.selected_title(cx);
+        let open = app
+            .workspace
+            .read_with(cx, |workspace, _| workspace.open_sessions().count());
+        assert_eq!(open, 3, "the sample store and both files stay open");
+
+        // The same text runs on the connection of its own tab.
+        for (title, connection, expected) in [
+            (&shop, "shop.db", vec!["北京", "上海", "深圳"]),
+            (&archive, "archive.db", vec!["长安"]),
+        ] {
+            app.select_tab(title, cx)?;
+            app.wait_for_front(connection, cx)?;
+            app.click("dock-sql-run-current", cx)?;
+            app.wait("the rows", cx, |_, cx| {
+                names(app.workspace.read(cx)).len() == expected.len()
+            })?;
+            assert_eq!(app.names(cx), expected);
+        }
+
+        // Results stay when the tab comes back, and the sidebar leads to the same tab.
+        app.click_connection("shop.db", cx)?;
+        app.wait_for_front("shop.db", cx)?;
+        assert_eq!(app.selected_title(cx), shop);
+        assert_eq!(app.names(cx), ["北京", "上海", "深圳"]);
+        Ok(())
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn test_should_keep_the_open_connection_when_another_one_fails(cx: &mut TestAppContext) {
+    with_cities(cx, |app, cx| {
+        app.open_table("city", cx)?;
+        let broken = app.folder.path().join("broken.db");
+        write(&broken, "this is not a database".repeat(100))?;
+        app.submit_connection(&broken, cx)?;
+        app.wait("the failure", cx, |_, cx| {
+            !app.workspace.read(cx).connection_errors.is_empty()
+        })?;
+        assert!(app.notice(cx).contains("连接失败"), "{}", app.notice(cx));
+        app.workspace.read_with(cx, |workspace, _| {
+            assert_eq!(front(workspace), Some("shop.db"));
+            assert!(workspace.grid_query);
+        });
+        assert_eq!(app.names(cx), ["北京", "上海", "深圳"]);
+        app.rename(0, "天津", cx)?;
+        app.commit(cx)?;
+        app.wait("the commit", cx, |_, _| {
+            app.stored().is_ok_and(|names| names[0] == "天津")
+        })
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn test_should_finish_a_query_while_another_connection_is_in_front(cx: &mut TestAppContext) {
+    with_cities(cx, |app, cx| {
+        app.add_archive(cx)?;
+        app.click_connection("shop.db", cx)?;
+        app.wait_for_front("shop.db", cx)?;
+        // Long enough to still run when the other tab is selected.
+        app.write_query(
+            "CREATE TABLE made AS WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n \
+             WHERE i < 3000000) SELECT max(i) AS top FROM n",
+            cx,
+        )?;
+        app.click("dock-sql-run-current", cx)?;
+        app.click_connection("archive.db", cx)?;
+        app.wait_for_front("archive.db", cx)?;
+        let running = app.workspace.read_with(cx, |workspace, _| {
+            assert!(!workspace.session.is_running);
+            workspace.parked.values().any(|session| session.is_running)
+        });
+        assert!(running, "the query has to outlive the switch");
+
+        // The other connection is not blocked.
+        app.write_query("SELECT id, name FROM city", cx)?;
+        app.click("dock-sql-run-current", cx)?;
+        app.wait("the archive", cx, |_, cx| {
+            names(app.workspace.read(cx)) == ["长安"]
+        })?;
+
+        app.wait("the background query", cx, |_, cx| {
+            app.workspace.read(cx).open_sessions().all(|session| {
+                !session.is_running
+                    && !session.object_catalog_loading
+                    && (session.active.as_ref().map(|a| a.config.name.as_str()) != Some("shop.db")
+                        || session.objects.lock().iter().any(|name| name == "made"))
+            })
+        })?;
+        app.workspace.read_with(cx, |workspace, _| {
+            assert_eq!(front(workspace), Some("archive.db"));
+            assert_eq!(*workspace.session.objects.lock(), ["city"]);
+        });
+        assert_eq!(app.names(cx), ["长安"]);
+        Ok(())
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn test_should_not_switch_connections_while_edits_are_staged(cx: &mut TestAppContext) {
+    with_cities(cx, |app, cx| {
+        app.add_archive(cx)?;
+        app.click_connection("shop.db", cx)?;
+        app.wait_for_front("shop.db", cx)?;
+        app.open_table("city", cx)?;
+        app.rename(0, "天津", cx)?;
+        app.click_connection("archive.db", cx)?;
+        app.act(cx, |_, _| ())?;
+        app.workspace.read_with(cx, |workspace, _| {
+            assert_eq!(front(workspace), Some("shop.db"));
+            assert!(workspace.has_grid_drafts());
+        });
+        app.commit(cx)?;
+        app.wait("the commit", cx, |_, _| {
+            app.stored().is_ok_and(|names| names[0] == "天津")
+        })
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn test_should_disconnect_one_connection_and_leave_its_query_unconnected(
+    cx: &mut TestAppContext,
+) {
+    with_cities(cx, |app, cx| {
+        app.write_query("SELECT id, name FROM city", cx)?;
+        let shop = app.selected_title(cx);
+        app.add_archive(cx)?;
+        app.act(cx, |_, cx| {
+            app.workspace.update(cx, |workspace, cx| {
+                let config = workspace.configs.iter().find(|c| c.name == "shop.db");
+                let id = config.map(|c| c.id.clone()).unwrap_or_default();
+                assert!(workspace.disconnect(&id, cx));
+            });
+        })?;
+        app.workspace.read_with(cx, |workspace, _| {
+            assert_eq!(front(workspace), Some("archive.db"))
+        });
+
+        // The query must not run on the connection that is still open.
+        app.select_tab(&shop, cx)?;
+        app.workspace
+            .read_with(cx, |workspace, _| assert_eq!(front(workspace), None));
+        app.click("connect-editor", cx)?;
+        app.wait_for_front("shop.db", cx)?;
+        assert_eq!(app.selected_title(cx), shop);
+        app.click("dock-sql-run-current", cx)?;
+        app.wait("the rows", cx, |_, cx| {
+            names(app.workspace.read(cx)).len() == 3
+        })
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn test_should_move_a_query_to_another_connection_and_save_the_choice(
+    cx: &mut TestAppContext,
+) {
+    with_cities(cx, |app, cx| {
+        app.add_archive(cx)?;
+        app.click_connection("shop.db", cx)?;
+        app.wait_for_front("shop.db", cx)?;
+        app.write_query("SELECT id, name FROM city", cx)?;
+        app.click("dock-sql-run-current", cx)?;
+        app.wait("the shop", cx, |_, cx| {
+            names(app.workspace.read(cx)).len() == 3
+        })?;
+        let title = app.selected_title(cx);
+        let archive = app.act(cx, |window, cx| {
+            app.workspace.update(cx, |workspace, cx| {
+                let config = workspace.configs.iter().find(|c| c.name == "archive.db");
+                let id = config.map(|c| c.id.clone()).unwrap_or_default();
+                workspace.move_tab_to_connection(&id, window, cx);
+                id
+            })
+        })?;
+        assert!(app.names(cx).is_empty(), "rows of the shop must not stay");
+        app.click("dock-sql-run-current", cx)?;
+        app.wait("the archive", cx, |_, cx| {
+            names(app.workspace.read(cx)) == ["长安"]
+        })?;
+        app.workspace.read_with(cx, |workspace, cx| {
+            let area = workspace.dock_area.as_ref().context("no dock")?;
+            let saved = super::saved_tab_connections(&area.read(cx).dump(cx));
+            assert_eq!(saved.get(&title), Some(&archive));
+            anyhow::Ok(())
+        })
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn test_should_keep_the_document_in_place_when_a_second_one_opens(cx: &mut TestAppContext) {
+    with_cities(cx, |app, cx| {
+        let toolbar = |cx: &mut TestAppContext| {
+            app.act(cx, |window, _| {
+                window.find("dock-sql-run-current").bounds().origin
+            })
+        };
+        let alone = |cx: &TestAppContext| {
+            app.workspace.read_with(cx, |workspace, cx| {
+                let tab = &workspace.query_tabs[workspace.active_tab_index];
+                tab.panel.read(cx).alone_in_group
+            })
+        };
+        assert!(!alone(cx), "the start page is still open");
+        let beside_another = toolbar(cx)?;
+        app.act(cx, |window, cx| {
+            app.workspace.update(cx, |workspace, cx| {
+                let other = 1 - workspace.active_tab_index;
+                workspace.query_tabs[other].is_welcome = false;
+                workspace.close_query_tab(other, window, cx);
+            });
+        })?;
+        assert!(alone(cx));
+        assert_eq!(toolbar(cx)?, beside_another);
+        app.act(cx, |window, cx| {
+            app.workspace
+                .update(cx, |workspace, cx| workspace.new_query_tab(window, cx));
+        })?;
+        assert!(!alone(cx));
+        assert_eq!(toolbar(cx)?, beside_another);
+        Ok(())
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn test_should_keep_the_tab_key_inside_an_open_overlay(cx: &mut TestAppContext) {
+    with_cities(cx, |app, cx| {
+        let inside = |cx: &mut TestAppContext| {
+            app.act(cx, |window, cx| {
+                let workspace = app.workspace.read(cx);
+                workspace.overlay_focus.contains_focused(window, cx)
+            })
+        };
+        assert!(!inside(cx)?);
+        app.act(cx, |window, cx| {
+            app.workspace
+                .update(cx, |workspace, cx| workspace.preferences(0, window, cx));
+        })?;
+        app.act(cx, |window, cx| window.simulate_next_frame(cx))?;
+        for step in 0..40 {
+            assert!(
+                inside(cx)?,
+                "the focus left the settings after {step} steps"
+            );
+            app.act(cx, |window, cx| window.press("tab", cx))?;
+        }
+        app.act(cx, |window, cx| window.press("escape", cx))?;
+        assert!(!inside(cx)?);
+        Ok(())
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn test_should_press_a_drawn_control_with_the_keyboard(cx: &mut TestAppContext) {
+    with_cities(cx, |app, cx| {
+        let page = |cx: &TestAppContext| {
+            app.workspace
+                .read_with(cx, |workspace, _| workspace.preferences_page)
+        };
+        app.act(cx, |window, cx| {
+            app.workspace
+                .update(cx, |workspace, cx| workspace.preferences(0, window, cx));
+        })?;
+        app.act(cx, |window, cx| window.simulate_next_frame(cx))?;
+        // The close button, the open page, then the next page.
+        for key in ["tab", "tab", "tab", "enter"] {
+            assert_eq!(page(cx), 0);
+            app.act(cx, |window, cx| window.press(key, cx))?;
+        }
+        assert_eq!(page(cx), 1);
+        Ok(())
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn test_should_leave_a_prose_field_with_the_tab_key(cx: &mut TestAppContext) {
+    with_cities(cx, |app, cx| {
+        app.click("studio", cx)?;
+        app.click("tool-page-Assistant", cx)?;
+        let question = |cx: &mut TestAppContext| {
+            app.act(cx, |window, _| {
+                let field = window
+                    .elements()
+                    .into_iter()
+                    .find(|e| e.label() == Some("助手问题"));
+                field.map(|e| (e.focused(), e.value().map(str::to_owned)))
+            })
+        };
+        let mut entered = false;
+        for _ in 0..80 {
+            app.act(cx, |window, cx| window.press("tab", cx))?;
+            let Some((focused, value)) = question(cx)? else {
+                anyhow::bail!("the assistant shows no question field");
+            };
+            assert_eq!(value.unwrap_or_default(), "");
+            if focused == Some(true) {
+                assert!(!entered, "the focus stayed in the question field");
+                entered = true;
+            } else if entered {
+                return Ok(());
+            }
+        }
+        anyhow::bail!("the focus never reached and left the question field")
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn test_should_name_the_table_before_it_is_dropped(cx: &mut TestAppContext) {
+    with_cities(cx, |app, cx| {
+        let ask = |drop: bool, cx: &mut TestAppContext| {
+            app.act(cx, |_, cx| {
+                app.workspace.update(cx, |workspace, cx| {
+                    workspace.confirm_table_action("city".into(), drop, cx);
+                    workspace.question_title()
+                })
+            })
+        };
+        assert_eq!(ask(false, cx)?.as_deref(), Some("清空表“city”？"));
+        assert_eq!(ask(true, cx)?.as_deref(), Some("删除表“city”？"));
+        app.click("cancel-risk", cx)?;
+        let open = app
+            .workspace
+            .read_with(cx, |workspace, _| workspace.danger_pending);
+        assert!(!open, "the dialog closes and nothing runs");
+        Ok(())
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn test_should_close_an_open_menu_before_anything_else_with_escape(cx: &mut TestAppContext) {
+    with_cities(cx, |app, cx| {
+        let entries = |cx: &mut TestAppContext| {
+            app.act(cx, |window, _| {
+                window.find_all_by_role(Role::MenuItem).len()
+            })
+        };
+        let searching = |cx: &TestAppContext| {
+            app.workspace
+                .read_with(cx, |workspace, _| workspace.find_replace_open)
+        };
+        app.click("editor-find", cx)?;
+        cx.executor().advance_clock(Duration::from_millis(500));
+        app.wait("the find bar", cx, |window, _| {
+            window.try_find("find-next").is_some_and(|e| e.visible())
+        })?;
+        app.click("query-more", cx)?;
+        app.wait("the menu", cx, |window, _| {
+            !window.find_all_by_role(Role::MenuItem).is_empty()
+        })?;
+        app.act(cx, |window, cx| window.press("escape", cx))?;
+        assert_eq!(entries(cx)?, 0);
+        assert!(searching(cx), "the bar behind the menu stays open");
+        app.act(cx, |window, cx| window.press("escape", cx))?;
+        assert!(!searching(cx), "the next press reaches the workspace");
+        Ok(())
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn test_should_leave_the_selected_table_behind_when_the_connection_changes(
+    cx: &mut TestAppContext,
+) {
+    with_cities(cx, |app, cx| {
+        let schema = |cx: &TestAppContext| {
+            app.workspace.read_with(cx, |workspace, _| {
+                let schema = workspace.schema.lock();
+                schema.as_ref().map(|schema| schema.name.clone())
+            })
+        };
+        app.open_table("city", cx)?;
+        let workspace = app.workspace.clone();
+        app.wait("the structure", cx, move |_, cx| {
+            workspace.read(cx).schema.lock().is_some()
+        })?;
+        let table = app.selected_title(cx);
+        app.add_archive(cx)?;
+        app.wait_for_front("archive.db", cx)?;
+        assert_eq!(schema(cx), None);
+        let selected = app
+            .workspace
+            .read_with(cx, |workspace, _| workspace.selected_table.lock().clone());
+        assert_eq!(selected, None);
+
+        // The tab of the table still has its own connection and structure.
+        app.click_connection("shop.db", cx)?;
+        app.wait_for_front("shop.db", cx)?;
+        app.select_tab(&table, cx)?;
+        let workspace = app.workspace.clone();
+        app.wait("the structure again", cx, move |_, cx| {
+            workspace.read(cx).schema.lock().is_some()
+        })?;
+        assert_eq!(schema(cx).as_deref(), Some("city"));
+        Ok(())
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn test_should_ask_before_a_risky_sql_file_runs(cx: &mut TestAppContext) {
+    with_cities(cx, |app, cx| {
+        let path = app.folder.path().join("cleanup.sql");
+        write(&path, "DROP TABLE city;")?;
+        app.act(cx, |_, cx| {
+            app.workspace
+                .update(cx, |workspace, cx| workspace.restore_sql_file(path, cx));
+        })?;
+        app.wait("the question", cx, |window, _| {
+            window.try_find("confirm-risk").is_some()
+        })?;
+        let title = |cx: &TestAppContext| {
+            app.workspace
+                .read_with(cx, |workspace, _| workspace.question_title())
+        };
+        assert_eq!(title(cx).as_deref(), Some("运行“cleanup.sql”？"));
+        app.act(cx, |window, cx| window.press("escape", cx))?;
+        assert_eq!(title(cx), None);
+        assert_eq!(app.stored()?.len(), 3, "the file did not run");
+        Ok(())
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn test_should_leave_the_review_of_a_tool_one_step_at_a_time_with_escape(
+    cx: &mut TestAppContext,
+) {
+    with_cities(cx, |app, cx| {
+        let shown = |id: &'static str, cx: &mut TestAppContext| {
+            app.act(cx, |window, _| window.try_find(id).is_some())
+        };
+        app.open_table("city", cx)?;
+        app.click("studio", cx)?;
+        app.click("tool-page-Synthesis", cx)?;
+        app.click("plan-generate", cx)?;
+        app.click("commit-plan", cx)?;
+        app.act(cx, |window, cx| window.press("escape", cx))?;
+        assert!(shown("commit-plan", cx)?, "the plan is still there");
+        app.act(cx, |window, cx| window.press("escape", cx))?;
+        assert!(shown("plan-generate", cx)?, "the settings are back");
+        app.act(cx, |window, cx| window.press("escape", cx))?;
+        assert!(!shown("studio-modal", cx)?, "the tool closes last");
+        assert_eq!(app.stored()?.len(), 3, "nothing was written");
+        Ok(())
     })
     .await;
 }

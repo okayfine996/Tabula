@@ -157,7 +157,7 @@ impl Workspace {
 
     pub(super) fn read_conflict(&mut self, index: usize, cx: &mut Context<Self>) {
         let (Some(active), Some(draft), Some(schema)) = (
-            self.active.clone(),
+            self.session.active.clone(),
             self.conflicting_draft(index),
             self.schema.lock().clone(),
         ) else {
@@ -181,7 +181,8 @@ impl Workspace {
             let _ = this.update(cx, |s, cx| {
                 s.is_importing = false;
                 if s.grid_sql_preview.is_none()
-                    || s.active
+                    || s.session
+                        .active
                         .as_ref()
                         .is_none_or(|a| !Arc::ptr_eq(&a.driver, &driver))
                     || s.query_tabs
@@ -217,7 +218,7 @@ impl Workspace {
     }
 
     fn resolve_grid_conflict(&mut self, keep: bool, cx: &mut Context<Self>) {
-        if self.is_importing || self.is_running || self.grid_is_read_only() {
+        if self.is_importing || self.session.is_running || self.grid_is_read_only() {
             return;
         }
         let Some(conflict) = &self.grid_conflict else {
@@ -422,14 +423,16 @@ impl Workspace {
                     (Choice::Local, "local-version", tr("保留暂存值")),
                 ] {
                     controls = controls.child(
-                        chip((id, i))
-                            .h(px(25.))
-                            .text_size(px(12.))
-                            .when(choice == Some(side), |r| {
-                                r.bg(selected())
-                                    .text_color(accent())
-                                    .child(glyph(I::Check, 13.))
+                        choice_chip((id, i), choice == Some(side))
+                            .h(px(26.))
+                            .border_1()
+                            .border_color(if choice == Some(side) {
+                                accent()
+                            } else {
+                                line()
                             })
+                            .text_size(px(12.))
+                            .when(choice == Some(side), |r| r.child(glyph(I::Check, 13.)))
                             .child(label)
                             .on_click(cx.listener(move |s, _, _, cx| {
                                 if let Some(d) = s.grid_conflict.as_mut() {

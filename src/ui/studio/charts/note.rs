@@ -124,12 +124,12 @@ impl Studio {
                 column()
                     .p_4()
                     .gap_3()
-                    .child(
+                    .child(prose_area(
                         Textarea::new(&editor.input)
                             .small()
                             .h(rems(9.))
                             .aria_label(tr("看板说明内容")),
-                    )
+                    ))
                     .child(caption(tr(
                         "支持标题、列表、引用、粗体、斜体和代码。仅在本机排版，不加载图片和外链。"
                     )))
@@ -138,8 +138,7 @@ impl Studio {
             ))
             .child(
                 footer()
-                    .child(caption(tr("应用后，点「设为默认」保存到本机。")))
-                    .child(div().flex_1())
+                    .child(footer_note(tr("应用后，点「设为默认」保存到本机。")))
                     .child(
                         Button::new("cancel-board-note")
                             .small()

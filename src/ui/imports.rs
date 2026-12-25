@@ -17,12 +17,14 @@ impl Workspace {
         options: import::FileOptions,
         cx: &mut Context<Self>,
     ) {
-        let (Some(active), Some(table)) = (self.active.clone(), self.selected_table.lock().clone())
-        else {
+        let (Some(active), Some(table)) = (
+            self.session.active.clone(),
+            self.selected_table.lock().clone(),
+        ) else {
             *self.notice.lock() = tr("导入前请先选择目标表").into();
             return;
         };
-        if self.is_running || self.is_importing || self.export_cancel.is_some() {
+        if self.session.is_running || self.is_importing || self.session.export_cancel.is_some() {
             *self.notice.lock() = tr("请等待当前操作完成").into();
             return;
         }
@@ -64,6 +66,7 @@ impl Workspace {
                 match result {
                     Ok(Ok((schema, source_data, mapping, detected))) => {
                         if !state
+                            .session
                             .active
                             .as_ref()
                             .is_some_and(|a| Arc::ptr_eq(&a.driver, &origin.driver))
@@ -74,7 +77,7 @@ impl Workspace {
                             cx.notify();
                             return;
                         }
-                        state.completion_provider.cache_schema(&schema);
+                        state.session.completion_provider.cache_schema(&schema);
                         let rows = source_data.rows.len();
                         state.import_conflict = import::ConflictStrategy::Abort;
                         state.file_dialog = None;
@@ -89,7 +92,7 @@ impl Workspace {
                         });
                         *state.notice.lock() = tf!(
                             "已读取 {rows} 行，请核对字段映射。",
-                            "Read {rows} rows. Check the column mapping."
+                            "Rows read: {rows}. Check the column mapping."
                         );
                     }
                     Ok(Err(error)) | Err(error) => {
@@ -115,7 +118,7 @@ impl Workspace {
             *self.notice.lock() = tr("请先选择要导入的数据文件").into();
             return;
         };
-        let Some(active) = self.active.clone() else {
+        let Some(active) = self.session.active.clone() else {
             *self.notice.lock() = tr("导入前请先连接数据库").into();
             return;
         };
@@ -127,7 +130,7 @@ impl Workspace {
             *self.notice.lock() = tr("当前连接不支持事务导入，已禁用批量写入").into();
             return;
         }
-        if self.is_running || self.is_importing || self.export_cancel.is_some() {
+        if self.session.is_running || self.is_importing || self.session.export_cancel.is_some() {
             *self.notice.lock() = tr("请等待当前操作完成").into();
             return;
         }
@@ -202,7 +205,7 @@ impl Workspace {
                         .await;
                     *notice.lock() = tf!(
                         "已导入 {affected} 行到 {}",
-                        "Imported {affected} rows into {}",
+                        "Imported into {} · Rows: {affected}",
                         preview.table
                     );
                     let _ = this.update(cx, |state, cx| {
@@ -282,7 +285,7 @@ impl Workspace {
         options: import::FileOptions,
         cx: &mut Context<Self>,
     ) {
-        if self.is_importing || self.is_running {
+        if self.is_importing || self.session.is_running {
             return;
         }
         if create {
@@ -309,7 +312,7 @@ impl Workspace {
         let mut bar = row().flex_wrap().gap_2();
         let o = &settings.options;
         let format = settings.format;
-        let busy = self.is_importing || self.is_running;
+        let busy = self.is_importing || self.session.is_running;
         let control =
             |id: &'static str, title: String, items: Vec<(String, bool, import::FileOptions)>| {
                 let owner = cx.entity();
@@ -326,7 +329,7 @@ impl Workspace {
                             let path = path.clone();
                             let next = next.clone();
                             m = m.item(
-                                item(&owner, name.clone(), I::FileText, move |s, _, cx| {
+                                option_item(&owner, name.clone(), move |s, _, cx| {
                                     s.reload_import_file(create, path.clone(), next.clone(), cx)
                                 })
                                 .checked(*checked),
@@ -490,7 +493,7 @@ impl Workspace {
                         let Some(p) = s.import_preview.as_mut() else {
                             return;
                         };
-                        let Some(active) = s.active.as_ref() else {
+                        let Some(active) = s.session.active.as_ref() else {
                             return;
                         };
                         if s.is_importing {

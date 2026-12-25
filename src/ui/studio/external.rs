@@ -192,6 +192,7 @@ impl Studio {
         };
         self.handoff(cx, move |ws, w, cx| {
             if !ws
+                .session
                 .active
                 .as_ref()
                 .is_some_and(|a| !a.config.read_only && a.driver.supports_transactions())
@@ -321,8 +322,7 @@ impl Studio {
         }
         column().flex_1().min_h_0().child(scroll_body(body)).child(
             footer()
-                .child(caption(tr("读取源表后可预览数据和调整映射。")))
-                .child(div().flex_1())
+                .child(footer_note(tr("读取源表后可预览数据和调整映射。")))
                 .child(
                     action_btn("external-read", I::Plug, tr("连接并选择表"))
                         .disabled(busy)
@@ -406,13 +406,14 @@ impl Studio {
                     bar.child(
                         div()
                             .w(px(210.))
-                            .child(Input::new(&panel.filter).small().aria_label(tr("筛选源表"))),
+                            .child(text_field(&panel.filter).aria_label(tr("筛选源表"))),
                     ),
                 )
                 .child(scroll_body(list))
-                .child(footer().child(caption(tf!(
+                .child(footer().child(footer_note(tf!(
                     "匹配 {count} 项 · 单次最多 25 万行、800 万个单元格、256 MiB",
-                    "{count} matches · at most 250,000 rows, 8 million cells and 256 MiB at a time"
+                    "Matches: {count} · at most 250,000 rows, 8 million cells and 256 MiB at a \
+                     time"
                 ))));
         };
         let rows = batch.data.rows.len();
@@ -485,7 +486,7 @@ impl Studio {
                         if lock {
                             tr("目标连接为只读").into()
                         } else {
-                            tf!("{} · {rows} 行", "{} · {rows} rows", batch.table)
+                            tf!("{} · {rows} 行", "{} · Rows: {rows}", batch.table)
                         },
                     ))
                     .child(glyph(I::ArrowRight, 16.).text_color(muted()))

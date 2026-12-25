@@ -11,7 +11,7 @@ use crate::{
 
 impl Workspace {
     pub(super) fn analyze_editor(&self, cx: &mut Context<Self>) {
-        let Some(active) = &self.active else {
+        let Some(active) = &self.session.active else {
             return;
         };
         let kind = active.config.kind.clone();
@@ -45,7 +45,7 @@ impl Workspace {
             }
         }
         let tables = if !documents && active.driver.ensure_can_reopen().is_ok() {
-            self.completion_provider.uncached(&sql)
+            self.session.completion_provider.uncached(&sql)
         } else {
             vec![]
         };
@@ -75,7 +75,8 @@ impl Workspace {
             let valid = this
                 .update(cx, |s, cx| {
                     if s.input.as_ref() != Some(&input)
-                        || s.active
+                        || s.session
+                            .active
                             .as_ref()
                             .is_none_or(|a| !Arc::ptr_eq(&driver, &a.driver))
                         || input.read(cx).value().as_str() != sql
@@ -114,14 +115,11 @@ impl Workspace {
                 .await;
             if let Ok(schemas) = schemas {
                 let _ = this.update(cx, |s, _| {
-                    if s.active
-                        .as_ref()
-                        .is_some_and(|a| Arc::ptr_eq(&driver, &a.driver))
-                    {
-                        for schema in schemas {
-                            s.completion_provider.cache_schema(&schema);
+                    s.in_session(&driver, |s| {
+                        for schema in &schemas {
+                            s.session.completion_provider.cache_schema(schema);
                         }
-                    }
+                    });
                 });
             }
         })
@@ -133,7 +131,8 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (Some(editor), Some(active)) = (self.input.clone(), self.active.as_ref()) else {
+        let (Some(editor), Some(active)) = (self.input.clone(), self.session.active.as_ref())
+        else {
             return;
         };
         let state = editor.read(cx);

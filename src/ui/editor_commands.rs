@@ -92,7 +92,7 @@ impl Workspace {
         });
         *self.notice.lock() = tf!(
             "已选中 {count} 处匹配，可同时编辑",
-            "{count} matches selected. You can edit them together"
+            "Matches selected: {count}. You can edit them together"
         );
         cx.notify();
     }
@@ -159,7 +159,7 @@ impl Workspace {
             editor.replace_all(updated, window, cx);
             window.focus(&focus, cx);
         });
-        *self.notice.lock() = tf!("已替换 {count} 处匹配", "{count} matches replaced");
+        *self.notice.lock() = tf!("已替换 {count} 处匹配", "Matches replaced: {count}");
         cx.notify();
     }
 
@@ -212,7 +212,7 @@ impl Workspace {
             region.end
         };
         let sql = &text[start..end];
-        let kind = self.active.as_ref().map(|a| &a.config.kind);
+        let kind = self.session.active.as_ref().map(|a| &a.config.kind);
         let change = match kind.and_then(DatabaseKind::commands) {
             Some(commands) => commands.format(sql),
             None if minify => {
@@ -271,6 +271,7 @@ impl Workspace {
             (editor.value().to_string(), editor.cursor())
         };
         let kind = self
+            .session
             .active
             .as_ref()
             .map(|active| active.config.kind.clone())

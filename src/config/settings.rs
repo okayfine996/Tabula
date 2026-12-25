@@ -24,11 +24,25 @@ const DRAFT_LIMIT: u64 = 64 * MIB;
 static DRAFT_WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static SETTINGS_WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static DOCK_LAYOUT_WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+/// Controls how Tabula responds to the operating system's reduced-motion setting.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MotionPreference {
+    /// Follow the operating system's reduced-motion accessibility setting.
+    #[default]
+    System,
+    /// Keep transitions and springs active regardless of the OS setting.
+    Standard,
+    /// Reduce motion to instant state changes regardless of the OS setting.
+    Reduced,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
     pub light_theme: bool,
     pub follow_system: bool,
+    pub motion: MotionPreference,
     pub formatter_lowercase_keywords: bool,
     pub formatter_indent_width: u8,
     pub editor_font_size: u8,
@@ -57,6 +71,7 @@ impl Default for AppSettings {
         Self {
             light_theme: false,
             follow_system: true,
+            motion: MotionPreference::System,
             formatter_lowercase_keywords: false,
             formatter_indent_width: 2,
             editor_font_size: 14,
@@ -122,6 +137,7 @@ pub fn save_if_current(
     let mut current = load_for_edit()?;
     current.light_theme = settings.light_theme;
     current.follow_system = settings.follow_system;
+    current.motion = settings.motion;
     current.formatter_lowercase_keywords = settings.formatter_lowercase_keywords;
     current.formatter_indent_width = settings.formatter_indent_width;
     current.editor_font_size = settings.editor_font_size;

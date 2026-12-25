@@ -108,7 +108,7 @@ impl Studio {
                     let existing = page.slicers.iter().any(|s| s.field == field);
                     let title = tf!(
                         "{}  ·  {} 幅图",
-                        "{}  ·  {} charts",
+                        "{}  ·  Charts: {}",
                         short(&field, 30),
                         page.matches_field(&field)
                     );
@@ -236,7 +236,7 @@ impl Studio {
         for (key, n) in choices.iter().take(count) {
             let text = label(key);
             let chosen = slicer.selected.contains(key);
-            let title = tf!("{field} · {text} · {n} 行", "{field} · {text} · {n} rows");
+            let title = tf!("{field} · {text} · {n} 行", "{field} · {text} · Rows: {n}");
             let value = key.clone();
             let name = field.clone();
             let id = SharedString::from(format!("slicer-{}-{field}-{key:?}", field.len()));

@@ -53,18 +53,18 @@ impl DdlDesignerForm {
         Self {
             auto_increment: false,
             col_comment: mk(tr("字段注释（可选）"), w, cx),
-            fk_name: mk(tr("外键名称（如 fk_orders_user）"), w, cx),
-            fk_col: mk(tr("当前表字段（逗号分隔）"), w, cx),
-            fk_ref_table: mk(tr("引用目标表"), w, cx),
-            fk_ref_col: mk(tr("目标表字段（逗号分隔）"), w, cx),
+            fk_name: mk("fk_orders_customer", w, cx),
+            fk_col: mk("customer_id", w, cx),
+            fk_ref_table: mk("customers", w, cx),
+            fk_ref_col: mk("id", w, cx),
             fk_on_update: 0,
             fk_on_delete: 0,
-            check_name: mk(tr("约束名（如 chk_amount）"), w, cx),
-            check_expr: mk(tr("表达式（如 amount >= 0）"), w, cx),
+            check_name: mk("chk_amount", w, cx),
+            check_expr: mk("amount >= 0", w, cx),
             table_comment: mk(tr("表注释（可选）"), w, cx),
-            table_engine: mk(tr("引擎（如 InnoDB / MergeTree）"), w, cx),
-            table_charset: mk(tr("字符集（如 utf8mb4）"), w, cx),
-            table_collation: mk(tr("排序规则（如 utf8mb4_unicode_ci）"), w, cx),
+            table_engine: mk("InnoDB / MergeTree", w, cx),
+            table_charset: mk("utf8mb4", w, cx),
+            table_collation: mk("utf8mb4_unicode_ci", w, cx),
             suggest: Suggest::Idle,
         }
     }
@@ -123,6 +123,11 @@ pub(super) fn duplicate_table_sql(
     Ok(sql)
 }
 
+/// What the footer of the table designer says while there is nothing else to report.
+pub(super) fn draft_hint() -> &'static str {
+    tr("修改仅保存在草稿中，预览 SQL 后可执行。")
+}
+
 impl Workspace {
     pub(super) fn execute_table_action(&mut self, drop_table: bool, cx: &mut Context<Self>) {
         let Some(table) = self.selected_table.lock().clone() else {
@@ -146,15 +151,15 @@ impl Workspace {
         }
         if self.has_grid_drafts()
             || self.editing_cell.is_some()
-            || self.is_running
+            || self.session.is_running
             || self.is_importing
-            || self.export_cancel.is_some()
+            || self.session.export_cancel.is_some()
         {
             *self.notice.lock() = tr("请先完成当前操作，或处理暂存的修改").into();
             cx.notify();
             return;
         }
-        let Some(active) = self.active.as_ref() else {
+        let Some(active) = self.session.active.as_ref() else {
             return;
         };
         if active.config.read_only {
@@ -202,9 +207,13 @@ impl Workspace {
         }
         if self.has_grid_drafts()
             || self.editing_cell.is_some()
-            || self.is_running
+            || self.session.is_running
             || self.is_importing
-            || self.active.as_ref().is_none_or(|a| a.config.read_only)
+            || self
+                .session
+                .active
+                .as_ref()
+                .is_none_or(|a| a.config.read_only)
         {
             *self.notice.lock() = tr("请连接可写数据库并先处理当前修改").into();
             cx.notify();
@@ -219,6 +228,7 @@ impl Workspace {
         self.ddl_form.reset(window, cx);
         self.fields.ddl_type.update(cx, |i, cx| {
             let design = self
+                .session
                 .active
                 .as_ref()
                 .and_then(|a| a.config.kind.engine().design());
@@ -228,7 +238,7 @@ impl Workspace {
         self.fields
             .ddl_default
             .update(cx, |i, cx| i.set_value("", window, cx));
-        *self.notice.lock() = tr("修改仅保存在草稿中，预览 SQL 后可执行。").into();
+        *self.notice.lock() = draft_hint().into();
         self.ddl_new_table = new_table;
         self.ddl_draft_open = true;
         self.ddl_draft = TableDraft::default();
@@ -262,7 +272,7 @@ impl Workspace {
     }
 
     pub(super) fn apply_ddl_draft(&mut self, cx: &mut Context<Self>) {
-        if self.is_running || self.is_importing || self.export_cancel.is_some() {
+        if self.session.is_running || self.is_importing || self.session.export_cancel.is_some() {
             *self.notice.lock() = tr("请等待当前操作完成").into();
             cx.notify();
             return;
@@ -310,7 +320,12 @@ impl Workspace {
     }
 
     pub(super) fn ddl_preview(&self, cx: &App) -> anyhow::Result<String> {
-        let conn = &self.active.as_ref().context(tr("请先连接数据库"))?.config;
+        let conn = &self
+            .session
+            .active
+            .as_ref()
+            .context(tr("请先连接数据库"))?
+            .config;
         let table = self.fields.ddl_table.read(cx).value();
         let schema = self.design_schema(cx)?;
         self.ddl_draft.sql(
@@ -328,6 +343,7 @@ impl Workspace {
     pub(super) fn stage_field(&mut self, cx: &App) -> anyhow::Result<String> {
         let schema = self.design_schema(cx)?;
         let kind = &self
+            .session
             .active
             .as_ref()
             .context(tr("请先连接数据库"))?

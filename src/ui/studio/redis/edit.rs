@@ -211,14 +211,7 @@ impl Studio {
                     s.data_changed(name, cx)
                 } else {
                     let _ = s.owner.update(cx, |ws, cx| {
-                        if ws
-                            .active
-                            .as_ref()
-                            .is_some_and(|a| Arc::ptr_eq(&a.driver, &s.active.driver))
-                        {
-                            ws.reload_catalog(false, cx);
-                            cx.notify()
-                        }
+                        ws.in_session(&s.active.driver, |ws| ws.reload_catalog(false, cx));
                     });
                 }
                 if let Some(old) = current

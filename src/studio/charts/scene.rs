@@ -8,6 +8,8 @@ mod series;
 use axis::Scale;
 pub const WIDTH: f32 = 640.;
 pub const HEIGHT: f32 = 300.;
+/// The most groups that a heatmap draws.
+pub const MATRIX_ROWS: usize = 12;
 pub type Point = (f32, f32);
 #[derive(Clone, Copy, Debug)]
 pub enum Ink {
@@ -61,6 +63,8 @@ pub struct Path {
     pub stroke: f32,
     pub opacity: f32,
     pub datum: Option<Hit>,
+    /// The center of a marker. A renderer that stretches the scene keeps the marker round here.
+    pub center: Option<Point>,
 }
 pub struct Label {
     pub at: Point,
@@ -153,6 +157,7 @@ impl Scene {
             stroke,
             opacity,
             datum: datum.map(Hit::group),
+            center: None,
         });
     }
     fn area(&mut self, points: Vec<Point>, ink: Ink, opacity: f32, d: &Datum) {
@@ -202,6 +207,9 @@ impl Scene {
             opacity,
             d,
         );
+        if let Some(path) = self.paths.last_mut() {
+            path.center = Some(c);
+        }
     }
     fn legend(&mut self, data: &[Datum], share: bool) {
         let sum = data.iter().map(|d| d.value).sum::<f64>();
@@ -229,7 +237,7 @@ impl Scene {
         if data.len() > 10 {
             self.label(
                 (361., 285.),
-                tf!("另有 {} 组", "{} more groups", data.len() - 10),
+                tf!("另有 {} 组", "More groups: {}", data.len() - 10),
                 13.,
                 Label,
                 0.,
@@ -393,7 +401,13 @@ impl Scene {
                     0.,
                 );
                 if kind == Kind::Table {
-                    self.label((492., cy), tf!("{} 行", "{} rows", d.count), 14., Label, 1.)
+                    self.label(
+                        (492., cy),
+                        tf!("{} 行", "Rows: {}", d.count),
+                        14.,
+                        Label,
+                        1.,
+                    )
                 }
                 self.label((626., cy), tick(d.value), 15., Text, 1.);
             }
@@ -485,11 +499,7 @@ impl Scene {
             extent(data.iter().map(|d| d.value))
         };
         let axis = if kind == Kind::Pareto {
-            Scale {
-                low: 0.,
-                high,
-                steps: 4,
-            }
+            Scale::quarters(high)
         } else {
             Scale::new(low, high, true)
         };
@@ -667,7 +677,7 @@ impl Graph {
                 s.label((161., 174.), short(&peak.label, 23), 19., Text, 0.5);
                 s.label(
                     (161., 207.),
-                    tf!("首个分组 · {} 行", "First group · {} rows", peak.count),
+                    tf!("首个分组 · {} 行", "First group · Rows: {}", peak.count),
                     15.,
                     Label,
                     0.5,
@@ -722,6 +732,7 @@ mod hit_test_tests {
             stroke: 0.,
             opacity: 1.,
             datum: Some(Hit::group(3)),
+            center: None,
         });
         assert_eq!(s.datum_at((25., 35.)), Some(Hit::group(3)));
         assert_eq!(s.datum_at((200., 200.)), None);

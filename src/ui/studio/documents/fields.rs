@@ -175,16 +175,11 @@ impl Studio {
         let busy = self.busy.is_some();
         let remove = f.removing;
         footer()
-            .child(
-                caption(if confirm {
-                    tr("原文档变化时将取消写入")
-                } else {
-                    tr("支持扩展 JSON · 字符串需双引号")
-                })
-                .min_w_0()
-                .truncate(),
-            )
-            .child(div().flex_1())
+            .child(footer_note(if confirm {
+                tr("原文档变化时将取消写入")
+            } else {
+                tr("支持扩展 JSON · 字符串需双引号")
+            }))
             .when(!confirm && f.before.is_some(), |r| {
                 r.child(
                     tool("doc-remove-field", I::Trash, tr("移除…"))
@@ -267,8 +262,7 @@ impl Studio {
             Target::Path(p) => bar.child(cell(0., p.label()).font_semibold()),
             Target::New(state) => bar.child(
                 div().flex_1().min_w_0().child(
-                    Input::new(state)
-                        .small()
+                    text_field(state)
                         .aria_label(tr("新增字段名"))
                         .disabled(confirm),
                 ),

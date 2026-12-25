@@ -25,7 +25,7 @@ impl Workspace {
         else {
             return;
         };
-        if self.running_editor == Some(tab.state.entity_id()) {
+        if self.session.running_editor == Some(tab.state.entity_id()) {
             return;
         }
         let mut results = tab.results.lock();
@@ -97,7 +97,7 @@ impl Workspace {
         cx: &Context<Self>,
     ) -> AnyElement {
         let enabled = self.input.as_ref() == Some(&tab.state)
-            && self.running_editor != Some(tab.state.entity_id());
+            && self.session.running_editor != Some(tab.state.entity_id());
         let pins = &tab.presentation.pins;
         if pins.is_empty() {
             return icon_btn("pin-result", I::Pin, tr("固定当前结果 · 本次会话有效"))
@@ -111,7 +111,7 @@ impl Workspace {
             .map(|(i, p)| {
                 tf!(
                     "固定 {} · {} 行 · {}",
-                    "Pinned {} · {} rows · {}",
+                    "Pinned {} · Rows: {} · {}",
                     i + 1,
                     p.set.rows.len(),
                     p.stamp
@@ -156,7 +156,7 @@ impl Workspace {
             }
             for (i, label) in labels.iter().enumerate() {
                 menu = menu.item(
-                    item(&owner, label.clone(), I::Table2, move |s, _, cx| {
+                    option_item(&owner, label.clone(), move |s, _, cx| {
                         s.select_result(live + i, cx)
                     })
                     .checked(selected == Some(i)),

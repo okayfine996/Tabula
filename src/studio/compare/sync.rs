@@ -76,7 +76,7 @@ impl Step {
         match &self.change {
             Change::Table(fields) => tf!(
                 "新建表 {} · {} 个字段",
-                "Create table {} · {} columns",
+                "Create table {} · Columns: {}",
                 self.table,
                 fields.len()
             ),

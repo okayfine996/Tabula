@@ -71,7 +71,7 @@ impl Fields {
         };
         Self {
             uri: input(tr("粘贴数据库 URI"), "", true),
-            connection_environment: input("Local / Development / Staging / Production", "", false),
+            connection_environment: input(tr("本地 / 开发 / 预发布 / 生产"), "", false),
             connection_name: input(tr("连接名称"), "", false),
             connection_host: input("localhost", "", false),
             connection_port: input(tr("默认"), "", false),
