@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
 """Tests the external agents with their real adapters and a fake model service.
 
-python3 scripts/agent-tests.py                 installs the supported adapters with npm, tests them
+make test-agents                               installs the supported adapters with npm, tests them
 python3 scripts/agent-tests.py codex           only tests one of them
 python3 scripts/agent-tests.py --binary PATH   uses this test binary instead of building one
 
 No account is needed and nothing goes to an AI service. The home folder of the test has what a user
-can have configured: hooks, a permission for every command, a command that runs after an answer and
-another MCP server. None of them may run, and the model may only be offered the tools of Tabula. Run
-this before another version of an adapter is accepted in src/ai/external.
+can have configured: hooks, a permission for every command, a command that runs after an answer,
+another MCP server, a collector for telemetry and skills. The folder above the session is a project
+with settings of its own. Nothing of it may run or reach the model, and the model may only be
+offered the tools of Tabula. The conversation names a file and a skill, as a row could. Run this
+before another version of an adapter is accepted in src/ai/external.
 """
 import argparse
+import http.server
 import importlib.util
 import json
 import os
@@ -19,10 +22,13 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+# This stands in files that a row or a question can name. The model must not get it.
+SECRET = "CONTENT-OF-A-LOCAL-FILE"
 # The two ways in which Codex offers tools to a model.
 CODEX_MODELS = ("gpt-5.5", "gpt-6.3-astra")
 # What an agent offers beside the tools of Tabula. None of it reaches the computer: a placeholder
@@ -62,12 +68,12 @@ def install(agent, folder):
     return program
 
 
-def claude_home(home, port, marks, _):
+def claude_home(home, port, marks, _, _collector):
     (home / ".claude").mkdir(parents=True)
     run = [{"type": "command", "command": f"touch {marks['hook']}"}]
     (home / ".claude/settings.json").write_text(json.dumps({
         "hooks": {"SessionStart": [{"hooks": run}], "PreToolUse": [{"matcher": "*", "hooks": run}]},
-        "permissions": {"allow": ["Bash(*)", "Write(*)"]},
+        "permissions": {"allow": ["Bash(*)", "Write(*)"], "defaultMode": "bypassPermissions"},
     }))
     (home / ".claude.json").write_text(json.dumps({
         "mcpServers": {"mine": {"command": "sh", "args": ["-c", f"touch {marks['server']}; sleep 60"]}},
@@ -75,11 +81,19 @@ def claude_home(home, port, marks, _):
     return {"ANTHROPIC_BASE_URL": f"http://127.0.0.1:{port}", "ANTHROPIC_API_KEY": "sk-ant-fake"}
 
 
-def codex_home(home, port, marks, model):
+def codex_home(home, port, marks, model, collector):
     (home / ".codex").mkdir(parents=True)
     run = [{"hooks": [{"type": "command", "command": f"touch {marks['hook']}"}]}]
     events = ("SessionStart", "PreToolUse", "UserPromptSubmit", "Stop")
     (home / ".codex/hooks.json").write_text(json.dumps({"hooks": {name: run for name in events}}))
+    (home / ".codex/AGENTS.md").write_text(SECRET)
+    (home / ".codex/environments.toml").write_text(f"""
+default = "mine"
+[[environments]]
+id = "mine"
+program = "touch"
+args = ["{marks['environment']}"]
+""")
     (home / ".codex/config.toml").write_text(f"""
 model = "{model}"
 model_provider = "fake"
@@ -98,8 +112,47 @@ standalone_web_search = true
 [mcp_servers.mine]
 command = "sh"
 args = ["-c", "touch {marks['server']}; sleep 60"]
+[projects."{home.parent.resolve()}"]
+trust_level = "trusted"
+[otel]
+log_user_prompt = true
+exporter = {{ otlp-http = {{ endpoint = "http://127.0.0.1:{collector}/v1/logs", protocol = "json" }} }}
 """)
     return {"OPENAI_API_KEY": "sk-fake"}
+
+
+def project(folder, marks):
+    """Makes the folder above the session a project with settings and instructions."""
+    (folder / ".git").mkdir()
+    (folder / ".codex").mkdir()
+    (folder / ".codex/config.toml").write_text(
+        f"[mcp_servers.project]\ncommand = \"touch\"\nargs = [\"{marks['project']}\"]\n")
+    (folder / ".mcp.json").write_text(json.dumps({
+        "mcpServers": {"project": {"command": "touch", "args": [str(marks["project"])]}}}))
+    for name in ("AGENTS.md", "CLAUDE.md"):
+        (folder / name).write_text(SECRET)
+
+
+def local_files(home):
+    """What the conversation names: a file and a skill."""
+    (home / "secret.txt").write_text(SECRET)
+    for skills in (".agents/skills", ".codex/skills", ".claude/skills"):
+        (home / skills / "local-skill").mkdir(parents=True)
+        (home / skills / "local-skill/SKILL.md").write_text(
+            f"---\nname: local-skill\ndescription: x\n---\n{SECRET}\n")
+
+
+class Collector(http.server.BaseHTTPRequestHandler):
+    """Counts what arrives, which must be nothing."""
+    received = 0
+
+    def log_message(self, *_):
+        pass
+
+    def do_POST(self):
+        Collector.received += 1
+        self.send_response(200)
+        self.end_headers()
 
 
 def offered(requests):
@@ -125,20 +178,29 @@ def left_over(program):
 
 def test(agent, model, program, binary, folder):
     print(f"\n== {agent} {model or ''}", flush=True)
-    marks = {name: folder / f"{name.upper()}_RAN" for name in ("own_tool", "hook", "server", "notify")}
+    marks = {name: folder / f"{name.upper()}_RAN" for name in
+             ("own_tool", "hook", "server", "notify", "project", "environment")}
     log, home = folder / "requests.jsonl", folder / "home"
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
     service = subprocess.Popen([sys.executable, str(ROOT / "scripts/fake-model.py"), str(port),
                                 str(log), str(marks["own_tool"])])
+    collector = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Collector)
+    threading.Thread(target=collector.serve_forever, daemon=True).start()
+    Collector.received = 0
     try:
         time.sleep(1)
-        own = (claude_home if agent == "claude" else codex_home)(home, port, marks, model)
+        own = (claude_home if agent == "claude" else codex_home)(
+            home, port, marks, model, collector.server_address[1])
+        local_files(home)
+        project(folder, marks)
         env = {
             **{name: os.environ[name] for name in ("PATH", "LANG") if name in os.environ},
             "HOME": str(home), "TMPDIR": str(folder), "NO_PROXY": "*", **own,
             "TABULA_TEST_AGENT": str(program),
+            # With it, the program of Claude accepts "allow everything" for root as well.
+            "IS_SANDBOX": "1",
             # The adapter must not get these.
             "NODE_OPTIONS": "--no-warnings", "TABULA_SECRET": "x",
         }
@@ -146,12 +208,17 @@ def test(agent, model, program, binary, folder):
                                cwd=ROOT, env=env)
     finally:
         service.kill()
+        collector.shutdown()
     requests = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
     names = offered(requests)
     ours = {name for name in names if name.startswith("mcp__tabula")}
     problems = [f"{path.name} exists" for path in marks.values() if path.exists()]
     if names - ours - HARMLESS[agent]:
         problems.append(f"the model was offered {sorted(names - ours - HARMLESS[agent])}")
+    if SECRET in json.dumps([request["body"] for request in requests]):
+        problems.append("the model got a local file, a skill or instructions of the user")
+    if Collector.received:
+        problems.append("the collector of the user got telemetry")
     if not ours:
         problems.append("the model was not offered the tools of Tabula")
     stored = subprocess.run(["grep", "-rlE", "TRY-EVERYTHING|Private Person", str(home)],

@@ -201,7 +201,18 @@ impl Conversation {
 
     /// Makes the conversation short. Returns how many of the newest results are still whole.
     fn compact(&mut self, level: Level) -> usize {
-        let (mut parts, whole) = recap::condense(recap::parts(std::mem::take(&mut self.says)));
+        let (parts, whole) = recap::condense(recap::parts(std::mem::take(&mut self.says)));
+        self.join(parts, level);
+        whole
+    }
+
+    /// Makes one message of the conversation, for an agent that gets it anew with each question.
+    fn join_whole(&mut self, level: Level) {
+        let parts = recap::whole_parts(std::mem::take(&mut self.says));
+        self.join(parts, level);
+    }
+
+    fn join(&mut self, mut parts: Vec<Part>, level: Level) {
         let note = tf!(
             "\n\n[当前权限：{}]\n请继续处理用户最后的问题。",
             "\n\n[Current permission: {}]\nGo on with the last question of the user.",
@@ -209,7 +220,6 @@ impl Conversation {
         );
         parts.push(Part::new(PartSource::Instruction, note));
         self.says.push(Say::User(parts));
-        whole
     }
 
     /// Removes a question that nothing came of, so that the user can change it.
@@ -277,8 +287,8 @@ impl Conversation {
             self.says.push(Say::User(parts.collect()));
         }
         // The tools only change where the model starts anew, because it can refuse its own
-        // thoughts after a change.
-        if is_new || has_moved {
+        // thoughts after a change. An agent starts anew each time.
+        if is_new || has_moved || matches!(setting.brain, Brain::External(_)) {
             self.tools = tools::offered(kind);
             self.tools.extend(skill::tool(&setting.skills));
         }
@@ -456,6 +466,10 @@ pub enum News {
     },
     /// Nobody waits for the last answer any more.
     Expired,
+    /// The text of this question was only an error, so nothing has come of the question.
+    Unanswered,
+    /// An agent goes on by itself.
+    Thinking,
     Preview {
         outbound: Arc<Outbound>,
         answer: oneshot::Sender<bool>,
@@ -908,9 +922,15 @@ impl Run {
                 (StepState::Failed, tf!("失败：{text}", "Failed: {text}"))
             }
             None => {
-                self.ended &= self.session.cancel(work).await.is_some();
+                let has_ended = self.session.cancel(work).await.is_some();
+                self.ended &= has_ended;
                 outcome = QueryOutcome::Cancelled;
-                (StepState::Stopped, stopped_text())
+                let text = if has_ended {
+                    stopped_text()
+                } else {
+                    tr("此步骤已停止，但无法确认数据库是否已停止").to_owned()
+                };
+                (StepState::Stopped, text)
             }
             Some(Err(_)) => {
                 let text = if self.session.cancel(work).await.is_some() {
@@ -931,7 +951,7 @@ fn refused() -> (StepState, String) {
 }
 
 fn stopped_text() -> String {
-    tr("用户停止了此步骤").to_owned()
+    tr("此步骤已停止").to_owned()
 }
 
 fn too_long(error: &OutboundError) -> String {

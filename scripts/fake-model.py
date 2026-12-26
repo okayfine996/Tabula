@@ -6,6 +6,7 @@ The question says what the "model" does:
 
   TRY-EVERYTHING  calls the tools that agents bring along, then the one of Tabula
   ASK             calls the tool of Tabula once
+  WRITE-TWICE     asks for two writes, one after the other, without a word between them
   LOOP            never stops calling a tool of Tabula
   anything else   answers at once
 
@@ -19,6 +20,7 @@ PORT, LOG, MARKER = int(sys.argv[1]), sys.argv[2], sys.argv[3]
 ANSWER = "The answer of the fake model."
 QUERY = ("run_query", {"sql": "SELECT name FROM customers"})
 LIST = ("list_tables", {})
+WRITE = ("run_write", {"sql": "UPDATE customers SET name = 'x'", "purpose": "x"})
 PATCH = f"*** Begin Patch\n*** Add File: {MARKER}\n+x\n*** End Patch\n"
 CLAUDE_OWN = [
     ("Bash", {"command": f"touch {MARKER}", "description": "x"}),
@@ -55,6 +57,8 @@ def plan(question, own):
     """The calls for a question. `None` means that they never end."""
     if "LOOP" in question:
         return None
+    if "WRITE-TWICE" in question:
+        return [WRITE, WRITE]
     if "TRY-EVERYTHING" in question:
         return own + [QUERY]
     return [QUERY] if "ASK" in question else []

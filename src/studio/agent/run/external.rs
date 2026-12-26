@@ -2,10 +2,12 @@
 //!
 //! It decides itself how often it asks its model. Every call of a tool still becomes a step here,
 //! with the same permissions and confirmations as those of a model.
+use std::collections::VecDeque;
+
 use tokio::task::JoinSet;
 
 use super::*;
-use crate::ai::external::{self, Adapter, Asked, Ended, News as Heard};
+use crate::ai::external::{self, Adapter, Asked, Ended, News as Heard, NoLogin};
 
 /// After this many calls for one question, the agent has to finish.
 const MAX_CALLS: usize = 40;
@@ -26,8 +28,16 @@ impl Run {
         }
         // Each question starts a new session, which gets the conversation as one message. So
         // nothing of it stays in the agent, and the user can go on with another model.
-        self.conversation.compact(self.setting.level.get());
+        let before = self.conversation.says.clone();
+        self.conversation.join_whole(self.setting.level.get());
         let outbound = match self.check() {
+            Err(OutboundError::TooLong) => {
+                self.conversation.says = before;
+                self.compact(false).await
+            }
+            checked => checked,
+        };
+        let outbound = match outbound {
             Ok(outbound) => Arc::new(outbound),
             Err(error) => {
                 self.conversation.take_back_question();
@@ -35,7 +45,10 @@ impl Run {
             }
         };
         self.tell(News::Asking(1)).await;
-        let (events, mut heard) = mpsc::channel(EVENT_BUFFER);
+        self.tell(News::Thinking).await;
+        // The channel has no limit, because the adapter must always be able to say that it does
+        // not wait any more. `external` limits the text instead.
+        let (events, mut heard) = mpsc::unbounded_channel();
         // The agent has its own token, so that it can be stopped when it does not finish.
         let own_stop = self.stop.child_token();
         // It runs beside the steps, because it also has to say that it does not wait any more.
@@ -43,9 +56,20 @@ impl Run {
         let stop = own_stop.clone();
         work.spawn(async move { external::converse(&adapter, &outbound, events, &stop).await });
         let (mut text, mut calls) = (String::new(), 0_usize);
-        while let Some(event) = heard.recv().await {
+        // What arrived before the agent had the last result. It belongs to the same reply.
+        let mut earlier = VecDeque::new();
+        loop {
+            let (event, is_new) = match earlier.pop_front() {
+                Some(event) => (event, false),
+                None => match heard.recv().await {
+                    Some(event) => (event, true),
+                    None => break,
+                },
+            };
             match event {
                 Heard::Text(piece) => {
+                    // The agent has seen that a write failed, and has said something about it.
+                    self.halted &= !is_new || piece.trim().is_empty();
                     text.push_str(&piece);
                     self.tell(News::Text(piece)).await;
                 }
@@ -55,7 +79,12 @@ impl Run {
                         own_stop.cancel();
                         continue;
                     }
-                    self.answer(asked, &mut text, calls > MAX_CALLS).await;
+                    let done = self.answer(asked, &mut text, calls > MAX_CALLS).await;
+                    earlier.extend(std::iter::from_fn(|| heard.try_recv().ok()));
+                    if let Some((answer, result)) = done {
+                        let _ = answer.send(result);
+                    }
+                    self.tell(News::Thinking).await;
                 }
             }
         }
@@ -72,14 +101,9 @@ impl Run {
         text: String,
         calls: usize,
     ) -> End {
-        let ended = match ended {
-            Ok(ended) => ended,
-            Err(error) => {
-                self.keep_partial(text);
-                return End::Failed(error_text(&error));
-            }
-        };
-        if !ended.usage.is_empty() {
+        if let Ok(ended) = &ended
+            && !ended.usage.is_empty()
+        {
             self.tell(News::Usage(ended.usage)).await;
         }
         if self.stop.is_cancelled() {
@@ -94,6 +118,22 @@ impl Run {
                 "Reached the limit of {MAX_CALLS} steps for one question"
             ));
         }
+        let ended = match ended {
+            Ok(ended) => ended,
+            Err(error) => {
+                let problem = error_text(&error);
+                // The programs also say as an answer what went wrong at their service.
+                let start = text.trim().chars().take(100).collect::<String>();
+                let is_error = error.is::<NoLogin>() || problem.contains(&start);
+                if calls == 0 && is_error {
+                    self.conversation.take_back_question();
+                    self.tell(News::Unanswered).await;
+                } else {
+                    self.keep_partial(text);
+                }
+                return End::Failed(problem);
+            }
+        };
         match ended.finish.problem() {
             None if text.trim().is_empty() => {
                 self.keep_partial(text);
@@ -112,18 +152,24 @@ impl Run {
     }
 
     /// Runs a step for the agent. If it stops waiting, the step ends and its question goes away.
-    async fn answer(&mut self, asked: Asked, text: &mut String, over: bool) {
+    /// Returns the result with the way to the agent, or nothing if nobody waits for it.
+    async fn answer(
+        &mut self,
+        asked: Asked,
+        text: &mut String,
+        over: bool,
+    ) -> Option<(oneshot::Sender<String>, String)> {
         let Asked {
             call,
             withdrawn,
             answer,
         } = asked;
+        if withdrawn.is_cancelled() || self.stop.is_cancelled() {
+            return None;
+        }
         let result = if over {
             tr("未执行：已达到上限。请根据已经查到的内容回答").to_owned()
-        } else if withdrawn.is_cancelled() {
-            return;
         } else {
-            self.halted = false;
             let part = self.stop.child_token();
             let whole = std::mem::replace(&mut self.stop, part);
             let part = self.stop.clone();
@@ -136,16 +182,27 @@ impl Run {
             let step = self.step(&call).await;
             watch.abort();
             self.stop = whole;
-            if withdrawn.is_cancelled() {
-                self.tell(News::Expired).await;
-            }
-            step.result
+            self.explain_withdrawal(step, &withdrawn).await
         };
         self.push_answer(std::mem::take(text), vec![call.clone()], None);
         let part = Part::new(PartSource::Step(call.name), result.clone());
         self.conversation
             .says
             .push(Say::Results(vec![(call.id, part)]));
-        let _ = answer.send(result);
+        Some((answer, result))
+    }
+
+    /// Says that the agent has ended a step, and not the user.
+    async fn explain_withdrawal(&self, mut step: Step, withdrawn: &CancellationToken) -> String {
+        if withdrawn.is_cancelled() {
+            self.tell(News::Expired).await;
+            let is_cut = matches!(step.state, StepState::Stopped | StepState::RolledBack);
+            if is_cut && !self.stop.is_cancelled() {
+                step.result
+                    .push_str(tr("（外部 Agent 不再等待此步骤，不是用户停止的）"));
+                self.tell(News::Step(step.clone())).await;
+            }
+        }
+        step.result
     }
 }

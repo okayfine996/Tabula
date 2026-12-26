@@ -23,18 +23,39 @@ pub(super) fn question(text: impl Into<String>) -> Part {
 }
 
 pub(super) fn answer(text: &str) -> Part {
-    let text = shorten(text, MAX_ANSWER);
+    whole_answer(&shorten(text, MAX_ANSWER))
+}
+
+fn whole_answer(text: &str) -> Part {
     Part::new(PartSource::History(1), text).after(tr("\n\n你的回答：\n"))
 }
 
 pub(super) fn step(tool: String, request: &str, result: &str) -> Part {
-    let request = shorten(request, MAX_ARGUMENTS).replace('\n', " ");
+    whole_step(tool, &shorten(request, MAX_ARGUMENTS), result)
+}
+
+fn whole_step(tool: String, request: &str, result: &str) -> Part {
+    // The first line stays if the result goes.
+    let request = request.replace('\n', " ");
     Part::new(PartSource::Step(tool), format!("{request}\n{result}"))
         .after(tr("\n\n工具的请求和结果：\n"))
 }
 
-/// The parts of a conversation without the notes of the app.
+/// The parts of a conversation without the notes of the app. Answers and requests are shortened.
 pub(super) fn parts(says: Vec<Say>) -> Vec<Part> {
+    fold(says, answer, step)
+}
+
+/// The same with nothing shortened.
+pub(super) fn whole_parts(says: Vec<Say>) -> Vec<Part> {
+    fold(says, whole_answer, whole_step)
+}
+
+fn fold(
+    says: Vec<Say>,
+    answer: impl Fn(&str) -> Part,
+    step: impl Fn(String, &str, &str) -> Part,
+) -> Vec<Part> {
     let mut parts = Vec::new();
     let mut asked = Vec::new();
     for say in says {
@@ -126,6 +147,21 @@ pub(super) fn condense(parts: Vec<Part>) -> (Vec<Part>, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_should_join_a_conversation_without_shortening_it() {
+        let says = vec![
+            Say::User(vec![question("first")]),
+            Say::Assistant {
+                text: vec![Part::new(PartSource::History(2), "a".repeat(5_000))],
+                calls: Vec::new(),
+                original: None,
+            },
+        ];
+        let length = |parts: &[Part]| parts.last().map(|part| part.text().len());
+        assert_eq!(length(&whole_parts(says.clone())), Some(5_000));
+        assert!(length(&parts(says)).is_some_and(|length| length < 2_500));
+    }
 
     #[test]
     fn test_should_keep_everything_that_came_with_the_last_question() {

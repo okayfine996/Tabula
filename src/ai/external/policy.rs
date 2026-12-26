@@ -49,6 +49,15 @@ pub(super) async fn refuse_copy(who: &str, file: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The agent runs in another folder, so a relative one would mean something else there.
+///
+/// # Errors
+/// Returns an error for a relative folder.
+pub(super) fn absolute(who: &str, folder: PathBuf) -> Result<PathBuf> {
+    ensure!(folder.is_absolute(), unclear(who, &folder));
+    Ok(folder)
+}
+
 /// Where macOS keeps the profile of an app.
 pub(super) fn profiles(name: &str) -> Vec<PathBuf> {
     if !cfg!(target_os = "macos") {

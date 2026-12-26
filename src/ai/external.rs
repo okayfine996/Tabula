@@ -18,13 +18,12 @@
 mod claude;
 mod codex;
 mod policy;
+mod process;
+mod tools;
 
 use std::{
-    collections::BTreeMap,
-    env,
-    ffi::{OsStr, OsString},
+    ffi::OsString,
     path::{Path, PathBuf},
-    process::Stdio,
     sync::Arc,
     time::Duration,
 };
@@ -37,35 +36,33 @@ use agent_client_protocol::{
         ConnectionTo,
         schema::{
             CancelNotification, ContentBlock, ImageContent, InitializeRequest, InitializeResponse,
-            McpServer, McpServerAcp, MessageMcpNotification, MessageMcpRequest, MessageMcpResponse,
-            NewSessionRequest, PromptRequest, PromptResponse, RequestPermissionOutcome,
-            RequestPermissionRequest, RequestPermissionResponse, SessionNotification,
-            SessionUpdate, StopReason, SystemPrompt, TextContent,
+            McpServer, McpServerAcp, MessageMcpRequest, NewSessionRequest, PromptRequest,
+            PromptResponse, RequestPermissionOutcome, RequestPermissionRequest,
+            RequestPermissionResponse, SessionNotification, SessionUpdate, SetSessionModeRequest,
+            StopReason, SystemPrompt, TextContent,
         },
     },
 };
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Result, anyhow, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
-use tempfile::TempDir;
+use thiserror::Error;
 use tokio::{
-    fs,
-    io::{AsyncBufReadExt, BufReader},
-    process::{Child, ChildStderr, Command},
     sync::{mpsc, oneshot},
-    time::{Instant, interval_at, sleep_until, timeout},
+    time::{sleep, timeout},
 };
 use tokio_util::{
     compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt},
     sync::CancellationToken,
 };
 
+use self::{
+    process::{Running, clean},
+    tools::{Meter, Tools},
+};
 use super::{
-    Call, Finish, Item, Outbound, Part, PartSource, Say, Tool,
-    journal::{self, Usage},
-    outbound::contains_credential,
+    Call, Finish, Item, Outbound, Tool,
+    journal::{self, Later, Usage},
 };
 use crate::i18n::{tf, tr};
 
@@ -74,46 +71,8 @@ const SERVER: &str = "tabula";
 const START_WAIT: Duration = Duration::from_secs(60);
 /// How long the agent has to end after the user has stopped it.
 const STOP_WAIT: Duration = Duration::from_secs(5);
-/// A call that waits for the user has to show signs of life.
-const PROGRESS: Duration = Duration::from_secs(15);
 /// The longest wait for the user, for the clock of the agent.
 const TOOL_WAIT: &str = "900000";
-const MAX_ARGUMENTS: usize = 64 * 1024;
-const MAX_COMPLAINT: usize = 300;
-
-/// What an adapter may inherit, beside the login of its vendor. A variable that runs code, such as
-/// `NODE_OPTIONS`, is not here.
-const INHERITED: [&str; 29] = [
-    "PATH",
-    "HOME",
-    "USER",
-    "LOGNAME",
-    "SHELL",
-    "LANG",
-    "LC_ALL",
-    "TZ",
-    "TMPDIR",
-    "TEMP",
-    "TMP",
-    "XDG_CONFIG_HOME",
-    "XDG_RUNTIME_DIR",
-    "DBUS_SESSION_BUS_ADDRESS",
-    "USERPROFILE",
-    "APPDATA",
-    "LOCALAPPDATA",
-    "PROGRAMDATA",
-    "SYSTEMROOT",
-    "COMSPEC",
-    "PATHEXT",
-    "HTTP_PROXY",
-    "HTTPS_PROXY",
-    "NO_PROXY",
-    "http_proxy",
-    "https_proxy",
-    "no_proxy",
-    "SSL_CERT_FILE",
-    "NODE_EXTRA_CA_CERTS",
-];
 
 /// The agents that can run a conversation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -122,6 +81,11 @@ pub enum Kind {
     Claude,
     Codex,
 }
+
+/// The agent has no login that it may use.
+#[derive(Clone, Copy, Debug, Error)]
+#[error("{0}")]
+pub struct NoLogin(&'static str);
 
 impl Kind {
     pub const ALL: [Self; 2] = [Self::Claude, Self::Codex];
@@ -140,6 +104,15 @@ impl Kind {
             Self::Claude => claude::PACKAGE,
             Self::Codex => codex::PACKAGE,
         }
+    }
+
+    /// The name in the settings, which does not depend on the language.
+    pub fn key(self) -> &'static str {
+        self.program()
+    }
+
+    pub fn by_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.key() == key)
     }
 
     /// The command that installs the tested version.
@@ -185,10 +158,23 @@ impl Kind {
     }
 
     /// The part of the policy that can arrive while the agent starts.
-    async fn check_late_policy(self) -> Result<()> {
+    async fn check_late_policy(self, folder: &Path) -> Result<()> {
         match self {
             Self::Claude => claude::check_late_policy().await,
-            Self::Codex => codex::check_late_policy().await,
+            Self::Codex => codex::check_late_policy(folder).await,
+        }
+    }
+
+    /// Prepares the folder of a session. Returns the variables that name what is in it.
+    async fn prepare(
+        self,
+        adapter: &Adapter,
+        folder: &Path,
+    ) -> Result<Vec<(&'static str, OsString)>> {
+        match self {
+            // On Linux, it would leave a folder for every question behind.
+            Self::Claude => Ok(vec![("XDG_CACHE_HOME", folder.join("cache").into())]),
+            Self::Codex => codex::prepare(adapter, folder).await,
         }
     }
 
@@ -207,13 +193,23 @@ impl Kind {
         }
     }
 
+    /// The mode in which the agent asks before it uses a tool that is not ours. Without this,
+    /// the settings of the user decide, which can allow everything.
+    fn mode(self) -> Option<&'static str> {
+        match self {
+            Self::Claude => Some("default"),
+            // A variable of the adapter says it.
+            Self::Codex => None,
+        }
+    }
+
     fn no_login(self) -> &'static str {
         match self {
             Self::Claude => tr(
-                "Claude 没有可用的登录。请在终端中为它设置 API 密钥。Tabula 不能使用 \
-                 Free、Pro、Max 或 Team 订阅",
+                "Claude 没有可用的登录，或登录被拒绝。请在终端中检查它的 API 密钥。Tabula \
+                 不能使用 Free、Pro、Max 或 Team 订阅",
             ),
-            Self::Codex => tr("Codex 没有登录。请在终端中运行：codex-acp login"),
+            Self::Codex => tr("Codex 没有登录，或登录被拒绝。请在终端中运行：codex-acp login"),
         }
     }
 }
@@ -248,175 +244,11 @@ pub struct Ended {
     pub usage: Usage,
 }
 
-impl Ended {
-    fn stopped() -> Self {
+impl From<Finish> for Ended {
+    fn from(finish: Finish) -> Self {
         Self {
-            finish: Finish::Stopped,
+            finish,
             usage: Usage::default(),
-        }
-    }
-}
-
-impl Adapter {
-    /// Finds the adapter where `chosen` says, or in the usual folders. This blocks.
-    pub fn find(kind: Kind, chosen: Option<&Path>) -> Option<Self> {
-        let program = match chosen {
-            Some(chosen) => chosen.is_file().then(|| chosen.to_owned()),
-            None => folders().into_iter().find_map(|folder| {
-                let names = if cfg!(windows) {
-                    vec![
-                        format!("{}.cmd", kind.program()),
-                        format!("{}.exe", kind.program()),
-                    ]
-                } else {
-                    vec![kind.program().to_owned()]
-                };
-                let files = names.into_iter().map(|name| folder.join(name));
-                files.into_iter().find(|file| file.is_file())
-            }),
-        }?;
-        Some(Self { kind, program })
-    }
-
-    /// What the records and the agreements call it.
-    pub fn label(&self) -> String {
-        self.kind.name().to_owned()
-    }
-
-    fn command(&self, folder: &Path) -> Command {
-        let mut command = Command::new(&self.program);
-        command
-            .args(self.kind.arguments())
-            .current_dir(folder)
-            .env_clear()
-            .envs(inherited(self.kind, env::vars_os()))
-            .env("PATH", path(&self.program))
-            .envs(self.kind.variables().iter().copied())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        command
-    }
-}
-
-fn inherited(
-    kind: Kind,
-    all: impl Iterator<Item = (OsString, OsString)>,
-) -> BTreeMap<OsString, OsString> {
-    let is_known = |name: &OsStr| {
-        INHERITED.iter().chain(kind.inherited()).any(|known| {
-            if cfg!(windows) {
-                name.eq_ignore_ascii_case(known)
-            } else {
-                name == *known
-            }
-        })
-    };
-    all.filter(|(name, _)| is_known(name)).collect()
-}
-
-/// The folders with programs. An app that was not started from a terminal often only knows those
-/// of the system.
-fn folders() -> Vec<PathBuf> {
-    let mut folders = env::var_os("PATH")
-        .map(|path| env::split_paths(&path).collect::<Vec<_>>())
-        .unwrap_or_default();
-    folders.extend(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from));
-    if let Some(home) = directories::BaseDirs::new() {
-        let own = [".local/bin", ".npm-global/bin", ".volta/bin", ".bun/bin"];
-        folders.extend(own.map(|folder| home.home_dir().join(folder)));
-        folders.push(home.data_dir().join("npm"));
-    }
-    // A relative folder would depend on where the app was started.
-    folders.retain(|folder| folder.is_absolute());
-    folders
-}
-
-/// The adapter is a script, and what runs it is usually in the same folder.
-fn path(program: &Path) -> OsString {
-    let own = program.parent().map(Path::to_owned);
-    let all = own.into_iter().chain(folders());
-    env::join_paths(all).unwrap_or_else(|_| env::var_os("PATH").unwrap_or_default())
-}
-
-fn cannot_start(adapter: &Adapter) -> String {
-    tf!(
-        "无法启动 {}",
-        "{} cannot be started",
-        adapter.program.display()
-    )
-}
-
-/// A running adapter with its folder, which goes when it ends.
-struct Running {
-    child: Child,
-    /// Where the agent works. It is empty.
-    work: PathBuf,
-    _folder: TempDir,
-    complaint: Arc<Mutex<String>>,
-    kind: Kind,
-}
-
-impl Running {
-    async fn start(adapter: &Adapter) -> Result<Self> {
-        let folder = tempfile::tempdir().context(tr("无法创建临时目录"))?;
-        let work = folder.path().join("work");
-        fs::create_dir(&work)
-            .await
-            .context(tr("无法创建临时目录"))?;
-        let mut command = adapter.command(&work);
-        if adapter.kind == Kind::Codex {
-            let (name, settings) = codex::settings(adapter, folder.path()).await?;
-            command.env(name, settings);
-        }
-        let mut child = command.spawn().with_context(|| cannot_start(adapter))?;
-        let complaint = Arc::new(Mutex::new(String::new()));
-        if let Some(errors) = child.stderr.take() {
-            tokio::spawn(listen(errors, complaint.clone()));
-        }
-        Ok(Self {
-            child,
-            work,
-            _folder: folder,
-            complaint,
-            kind: adapter.kind,
-        })
-    }
-
-    /// Lets the adapter end by itself, so that it also ends what it has started.
-    async fn end(mut self) {
-        if timeout(STOP_WAIT, self.child.wait()).await.is_err() {
-            let _ = self.child.kill().await;
-        }
-    }
-
-    fn explain(&self, error: &ProtocolError) -> anyhow::Error {
-        // -32000 is the code of the protocol for a missing login.
-        if i32::from(error.code) == -32000 {
-            return anyhow!(self.kind.no_login());
-        }
-        let complaint = self.complaint.lock().clone();
-        let detail = if complaint.is_empty() {
-            error.message.clone()
-        } else {
-            format!("{} · {complaint}", error.message)
-        };
-        anyhow!(tf!(
-            "外部 Agent 出错：{detail}",
-            "The external agent failed: {detail}"
-        ))
-    }
-}
-
-/// Keeps the last line that the adapter writes about its own problems.
-async fn listen(errors: ChildStderr, complaint: Arc<Mutex<String>>) {
-    let mut lines = BufReader::new(errors).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
-        let line = line.trim();
-        if !line.is_empty() && !contains_credential(line) {
-            let line = line.chars().filter(|c| !c.is_control());
-            *complaint.lock() = line.take(MAX_COMPLAINT).collect();
         }
     }
 }
@@ -433,7 +265,7 @@ fn check_version(kind: Kind, started: &InitializeResponse) -> Result<()> {
             "Only {package} {version} is supported, but this is {}. Run: {}",
             found.map_or_else(
                 || tr("未知版本").to_owned(),
-                |(name, version)| format!("{name} {version}")
+                |(name, version)| clean(&format!("{name} {version}"))
             ),
             kind.install()
         )
@@ -448,15 +280,14 @@ fn check_version(kind: Kind, started: &InitializeResponse) -> Result<()> {
 /// # Errors
 /// Returns an error if it does not start or has another version.
 pub async fn check(adapter: &Adapter) -> Result<()> {
-    let (events, _received) = mpsc::channel(1);
+    let (events, _received) = mpsc::unbounded_channel();
     let nothing = Job {
         kind: adapter.kind,
         system: String::new(),
         prompt: Vec::new(),
         tools: Vec::new(),
     };
-    let stop = CancellationToken::new();
-    talk(adapter, nothing, events, &stop, Arc::default())
+    talk(adapter, nothing, events, &CancellationToken::new(), None)
         .await
         .map(|_| ())
 }
@@ -470,9 +301,6 @@ struct Job {
     tools: Vec<Tool>,
 }
 
-/// The calls and their results, for the log.
-type Said = Arc<Mutex<Vec<(Call, String)>>>;
-
 /// Lets the agent work on a question. `outbound` has one message with the whole conversation.
 ///
 /// # Errors
@@ -480,19 +308,15 @@ type Said = Arc<Mutex<Vec<(Call, String)>>>;
 pub async fn converse(
     adapter: &Adapter,
     outbound: &Outbound,
-    events: mpsc::Sender<News>,
+    events: mpsc::UnboundedSender<News>,
     stop: &CancellationToken,
 ) -> Result<Ended> {
+    // Tabula records what it hands over. Only the agent knows what it sends to its service.
     let record = journal::Entry::begin(adapter.label(), "ACP", outbound);
-    let said = Said::default();
     let result = match job(adapter.kind, outbound) {
-        Ok(job) => talk(adapter, job, events, stop, said.clone()).await,
+        Ok(job) => talk(adapter, job, events, stop, Some(record.later())).await,
         Err(error) => Err(error),
     };
-    // The results went to the agent too. Only it knows what it sends to its service.
-    if let Some(whole) = with_results(outbound, &said.lock()) {
-        record.replace(&whole);
-    }
     if let Ok(ended) = &result {
         record.usage(ended.usage);
     }
@@ -517,40 +341,12 @@ fn job(kind: Kind, outbound: &Outbound) -> Result<Job> {
     })
 }
 
-fn with_results(outbound: &Outbound, said: &[(Call, String)]) -> Option<Outbound> {
-    let [Item::User { text, .. }] = outbound.items() else {
-        return None;
-    };
-    if said.is_empty() {
-        return None;
-    }
-    let results = said.iter().map(|(call, result)| {
-        let part = Part::new(PartSource::Step(call.name.clone()), result.clone());
-        (call.id.clone(), part)
-    });
-    let says = vec![
-        Say::User(vec![Part::new(PartSource::History(1), text.clone())]),
-        Say::Assistant {
-            text: Vec::new(),
-            calls: said.iter().map(|(call, _)| call.clone()).collect(),
-            original: None,
-        },
-        Say::Results(results.collect()),
-    ];
-    Outbound::converse(
-        outbound.system().to_owned(),
-        outbound.tools().to_vec(),
-        says,
-    )
-    .ok()
-}
-
 async fn talk(
     adapter: &Adapter,
     job: Job,
-    events: mpsc::Sender<News>,
+    events: mpsc::UnboundedSender<News>,
     stop: &CancellationToken,
-    said: Said,
+    log: Option<Later>,
 ) -> Result<Ended> {
     let start = async {
         job.kind.check_policy().await?;
@@ -558,23 +354,32 @@ async fn talk(
     };
     let mut running = tokio::select! {
         biased;
-        () = stop.cancelled() => return Ok(Ended::stopped()),
+        () = stop.cancelled() => return Ok(Ended::from(Finish::Stopped)),
         running = start => running?,
     };
-    let (Some(input), Some(output)) = (running.child.stdin.take(), running.child.stdout.take())
-    else {
-        bail!("the adapter has no input or output");
+    let (input, output) = running.pipes()?;
+    let place = Place {
+        work: running.work.clone(),
+        folder: running.folder.path().to_owned(),
     };
-    let folder = running.work.clone();
-    let (texts, tools) = (events.clone(), Arc::new(Tools::new(&job, events, said)));
+    let meter = Arc::new(Meter::new());
+    let (texts, heard) = (events.clone(), meter.clone());
+    let tools = Arc::new(Tools {
+        offered: job.tools.clone(),
+        events,
+        log,
+        meter: meter.clone(),
+    });
     let connection = Client
         .v1()
         .on_receive_notification(
             async move |note: SessionNotification, _cx| {
+                heard.sign_of_life();
                 if let SessionUpdate::AgentMessageChunk(chunk) = note.update
                     && let ContentBlock::Text(text) = chunk.content
+                    && heard.text(text.text.len())
                 {
-                    let _ = texts.send(News::Text(text.text)).await;
+                    let _ = texts.send(News::Text(text.text));
                 }
                 Ok(())
             },
@@ -605,22 +410,39 @@ async fn talk(
         )
         .connect_with(
             ByteStreams::new(input.compat_write(), output.compat()),
-            async |cx: ConnectionTo<Agent>| session(cx, &job, &folder, stop).await,
+            async |cx: ConnectionTo<Agent>| session(cx, &job, &place, &meter, stop).await,
         );
-    let result = connection.await;
-    let result = match result {
-        Ok(result) => result,
-        Err(error) => Err(running.explain(&error)),
+    // An adapter that does not read any more would keep the connection open.
+    let overdue = async {
+        stop.cancelled().await;
+        sleep(STOP_WAIT * 2).await;
+    };
+    let result = tokio::select! {
+        biased;
+        () = meter.full.cancelled() => Ok(Ended::from(Finish::Limit)),
+        result = connection => match result {
+            Ok(result) => result,
+            Err(error) => Err(running.explain(&error)),
+        },
+        () = overdue => Ok(Ended::from(Finish::Stopped)),
     };
     running.end().await;
     result
+}
+
+/// The folders of a session.
+struct Place {
+    /// Where the agent works. It is empty.
+    work: PathBuf,
+    folder: PathBuf,
 }
 
 /// One session with one question. The outer error is one of the protocol.
 async fn session(
     cx: ConnectionTo<Agent>,
     job: &Job,
-    folder: &Path,
+    place: &Place,
+    meter: &Meter,
     stop: &CancellationToken,
 ) -> Result<Result<Ended>, ProtocolError> {
     let late = || anyhow!(tr("外部 Agent 没有及时启动，请重试"));
@@ -635,21 +457,25 @@ async fn session(
         if job.prompt.is_empty() {
             return Ok(Ok(None));
         }
-        let request = job.kind.session(folder, &job.system, &job.tools);
+        let request = job.kind.session(&place.work, &job.system, &job.tools);
         let session = cx.send_request(request).block_task().await?;
-        if let Err(error) = job.kind.check_late_policy().await {
+        if let Some(mode) = job.kind.mode() {
+            let request = SetSessionModeRequest::new(session.session_id.clone(), mode);
+            cx.send_request(request).block_task().await?;
+        }
+        if let Err(error) = job.kind.check_late_policy(&place.folder).await {
             return Ok(Err(error));
         }
         Ok::<_, ProtocolError>(Ok(Some(session.session_id)))
     };
     let id = tokio::select! {
         biased;
-        () = stop.cancelled() => return Ok(Ok(Ended::stopped())),
+        () = stop.cancelled() => return Ok(Ok(Ended::from(Finish::Stopped))),
         started = timeout(START_WAIT, start) => match started {
             Err(_) => return Ok(Err(late())),
             Ok(started) => match started? {
                 Ok(Some(id)) => id,
-                Ok(None) => return Ok(Ok(Ended::stopped())),
+                Ok(None) => return Ok(Ok(Ended::from(Finish::Stopped))),
                 Err(error) => return Ok(Err(error)),
             },
         },
@@ -657,20 +483,30 @@ async fn session(
     let prompt = PromptRequest::new(id.clone(), job.prompt.clone());
     let answer = cx.send_request(prompt).block_task();
     tokio::pin!(answer);
-    let end = tokio::select! {
-        end = &mut answer => end?,
-        () = stop.cancelled() => {
-            cx.send_notification(CancelNotification::new(id))?;
-            match timeout(STOP_WAIT, answer).await {
-                Ok(end) => end?,
-                Err(_) => return Ok(Ok(Ended::stopped())),
-            }
+    meter.sign_of_life();
+    // Why it is stopped, if it does not end by itself.
+    let cut = tokio::select! {
+        end = &mut answer => return Ok(Ok(Ended::from(&end?))),
+        () = stop.cancelled() => Finish::Stopped,
+        () = meter.silence() => {
+            Finish::Interrupted(tr("外部 Agent 超过 5 分钟没有响应").to_owned())
         }
     };
-    Ok(Ok(Ended {
-        finish: finish(&end),
-        usage: usage(&end),
-    }))
+    cx.send_notification(CancelNotification::new(id))?;
+    let usage = match timeout(STOP_WAIT, answer).await {
+        Ok(end) => usage(&end?),
+        Err(_) => Usage::default(),
+    };
+    Ok(Ok(Ended { finish: cut, usage }))
+}
+
+impl From<&PromptResponse> for Ended {
+    fn from(end: &PromptResponse) -> Self {
+        Self {
+            finish: finish(end),
+            usage: usage(end),
+        }
+    }
 }
 
 fn finish(end: &PromptResponse) -> Finish {
@@ -689,151 +525,27 @@ fn usage(end: &PromptResponse) -> Usage {
         let counted = end.meta.as_ref()?.get("quota")?.get("token_count")?;
         counted.get(name)?.as_u64()
     };
+    // What came from a cache or went into one is counted apart, under different names.
+    let cached = [
+        "cachedInputTokens",
+        "cachedWriteTokens",
+        "cacheWriteInputTokens",
+    ];
+    let cached = cached
+        .into_iter()
+        .filter_map(count)
+        .fold(0, u64::saturating_add);
     Usage {
-        input: count("inputTokens"),
+        input: count("inputTokens").map(|input| input.saturating_add(cached)),
         output: count("outputTokens"),
-    }
-}
-
-/// Our tools, as the agent sees them.
-struct Tools {
-    offered: Vec<Tool>,
-    events: mpsc::Sender<News>,
-    said: Said,
-}
-
-impl Tools {
-    fn new(job: &Job, events: mpsc::Sender<News>, said: Said) -> Self {
-        Self {
-            offered: job.tools.clone(),
-            events,
-            said,
-        }
-    }
-
-    /// Answers a message. `None` means that nobody waits for the answer any more.
-    async fn answer(
-        &self,
-        request: MessageMcpRequest,
-        cx: ConnectionTo<Agent>,
-        withdrawn: impl Future<Output = ()>,
-    ) -> Option<MessageMcpResponse> {
-        let result = match request.method.as_str() {
-            "server/discover" => json!({
-                "supportedVersions": ["2026-07-28"], "capabilities": {"tools": {}},
-                "serverInfo": {"name": SERVER, "version": env!("CARGO_PKG_VERSION")},
-            }),
-            "tools/list" => {
-                let tools = self.offered.iter().map(|tool| {
-                    json!({
-                        "name": tool.name, "description": tool.description,
-                        "inputSchema": tool.arguments,
-                    })
-                });
-                json!({"tools": tools.collect::<Vec<_>>()})
-            }
-            "tools/call" => {
-                let text = self.call(&request, cx, withdrawn).await?;
-                json!({"content": [{"type": "text", "text": text}], "isError": false})
-            }
-            _ => {
-                let error = json!({"error": {"code": -32601, "message": "unknown method"}});
-                return serde_json::from_value(error).ok();
-            }
-        };
-        let mut result = result;
-        result["resultType"] = json!("complete");
-        result["ttlMs"] = json!(0);
-        result["cacheScope"] = json!("private");
-        serde_json::from_value(json!({ "result": result })).ok()
-    }
-
-    async fn call(
-        &self,
-        request: &MessageMcpRequest,
-        cx: ConnectionTo<Agent>,
-        withdrawn: impl Future<Output = ()>,
-    ) -> Option<String> {
-        let params = request.params.clone().unwrap_or_default();
-        let name = params
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let arguments = params
-            .get("arguments")
-            .cloned()
-            .unwrap_or_else(|| json!({}));
-        let arguments = arguments.to_string();
-        if !self.offered.iter().any(|tool| tool.name == name) {
-            return Some(tr("没有这个工具").to_owned());
-        }
-        if arguments.len() > MAX_ARGUMENTS {
-            return Some(tr("参数过长").to_owned());
-        }
-        let call = Call {
-            id: format!("external-{}", self.said.lock().len() + 1),
-            name: name.to_owned(),
-            arguments,
-        };
-        let gone = CancellationToken::new();
-        // Whatever ends this call also takes its question back from the user.
-        let _guard = gone.clone().drop_guard();
-        let (answer, answered) = oneshot::channel();
-        let asked = Asked {
-            call: call.clone(),
-            withdrawn: gone.clone(),
-            answer,
-        };
-        self.events.send(News::Asked(asked)).await.ok()?;
-        let token = params
-            .get("_meta")
-            .and_then(|meta| meta.get("progressToken"));
-        let mut signs = interval_at(Instant::now() + PROGRESS, PROGRESS);
-        let mut count = 0_u64;
-        tokio::pin!(withdrawn, answered);
-        loop {
-            tokio::select! {
-                result = &mut answered => {
-                    let result = result.ok()?;
-                    self.said.lock().push((call, result.clone()));
-                    return Some(result);
-                }
-                () = &mut withdrawn => {
-                    gone.cancel();
-                    // The step ends in its own time. A write can already have happened.
-                    wait_for_step(&mut answered).await;
-                    return None;
-                }
-                _ = signs.tick() => {
-                    if let Some(token) = token {
-                        count += 1;
-                        let note = json!({"progressToken": token, "progress": count});
-                        let note = MessageMcpNotification::new(
-                            request.server_id.clone(),
-                            request.request_id.clone(),
-                            "notifications/progress",
-                        )
-                        .params(note.as_object().cloned());
-                        let _ = cx.send_notification(note);
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Waits until a step that was withdrawn has ended, but not forever.
-async fn wait_for_step(answered: &mut oneshot::Receiver<String>) {
-    let end = Instant::now() + STOP_WAIT * 2;
-    tokio::select! {
-        _ = answered => {}
-        () = sleep_until(end) => {}
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use anyhow::Context;
+
+    use super::{process::inherited, *};
 
     #[test]
     fn test_should_only_pass_known_variables_on() {

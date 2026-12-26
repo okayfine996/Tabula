@@ -10,7 +10,7 @@ use std::{
 use chrono::{DateTime, Local};
 use parking_lot::Mutex;
 
-use super::{Finish, Outbound};
+use super::{Call, Finish, Outbound};
 
 const MAX_RECORDS: usize = 500;
 /// The text of older records is dropped when all texts together are longer than this.
@@ -84,6 +84,12 @@ impl Journal {
         while self.records.len() > MAX_RECORDS {
             self.records.pop_front();
         }
+        self.trim();
+        self.last
+    }
+
+    /// Drops the oldest texts if all of them are too long.
+    fn trim(&mut self) {
         let (mut chars, mut pictures) = (0_usize, 0_usize);
         let mut known = HashSet::new();
         for record in self.records.iter_mut().rev() {
@@ -97,7 +103,6 @@ impl Journal {
                 record.sent = None;
             }
         }
-        self.last
     }
 
     fn change(&mut self, id: u64, change: impl FnOnce(&mut Record)) {
@@ -132,12 +137,8 @@ impl Entry {
             .change(self.id, |record| record.usage.update(usage));
     }
 
-    /// Takes over what was sent later.
-    pub(super) fn replace(&self, sent: &Outbound) {
-        JOURNAL.lock().change(self.id, |record| {
-            record.contents = sent.contents();
-            record.sent = Some(Arc::new(sent.clone()));
-        });
+    pub(super) fn later(&self) -> Later {
+        Later(self.id)
     }
 
     pub(super) fn end(mut self, result: Result<&Finish, &anyhow::Error>) {
@@ -149,6 +150,24 @@ impl Entry {
         JOURNAL
             .lock()
             .change(self.id, |record| record.outcome = outcome);
+    }
+}
+
+/// Adds to a record what was handed over after its beginning.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Later(u64);
+
+impl Later {
+    pub(super) fn add(self, call: Call, result: String) {
+        let mut journal = JOURNAL.lock();
+        journal.change(self.0, |record| {
+            if let Some(sent) = &mut record.sent {
+                let sent = Arc::make_mut(sent);
+                sent.add_step(call, result);
+                record.contents = sent.contents();
+            }
+        });
+        journal.trim();
     }
 }
 

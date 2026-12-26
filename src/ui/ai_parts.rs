@@ -43,7 +43,7 @@ pub(super) fn full_text(
 }
 
 /// Small text that a screen reader can read.
-pub(super) fn caption_text(id: &'static str, text: impl Into<SharedString>) -> AnyElement {
+pub(super) fn caption_text(id: impl Into<ElementId>, text: impl Into<SharedString>) -> AnyElement {
     let text = text.into();
     div()
         .id(id)

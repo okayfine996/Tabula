@@ -441,7 +441,7 @@ impl Agent {
             "允许 Agent 查看“{}”的结构，并发送到 {}？",
             "Let the agent read the structure of “{}” and send it to {}?",
             config.name,
-            consent.service
+            Kind::by_key(&consent.service).map_or(consent.service.as_str(), |kind| kind.name())
         );
         let rules = if crate::config::environment::Environment::is_guarded(&config.environment) {
             tf!(

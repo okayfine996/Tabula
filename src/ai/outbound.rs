@@ -30,6 +30,7 @@ static SECRET: LazyLock<Result<Regex, regex::Error>> = LazyLock::new(|| {
     | \b(?:password|identified\s+by)\s+['"][^'"]+['"]
     | \bauthorization:\s*(?:bearer|basic)\s+\S+
     | <[a-z0-9_:.-]*(?:password|passphrase|passwd|secret|api[_-]?key|token)>\s*[^<\s]+
+    | \b(?:sk-[a-z0-9_-]{24,}|gh[opsur]_[a-z0-9]{30,}|github_pat_[a-z0-9_]{30,}|AKIA[0-9A-Z]{16})\b
     | -----BEGIN\s+(?:[A-Z]+\s+)*PRIVATE\s+KEY-----
     "#,
     )
@@ -307,6 +308,18 @@ impl Outbound {
         Ok(checked)
     }
 
+    /// Adds a step to the text of a record. It was handed over already, so nothing is checked.
+    pub(super) fn add_step(&mut self, call: Call, result: String) {
+        self.sources.push(PartSource::Step(call.name.clone()));
+        let id = call.id.clone();
+        self.items.push(Item::Assistant {
+            text: String::new(),
+            calls: vec![call],
+            original: None,
+        });
+        self.items.push(Item::Results(vec![(id, result)]));
+    }
+
     /// Everything that is sent, for the user to read.
     pub fn transcript(&self) -> String {
         let mut text = tf!("系统指令\n{}", "System instructions\n{}", self.system);
@@ -520,6 +533,7 @@ mod tests {
     #[test]
     fn test_should_detect_credentials_but_not_column_names() {
         for txt in [
+            "sk-ant-api03-abcdefghijklmnopqrstuvwxyz",
             "AUTH test123",
             "sshpassword=test",
             "ssh-passphrase=long",

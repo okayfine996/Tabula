@@ -373,7 +373,7 @@ fn report(
         }
         Some(Ok(Written::RolledBack { complete: true })) => {
             let text = match cut {
-                Some(Cut::Stopped) => tr("用户停止了此步骤，已回滚，没有任何改动。"),
+                Some(Cut::Stopped) => tr("此步骤已停止，已回滚，没有任何改动。"),
                 Some(Cut::NotDecided) => tr("用户没有及时决定，已回滚，没有任何改动。"),
                 Some(Cut::TooLong) => tr("超过时间上限，已回滚，没有任何改动。"),
                 Some(Cut::NotKept) | None => {

@@ -87,7 +87,10 @@ impl AiPanel {
         let agent = self.saved.external().get(&kind);
         let on = agent.is_some();
         let is_busy = self.writing || self.external.checking.is_some();
-        let name = format!("{kind:?}").to_lowercase();
+        let name = kind.key();
+        // There is a line for each agent, so every text needs its own id.
+        let id = |part: &str| SharedString::from(format!("ai-external-{part}-{name}"));
+        let is_locked = is_busy && !on;
         let install = kind.install();
         let copied = install.clone();
         column()
@@ -102,6 +105,7 @@ impl AiPanel {
                             on,
                         )
                         .test_support()
+                        .when(is_locked, |chip| chip.opacity(0.5))
                         .on_click(cx.listener(move |s, _, w, cx| {
                             if on {
                                 s.write(move || ai::set_external(kind, None), w, cx);
@@ -124,12 +128,12 @@ impl AiPanel {
             .children(
                 agent
                     .and_then(|agent| agent.path.as_ref())
-                    .map(|path| caption_text("ai-external-file", path.display().to_string())),
+                    .map(|path| caption_text(id("file"), path.display().to_string())),
             )
             .when(self.external.checking == Some(kind), |line| {
-                line.child(caption_text("ai-external-checking", tr("正在检查版本…")))
+                line.child(caption_text(id("checking"), tr("正在检查版本…")))
             })
-            .child(caption_text("ai-external-terms", kind_terms(kind)))
+            .child(caption_text(id("terms"), kind_terms(kind)))
             .child(
                 row()
                     .gap_2()
@@ -199,11 +203,12 @@ impl AiPanel {
 fn kind_terms(kind: Kind) -> &'static str {
     match kind {
         Kind::Claude => tr("需要 Node.js 22 或更高版本，以及你自己的 Anthropic API \
-                            密钥。不能使用 Free、Pro、Max 或 Team 订阅。安装或更新请运行："),
+                            密钥。不能使用 Free、Pro、Max 或 Team \
+                            订阅。它会另外请求一次模型来生成对话标题，内容包含这次对话。\
+                            安装或更新请运行："),
         Kind::Codex => tr(
-            "需要 Node.js 22 或更高版本，并用 codex-acp login 登录或设置 \
-             OPENAI_API_KEY。它会另外请求一次模型来生成对话标题，内容包含你的问题。\
-             安装或更新请运行：",
+            "需要 Node.js 22 或更高版本，并用 codex-acp login 登录或设置 OPENAI_API_KEY。Tabula \
+             只沿用你在 Codex 中设置的模型和服务。安装或更新请运行：",
         ),
     }
 }

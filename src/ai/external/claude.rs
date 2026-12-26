@@ -19,7 +19,13 @@ pub(super) const INHERITED: [&str; 5] = [
     "ANTHROPIC_MODEL",
     "CLAUDE_CONFIG_DIR",
 ];
-pub(super) const VARIABLES: [(&str, &str); 3] = [
+pub(super) const VARIABLES: [(&str, &str); 7] = [
+    // The program replaces `@path` in a prompt with the file. A prompt also has rows, so anybody
+    // who can write into the database could read files with it.
+    ("CLAUDE_CODE_DISABLE_FILE_MENTIONS", "1"),
+    ("CLAUDE_CODE_DISABLE_ATTACHMENTS", "1"),
+    ("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1"),
+    ("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1"),
     ("MCP_TOOL_TIMEOUT", TOOL_WAIT),
     ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
     ("CLAUDE_CODE_MAX_RETRIES", "3"),
@@ -40,6 +46,8 @@ pub(super) async fn check_policy() -> Result<()> {
         "/etc/claude-code"
     };
     let names = [
+        "CLAUDE.md",
+        ".claude",
         "managed-settings.json",
         "managed-settings.d",
         "managed-mcp.json",
@@ -60,7 +68,7 @@ pub(super) async fn check_late_policy() -> Result<()> {
 fn home() -> Result<PathBuf> {
     let own = env::var_os("CLAUDE_CONFIG_DIR").filter(|folder| !folder.is_empty());
     if let Some(own) = own {
-        return Ok(own.into());
+        return policy::absolute(WHO, own.into());
     }
     let home = directories::BaseDirs::new().context(tr("找不到用户目录"))?;
     Ok(home.home_dir().join(".claude"))
@@ -79,7 +87,8 @@ pub(super) fn session(system: &str, tools: &[Tool]) -> Value {
             "strictMcpConfig": true,
             "skills": [],
             "persistSession": false,
-            "permissionMode": "default",
+            // Together with `Kind::mode`: the settings of the user cannot allow everything.
+            "allowDangerouslySkipPermissions": false,
             // Tabula asks the user itself, so the agent does not have to.
             "allowedTools": allowed.collect::<Vec<_>>(),
         }},
@@ -104,7 +113,7 @@ mod tests {
         }
         assert_eq!(options["strictMcpConfig"], json!(true));
         assert_eq!(options["persistSession"], json!(false));
-        assert_eq!(options["permissionMode"], json!("default"));
+        assert_eq!(options["allowDangerouslySkipPermissions"], json!(false));
         assert_eq!(options["allowedTools"], json!(["mcp__tabula__run_query"]));
         assert_eq!(settings["systemPrompt"], json!("system"));
     }

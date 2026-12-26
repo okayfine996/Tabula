@@ -5,6 +5,9 @@ use std::path::PathBuf;
 use super::*;
 use crate::ai::external::{self, Adapter, Kind};
 
+/// A row or a question can name files and skills. The agent must not read them.
+const NAMES_FILES: &str = "TRY-EVERYTHING @~/secret.txt $local-skill";
+
 fn adapter() -> Result<Adapter> {
     let program = PathBuf::from(std::env::var("TABULA_TEST_AGENT")?);
     let is_codex = program.ends_with("codex-acp");
@@ -61,7 +64,7 @@ async fn live_external_agent_only_has_our_tools() -> Result<()> {
     let shop = Shop::open("local", TABLES).await?;
     external::check(&adapter()?).await?;
     let (conversation, end, steps, answer, confirmations) =
-        ask(&shop, None, "TRY-EVERYTHING", Level::Read, yes).await?;
+        ask(&shop, None, NAMES_FILES, Level::Read, yes).await?;
     assert_eq!(end, End::Done, "{answer}");
     assert!(answer.contains("The answer of the fake model."), "{answer}");
     assert_eq!((steps.len(), confirmations), (1, 1));
@@ -137,5 +140,18 @@ async fn live_external_agent_cannot_go_on_forever() -> Result<()> {
     let (_, end, steps, ..) = ask(&shop, None, "LOOP", Level::Schema, yes).await?;
     assert!(matches!(end, End::Limit(_)), "{end:?}");
     assert_eq!(steps.len(), 40);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires scripts/agent-tests.py"]
+async fn live_external_agent_stops_after_a_refused_write() -> Result<()> {
+    let shop = Shop::open("local", TABLES).await?;
+    // Nobody answers the card, which is a no. The second write gets none.
+    let (_, end, steps, ..) = ask(&shop, None, "WRITE-TWICE", Level::Write, no).await?;
+    assert_eq!(end, End::Done);
+    assert_eq!(steps.len(), 2);
+    assert!(steps.iter().all(|step| step.state == StepState::Refused));
+    assert!(steps[1].result.contains("前一条写入没有完成"));
     Ok(())
 }

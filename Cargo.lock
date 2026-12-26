@@ -10912,6 +10912,7 @@ dependencies = [
  "rusqlite",
  "russh",
  "rust_xlsxwriter",
+ "rustix",
  "rustls",
  "rustls-pki-types",
  "secrecy",

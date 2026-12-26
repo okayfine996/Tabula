@@ -204,6 +204,14 @@ impl Goal {
         }
     }
 
+    /// The name in the settings, which does not depend on the language.
+    fn key(&self) -> String {
+        match self {
+            Self::Service(target, _) => target.endpoint.label(),
+            Self::External(kind, _) => kind.key().to_owned(),
+        }
+    }
+
     fn sees_pictures(&self) -> bool {
         match self {
             Self::Service(_, pictures) => *pictures,
@@ -379,6 +387,7 @@ impl Agent {
         if self.models != workspace.settings_snapshot.ai {
             self.models = workspace.settings_snapshot.ai.clone();
             changed = true;
+            self.drop_choice(cx);
         }
         if changed {
             cx.notify();
@@ -417,13 +426,24 @@ impl Agent {
         title.into()
     }
 
-    /// What gets the next question. A choice that the settings do not have any more is dropped.
-    fn receiver(&self) -> Option<Recipient> {
-        let is_there = |receiver: &Recipient| match receiver {
-            Recipient::Profile(id) => self.models.get(id).is_some(),
-            Recipient::External(kind) => self.models.external().contains_key(kind),
+    /// Says so if the settings do not have the choice of the user any more. The next question
+    /// would go somewhere else.
+    fn drop_choice(&mut self, cx: &mut Context<Self>) {
+        let is_there = match &self.chosen {
+            None => true,
+            Some(Recipient::Profile(id)) => self.models.get(id).is_some(),
+            Some(Recipient::External(kind)) => self.models.external().contains_key(kind),
         };
-        let chosen = self.chosen.clone().filter(is_there);
+        if !is_there {
+            self.chosen = None;
+            let text =
+                tr("所选的模型或 Agent 已从设置中移除，接下来的问题会发送给输入框旁显示的那一个");
+            self.fail(text.to_owned(), cx);
+        }
+    }
+
+    /// What gets the next question.
+    fn receiver(&self) -> Option<Recipient> {
         let usual = || {
             let profile = self.models.default_profile();
             profile.map(|profile| Recipient::Profile(profile.id.clone()))
@@ -432,7 +452,7 @@ impl Agent {
             let kind = self.models.external().keys().next();
             kind.map(|kind| Recipient::External(*kind))
         };
-        chosen.or_else(usual).or_else(agent)
+        self.chosen.clone().or_else(usual).or_else(agent)
     }
 
     /// Checks what gets the question. The error is for the user.
@@ -509,7 +529,7 @@ impl Agent {
         let config = self.access.config();
         let consent = Consent {
             connection: config.id.clone(),
-            service: target.label(),
+            service: target.key(),
             agent: Some(config.environment.trim().to_owned()),
         };
         if !self.models.allows(&consent) {
@@ -750,6 +770,8 @@ impl Agent {
                 });
             }
             News::Expired => work.waiting = None,
+            News::Unanswered => work.answered = false,
+            News::Thinking => work.status = tr("正在等待外部 Agent").into(),
             News::Preview { outbound, answer } => {
                 work.status = tr("正在等待你确认").into();
                 let text = reader(outbound.transcript(), "text", w, cx);

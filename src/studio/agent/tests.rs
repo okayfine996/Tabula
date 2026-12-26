@@ -1,6 +1,8 @@
 mod commands;
 mod external;
 mod files;
+#[cfg(unix)]
+mod scripted;
 mod show;
 mod writes;
 
@@ -164,6 +166,7 @@ async fn watch(mut received: mpsc::Receiver<News>, decide: Decide) -> (Vec<Step>
             // The tests of writes answer in their own way. Here nobody does, which is a no.
             News::Write { .. } | News::Settle { .. } | News::Expired => {}
             News::Asking(_) | News::Usage(_) | News::Compacted => {}
+            News::Thinking | News::Unanswered => {}
         }
     }
     (steps, text, confirmations)
@@ -731,7 +734,7 @@ async fn test_should_keep_the_conversation_when_it_is_stopped() -> Result<()> {
     let outcome = play(&shop, Some(conversation), vec![answer(&["ok"])], no, same).await?;
     assert_eq!(outcome.end, End::Done);
     let messages = outcome.sent[0]["messages"].to_string();
-    assert_eq!(messages.matches("停止了").count(), 2);
+    assert_eq!(messages.matches("停止").count(), 2);
     Ok(())
 }
 
