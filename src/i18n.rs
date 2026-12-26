@@ -152,6 +152,7 @@ pub fn set_current(locale: Locale) {
         Locale::ZhCn => "zh-CN",
         Locale::EnUs => "en",
     });
+    crate::diagnostics::refresh_metadata();
 }
 
 /// Looks up a native menu title for `key`, falling back to `key` when unknown.

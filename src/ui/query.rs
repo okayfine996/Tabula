@@ -85,6 +85,10 @@ impl Workspace {
             }
         };
         let has_write = script.iter().any(|statement| statement.writes);
+        crate::diagnostics::record_breadcrumb(crate::diagnostics::BreadcrumbKind::EngineAction(
+            crate::diagnostics::EngineSlug::from_engine_name(active.config.kind.info().name),
+            crate::diagnostics::EngineOp::Query,
+        ));
         let refresh_catalog = script.iter().any(|statement| statement.changes_catalog);
         let is_unsafe = script.iter().any(|statement| statement.needs_confirmation);
         let statements = script

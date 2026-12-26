@@ -1,6 +1,5 @@
 //! Tabula is a native GPUI Kit desktop workspace for inspecting databases,
 //! editing SQL and reviewing transactional changes before submission.
-#![forbid(unsafe_code)]
 // Without this, Windows opens a console next to the window.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
@@ -95,6 +94,7 @@ fn run_cli(runtime: &runtime::AppRuntime, args: &[String]) -> Option<anyhow::Res
             Ok(())
         })()),
         "run-job" => Some((|| {
+            diagnostics::record_breadcrumb(diagnostics::BreadcrumbKind::JobRunStarted);
             let key = args
                 .iter()
                 .skip(1)
@@ -156,12 +156,48 @@ fn bind_workspace_keys(cx: &mut App) {
     ]);
 }
 
+fn should_attach_crash_handler(cli_args: &[String]) -> bool {
+    !matches!(
+        cli_args.first().map(String::as_str),
+        Some("--version" | "-V" | "--help" | "-h" | "list-jobs")
+    )
+}
+
 fn main() -> anyhow::Result<()> {
+    if let Some(code) = diagnostics::maybe_run_crash_handler() {
+        std::process::exit(code);
+    }
     startup_trace::begin();
-    diagnostics::start_logging().context(tr("初始化本地日志失败"))?;
-    diagnostics::report_panics();
-    let runtime = runtime::AppRuntime::new()?;
     let cli_args: Vec<String> = std::env::args().skip(1).collect();
+    if matches!(
+        cli_args.first().map(String::as_str),
+        Some("list-jobs" | "run-job")
+    ) {
+        diagnostics::set_mode("cli");
+    }
+    diagnostics::start_logging().context(tr("初始化本地日志失败"))?;
+    let _crash_guard = if should_attach_crash_handler(&cli_args) {
+        diagnostics::folder()
+            .ok()
+            .and_then(|dir| diagnostics::start_crash_handler(&dir))
+    } else {
+        None
+    };
+    diagnostics::report_panics();
+    let _session_guard = if should_attach_crash_handler(&cli_args) {
+        diagnostics::folder().ok().and_then(|dir| {
+            diagnostics::SessionGuard::acquire(
+                &dir,
+                std::process::id(),
+                &chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            )
+            .ok()
+        })
+    } else {
+        None
+    };
+    diagnostics::record_breadcrumb(diagnostics::BreadcrumbKind::AppStart);
+    let runtime = runtime::AppRuntime::new()?;
     if let Some(result) = run_cli(&runtime, &cli_args) {
         return result;
     }

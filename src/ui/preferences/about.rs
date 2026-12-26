@@ -1,6 +1,6 @@
 //! The version, the update check, and what a user needs to report a problem.
 use gpui_kit::component::{
-    WindowExt as _,
+    ActiveTheme as _, WindowExt as _,
     checkbox::Checkbox,
     link::Link,
     notification::{Notification, NotificationType},
@@ -28,6 +28,8 @@ pub(in crate::ui) struct State {
     finding: Option<Result<Finding, String>>,
     /// The name of a crash report that the user has not opened yet.
     crash: Option<String>,
+    /// Full sanitized report text loaded asynchronously for inline preview.
+    crash_preview: Option<Result<String, String>>,
 }
 
 /// Notifications of this kind replace each other.
@@ -91,6 +93,9 @@ impl Workspace {
                 warn!("cannot read the saved connections: {error:#}");
                 let _ = this.update_in(cx, |_, w, cx| show_unreadable_connections(w, cx));
             }
+            if let Err(error) = runtime.run_blocking(diagnostics::startup_sweep).await {
+                warn!("cannot sweep pending crash files: {error:#}");
+            }
             match runtime.run_blocking(diagnostics::unseen_crash).await {
                 Ok(Some(name)) => {
                     let _ = this.update_in(cx, |s, w, cx| s.show_crash(name, w, cx));
@@ -112,7 +117,22 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.about.crash = Some(name);
+        self.about.crash = Some(name.clone());
+        self.about.crash_preview = None;
+        let expected = name.clone();
+        let runtime = self.runtime.clone();
+        cx.spawn(async move |this, cx| {
+            let loaded = runtime
+                .run_blocking(move || diagnostics::read_crash_report(&name))
+                .await;
+            let _ = this.update(cx, |s, cx| {
+                if s.about.crash.as_deref() == Some(expected.as_str()) {
+                    s.about.crash_preview = Some(loaded.map_err(|error| error.to_string()));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
         let owner = cx.entity();
         w.push_notification(
             Notification::new()
@@ -191,6 +211,7 @@ impl Workspace {
     }
 
     fn set_check_updates(&mut self, on: bool, cx: &mut Context<Self>) {
+        diagnostics::record_breadcrumb(diagnostics::BreadcrumbKind::SettingsChanged);
         self.settings_snapshot.check_updates = on;
         let runtime = self.runtime.clone();
         cx.spawn(async move |this, cx| {
@@ -212,10 +233,37 @@ impl Workspace {
         cx.notify();
     }
 
+    fn report_crash_on_github(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let text = match &self.about.crash_preview {
+            Some(Ok(text)) if !text.trim().is_empty() => text.clone(),
+            _ => diagnostics::summary(),
+        };
+        let draft = diagnostics::issue_url_for_crash(&text);
+        if let Some(clipboard_text) = draft.clipboard_text {
+            cx.write_to_clipboard(clipboard_text.into());
+            w.push_notification(
+                Notification::info(tr(
+                    "报告内容已复制到剪贴板，请在 GitHub 表单中粘贴（Cmd+V / Ctrl+V）。"
+                )),
+                cx,
+            );
+        }
+        cx.open_url(&draft.url);
+    }
+
+    fn copy_crash_report(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(Ok(text)) = self.about.crash_preview.clone() else {
+            return;
+        };
+        cx.write_to_clipboard(text.into());
+        w.push_notification(Notification::success(tr("已复制崩溃报告")), cx);
+    }
+
     fn forget_crash(&mut self, cx: &mut Context<Self>) {
         let Some(name) = self.about.crash.take() else {
             return;
         };
+        self.about.crash_preview = None;
         let runtime = self.runtime.clone();
         cx.spawn(async move |_, _| {
             let marked = runtime
@@ -270,6 +318,30 @@ impl Workspace {
     }
 
     fn crash_details(&self, name: &str, cx: &mut Context<Self>) -> Div {
+        let theme = cx.theme();
+        let can_copy = matches!(self.about.crash_preview, Some(Ok(_)));
+        let preview_body: AnyElement = match &self.about.crash_preview {
+            None => div()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(tr("正在读取崩溃报告…"))
+                .into_any_element(),
+            Some(Err(error)) => div()
+                .text_xs()
+                .text_color(theme.danger)
+                .child(tf!(
+                    "无法读取崩溃报告 · {error}",
+                    "Could not read the crash report · {error}"
+                ))
+                .into_any_element(),
+            Some(Ok(text)) => div()
+                .text_xs()
+                .text_color(theme.foreground)
+                .font_family(theme.mono_font_family.clone())
+                .whitespace_nowrap()
+                .child(text.clone())
+                .into_any_element(),
+        };
         column()
             .gap_2()
             .child(
@@ -280,14 +352,47 @@ impl Workspace {
                     .child(div().font_medium().child(tr("上次运行意外退出"))),
             )
             .child(description(tf!(
-                "报告 {name} 只包含版本、系统和出错的代码位置。如需反馈，请打开日志文件夹，\
-                 把它附在问题里。",
-                "The report {name} holds only the version, the system and the place in the code. \
-                 To report the problem, open the log folder and attach the file to an issue."
+                "报告 {name} 保存在本机，不包含 \
+                 SQL、数据、主机名、密码或本机路径。发送前可直接审阅下方内容，并一键预填到 GitHub \
+                 问题表单。",
+                "Report {name} stays on this computer and excludes SQL, values, hostnames, \
+                 passwords, and local paths. Review it below, then copy it or pre-fill a GitHub \
+                 issue."
             )))
+            .child(
+                div()
+                    .id("crash-preview")
+                    .test_support()
+                    .role(Role::Region)
+                    .aria_label(tr("崩溃报告预览"))
+                    .max_h(rems(15.0))
+                    .overflow_scroll()
+                    .p_3()
+                    .rounded(theme.radius)
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.secondary)
+                    .child(preview_body),
+            )
             .child(
                 row()
                     .gap_2()
+                    .flex_wrap()
+                    .child(
+                        action_btn(
+                            "crash-report-github",
+                            I::ArrowUpRight,
+                            tr("在 GitHub 上反馈…"),
+                        )
+                        .loading(self.about.crash_preview.is_none())
+                        .disabled(self.about.crash_preview.is_none())
+                        .on_click(cx.listener(|s, _, w, cx| s.report_crash_on_github(w, cx))),
+                    )
+                    .child(
+                        tool("crash-copy", I::Copy, tr("复制报告"))
+                            .disabled(!can_copy)
+                            .on_click(cx.listener(|s, _, w, cx| s.copy_crash_report(w, cx))),
+                    )
                     .child(
                         tool("crash-folder", I::FolderOpen, tr("打开日志文件夹"))
                             .on_click(|_, _, cx| open_logs(cx)),

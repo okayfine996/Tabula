@@ -4,3 +4,4 @@
 - [Navicat Premium Parity Implementation Plan](navicat-parity-impl-plan.md) — Dependency-ordered milestones (M0–M9), touched modules, and verification gates.
 - [Database Engine Architecture](database-engine-design.md) — One directory per database engine, the `Engine` and `Dialect` contracts, and the migration away from matching on `DatabaseKind`.
 - [Product Release](product-release-prd.md) — Requirements for a public release, the release gate, and the steps only the owner can take.
+- [Crash Collection & Offline Symbolication](crash-collection-design.md) — Local-first panic, native minidump, and unclean-exit capture, separated release symbols, offline `make symbolicate`, and one-click GitHub reporting.
