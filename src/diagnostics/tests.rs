@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use chrono::{Duration, Utc};
 
 use super::*;
@@ -302,8 +302,8 @@ fn test_should_build_issue_url_and_fallback_to_clipboard_when_over_budget() {
     let fp = parse_header_field(&short_report, "Fingerprint").unwrap_or_default();
     assert!(short_draft.url.contains(fp));
 
-    let mac_report = "Tabula Crash Report\nFormat: 2\nKind: native\nFingerprint: 12345678\n\
-                      Version: 0.1.0\nTarget: aarch64-apple-darwin\n\nBacktrace:\n";
+    let mac_report = "Tabula Crash Report\nFormat: 2\nKind: native\nFingerprint: \
+                      12345678\nVersion: 0.1.0\nTarget: aarch64-apple-darwin\n\nBacktrace:\n";
     let mac_draft = issue_url_for_crash(mac_report);
     let encoded_mac = percent_encoding::utf8_percent_encode(
         "macOS (Apple Silicon)",
@@ -462,7 +462,7 @@ fn test_should_read_linux_abort_message_and_reject_prot_none() -> Result<()> {
             0,
         )
     };
-    ensure!(page != libc::MAP_FAILED, "mmap failed");
+    anyhow::ensure!(page != libc::MAP_FAILED, "mmap failed");
     let msg = b"Assertion 'x != 0' failed.\x00";
     // SAFETY: `page` is a valid writable 4096-byte mapping.
     unsafe {
@@ -495,7 +495,7 @@ fn test_should_read_linux_abort_message_and_reject_prot_none() -> Result<()> {
             0,
         )
     };
-    ensure!(bad != libc::MAP_FAILED, "PROT_NONE mmap failed");
+    anyhow::ensure!(bad != libc::MAP_FAILED, "PROT_NONE mmap failed");
     unsafe {
         let mut bad_slot: usize = bad.addr();
         assert_eq!(

@@ -140,7 +140,8 @@ mod imp {
     impl Drop for CrashHandlerGuard {
         #[expect(
             clippy::disallowed_methods,
-            reason = "clean shutdown removes the per-PID socket and reaps the sidecar synchronously"
+            reason = "clean shutdown removes the per-PID socket and reaps the sidecar \
+                      synchronously"
         )]
         fn drop(&mut self) {
             if let Some(tx) = self.ipc_tx.take() {
@@ -1428,10 +1429,9 @@ pub(crate) fn resolve_address_module(_addr: usize) -> Option<(usize, String)> {
     None
 }
 
-pub use imp::{maybe_run_crash_handler, refresh_metadata, start_crash_handler};
-pub(crate) use imp::{notify_panic_and_abort, send_breadcrumb, sweep_pending_dumps};
-
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use imp::read_abort_message_from_pid;
 #[cfg(all(test, not(all(target_os = "windows", target_arch = "aarch64"))))]
 pub(crate) use imp::{DeleteOnDrop, parse_dump_for_test, run_server, run_victim_for_test};
+pub use imp::{maybe_run_crash_handler, refresh_metadata, start_crash_handler};
+pub(crate) use imp::{notify_panic_and_abort, send_breadcrumb, sweep_pending_dumps};

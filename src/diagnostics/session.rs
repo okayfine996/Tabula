@@ -179,8 +179,8 @@ pub(crate) fn check_stale_sessions(folder: &Path) -> Result<usize> {
             time: Utc::now().to_rfc3339(),
             uptime_secs: 0,
             thread: "unknown".to_owned(),
-            reason: "process terminated without a panic or minidump \
-                     (possible OOM kill, OS termination, or unhandled native crash)"
+            reason: "process terminated without a panic or minidump (possible OOM kill, OS \
+                     termination, or unhandled native crash)"
                 .to_owned(),
             location: "unknown".to_owned(),
             abort_message: None,
