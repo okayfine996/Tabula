@@ -16,15 +16,18 @@ use crate::{
         settings,
     },
     i18n::{tf, tr},
+    studio::agent::plugin::Shelf,
 };
 
 mod actions;
 mod external;
+mod plugins;
 mod skills;
 
 pub(super) use actions::ActionsChanged;
 use actions::ActionsPanel;
 use external::ExternalAgents;
+use plugins::Plugins;
 use skills::Skills;
 
 const NEW_ENDPOINT: &str = "https://api.openai.com/v1";
@@ -77,6 +80,7 @@ pub(super) struct AiPanel {
     actions: Entity<ActionsPanel>,
     skills: Skills,
     external: ExternalAgents,
+    plugins: Plugins,
     /// The choice in the form.
     pictures: bool,
 }
@@ -93,6 +97,7 @@ impl Focusable for AiPanel {
 impl AiPanel {
     pub(super) fn new(
         saved: AiSettings,
+        shelf: Shelf,
         runtime: Arc<AppRuntime>,
         w: &mut Window,
         cx: &mut Context<Self>,
@@ -143,6 +148,7 @@ impl AiPanel {
             actions,
             skills: Skills::default(),
             external: ExternalAgents::default(),
+            plugins: Plugins::new(shelf),
             pictures: false,
         }
     }
@@ -445,8 +451,13 @@ impl AiPanel {
             )
             .child(self.preview_choice(cx))
             .child(self.actions.clone())
-            .child(self.skill_list(cx))
-            .child(self.external_list(cx))
+            // They stay close together, so that the log below is in view.
+            .child(
+                column()
+                    .child(self.skill_list(cx))
+                    .child(self.plugin_list(cx))
+                    .child(self.external_list(cx)),
+            )
             .child(self.journal(cx))
     }
 

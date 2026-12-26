@@ -125,6 +125,10 @@ pub struct AiSettings {
     /// user has turned on.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     skills: BTreeMap<String, String>,
+    /// The plugins whose tools the agent may ask for, by id, each with the digest of the tools and
+    /// the access that the user has turned on.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    plugins: BTreeMap<String, String>,
     /// The agents of other vendors that are on.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     external: BTreeMap<Kind, ExternalAgent>,
@@ -221,6 +225,10 @@ impl AiSettings {
 
     pub fn external(&self) -> &BTreeMap<Kind, ExternalAgent> {
         &self.external
+    }
+
+    pub fn plugins(&self) -> &BTreeMap<String, String> {
+        &self.plugins
     }
 
     pub fn skills(&self) -> &BTreeMap<String, String> {
@@ -481,6 +489,20 @@ pub fn set_external(kind: Kind, agent: Option<ExternalAgent>) -> Result<AiSettin
     })
 }
 
+/// Turns the tools of a plugin on, as they are with this digest, or off. This blocks.
+///
+/// # Errors
+/// Returns an error if the settings cannot be written.
+pub fn set_plugin(id: &str, digest: Option<&str>) -> Result<AiSettings> {
+    settings::update_ai(&mut |ai| {
+        match digest {
+            Some(digest) => ai.plugins.insert(id.to_owned(), digest.to_owned()),
+            None => ai.plugins.remove(id),
+        };
+        Ok(())
+    })
+}
+
 /// Turns a skill on, for the text with this digest, or off. `usable` has the skills that the user
 /// can see and turn off. This blocks.
 ///
@@ -598,6 +620,12 @@ pub mod testing {
                 service: service.to_owned(),
                 agent: None,
             });
+            self
+        }
+
+        /// With the tools of a plugin, as they are with this digest.
+        pub fn with_plugin(mut self, id: &str, digest: &str) -> Self {
+            self.plugins.insert(id.to_owned(), digest.to_owned());
             self
         }
 

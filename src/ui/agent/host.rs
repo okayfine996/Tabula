@@ -81,6 +81,7 @@ impl Workspace {
         let agent = cx.new(|cx| {
             let mut agent = Agent::new(access, conversation, &owner, runtime, w, cx);
             agent.models = models;
+            agent.plugins = self.agent_plugins.clone();
             agent
         });
         cx.subscribe_in(&agent, w, |s, agent, ask: &Ask, w, cx| {

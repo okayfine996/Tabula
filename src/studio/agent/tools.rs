@@ -135,18 +135,18 @@ pub(super) fn offered(kind: &DatabaseKind) -> Vec<Tool> {
     }
     let mut tools = vec![
         Tool {
-            name: "list_databases",
+            name: "list_databases".into(),
             description: tr("列出此连接上的数据库。只能查看当前数据库中的表。").into(),
             arguments: schema(json!({}), json!([])),
         },
         Tool {
-            name: "list_tables",
+            name: "list_tables".into(),
             description: tr("列出当前数据库中的表和视图。filter 只保留名称包含该文字的对象。")
                 .into(),
             arguments: schema(json!({"filter": {"type": "string"}}), json!([])),
         },
         Tool {
-            name: "describe_tables",
+            name: "describe_tables".into(),
             description: tr("读取表的列、类型、主键、外键、索引和注释。每次最多 10 张表。").into(),
             arguments: schema(
                 json!({"tables": {"type": "array", "items": {"type": "string"}}}),
@@ -156,7 +156,7 @@ pub(super) fn offered(kind: &DatabaseKind) -> Vec<Tool> {
     ];
     if kind.engine().explain().is_some() {
         tools.push(Tool {
-            name: "explain_query",
+            name: "explain_query".into(),
             description: tr("读取一条 SQL 语句的执行计划。不会执行该语句。").into(),
             arguments: schema(json!({"sql": {"type": "string"}}), json!(["sql"])),
         });
@@ -169,7 +169,7 @@ pub(super) fn offered(kind: &DatabaseKind) -> Vec<Tool> {
                               让应用根据结果为用户画图：x、y、series 是结果中的列名，每个 x（和 \
                               series）只能有一行，y 是数值。");
         tools.push(Tool {
-            name: "run_query",
+            name: "run_query".into(),
             description: description.into(),
             arguments: schema(
                 json!({"sql": {"type": "string"}, "chart": chart::schema()}),
@@ -184,7 +184,7 @@ pub(super) fn offered(kind: &DatabaseKind) -> Vec<Tool> {
              权限、设置和事务语句。",
         );
         tools.push(Tool {
-            name: WRITE,
+            name: WRITE.into(),
             description: description.into(),
             arguments: schema(
                 json!({"sql": {"type": "string"}, "purpose": {"type": "string"}}),
@@ -201,12 +201,12 @@ const DATABASES: &str = "列出此连接上的数据库。只能查看当前数�
 fn offered_keys(kind: &DatabaseKind, schema: &dyn Fn(Value, Value) -> Value) -> Vec<Tool> {
     let mut tools = vec![
         Tool {
-            name: "list_databases",
+            name: "list_databases".into(),
             description: tr(DATABASES).into(),
             arguments: schema(json!({}), json!([])),
         },
         Tool {
-            name: "list_keys",
+            name: "list_keys".into(),
             description: tr(
                 "按名称查找键。pattern 是名称的一部分，或带 * 和 ? 的模式，例如 \
                  user:*:cart。键很多时只检查其中一部分，并说明检查了多少。",
@@ -215,7 +215,7 @@ fn offered_keys(kind: &DatabaseKind, schema: &dyn Fn(Value, Value) -> Value) -> 
             arguments: schema(json!({"pattern": {"type": "string"}}), json!([])),
         },
         Tool {
-            name: "describe_keys",
+            name: "describe_keys".into(),
             description: tr(
                 "查看键的类型、元素数量、过期时间和占用内存，不读取内容。每次最多 10 个键。",
             )
@@ -228,7 +228,7 @@ fn offered_keys(kind: &DatabaseKind, schema: &dyn Fn(Value, Value) -> Value) -> 
     ];
     let reading = kind.commands().and_then(CommandLanguage::reading);
     tools.extend(reading.map(|reading| Tool {
-        name: "run_command",
+        name: "run_command".into(),
         description: tf!(
             "执行一条读取命令，返回前 50 行。需要“只读”权限。先用 describe_keys \
              查看键的类型和大小。{}",
@@ -245,18 +245,18 @@ fn offered_keys(kind: &DatabaseKind, schema: &dyn Fn(Value, Value) -> Value) -> 
 fn offered_collections(kind: &DatabaseKind, schema: &dyn Fn(Value, Value) -> Value) -> Vec<Tool> {
     let mut tools = vec![
         Tool {
-            name: "list_databases",
+            name: "list_databases".into(),
             description: tr(DATABASES).into(),
             arguments: schema(json!({}), json!([])),
         },
         Tool {
-            name: "list_collections",
+            name: "list_collections".into(),
             description: tr("列出当前数据库中的集合和视图。filter 只保留名称包含该文字的对象。")
                 .into(),
             arguments: schema(json!({"filter": {"type": "string"}}), json!([])),
         },
         Tool {
-            name: "describe_collections",
+            name: "describe_collections".into(),
             description: tr("读取集合的字段、类型、索引和文档数量。字段来自 100 \
                              个文档的抽样，不返回值。每次最多 10 个集合。")
             .into(),
@@ -269,14 +269,14 @@ fn offered_collections(kind: &DatabaseKind, schema: &dyn Fn(Value, Value) -> Val
     let command = json!({"command": {"type": "string"}});
     if kind.engine().explain().is_some() {
         tools.push(Tool {
-            name: "explain_query",
+            name: "explain_query".into(),
             description: tr("读取一条 find 或 aggregate 命令的执行计划。不会执行该命令。").into(),
             arguments: schema(command, json!(["command"])),
         });
     }
     let reading = kind.commands().and_then(CommandLanguage::reading);
     tools.extend(reading.map(|reading| Tool {
-        name: "run_query",
+        name: "run_query".into(),
         description: tf!(
             "执行一条读取命令，返回前 50 \
              个文档。需要“只读”权限。请先查看集合的字段，用投影只取需要的字段，并尽量用 aggregate \

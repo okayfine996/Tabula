@@ -614,10 +614,11 @@ impl Workspace {
                             Some(error) => item
                                 .child(div().text_xs().text_color(danger()).child(error.clone())),
                             None => {
-                                item.child(plugin_access(&plugin.access))
+                                item.child(plugin_access(&plugin.access.lines))
                                     .children(plugin.load_error.clone().map(|error| {
                                         div().text_xs().text_color(danger()).child(error)
                                     }))
+                                    .children(self.agent_tools_hint(&id))
                                     .child(
                                         row().child(
                                             tool(format!("load-{id}"), I::Puzzle, tr("加载插件"))

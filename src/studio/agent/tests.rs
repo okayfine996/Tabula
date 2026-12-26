@@ -1,6 +1,7 @@
 mod commands;
 mod external;
 mod files;
+mod plugins;
 #[cfg(unix)]
 mod scripted;
 mod show;
@@ -103,6 +104,7 @@ async fn play(
         preview: false,
         pictures: false,
         skills: Vec::new(),
+        plugins: Vec::new(),
         limits: Limits::default(),
     };
     change(&mut setting);
@@ -164,7 +166,8 @@ async fn watch(mut received: mpsc::Receiver<News>, decide: Decide) -> (Vec<Step>
                 let _ = answer.send(decision);
             }
             // The tests of writes answer in their own way. Here nobody does, which is a no.
-            News::Write { .. } | News::Settle { .. } | News::Expired => {}
+            News::Write { .. } | News::Settle { .. } | News::Plugin { .. } => {}
+            News::Expired => {}
             News::Asking(_) | News::Usage(_) | News::Compacted => {}
             News::Thinking | News::Unanswered => {}
         }
@@ -616,6 +619,7 @@ async fn test_should_only_read_at_the_level_that_the_user_has_chosen() -> Result
         preview: false,
         pictures: false,
         skills: Vec::new(),
+        plugins: Vec::new(),
         limits: Limits::default(),
     };
     let conversation = Conversation::new(&setting.access)?;
@@ -708,6 +712,7 @@ async fn test_should_keep_the_conversation_when_it_is_stopped() -> Result<()> {
         preview: false,
         pictures: false,
         skills: Vec::new(),
+        plugins: Vec::new(),
         limits: Limits::default(),
     };
     let conversation = Conversation::new(&setting.access)?;

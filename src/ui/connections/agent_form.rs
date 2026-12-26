@@ -20,7 +20,7 @@ fn choose(rules: &mut AgentRules, operation: Operation, rule: Option<Rule>) {
         Operation::Structure => rules.structure = rule,
         Operation::Plan => rules.plan = rule,
         Operation::Query => rules.query = rule,
-        Operation::Write => {}
+        Operation::Write | Operation::Plugin => {}
     }
 }
 

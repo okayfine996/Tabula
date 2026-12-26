@@ -46,6 +46,7 @@ async fn ask(
         preview: false,
         pictures: asking.pictures,
         skills: asking.skills,
+        plugins: Vec::new(),
         limits: Limits::default(),
     };
     let conversation = match before {
@@ -266,6 +267,7 @@ async fn test_should_not_change_the_tools_of_a_conversation() -> Result<()> {
             preview: false,
             pictures: false,
             skills,
+            plugins: Vec::new(),
             limits: Limits::default(),
         };
         let question = Question {

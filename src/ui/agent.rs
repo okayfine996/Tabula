@@ -26,6 +26,7 @@ mod chart;
 mod files;
 mod host;
 mod mention;
+mod plugin;
 mod saved;
 mod view;
 mod words;
@@ -49,6 +50,7 @@ use crate::{
     i18n::{tf, tr},
     state::SavedTitle,
     studio as dbtools,
+    studio::agent::plugin::Shelf,
 };
 
 pub(super) const AGENT_PANEL: &str = "tabula_agent";
@@ -112,6 +114,12 @@ enum Waiting {
         affected: u64,
         answer: oneshot::Sender<bool>,
     },
+    Plugin {
+        card: plugin::Card,
+        /// Who gets the result.
+        service: String,
+        answer: oneshot::Sender<bool>,
+    },
     Preview {
         text: Entity<EditorState>,
         answer: oneshot::Sender<bool>,
@@ -124,6 +132,7 @@ impl Waiting {
         match self {
             Self::Confirm { operation, .. } => Some(*operation),
             Self::Write { .. } | Self::Settle { .. } => Some(Operation::Write),
+            Self::Plugin { .. } => Some(Operation::Plugin),
             Self::Preview { .. } => None,
         }
     }
@@ -167,6 +176,8 @@ pub(super) struct Agent {
     conversation: Conversation,
     level: Dial,
     models: AiSettings,
+    /// The tools of the open plugins.
+    plugins: Shelf,
     /// What the user has chosen for this conversation.
     chosen: Option<Recipient>,
     runtime: Arc<AppRuntime>,
@@ -309,6 +320,7 @@ impl Agent {
             conversation,
             level,
             models: AiSettings::default(),
+            plugins: Shelf::default(),
             chosen: None,
             runtime,
             input,
@@ -621,6 +633,7 @@ impl Agent {
         let preview = self.models.previews();
         let pictures = target.sees_pictures();
         let chosen = self.models.skills().clone();
+        let plugins = self.plugins.enabled(self.models.plugins());
         let (sender, mut news) = channel(EVENT_BUFFER);
         // It ends on its own: every step has a limit, and closing the tab cancels the token.
         let work = self.runtime.spawn(async move {
@@ -640,6 +653,7 @@ impl Agent {
                 preview,
                 pictures,
                 skills,
+                plugins,
                 limits: Limits::default(),
             };
             let question = Question {
@@ -764,6 +778,13 @@ impl Agent {
                 let draft = write::Draft::new(proposal, w, cx);
                 work.waiting = Some(Waiting::Write { draft, answer });
             }
+            News::Plugin { request, answer } => {
+                work.waiting = Some(Waiting::Plugin {
+                    card: plugin::Card::new(request, w, cx),
+                    service: work.service.clone(),
+                    answer,
+                });
+            }
             News::Settle {
                 sql,
                 expected,
@@ -860,7 +881,9 @@ impl Agent {
                 drop(answer.send(typed));
             }
             Waiting::Settle { answer, .. } => drop(answer.send(verdict != Verdict::Refuse)),
-            Waiting::Preview { answer, .. } => drop(answer.send(verdict != Verdict::Refuse)),
+            Waiting::Plugin { answer, .. } | Waiting::Preview { answer, .. } => {
+                let _ = answer.send(verdict != Verdict::Refuse);
+            }
         }
         self.input.update(cx, |input, cx| input.focus(w, cx));
         cx.notify();

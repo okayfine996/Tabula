@@ -62,6 +62,7 @@ async fn play_writes(shop: &Shop, scripts: Vec<Vec<Play>>, answers: Answers) -> 
         preview: false,
         pictures: false,
         skills: Vec::new(),
+        plugins: Vec::new(),
         limits: Limits::default(),
     };
     let conversation = Conversation::new(&setting.access)?;

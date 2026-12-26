@@ -170,7 +170,7 @@ pub(super) fn tool(skills: &[Skill]) -> Option<Tool> {
         description.push_str(&format!("\n- {}: {}", skill.name, skill.description));
     }
     Some(Tool {
-        name: TOOL,
+        name: TOOL.into(),
         description,
         arguments: json!({
             "type": "object",

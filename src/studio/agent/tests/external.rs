@@ -24,6 +24,7 @@ fn setting(shop: &Shop, level: Level) -> Result<Setting> {
         preview: false,
         pictures: true,
         skills: Vec::new(),
+        plugins: Vec::new(),
         limits: Limits::default(),
     })
 }

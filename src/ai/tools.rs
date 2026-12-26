@@ -1,13 +1,13 @@
 //! Tools that a model can ask for. This module only describes them. Whoever starts a request runs
 //! them and decides whether they may run.
-use std::fmt;
+use std::{borrow::Cow, fmt};
 
 use serde_json::Value;
 
 /// A tool that is offered with a request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tool {
-    pub name: &'static str,
+    pub name: Cow<'static, str>,
     pub description: String,
     /// The JSON schema of the arguments.
     pub arguments: Value,

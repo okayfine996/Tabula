@@ -166,6 +166,7 @@ async fn point_at(
         preview: false,
         pictures: false,
         skills: Vec::new(),
+        plugins: Vec::new(),
         limits: Limits::default(),
     };
     let conversation = Conversation::new(&setting.access)?;
@@ -313,6 +314,7 @@ async fn live_references_to_other_schemas() -> Result<()> {
         preview: false,
         pictures: false,
         skills: Vec::new(),
+        plugins: Vec::new(),
         limits: Limits::default(),
     };
     let conversation = Conversation::new(&setting.access)?;

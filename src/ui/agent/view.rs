@@ -424,6 +424,18 @@ impl Agent {
                                         }),
                                 )
                         })
+                        .when_some(step.input.as_ref(), |body, input| {
+                            body.child(caption_text("agent-step-input-caption", tr("全部参数")))
+                                .child(
+                                    div()
+                                        .id(("agent-step-input", id))
+                                        .test_support()
+                                        .aria_label(input.clone())
+                                        .font_family(mono_font())
+                                        .text_size(px(12.))
+                                        .child(lines(input)),
+                                )
+                        })
                         .child(caption_text("agent-step-caption", caption))
                         .child(full_text("agent-step-result", caption, text)),
                 )
@@ -531,13 +543,13 @@ impl Agent {
                         "The statement does not run. The plan goes to {service} and may hold \
                          values from the data."
                     ),
-                    // A statement that writes has a card of its own.
+                    // A statement that writes and a plugin have cards of their own.
                     Operation::Query if !self.access.config().kind.is_sql() => tf!(
                         "这是列表中的读取命令，不会写入。最多 50 行结果会发送到 {service}。",
                         "This is a reading command from the list and does not write. Up to 50 \
                          rows of the result go to {service}."
                     ),
-                    Operation::Write | Operation::Query => tf!(
+                    Operation::Write | Operation::Plugin | Operation::Query => tf!(
                         "以只读方式执行，数据库会拒绝写入。最多 50 行结果会发送到 {service}。",
                         "It runs read-only: the database refuses writes. Up to 50 rows of the \
                          result go to {service}."
@@ -578,6 +590,7 @@ impl Agent {
                 affected,
                 ..
             } => Self::settle_card(sql, *expected, *affected, cx),
+            Waiting::Plugin { card, service, .. } => self.plugin_card(card, service, cx),
             Waiting::Preview { text, .. } => column()
                 .gap_2()
                 .child(status(

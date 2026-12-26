@@ -1,4 +1,11 @@
 //! Conversations with the agent, against a local service and a real SQLite file.
+use std::{
+    fs::{create_dir_all, read_to_string},
+    path::Path,
+    time::{Duration, Instant},
+};
+
+use anyhow::Context as _;
 use gpui_kit::{
     ClipboardEntry, ClipboardItem, Entity, ExternalPaths, InputEvent as _, Modifiers, MouseButton,
     MouseDownEvent, MouseUpEvent, TestAppContext, test::TestWindowExt as _,
@@ -14,7 +21,10 @@ use crate::{
         picture::testing::png,
         testing::{Step, answer, call, finish, head, reply, text},
     },
-    config::ai::{self, AiSettings, ExternalAgent, testing},
+    config::{
+        ai::{self, AiSettings, ExternalAgent, testing},
+        dirs::project_dirs,
+    },
     local_file::write_atomic,
 };
 
@@ -746,6 +756,144 @@ async fn test_should_finish_a_question_whose_model_is_removed(cx: &mut TestAppCo
         app.click("agent-allow", cx)?;
         app.wait_for("读取结构：city · 完成", cx)?;
         app.wait_for("完成了。", cx)
+    })
+    .await;
+}
+
+/// Copies a plugin into the folder for plugins, and opens it as the user does.
+fn open_plugin(
+    app: &App,
+    id: &'static str,
+    manifest: &str,
+    code: &str,
+    cx: &mut TestAppContext,
+) -> anyhow::Result<()> {
+    let folder = project_dirs().context("no folder")?;
+    let folder = folder.data_dir().join("plugins").join(id);
+    create_dir_all(&folder)?;
+    write_atomic(&folder.join("gpui-shell.json"), manifest.as_bytes())?;
+    write_atomic(&folder.join("index.js"), code.as_bytes())?;
+    app.act(cx, |_, cx| {
+        app.workspace
+            .update(cx, |workspace, cx| workspace.refresh_plugin_catalog(cx))
+    })?;
+    let workspace = app.workspace.clone();
+    app.wait("the plugin", cx, |_, cx| {
+        let catalog = &workspace.read(cx).plugin_catalog;
+        catalog.iter().any(|plugin| plugin.id == id)
+    })?;
+    app.act(cx, |w, cx| {
+        app.workspace
+            .update(cx, |workspace, cx| workspace.load_plugin_panel(id, w, cx))
+    })?;
+    app.workspace.read_with(cx, |workspace, _| {
+        let mut catalog = workspace.plugin_catalog.iter();
+        let plugin = catalog.find(|plugin| plugin.id == id);
+        let error = plugin.and_then(|plugin| plugin.load_error.clone());
+        anyhow::ensure!(error.is_none(), "{error:?}");
+        Ok(())
+    })
+}
+
+fn count_days(to: &str) -> Vec<Step> {
+    let arguments = json!({"from": "2026-12-21", "to": to, "holidays": ["2026-12-25"]});
+    let call = call(0, "plugin_count_workdays", &arguments.to_string());
+    vec![head("200 OK"), call, finish("tool_calls")]
+}
+
+#[gpui_kit::test]
+async fn test_should_use_the_tool_of_a_plugin_after_a_yes(cx: &mut TestAppContext) {
+    with_cities(cx, |app, cx| {
+        let example = |file: &str| {
+            let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/plugins/agent-tools");
+            read_to_string(folder.join(file))
+        };
+        let (manifest, code) = (example("gpui-shell.json")?, example("index.js")?);
+        open_plugin(app, "tabula.agent-tools", &manifest, &code, cx)?;
+        let digest = app.workspace.read_with(cx, |workspace, _| {
+            let found = workspace.agent_plugins.providers();
+            found.first().map(|one| one.digest.clone())
+        });
+        let digest = digest.context("the plugin offers nothing")?;
+
+        // Nothing is on until the user says so.
+        let scripts = vec![
+            count_days("2026-12-31"),
+            answer(&["没有工具。"]),
+            count_days("2026-12-31"),
+            answer(&["共八天。"]),
+            count_days("soon"),
+            answer(&["日期不对。"]),
+        ];
+        app.agent_answers(scripts, "local", cx, agreed)?;
+        app.ask_agent("有几个工作日？", cx)?;
+        app.wait_for("没有工具。", cx)?;
+        app.wait_for("使用插件 · 未允许", cx)?;
+
+        app.act(cx, |_, cx| {
+            app.workspace.update(cx, |s, cx| {
+                let models = s.settings_snapshot.ai.clone();
+                s.settings_snapshot.ai = models.with_plugin("tabula.agent-tools", &digest);
+                cx.notify();
+            });
+        })?;
+        app.go_on("有几个工作日？", cx)?;
+        app.wait_for(
+            "把以下参数交给插件“Workday Calculator”的工具“count_workdays”？",
+            cx,
+        )?;
+        app.wait_for("此插件没有申请联网，但仍可以在浏览器中打开网页。", cx)?;
+        app.act(cx, |w, _| {
+            let is_missing = w.try_find("agent-allow-all").is_none();
+            anyhow::ensure!(is_missing, "a yes for the whole conversation");
+            Ok(())
+        })??;
+        app.click("agent-allow", cx)?;
+        app.wait_for("共八天。", cx)?;
+        app.wait_for("插件“Workday Calculator”：count_workdays · 完成", cx)?;
+        app.go_on("到什么时候？", cx)?;
+        app.wait("the card", cx, |w, _| w.try_find("agent-allow").is_some())?;
+        app.click("agent-allow", cx)?;
+        app.wait_for("日期不对。", cx)?;
+        app.wait_for("插件“Workday Calculator”：count_workdays · 失败", cx)?;
+        let sent = journal::records()[0].sent.clone().context("no text")?;
+        let sent = sent.transcript();
+        assert!(sent.contains(r#""workdays":8"#), "{sent}");
+        assert!(sent.contains("soon is not a date"), "{sent}");
+        Ok(())
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn test_should_survive_a_plugin_that_never_ends(cx: &mut TestAppContext) {
+    with_cities(cx, |app, cx| {
+        let manifest = r#"{"id":"test.stuck","name":"Stuck","entry":"index.js"}"#;
+        let code = r#"import { View, div } from "gpui-kit";
+            import { nextAgentCall, registerAgentTools } from "tabula";
+            registerAgentTools([{ name: "stuck", description: "x", parameters: { type: "object" } }]);
+            (async () => { await nextAgentCall(); for (;;) {} })();
+            export default class Stuck extends View { render() { return div(); } }"#;
+        open_plugin(app, "test.stuck", manifest, code, cx)?;
+        let provider = app.workspace.read_with(cx, |workspace, _| {
+            workspace.agent_plugins.providers().pop()
+        });
+        let digest = provider.context("the plugin offers nothing")?.digest;
+        let stuck = call(0, "plugin_stuck", "{}");
+        let scripts = vec![vec![head("200 OK"), stuck, finish("tool_calls")]];
+        app.agent_answers(scripts, "local", cx, |address, id, environment| {
+            Ok(agreed(address, id, environment)?.with_plugin("test.stuck", &digest))
+        })?;
+        app.ask_agent("试一下", cx)?;
+        app.wait("the card", cx, |w, _| w.try_find("agent-allow").is_some())?;
+        // The runtime cuts the loop off after 5 seconds, and the user can stop the wait.
+        let started = Instant::now();
+        app.click("agent-allow", cx)?;
+        app.wait("the stop button", cx, |w, _| w.try_find("agent-stop").is_some())?;
+        app.keys(&["escape"], cx)?;
+        app.wait_for("插件“Stuck”：stuck · 已停止", cx)?;
+        assert!(started.elapsed() < Duration::from_secs(30));
+        Ok(())
     })
     .await;
 }

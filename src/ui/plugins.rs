@@ -6,16 +6,17 @@ use std::{
 };
 
 use gpui_shell::{
-    ScriptView,
+    ScriptView, ShellRuntime,
     plugin::{PluginManager, PluginManifest},
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::{fs, time::timeout};
 
 use super::*;
 use crate::{
     config::dirs::project_dirs,
     i18n::{tf, tr},
+    studio::agent::plugin::Access,
 };
 
 pub(super) const PLUGIN_PANEL: &str = "tabula_plugin";
@@ -65,20 +66,40 @@ impl Render for PluginPanel {
     }
 }
 
-/// The access that a plugin asks for, one line each. `None` if the file no longer holds the
+/// The access that a plugin asks for. `None` if the file no longer holds the
 /// manifest that was read, so that the list never describes another plugin than the one that runs.
 #[expect(
     clippy::disallowed_methods,
     reason = "The plugin manager reads the same small files synchronously just before"
 )]
-fn requested_access(folder: &Path, manifest: &PluginManifest) -> Option<Vec<String>> {
+fn requested_access(folder: &Path, manifest: &PluginManifest) -> Option<Access> {
     let nested = files::read_dir(folder).into_iter().flatten().flatten();
     std::iter::once(folder.to_path_buf())
         .chain(nested.map(|entry| entry.path()))
         .filter_map(|root| files::read_to_string(root.join(MANIFEST)).ok())
         .find(|source| PluginManifest::parse(source).is_ok_and(|read| read == *manifest))
         .and_then(|source| serde_json::from_str::<Value>(&source).ok())
-        .map(|source| describe_access(&source))
+        .map(|source| access(&source))
+}
+
+fn access(manifest: &Value) -> Access {
+    let asked = &manifest["capabilities"];
+    let is_set = |value: &Value| match value {
+        Value::Array(items) => !items.is_empty(),
+        Value::String(text) => !text.is_empty(),
+        _ => false,
+    };
+    // A program can reach the network too.
+    let sends = [
+        &asked["network"]["hosts"],
+        &asked["network"]["http"],
+        &asked["fs"]["execute"],
+    ];
+    Access {
+        lines: describe_access(manifest),
+        can_send: sends.into_iter().any(is_set),
+        asked: json!([asked, manifest["dependencies"]]).to_string(),
+    }
 }
 
 fn describe_access(manifest: &Value) -> Vec<String> {
@@ -210,18 +231,7 @@ impl Workspace {
         let manager = match self.plugin_manager.as_mut() {
             Some(manager) => manager,
             None => {
-                let host = crate::plugin_api::host_module(
-                    self.plugin_formatters.clone(),
-                    self.plugin_rows.clone(),
-                );
-                let manager = PluginManager::new(vec![plugin_dir.clone()])
-                    .with_host_module(host)
-                    .map_err(|error| {
-                        anyhow::anyhow!(tf!(
-                            "无法注册插件接口 · {error}",
-                            "Cannot register the plugin interface · {error}"
-                        ))
-                    })?;
+                let manager = PluginManager::new(vec![plugin_dir.clone()]);
                 self.plugin_manager.insert(manager)
             }
         };
@@ -288,12 +298,9 @@ impl Workspace {
             return;
         };
         self.refresh_plugin_rows(cx);
-        let Some(manager) = self.plugin_manager.as_mut() else {
-            self.plugin_manager_error = Some(tr("加载插件前请刷新插件列表").into());
-            cx.notify();
-            return;
-        };
-        if let Err(error) = manager.load(&runtime, id, |_| true, window, &mut *cx) {
+        let opened = self.open_plugin(&runtime, id, window, &mut *cx);
+        if let Err(error) = &opened {
+            self.agent_plugins.remove(id);
             if let Some(item) = self.plugin_catalog.iter_mut().find(|item| item.id == id) {
                 item.load_error = Some(tf!("加载失败 · {error:#}", "Could not load · {error:#}"));
             }
@@ -303,7 +310,7 @@ impl Workspace {
         if let Some(item) = self.plugin_catalog.iter_mut().find(|item| item.id == id) {
             item.load_error = None;
         }
-        let Some(plugin) = manager.plugin(id) else {
+        let Some(plugin) = self.open_plugins.iter().find_map(|one| one.plugin(id)) else {
             return;
         };
         let title = SharedString::from(plugin.manifest().name().to_owned());
@@ -332,6 +339,60 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Where the user turns on the tools of an open plugin.
+    pub(super) fn agent_tools_hint(&self, id: &str) -> Option<Div> {
+        let provider = self.agent_plugins.providers();
+        let count = provider.iter().find(|one| one.id == id)?.tools.len();
+        Some(div().text_xs().text_color(muted()).child(tf!(
+            "提供 {count} 个 Agent 工具。在“AI 助手”设置中启用后，Agent 才能请求使用。",
+            "Offers {count} tools for the agent. The agent can only ask for them after you turn \
+             them on in the AI assistant settings."
+        )))
+    }
+
+    /// Runs a plugin with an interface that only speaks for it. The user has read the access in the
+    /// list, so another manifest than the one in the list does not run.
+    fn open_plugin(
+        &mut self,
+        runtime: &Rc<ShellRuntime>,
+        id: &str,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> anyhow::Result<()> {
+        let missing = || tr("加载插件前请刷新插件列表");
+        let catalog = self.plugin_manager.as_ref().context(missing())?;
+        let shown = catalog.available().find(|one| one.id() == id);
+        let shown = shown.context(missing())?.clone();
+        let item = self.plugin_catalog.iter().find(|item| item.id == id);
+        let access = item.context(missing())?.access.clone();
+        let desk = self
+            .agent_plugins
+            .desk(id.to_owned(), shown.name().to_owned(), access);
+        let host = crate::plugin_api::host_module(
+            self.plugin_formatters.clone(),
+            self.plugin_rows.clone(),
+            desk,
+        );
+        let mut manager = PluginManager::new(catalog.directories().to_vec())
+            .with_host_module(host)
+            .map_err(|error| {
+                anyhow::anyhow!(tf!(
+                    "无法注册插件接口 · {error}",
+                    "Cannot register the plugin interface · {error}"
+                ))
+            })?;
+        // Broken manifests of other plugins are in the list already.
+        let is_there = manager
+            .discover()
+            .into_iter()
+            .flatten()
+            .any(|found| found == shown);
+        anyhow::ensure!(is_there, tr("清单在读取时发生了变化，请刷新后再加载"));
+        manager.load(runtime, id, |found| *found == shown, window, cx)?;
+        self.open_plugins.push(manager);
+        Ok(())
+    }
+
     /// Gives the open plugins the rows of the selected result. A plugin draws from a snapshot, so
     /// its script runs again when they change.
     pub(super) fn refresh_plugin_rows(&mut self, cx: &mut Context<Self>) {
@@ -357,7 +418,7 @@ impl Workspace {
         drop(results);
         *self.plugin_rows.lock() = visible_rows;
         self.plugin_rows_cache_key = cache_key;
-        for plugin in self.plugin_manager.iter().flat_map(PluginManager::loaded) {
+        for plugin in self.open_plugins.iter().flat_map(PluginManager::loaded) {
             plugin.view().update(cx, |view, cx| view.refresh(cx));
         }
     }
@@ -369,10 +430,26 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
+    use serde_json::{Value, json};
 
-    use super::describe_access;
+    use super::{access, describe_access};
     use crate::i18n::{Locale, set_current};
+
+    #[test]
+    fn test_should_tell_whether_a_plugin_can_send() {
+        let can_send = |asked: Value| access(&json!({"capabilities": asked})).can_send;
+        assert!(!can_send(json!({})));
+        assert!(!can_send(
+            json!({"fs": {"read": ["a"]}, "network": {"hosts": []}})
+        ));
+        assert!(can_send(json!({"network": {"hosts": ["one.example"]}})));
+        assert!(can_send(
+            json!({"network": {"http": [{"host": "one.example"}]}})
+        ));
+        // A program can send as well.
+        assert!(can_send(json!({"fs": {"execute": "*"}})));
+        assert!(can_send(json!({"fs": {"execute": ["curl"]}})));
+    }
 
     #[test]
     fn test_should_name_every_access_that_a_plugin_asks_for() {

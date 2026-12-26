@@ -193,7 +193,7 @@ mod tests {
     #[test]
     fn test_should_turn_everything_off_but_our_tools() {
         let tool = Tool {
-            name: "run_query",
+            name: "run_query".into(),
             description: "Runs a query".into(),
             arguments: json!({"type": "object"}),
         };

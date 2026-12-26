@@ -1,5 +1,6 @@
 //! Answers one question: asks the model, runs the steps it wants, and asks again.
 mod external;
+mod plugin;
 mod write;
 use std::{
     sync::Arc,
@@ -18,6 +19,7 @@ use super::{
     attachment::{self, Attachment},
     chart::Chart,
     permission::{Decisions, Dial, Level, Operation, Verdict},
+    plugin::{Provider, Request as PluginRequest, is_plugin, offered},
     recap,
     reference::{self, Reference},
     session::{Access, Session},
@@ -291,6 +293,7 @@ impl Conversation {
         if is_new || has_moved || matches!(setting.brain, Brain::External(_)) {
             self.tools = tools::offered(kind);
             self.tools.extend(skill::tool(&setting.skills));
+            self.tools.extend(offered(&setting.plugins));
         }
         self.receiver = Some(receiver);
         self.before = self.says.clone();
@@ -377,6 +380,8 @@ pub struct Setting {
     pub pictures: bool,
     /// The skills that the user has turned on.
     pub skills: Vec<Skill>,
+    /// The plugins whose tools the user has turned on.
+    pub plugins: Vec<Provider>,
     pub limits: Limits,
 }
 
@@ -405,6 +410,9 @@ pub struct Step {
     pub id: usize,
     pub title: String,
     pub sql: Option<String>,
+    /// What a plugin has got.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<String>,
     pub state: StepState,
     /// What the model gets. It is also all that the database returned to the agent.
     pub result: String,
@@ -455,6 +463,11 @@ pub enum News {
     Write {
         proposal: Proposal,
         answer: oneshot::Sender<Option<String>>,
+    },
+    /// A plugin wants to be used. The answer holds for this one call.
+    Plugin {
+        request: PluginRequest,
+        answer: oneshot::Sender<bool>,
     },
     /// The transaction is still open, and the number of rows is not the expected one. The answer
     /// tells whether to keep the change.
@@ -756,6 +769,9 @@ impl Run {
         if call.name == skill::TOOL {
             return self.read_skill(call).await;
         }
+        if is_plugin(call) {
+            return self.use_plugin(call).await;
+        }
         match Request::read(call, &self.kind) {
             Ok(request) => self.run_request(&request).await,
             Err(error) => {
@@ -789,6 +805,7 @@ impl Run {
             id: self.conversation.steps,
             title,
             sql,
+            input: None,
             state: StepState::Running,
             result: String::new(),
             check: None,

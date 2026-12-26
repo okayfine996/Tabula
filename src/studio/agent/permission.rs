@@ -78,13 +78,15 @@ impl Dial {
     }
 }
 
-/// A kind of access to the database.
+/// A kind of access that the user decides about.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Operation {
     Structure,
     Plan,
     Query,
     Write,
+    /// A tool of a plugin. It reaches no database.
+    Plugin,
 }
 
 /// An answer of the user to a confirmation.
@@ -102,13 +104,14 @@ impl Operation {
             Self::Plan => tr("读取执行计划"),
             Self::Query => tr("运行只读查询"),
             Self::Write => tr("执行写入"),
+            Self::Plugin => tr("使用插件"),
         }
     }
 
     /// The lowest level with this operation.
     pub fn level(self) -> Level {
         match self {
-            Self::Structure | Self::Plan => Level::Schema,
+            Self::Structure | Self::Plan | Self::Plugin => Level::Schema,
             Self::Query => Level::Read,
             Self::Write => Level::Write,
         }
@@ -124,7 +127,7 @@ impl Operation {
             (Self::Plan, true) => (Rule::EveryTime, chosen.plan),
             (Self::Query, false) => return chosen.query.unwrap_or(Rule::OncePerConversation),
             (Self::Query, true) => (Rule::EveryTime, chosen.query),
-            (Self::Write, _) => return Rule::EveryTime,
+            (Self::Write | Self::Plugin, _) => return Rule::EveryTime,
         };
         chosen.map_or(usual, |chosen| chosen.max(usual))
     }
@@ -157,12 +160,12 @@ impl Decisions {
     }
 
     pub fn refuse(&mut self, operation: Operation, detail: &str) {
-        self.refused.push((operation, essence(detail)));
+        self.refused.push((operation, essence(operation, detail)));
     }
 
     /// Whether the user need not be asked, because the answer is already known.
     pub fn is_refused(&self, operation: Operation, detail: &str) -> bool {
-        let detail = essence(detail);
+        let detail = essence(operation, detail);
         let mut same = self.refused.iter().filter(|(kind, _)| *kind == operation);
         same.clone().count() >= MAX_REFUSALS || same.any(|(_, refused)| *refused == detail)
     }
@@ -178,9 +181,15 @@ impl Decisions {
     }
 }
 
-/// Statements that differ only in case, spaces, comments and values are the same request.
-fn essence(detail: &str) -> String {
-    sql_splitter::words(detail).join(" ")
+/// Statements that differ only in case, spaces, comments and values are the same request. The
+/// arguments of a plugin are no statement, and their values are what the user decides about.
+fn essence(operation: Operation, detail: &str) -> String {
+    match operation {
+        Operation::Plugin => detail.to_owned(),
+        Operation::Structure | Operation::Plan | Operation::Query | Operation::Write => {
+            sql_splitter::words(detail).join(" ")
+        }
+    }
 }
 
 #[cfg(test)]

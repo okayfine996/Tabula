@@ -49,7 +49,10 @@ use crate::{
     runtime::AppRuntime,
     sql_completion::SqlCompletionProvider,
     state::{AppState, HistoryEntry, SqlSnippet},
-    studio::assistant::BuiltIn,
+    studio::{
+        agent::plugin::{Access as PluginAccess, Shelf},
+        assistant::BuiltIn,
+    },
 };
 
 mod lifecycle;
@@ -282,7 +285,7 @@ struct PluginCatalogItem {
     id: String,
     name: String,
     version: String,
-    access: Vec<String>,
+    access: PluginAccess,
     manifest_error: Option<String>,
     load_error: Option<String>,
 }
@@ -1397,7 +1400,12 @@ pub struct Workspace {
     runtime: Arc<AppRuntime>,
     job_hub: crate::studio::jobs::Hub,
     copied_table: Option<studio::CopiedTable>,
+    /// Finds the plugins. It opens none.
     plugin_manager: Option<gpui_shell::plugin::PluginManager>,
+    /// Each open plugin has a manager of its own, because the interface of a manager is the same
+    /// for all its plugins, and a plugin must not speak for another one.
+    open_plugins: Vec<gpui_shell::plugin::PluginManager>,
+    agent_plugins: Shelf,
     plugin_runtime: Option<Rc<gpui_shell::ShellRuntime>>,
     plugin_formatters: crate::plugin_api::SharedCellFormatters,
     plugin_rows: crate::plugin_api::SharedRows,
@@ -1605,9 +1613,11 @@ impl Workspace {
         // to an async task can leave GPUI parked on the loading view on startup.
         let settings_snapshot = settings.clone();
         let runtime = Arc::new(runtime);
+        let agent_plugins = Shelf::default();
         let ai_panel = {
+            let plugins = agent_plugins.clone();
             let (saved, runtime) = (settings.ai.clone(), runtime.clone());
-            cx.new(|cx| ai_settings::AiPanel::new(saved, runtime, window, cx))
+            cx.new(|cx| ai_settings::AiPanel::new(saved, plugins, runtime, window, cx))
         };
         cx.subscribe(&ai_panel, |s, _, changed: &ai_settings::Changed, cx| {
             s.settings_snapshot.ai = changed.0.clone();
@@ -1656,6 +1666,8 @@ impl Workspace {
             job_hub: crate::studio::jobs::Hub::default(),
             copied_table: None,
             plugin_manager: None,
+            open_plugins: Vec::new(),
+            agent_plugins,
             plugin_runtime: None,
             plugin_formatters: Arc::new(Mutex::new(Vec::new())),
             plugin_rows: Arc::new(Mutex::new(Vec::new())),

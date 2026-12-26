@@ -3,7 +3,7 @@ use crate::ai::{Part, PartSource, Say};
 
 fn tool() -> Tool {
     Tool {
-        name: "list_tables",
+        name: "list_tables".into(),
         description: "Lists tables".into(),
         arguments: json!({"type": "object"}),
     }

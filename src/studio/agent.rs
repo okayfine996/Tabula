@@ -16,6 +16,7 @@ mod attachment;
 mod change;
 mod chart;
 pub mod permission;
+pub mod plugin;
 mod recap;
 mod reference;
 mod run;
