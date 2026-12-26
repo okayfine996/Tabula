@@ -15,4 +15,5 @@
 - [AI Agent Write Design](ai-agent-write-design.md) (Chinese) — Design and status of AI milestone M5: writes that the user confirms one by one, transactions, unexpected row counts and the switch for production.
 - [AI Agent References and Charts Design](ai-agent-show-design.md) (Chinese) — Design and status of AI milestone M6: pointing at tables and SQL with `@`, and charts drawn from query results.
 - [AI Agent Attachments and Skills Design](ai-agent-files-design.md) (Chinese) — Design and status of AI milestone M7: files and pictures with a question, and skills that the user turns on.
+- [AI Agent for Redis and MongoDB Design](ai-agent-nosql-design.md) (Chinese) — Design and status of AI milestone M8: reading keys and documents with a list of allowed commands and limits.
 - [AI Foundation Review](ai-foundation-review.md) (Chinese) — Findings of the M1 review, the backlog and what still has to be checked with real services.

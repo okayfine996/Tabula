@@ -186,7 +186,7 @@ fn check_write_result(result: &Document) -> Result<()> {
 }
 
 impl MongoDriver {
-    pub(super) async fn run_document(
+    pub(in crate::engine::mongodb) async fn run_document(
         &self,
         db: &str,
         mut command: Document,

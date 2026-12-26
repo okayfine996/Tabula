@@ -15,12 +15,13 @@ use crate::{
     ai::{Call, Tool},
     config::connection::DatabaseKind,
     db::{
-        QueryResultSet,
+        Entries, Facts, QueryResultSet,
         explain::{explain_sql, render_plan},
         reading::read_statement,
         schema::TableSchema,
         value::DbValue,
     },
+    engine::{CommandLanguage, DataModel},
     i18n::{tf, tr},
 };
 
@@ -33,6 +34,8 @@ const MAX_NAME: usize = 512;
 const MAX_ROWS: usize = 50;
 /// The longest value of a row, in characters.
 const MAX_CELL: usize = 200;
+/// A value or a part of a document is often the whole result.
+const MAX_VALUE: usize = 2_000;
 /// The longest plan, in rows.
 const MAX_PLAN: usize = 2_000;
 /// The longest explanation of a write, in characters.
@@ -81,25 +84,28 @@ struct Nothing {}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Filter {
-    #[serde(default)]
+    #[serde(default, alias = "pattern")]
     filter: Option<String>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Tables {
+    #[serde(alias = "keys", alias = "collections")]
     tables: Vec<String>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Sql {
+    #[serde(alias = "command")]
     sql: String,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Reading {
+    #[serde(alias = "command")]
     sql: String,
     #[serde(default)]
     chart: Option<Drawing>,
@@ -120,6 +126,11 @@ pub(super) fn offered(kind: &DatabaseKind) -> Vec<Tool> {
             "additionalProperties": false,
         })
     };
+    match kind.info().model {
+        DataModel::Relational | DataModel::Analytical | DataModel::Bridge => {}
+        DataModel::KeyValue => return offered_keys(kind, &schema),
+        DataModel::Document => return offered_collections(kind, &schema),
+    }
     let mut tools = vec![
         Tool {
             name: "list_databases",
@@ -182,6 +193,119 @@ pub(super) fn offered(kind: &DatabaseKind) -> Vec<Tool> {
     tools
 }
 
+const DATABASES: &str = "列出此连接上的数据库。只能查看当前数据库中的内容。";
+
+/// The tools for an engine that keeps values under keys.
+fn offered_keys(kind: &DatabaseKind, schema: &dyn Fn(Value, Value) -> Value) -> Vec<Tool> {
+    let mut tools = vec![
+        Tool {
+            name: "list_databases",
+            description: tr(DATABASES).into(),
+            arguments: schema(json!({}), json!([])),
+        },
+        Tool {
+            name: "list_keys",
+            description: tr(
+                "按名称查找键。pattern 是名称的一部分，或带 * 和 ? 的模式，例如 \
+                 user:*:cart。键很多时只检查其中一部分，并说明检查了多少。",
+            )
+            .into(),
+            arguments: schema(json!({"pattern": {"type": "string"}}), json!([])),
+        },
+        Tool {
+            name: "describe_keys",
+            description: tr(
+                "查看键的类型、元素数量、过期时间和占用内存，不读取内容。每次最多 10 个键。",
+            )
+            .into(),
+            arguments: schema(
+                json!({"keys": {"type": "array", "items": {"type": "string"}}}),
+                json!(["keys"]),
+            ),
+        },
+    ];
+    let reading = kind.commands().and_then(CommandLanguage::reading);
+    tools.extend(reading.map(|reading| Tool {
+        name: "run_command",
+        description: tf!(
+            "执行一条读取命令，返回前 50 行。需要“只读”权限。先用 describe_keys \
+             查看键的类型和大小。{}",
+            "Runs one command that reads and returns the first 50 rows. It needs the permission \
+             “Read-only”. Look at the type and the size of a key with describe_keys first. {}",
+            reading.guide()
+        ),
+        arguments: schema(json!({"command": {"type": "string"}}), json!(["command"])),
+    }));
+    tools
+}
+
+/// The tools for an engine that keeps documents in collections.
+fn offered_collections(kind: &DatabaseKind, schema: &dyn Fn(Value, Value) -> Value) -> Vec<Tool> {
+    let mut tools = vec![
+        Tool {
+            name: "list_databases",
+            description: tr(DATABASES).into(),
+            arguments: schema(json!({}), json!([])),
+        },
+        Tool {
+            name: "list_collections",
+            description: tr("列出当前数据库中的集合和视图。filter 只保留名称包含该文字的对象。")
+                .into(),
+            arguments: schema(json!({"filter": {"type": "string"}}), json!([])),
+        },
+        Tool {
+            name: "describe_collections",
+            description: tr("读取集合的字段、类型、索引和文档数量。字段来自 100 \
+                             个文档的抽样，不返回值。每次最多 10 个集合。")
+            .into(),
+            arguments: schema(
+                json!({"collections": {"type": "array", "items": {"type": "string"}}}),
+                json!(["collections"]),
+            ),
+        },
+    ];
+    let command = json!({"command": {"type": "string"}});
+    if kind.engine().explain().is_some() {
+        tools.push(Tool {
+            name: "explain_query",
+            description: tr("读取一条 find 或 aggregate 命令的执行计划。不会执行该命令。").into(),
+            arguments: schema(command, json!(["command"])),
+        });
+    }
+    let reading = kind.commands().and_then(CommandLanguage::reading);
+    tools.extend(reading.map(|reading| Tool {
+        name: "run_query",
+        description: tf!(
+            "执行一条读取命令，返回前 50 \
+             个文档。需要“只读”权限。请先查看集合的字段，用投影只取需要的字段，并尽量用 aggregate \
+             汇总。适合用图表示结果时，用 chart 让应用根据结果画图：x、y、series \
+             是结果中的字段名，每个 x（和 series）只能有一行，y 是数值。{}",
+            "Runs one command that reads and returns the first 50 documents. It needs the \
+             permission “Read-only”. Look at the fields of the collection first, ask only for the \
+             fields that you need, and aggregate where possible. If a chart suits the result, use \
+             chart to let the app draw it: x, y and series are fields of the result, each x (with \
+             its series) can have only one row, and y is a number. {}",
+            reading.guide()
+        ),
+        arguments: schema(
+            json!({"command": {"type": "string"}, "chart": chart::schema()}),
+            json!(["command"]),
+        ),
+    }));
+    tools
+}
+
+/// Checks a query before anyone is asked about it. The database or the driver checks it again.
+fn readable(kind: &DatabaseKind, text: &str) -> Result<String> {
+    match kind.commands() {
+        None => read_statement(kind, text),
+        Some(commands) => commands
+            .reading()
+            .context(tr("尚未验证这种数据库能阻止写入，只能查看结构"))?
+            .check(text),
+    }
+}
+
 impl Request {
     /// Reads a call. The error is a result for the model.
     pub(super) fn read(call: &Call, kind: &DatabaseKind) -> Result<Self> {
@@ -192,14 +316,14 @@ impl Request {
         let arguments = call.object().context(tr("参数不是有效的 JSON 对象"))?;
         match call.name.as_str() {
             "list_databases" => arguments_of::<Nothing>(arguments).map(|_| Self::Databases),
-            "list_tables" => {
+            "list_tables" | "list_keys" | "list_collections" => {
                 let filter = arguments_of::<Filter>(arguments)?
                     .filter
                     .unwrap_or_default();
                 ensure!(filter.len() <= MAX_NAME, tr("参数过长"));
                 Ok(Self::Tables { filter })
             }
-            "describe_tables" => {
+            "describe_tables" | "describe_keys" | "describe_collections" => {
                 let tables = arguments_of::<Tables>(arguments)?.tables;
                 ensure!(
                     (1..=MAX_TABLES).contains(&tables.len()),
@@ -216,14 +340,14 @@ impl Request {
                     tables,
                 })
             }
-            "run_query" => {
+            "run_query" | "run_command" => {
                 let Reading { sql, chart } = arguments_of(arguments)?;
                 ensure!(sql.len() <= MAX_SQL, tr("SQL 过长"));
                 if let Some(drawing) = &chart {
                     drawing.validate()?;
                 }
                 Ok(Self::Query {
-                    sql: read_statement(kind, &sql)?,
+                    sql: readable(kind, &sql)?,
                     drawing: chart,
                 })
             }
@@ -241,6 +365,9 @@ impl Request {
                 ensure!(sql.len() <= MAX_SQL, tr("SQL 过长"));
                 // Refuses more than one statement and anything that could write.
                 explain_sql(kind, &sql, false)?;
+                if !kind.is_sql() {
+                    readable(kind, &sql)?;
+                }
                 Ok(Self::Explain { sql })
             }
         }
@@ -256,16 +383,28 @@ impl Request {
     }
 
     /// What the user reads about the step.
-    pub(super) fn title(&self) -> String {
+    pub(super) fn title(&self, model: DataModel) -> String {
         match self {
             Self::Databases => tr("列出数据库").into(),
-            Self::Tables { filter } if filter.is_empty() => tr("列出表和视图").into(),
-            Self::Tables { filter } => {
-                tf!(
+            Self::Tables { filter } if filter.is_empty() => match model {
+                DataModel::KeyValue => tr("列出键"),
+                DataModel::Document => tr("列出集合"),
+                DataModel::Relational | DataModel::Analytical | DataModel::Bridge => {
+                    tr("列出表和视图")
+                }
+            }
+            .into(),
+            Self::Tables { filter } => match model {
+                DataModel::KeyValue => tf!("查找键“{filter}”", "Find keys “{filter}”"),
+                DataModel::Document => tf!(
+                    "查找名称包含“{filter}”的集合",
+                    "Find collections named like “{filter}”"
+                ),
+                DataModel::Relational | DataModel::Analytical | DataModel::Bridge => tf!(
                     "查找名称包含“{filter}”的表",
                     "Find tables named like “{filter}”"
-                )
-            }
+                ),
+            },
             Self::Describe {
                 schema: Some(schema),
                 tables,
@@ -274,6 +413,9 @@ impl Request {
                 "Read structure in the schema {schema}: {}",
                 tables.join(", ")
             ),
+            Self::Describe { tables, .. } if model == DataModel::KeyValue => {
+                tf!("查看键：{}", "Look at the keys {}", tables.join(", "))
+            }
             Self::Describe { tables, .. } => tf!(
                 "读取结构：{}",
                 "Read the structure of {}",
@@ -305,7 +447,8 @@ impl Request {
                 // The chart stays on this computer, so it can show more than the model gets.
                 let limit = drawing.as_ref().map_or(MAX_ROWS, |_| chart::MAX_ROWS);
                 let (set, more) = open.driver.read_only_query(sql, limit).await?;
-                let mut text = rows(&set, more);
+                let cell = if kind.is_sql() { MAX_CELL } else { MAX_VALUE };
+                let mut text = rows(&set, more, cell);
                 let chart = match drawing.as_ref().map(|drawing| drawing.draw(&set, more)) {
                     None => None,
                     Some(Ok(chart)) => {
@@ -381,13 +524,13 @@ pub(super) fn shorten(text: &str, limit: usize) -> String {
 
 /// The rows as JSON, one on each line. It always says whether there are more, because a part of a
 /// result leads to wrong answers when it is taken for the whole.
-fn rows(set: &QueryResultSet, more: bool) -> String {
+fn rows(set: &QueryResultSet, more: bool, longest: usize) -> String {
     let names = set.columns.iter().map(|column| json!(column.name));
     let mut text = tf!("列：{}", "Columns: {}", Value::Array(names.collect()));
     let mut length = text.chars().count();
     let mut shown = 0;
     for row in set.rows.iter().take(MAX_ROWS) {
-        let line = Value::Array(row.iter().map(cell).collect()).to_string();
+        let line = Value::Array(row.iter().map(|value| cell(value, longest)).collect()).to_string();
         length += line.chars().count() + 1;
         if length > MAX_RESULT {
             break;
@@ -408,7 +551,7 @@ fn rows(set: &QueryResultSet, more: bool) -> String {
     text
 }
 
-fn cell(value: &DbValue) -> Value {
+fn cell(value: &DbValue, longest: usize) -> Value {
     let text = match value {
         DbValue::Null => return Value::Null,
         DbValue::Bool(value) => return json!(value),
@@ -421,7 +564,7 @@ fn cell(value: &DbValue) -> Value {
             value.display()
         }
     };
-    match text.char_indices().nth(MAX_CELL) {
+    match text.char_indices().nth(longest) {
         Some((end, _)) => json!(format!("{}…", text.get(..end).unwrap_or_default())),
         None => json!(text),
     }
@@ -460,9 +603,27 @@ async fn databases(open: &Open) -> Result<String> {
     ))
 }
 
-async fn tables(open: &Open, filter: &str) -> Result<String> {
-    let filter = filter.to_lowercase();
+fn entries(found: &Entries) -> String {
+    let (count, total) = (found.names.len(), found.total);
+    let mut text = tf!(
+        "找到 {count} 个，数据库中共有 {total} 个键：\n{}",
+        "Found {count}. The database has {total} keys:\n{}",
+        names(&found.names)
+    );
+    if !found.is_whole {
+        text.push_str(tr(
+            "\n（键太多，只检查了一部分，可能还有符合条件的键。请缩小模式的范围）"
+        ));
+    }
+    text
+}
+
+async fn tables(open: &Open, asked: &str) -> Result<String> {
+    let filter = asked.to_lowercase();
     let mut text = String::new();
+    if let Some(found) = open.driver.find_entries(asked).await? {
+        return Ok(entries(&found));
+    }
     let tables = open.driver.list_tables(&open.namespace).await?;
     let views = open.driver.list_views(&open.namespace).await?;
     let tables = tables
@@ -492,12 +653,27 @@ async fn describe(open: &Open, schema: Option<&str>, tables: &[String]) -> Resul
             Some(schema) => format!("{}.{}", quoted(schema), quoted(table)),
             None => quoted(table),
         };
-        let text = match open.driver.describe_table(namespace, table).await {
+        let missing = || {
+            tf!(
+                "{name}：当前数据库中没有它",
+                "{name}: there is nothing with this name in the current database"
+            )
+        };
+        let described = match open.driver.describe_entry(namespace, table).await {
+            Ok(Facts::Table) => open.driver.describe_table(namespace, table).await,
+            Ok(Facts::Text(text)) => {
+                parts.push(tf!("{name}：{text}", "{name}: {text}"));
+                continue;
+            }
+            Ok(Facts::Missing) => {
+                parts.push(missing());
+                continue;
+            }
+            Err(error) => Err(error),
+        };
+        let text = match described {
             Ok(schema) if !schema.columns.is_empty() => structure(&name, &schema),
-            Ok(_) => tf!(
-                "{name}：当前数据库中没有这张表",
-                "{name}: there is no such table in the current database"
-            ),
+            Ok(_) => missing(),
             Err(error) => {
                 let error = shorten(&crate::error_text::error_text(&error), 500);
                 tf!(

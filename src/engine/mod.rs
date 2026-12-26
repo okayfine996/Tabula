@@ -56,7 +56,7 @@ pub use explain::Explain;
 pub use info::{
     ConnectionOption, DataModel, EngineInfo, FormKind, Namespace, Transport, UriScheme,
 };
-pub use language::{CommandLanguage, Statement};
+pub use language::{CommandLanguage, ReadCommands, Statement};
 pub use maintenance::{Maintenance, Target};
 pub use monitor::Monitor;
 pub use objects::{BEFORE_AND_AFTER, ObjectRules, Objects, Parts, TablePart};
@@ -140,6 +140,10 @@ pub trait Engine: Send + Sync {
     /// Whether [`DatabaseDriver::read_only_query`] works. The server has to refuse every write in
     /// it: plain ones, several statements, writing CTEs and functions, and statements that end
     /// the read-only state. `live_read_only_queries_cannot_write` has to pass first.
+    ///
+    /// No server of an engine without SQL can do that. There the driver only runs commands from
+    /// [`CommandLanguage::reading`], and a live test has to show that each of them reads and that
+    /// the server cannot be stopped with them.
     fn read_only(&self) -> bool {
         false
     }

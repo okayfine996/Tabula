@@ -140,7 +140,7 @@ impl RedisDriver {
         }
     }
 
-    pub(super) async fn command_typed<T: redis::FromRedisValue>(
+    pub(in crate::engine::redis) async fn command_typed<T: redis::FromRedisValue>(
         &self,
         parts: &[String],
     ) -> Result<T> {

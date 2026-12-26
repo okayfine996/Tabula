@@ -11,7 +11,7 @@ use crate::{
         redis::{Mode, Options},
     },
     db::{
-        Column, DatabaseDriver, PageQueryRequest, QueryResultSet, ServerInfo,
+        Column, DatabaseDriver, Entries, Facts, PageQueryRequest, QueryResultSet, ServerInfo,
         schema::{TableColumn, TableSchema},
         value::DbValue,
     },
@@ -537,7 +537,7 @@ pub(crate) fn display_text(text: &str) -> bool {
         .all(|c| matches!(c, '\n' | '\r' | '\t') || !c.is_control())
 }
 
-fn value_cell(value: Value) -> DbValue {
+pub(super) fn value_cell(value: Value) -> DbValue {
     match value {
         Value::Nil => DbValue::Null,
         Value::Int(value) => DbValue::Int(value),
@@ -556,7 +556,7 @@ fn value_cell(value: Value) -> DbValue {
     }
 }
 
-fn result_set(columns: &[&str], rows: Vec<Vec<DbValue>>) -> QueryResultSet {
+pub(super) fn result_set(columns: &[&str], rows: Vec<Vec<DbValue>>) -> QueryResultSet {
     QueryResultSet {
         columns: columns
             .iter()
@@ -576,7 +576,7 @@ fn scalar_result(value: Value) -> QueryResultSet {
     result_set(&["Result"], vec![vec![value_cell(value)]])
 }
 
-fn list_result(value: Value, title: &str) -> QueryResultSet {
+pub(super) fn list_result(value: Value, title: &str) -> QueryResultSet {
     let values = match value {
         Value::Array(values) | Value::Set(values) => values,
         Value::Nil => Vec::new(),
@@ -591,7 +591,7 @@ fn list_result(value: Value, title: &str) -> QueryResultSet {
     )
 }
 
-fn pair_result(value: Value, left: &str, right: &str) -> QueryResultSet {
+pub(super) fn pair_result(value: Value, left: &str, right: &str) -> QueryResultSet {
     let pairs = match value {
         Value::Map(pairs) => pairs,
         Value::Array(items) => items
@@ -719,6 +719,21 @@ impl DatabaseDriver for RedisDriver {
     async fn execute_sql(&self, input: &str) -> Result<Vec<QueryResultSet>> {
         let commands = parse_commands(input)?;
         self.execute_batch(&commands).await
+    }
+
+    async fn find_entries(&self, filter: &str) -> Result<Option<Entries>> {
+        self.find_keys(filter).await.map(Some)
+    }
+
+    async fn describe_entry(&self, _database: &str, name: &str) -> Result<Facts> {
+        Ok(self
+            .key_facts(name)
+            .await?
+            .map_or(Facts::Missing, Facts::Text))
+    }
+
+    async fn read_only_query(&self, sql: &str, limit: usize) -> Result<(QueryResultSet, bool)> {
+        self.read_command(sql, limit).await
     }
 
     async fn execute_transaction(&self, _statements: &[String]) -> Result<u64> {

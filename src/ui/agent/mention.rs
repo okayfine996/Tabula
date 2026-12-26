@@ -70,9 +70,9 @@ impl Choice {
         }
     }
 
-    fn icon(&self) -> I {
+    fn icon(&self, model: DataModel) -> I {
         match self {
-            Self::Table { view: false, .. } => I::Table2,
+            Self::Table { view: false, .. } => words::icon(model),
             Self::Table { view: true, .. } => I::Eye,
             Self::Schema { .. } => I::Folder,
             Self::Snippet { .. } => I::Star,
@@ -80,9 +80,9 @@ impl Choice {
         }
     }
 
-    fn kind(&self) -> &'static str {
+    fn kind(&self, model: DataModel) -> &'static str {
         match self {
-            Self::Table { view: false, .. } => tr("表"),
+            Self::Table { view: false, .. } => words::entry(model),
             Self::Table { view: true, .. } => tr("视图"),
             Self::Schema { .. } => tr("架构"),
             Self::Snippet { .. } => tr("SQL 片段"),
@@ -499,16 +499,17 @@ impl Agent {
 
     pub(super) fn mention_list(&self, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
         let list = self.mentions.list.as_ref()?;
+        let model = self.model();
         let rows = list.choices.iter().enumerate().map(|(index, choice)| {
             let is_chosen = index == list.chosen;
             chip(("agent-mention", index))
                 .test_support()
                 .role(Role::ListBoxOption)
-                .aria_label(format!("{} · {}", choice.name(), choice.kind()))
+                .aria_label(format!("{} · {}", choice.name(), choice.kind(model)))
                 .aria_selected(is_chosen)
                 .w_full()
                 .when(is_chosen, |line| line.bg(selected()).text_color(accent()))
-                .child(glyph(choice.icon(), 14.))
+                .child(glyph(choice.icon(model), 14.))
                 .child(
                     div()
                         .flex_1()
@@ -520,7 +521,7 @@ impl Agent {
                     div()
                         .text_size(px(12.))
                         .text_color(muted())
-                        .child(choice.kind()),
+                        .child(choice.kind(model)),
                 )
                 .on_click(cx.listener(move |s, _, w, cx| {
                     s.choose(index, w, cx);

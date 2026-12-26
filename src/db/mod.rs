@@ -202,6 +202,26 @@ pub(crate) fn ensure_staged_row_was_affected(sql: &str, affected: u64) -> Result
     Ok(())
 }
 
+/// Names of things that are not tables, such as keys.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Entries {
+    pub names: Vec<String>,
+    /// How many there are in the database, whatever their name.
+    pub total: u64,
+    /// Every name was looked at.
+    pub is_whole: bool,
+}
+
+/// What a driver tells about something with a name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Facts {
+    /// It is a table, which [`DatabaseDriver::describe_table`] describes.
+    Table,
+    Missing,
+    /// What it is, without any value.
+    Text(String),
+}
+
 #[async_trait]
 pub trait DatabaseDriver: Send + Sync {
     /// A bridge may report a known SQL dialect even when the profile uses a generic driver.
@@ -280,6 +300,15 @@ pub trait DatabaseDriver: Send + Sync {
         anyhow::bail!("View DDL is not supported by this database driver")
     }
     async fn execute_sql(&self, sql: &str) -> Result<Vec<QueryResultSet>>;
+    /// Finds names by a part of them. `None` means that the lists of tables and views are complete
+    /// and need no search on the server.
+    async fn find_entries(&self, _filter: &str) -> Result<Option<Entries>> {
+        Ok(None)
+    }
+    /// Describes a collection or a key for the agent.
+    async fn describe_entry(&self, _database: &str, _name: &str) -> Result<Facts> {
+        Ok(Facts::Table)
+    }
     /// Runs one statement that the server itself keeps from writing, and returns its first rows
     /// and whether there are more. Looking at the words of a statement is not enough, because a
     /// function in a query can write.
@@ -488,6 +517,13 @@ impl DatabaseDriver for DriverWithTransport {
     }
     async fn execute_sql(&self, sql: &str) -> Result<Vec<QueryResultSet>> {
         self.limited(self.inner.execute_sql(sql)).await
+    }
+    async fn find_entries(&self, filter: &str) -> Result<Option<Entries>> {
+        self.limited(self.inner.find_entries(filter)).await
+    }
+    async fn describe_entry(&self, database: &str, name: &str) -> Result<Facts> {
+        self.limited(self.inner.describe_entry(database, name))
+            .await
     }
     async fn read_only_query(&self, sql: &str, limit: usize) -> Result<(QueryResultSet, bool)> {
         self.limited(self.inner.read_only_query(sql, limit)).await

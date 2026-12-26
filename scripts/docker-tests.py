@@ -878,6 +878,8 @@ def suite(binary, engine):
         filters.append("live_writes_")
     if engine == "postgres":
         filters.append("test_should_enforce_live_postgres_row_security")
+    if engine in ("redis", "mongodb"):
+        filters.extend([f"engine::{engine}::reading::tests::live_", "live_agent_reads_without_sql"])
     if engine == "redis":
         filters.extend(["live_redis_odd_set_pages_and_binary_values", "live_redis_typed_edits_and_expiration",
                         "live_redis_pubsub_roundtrip", "live_redis_backup_restore_and_corruption",

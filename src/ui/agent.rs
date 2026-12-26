@@ -28,6 +28,7 @@ mod host;
 mod mention;
 mod saved;
 mod view;
+mod words;
 mod write;
 
 use super::{ai_parts::reader, *};
@@ -38,6 +39,7 @@ use crate::{
         dirs::skills_dir,
         environment::Environment,
     },
+    engine::DataModel,
     i18n::{tf, tr},
     state::SavedTitle,
     studio as dbtools,
@@ -241,6 +243,10 @@ impl Agent {
         };
         agent.list_saved(w, cx);
         agent
+    }
+
+    fn model(&self) -> DataModel {
+        self.access.config().kind.info().model
     }
 
     /// Takes over the names of the tables, if the workspace shows the same database.

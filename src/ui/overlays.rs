@@ -295,7 +295,7 @@ impl Workspace {
                 "save sql file",
             );
         }
-        if self.offers_ai() {
+        if self.offers_agent() {
             add(
                 I::Bot,
                 tr("新建 Agent 对话").into(),

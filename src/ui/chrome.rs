@@ -428,7 +428,7 @@ impl Workspace {
                     )
                 },
             )
-            .when(self.offers_ai(), |bar| {
+            .when(self.offers_agent(), |bar| {
                 bar.child(
                     (if compact {
                         icon_btn("workspace-agent", I::Bot, tr("新建 Agent 对话"))

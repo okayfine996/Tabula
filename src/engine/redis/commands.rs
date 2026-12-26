@@ -4,9 +4,10 @@ use anyhow::{Result, bail};
 use crate::{
     db::PageQueryRequest,
     engine::{
-        CommandLanguage, Statement,
-        redis::driver::{
-            contains_credentials, is_unsafe_command, is_write_command, parse_commands,
+        CommandLanguage, ReadCommands, Statement,
+        redis::{
+            driver::{contains_credentials, is_unsafe_command, is_write_command, parse_commands},
+            reading::Reading,
         },
     },
     i18n::tr,
@@ -15,6 +16,10 @@ use crate::{
 pub(super) struct Commands;
 
 impl CommandLanguage for Commands {
+    fn reading(&self) -> Option<&'static dyn ReadCommands> {
+        Some(&Reading)
+    }
+
     fn row_filter(&self) -> Option<&'static str> {
         None
     }

@@ -4,6 +4,7 @@ pub mod driver;
 mod explain;
 mod maintenance;
 mod monitor;
+mod reading;
 
 use std::sync::Arc;
 
@@ -87,6 +88,11 @@ impl Engine for MongoDb {
 
     fn explain(&self) -> Option<&'static dyn Explain> {
         Some(&explain::Plan)
+    }
+
+    /// The driver only runs commands from a list. `live_reading_commands_only_read` passes.
+    fn read_only(&self) -> bool {
+        true
     }
 
     fn monitor(&self) -> Option<&'static dyn Monitor> {

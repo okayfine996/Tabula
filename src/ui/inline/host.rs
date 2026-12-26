@@ -72,6 +72,14 @@ impl Workspace {
         self.active.as_ref().is_some_and(|a| a.config.kind.is_sql())
     }
 
+    /// Whether the agent works with this connection. It also reads from some engines without SQL.
+    pub(in crate::ui) fn offers_agent(&self) -> bool {
+        self.active.as_ref().is_some_and(|active| {
+            let commands = active.config.kind.commands();
+            commands.is_none_or(|commands| commands.reading().is_some())
+        })
+    }
+
     fn sql_tab(&self) -> Option<&QueryTab> {
         let tab = self.query_tabs.get(self.active_tab_index);
         tab.filter(|tab| tab.is_sql() && self.input.as_ref() == Some(&tab.state))

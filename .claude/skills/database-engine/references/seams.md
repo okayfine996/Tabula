@@ -24,6 +24,7 @@ A wrong answer here corrupts data or bypasses a safety check. Confirm each one i
 | `TableData::matches` | How is a row found by its old values, including NULL and text that a collation treats as equal? |
 | `TableData::rules` | Which types does the catalog report for numbers, booleans and binary data? Range checks depend on these lists |
 | `CommandLanguage::parse` | For an engine without SQL: allow known reads, and treat everything else as a write |
+| `CommandLanguage::reading` | The commands that the agent may run without SQL. List what is safe, limit how much a command can read, and check it again in `read_only_query`. A command that only reads can still write a cache, run a script or block the server |
 | `EngineInfo::options` | Which connection options does the driver really apply? The form offers no others |
 
 ## Optional

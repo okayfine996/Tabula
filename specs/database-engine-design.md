@@ -59,7 +59,7 @@ The two lower layers read an engine through `DatabaseKind`: `config` needs schem
 | `info` | `EngineInfo` | Name, address schemes, port, transport, data model, form, namespaces, connection options | Required |
 | `rules` | `SqlRules` | `LexicalRules`: how a script is read. `GuardRules`: what writes and what is dangerous. `TextRules`: quoting, strings, paging, name limits | Required. Every field is listed, so none is inherited |
 | `connect` | `DatabaseDriver` | Opens a connection | Required |
-| `commands` | `CommandLanguage` | Splits, formats and classifies commands of an engine without SQL | The engine speaks SQL |
+| `commands` | `CommandLanguage` | Splits, formats and classifies commands of an engine without SQL. Its `reading` lists the commands that the agent may run | The engine speaks SQL. Without `reading`, the agent cannot read data |
 | `data` | `TableData` | Literals, column types, row matching, conflicts, generated columns | Import, transfer and row edits are refused |
 | `design` | `TableDesign` | Creating and changing tables, comparing and modeling structures | The designer is hidden |
 | `objects` | `Objects` | Views, routines, triggers and other objects | The object browser is hidden |

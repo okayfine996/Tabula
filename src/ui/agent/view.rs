@@ -146,32 +146,7 @@ impl Agent {
     }
 
     fn empty(&self, cx: &Context<Self>) -> Div {
-        let (intro, examples) = match self.level.get() {
-            Level::Schema => (
-                tr("Agent 会自己查看表、列、键、索引和执行计划，然后回答。它看不到数据行。"),
-                [
-                    ("agent-example-relation", tr("订单和发票是怎么关联的？")),
-                    ("agent-example-index", tr("这条查询为什么没有用到索引？")),
-                ],
-            ),
-            Level::Read => (
-                tr("Agent 会查看结构并运行只读查询，然后回答。查询结果会发送给 AI 服务。"),
-                [
-                    (
-                        "agent-example-refunds",
-                        tr("上个月退款最多的 10 个客户是谁？"),
-                    ),
-                    ("agent-example-orphans", tr("有没有订单没有对应客户？")),
-                ],
-            ),
-            Level::Write => (
-                tr("Agent 还能修改数据和结构。每条写入执行前，你都会看到完整语句并逐条确认。"),
-                [
-                    ("agent-example-merge", tr("把重复的客户合并成一个")),
-                    ("agent-example-add-index", tr("给 orders 加上缺少的索引")),
-                ],
-            ),
-        };
+        let (intro, examples) = words::start(self.model(), self.level.get());
         column()
             .flex_1()
             .items_center()
@@ -487,17 +462,7 @@ impl Agent {
         column()
             .gap_2()
             .child(status("agent-consent", I::ShieldCheck, ink(), title))
-            .child(caption_text(
-                "agent-terms",
-                tr(
-                    "Agent 会自己决定查看哪些表。发送的内容包括你的问题，库、表、列、\
-                     键和索引的名称，类型、注释和执行计划。错误信息和执行计划可能包含数据值。\
-                     不会执行计划中的语句。权限为“只读”时，Agent \
-                     还可以查询数据行，每条查询最多发送 50 \
-                     行。权限为“读写”时，它还可以提出写入，每条都要你确认。\
-                     你可以随时把权限改为“仅结构”。",
-                ),
-            ))
+            .child(caption_text("agent-terms", words::terms(self.model())))
             .child(caption_text("agent-rules", rules))
             .child(
                 row()
@@ -556,6 +521,11 @@ impl Agent {
                          values from the data."
                     ),
                     // A statement that writes has a card of its own.
+                    Operation::Query if !self.access.config().kind.is_sql() => tf!(
+                        "这是列表中的读取命令，不会写入。最多 50 行结果会发送到 {service}。",
+                        "This is a reading command from the list and does not write. Up to 50 \
+                         rows of the result go to {service}."
+                    ),
                     Operation::Write | Operation::Query => tf!(
                         "以只读方式执行，数据库会拒绝写入。最多 50 行结果会发送到 {service}。",
                         "It runs read-only: the database refuses writes. Up to 50 rows of the \

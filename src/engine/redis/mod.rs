@@ -3,6 +3,7 @@ mod commands;
 pub mod driver;
 mod maintenance;
 mod monitor;
+mod reading;
 
 use std::sync::Arc;
 
@@ -69,6 +70,11 @@ impl Engine for Redis {
 
     fn commands(&self) -> Option<&'static dyn CommandLanguage> {
         Some(&commands::Commands)
+    }
+
+    /// The driver only runs commands from a list. `live_reading_commands_only_read` passes.
+    fn read_only(&self) -> bool {
+        true
     }
 
     fn monitor(&self) -> Option<&'static dyn Monitor> {
