@@ -155,7 +155,7 @@ Two complementary disciplines. **Safety** is about Rust's memory and concurrency
 
 ### Rust Safety
 
-- **No `unsafe`**: `#![forbid(unsafe_code)]` at the crate root. Never use `unsafe` blocks, including in tests. If a dependency genuinely requires it, isolate behind a thin safe wrapper, document every safety invariant, and add a fuzz harness — `unsafe` is a contract you sign with the compiler, and breaking it is undefined behavior.
+- **Isolated `unsafe` only**: `unsafe_code = "deny"` at the crate level (`Cargo.toml`). Do not use `unsafe` blocks in normal application or test code. Tightly-scoped `#[allow(unsafe_code)]` is permitted only inside isolated FFI wrappers (such as `src/diagnostics/native.rs`) with documented `// SAFETY:` invariants — `unsafe` is a contract you sign with the compiler, and breaking it is undefined behavior.
 - **No panics on external input**: `unwrap()`, `expect()`, `[]` indexing, `unreachable!()`, `todo!()`, `panic!()` reachable from user data is a DoS vector and a soundness liability. Use `?`, `.get()`, `try_into()`, explicit `match`. Lint boundary modules with `cargo clippy -W clippy::unwrap_used -W clippy::indexing_slicing -W clippy::panic -W clippy::expect_used`.
 - **No undefined behavior**: No transmute between unrelated types, no aliasing `&mut`, no uninitialized reads, no out-of-bounds. If `cargo +nightly miri test` would flag it, fix it.
 - **Checked arithmetic on external values**: Use `checked_*`/`saturating_*`/`wrapping_*` explicitly when arithmetic touches user input. Default `+` panics in debug and silently wraps in release — both are wrong for security-sensitive code.

@@ -297,6 +297,13 @@ impl Workspace {
             Page::About => Self::close_crash_notice(w, cx),
             _ => {}
         }
+        crate::diagnostics::record_breadcrumb(crate::diagnostics::BreadcrumbKind::ViewChanged(
+            if page == Page::About {
+                crate::diagnostics::ViewArea::About
+            } else {
+                crate::diagnostics::ViewArea::Settings
+            },
+        ));
         w.focus(&self.overlay_focus, cx);
         cx.notify();
     }

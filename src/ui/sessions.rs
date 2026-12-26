@@ -547,6 +547,10 @@ impl Workspace {
         if !self.may_close(&config.id, cx) {
             return;
         }
+        crate::diagnostics::record_breadcrumb(crate::diagnostics::BreadcrumbKind::EngineAction(
+            crate::diagnostics::EngineSlug::from_engine_name(config.kind.info().name),
+            crate::diagnostics::EngineOp::Connect,
+        ));
         if config.kind.info().has_login() && config.prompt_password && password.is_none() {
             self.prompt_login(config, false, false, cx);
             return;
@@ -753,6 +757,17 @@ impl Workspace {
     pub(super) fn disconnect(&mut self, id: &str, cx: &mut Context<Self>) -> bool {
         if !self.may_close(id, cx) {
             return false;
+        }
+        if let Some(engine_name) = self
+            .in_connection(id, |s| s.active.as_ref().map(|a| a.config.kind.info().name))
+            .flatten()
+        {
+            crate::diagnostics::record_breadcrumb(
+                crate::diagnostics::BreadcrumbKind::EngineAction(
+                    crate::diagnostics::EngineSlug::from_engine_name(engine_name),
+                    crate::diagnostics::EngineOp::Disconnect,
+                ),
+            );
         }
         self.end_connection(id, cx);
         true
