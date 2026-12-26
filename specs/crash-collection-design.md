@@ -362,7 +362,7 @@ In CI release builds (`RUSTFLAGS`):
 | Platform | Cargo `split-debuginfo` | Symbol Artifact Extracted | Shipped Binary Stripping | Matching Key |
 | --- | --- | --- | --- | --- |
 | macOS (`arm64`, `x64`) | `CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO=packed` | `target/release/tabula.dSYM` → `tabula-symbols-<ver>-macos-<arch>.tar.gz` | `strip -x target/release/tabula` (before `cargo packager` and code signing) | Mach-O UUID (`debug-id`) |
-| Windows (`x64`, `arm64`) | default (`packed`) | `target/release/tabula.pdb` → `tabula-symbols-<ver>-windows-<arch>.zip` | `rm -f target/release/tabula.pdb` after zipping; `cargo packager` bundles only `tabula.exe` | PE/PDB GUID + Age (`debug-id`) |
+| Windows (`x64`, `arm64`) | default (`packed`) | `target/release/tabula.exe` + `target/release/tabula.pdb` → `tabula-symbols-<ver>-windows-<arch>.zip` (required by `llvm-symbolizer --obj=tabula.exe --pdb=tabula.pdb`) | `rm -f target/release/tabula.pdb` after zipping; `cargo packager` bundles only `tabula.exe` | PE/PDB GUID + Age (`debug-id`) |
 | Linux (`x64`, `arm64`) | default (`off`; avoid `.dwp`) | `objcopy --only-keep-debug --compress-debug-sections=zlib target/release/tabula target/release/tabula.debug` → `tabula-symbols-<ver>-linux-<arch>.tar.gz` | `objcopy --strip-all target/release/tabula` (preserves `.note.gnu.build-id`) | ELF `.note.gnu.build-id` (`code-id` / `debug-id`) |
 
 **CI Packaging Verification Gate (`.github/workflows/package.yml`):**

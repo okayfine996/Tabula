@@ -17,6 +17,7 @@ pub(crate) const MAX_FRAMES: usize = 64;
 /// Hard cap on modules listed in the `Modules:` section.
 pub(crate) const MAX_MODULES: usize = 32;
 /// Hard cap on transient `.dmp` file size before unwinding (32 MiB).
+#[cfg(not(all(target_os = "windows", target_arch = "aarch64")))]
 pub(crate) const MAX_DMP_BYTES: u64 = 32 * 1024 * 1024;
 /// Hard cap on sanitized abort message length.
 pub(crate) const MAX_ABORT_MSG_BYTES: usize = 512;
