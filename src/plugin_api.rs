@@ -9,8 +9,13 @@ use crate::{
     studio::agent::plugin::Desk,
 };
 
+/// JavaScript has no larger exact whole numbers.
+const MAX_WHOLE: f64 = 9_007_199_254_740_991.0;
+
 #[derive(Clone, Debug)]
 pub struct CellFormatter {
+    /// The id of the plugin, whose formatters go when it closes.
+    pub owner: String,
     pub name: String,
     pub column: Option<String>,
     pub style: String,
@@ -26,6 +31,7 @@ pub type SharedRows = Arc<Mutex<Vec<Value>>>;
 /// pure data helpers; plugins receive no implicit credential, clipboard,
 /// filesystem, or network access.
 pub fn host_module(formatters: SharedCellFormatters, rows: SharedRows, desk: Desk) -> HostModule {
+    let owner = desk.plugin().to_owned();
     with_agent_tools(HostModule::new("tabula"), desk)
         .declarations(
             "export function formatCell(value: unknown, style?: string): string;\nexport function \
@@ -140,6 +146,7 @@ pub fn host_module(formatters: SharedCellFormatters, rows: SharedRows, desk: Des
                 return Err(HostError::new("unsupported cell formatter style"));
             }
             let formatter = CellFormatter {
+                owner: owner.clone(),
                 name: name.to_owned(),
                 column: object
                     .get("column")
@@ -323,6 +330,10 @@ fn host_to_json(value: &HostValue) -> Value {
     match value {
         HostValue::Null => Value::Null,
         HostValue::Bool(value) => Value::Bool(*value),
+        // JavaScript has one kind of number. A whole one must not come back as 8.0.
+        HostValue::Number(value) if value.fract() == 0.0 && value.abs() <= MAX_WHOLE => {
+            Value::from(*value as i64)
+        }
         HostValue::Number(value) => serde_json::Number::from_f64(*value)
             .map(Value::Number)
             .unwrap_or(Value::Null),

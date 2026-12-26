@@ -11,7 +11,7 @@ use thiserror::Error;
 
 use super::{
     picture::Picture,
-    tools::{Call, Original, Tool},
+    tools::{Call, Original, PLUGIN_PREFIX, Tool},
 };
 use crate::{
     engine::redis::driver::draft_has_credentials,
@@ -327,6 +327,10 @@ impl Outbound {
             text.push_str(tr("\n\n可用工具"));
             for tool in &self.tools {
                 text.push_str(&format!("\n{}: {}", tool.name, tool.description));
+                // Ours are always the same. The schema of a plugin is a text from outside.
+                if tool.name.starts_with(PLUGIN_PREFIX) {
+                    text.push_str(&format!("\n{}", tool.arguments));
+                }
             }
         }
         for item in &self.items {

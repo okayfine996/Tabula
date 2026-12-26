@@ -165,6 +165,7 @@ impl Agent {
                 tool(id, I::MessageSquare, text)
                     .on_click(cx.listener(move |s, _, w, cx| s.prefill(text, w, cx)))
             }))
+            .children(self.closed_plugins())
             .when(!self.saved.is_empty(), |page| {
                 page.child(self.saved_list(cx))
             })
@@ -492,7 +493,12 @@ impl Agent {
                     .gap_2()
                     .child(
                         action_btn("agent-agree", I::Check, tr("允许并继续"))
-                            .on_click(cx.listener(|s, _, w, cx| s.agree(w, cx))),
+                            .disabled(!self.takes_yes())
+                            .on_click(cx.listener(|s, click, w, cx| {
+                                if s.is_from_user(click, w, cx) {
+                                    s.agree(w, cx);
+                                }
+                            })),
                     )
                     .child(
                         tool("agent-refuse", I::X, tr("取消"))
@@ -508,7 +514,10 @@ impl Agent {
                 .flex_wrap()
                 .child(
                     action_btn("agent-allow", I::Check, yes)
-                        .on_click(cx.listener(|s, _, w, cx| s.decide(Verdict::Once, w, cx))),
+                        .disabled(!self.takes_yes())
+                        .on_click(cx.listener(|s, click, w, cx| {
+                            s.accept(click, Verdict::Once, w, cx);
+                        })),
                 )
                 .children(more)
                 .child(
@@ -558,7 +567,10 @@ impl Agent {
                 let whole = (*rule == Rule::OncePerConversation).then(|| {
                     tool("agent-allow-all", I::ShieldCheck, tr("本次对话允许"))
                         .tooltip(tr("在此对话中不再询问同类操作"))
-                        .on_click(cx.listener(|s, _, w, cx| s.decide(Verdict::Conversation, w, cx)))
+                        .disabled(!self.takes_yes())
+                        .on_click(cx.listener(|s, click, w, cx| {
+                            s.accept(click, Verdict::Conversation, w, cx);
+                        }))
                 });
                 column()
                     .gap_2()
@@ -589,7 +601,7 @@ impl Agent {
                 expected,
                 affected,
                 ..
-            } => Self::settle_card(sql, *expected, *affected, cx),
+            } => self.settle_card(sql, *expected, *affected, cx),
             Waiting::Plugin { card, service, .. } => self.plugin_card(card, service, cx),
             Waiting::Preview { text, .. } => column()
                 .gap_2()
@@ -628,6 +640,10 @@ impl Agent {
     }
 
     fn card(&self, cx: &Context<Self>) -> Option<Div> {
+        let is_plugin = matches!(
+            &self.phase,
+            Phase::Working(work) if matches!(work.waiting, Some(Waiting::Plugin { .. }))
+        );
         let body = match &self.phase {
             Phase::Consent(consent) => self.consent(consent, cx),
             Phase::Working(work) => self.waiting(work.waiting.as_ref()?, cx),
@@ -636,7 +652,12 @@ impl Agent {
                 tr("保存的内容包括问题、回复、SQL \
                     和查询结果，其中可能有数据库中的数据。内容不加密，也不会同步。"),
                 action_btn("agent-keep-yes", I::Save, tr("保存对话"))
-                    .on_click(cx.listener(|s, _, w, cx| s.keep(w, cx))),
+                    .disabled(!self.takes_yes())
+                    .on_click(cx.listener(|s, click, w, cx| {
+                        if s.is_from_user(click, w, cx) {
+                            s.keep(w, cx);
+                        }
+                    })),
                 cx,
             ),
             Phase::Forget(saved) => Self::question(
@@ -651,13 +672,20 @@ impl Agent {
                     .small()
                     .icon(glyph(I::Trash, 15.))
                     .label(tr("删除对话"))
-                    .on_click(cx.listener(|s, _, w, cx| s.forget(w, cx))),
+                    .disabled(!self.takes_yes())
+                    .on_click(cx.listener(|s, click, w, cx| {
+                        if s.is_from_user(click, w, cx) {
+                            s.forget(w, cx);
+                        }
+                    })),
                 cx,
             ),
             Phase::Idle | Phase::Saving => return None,
         };
         Some(
-            body.flex_shrink_0()
+            // The details of a plugin scroll if they do not fit, so that the buttons stay in view.
+            body.when(is_plugin, |card| card.min_h_0())
+                .when(!is_plugin, |card| card.flex_shrink_0())
                 .mx_3()
                 .mb_2()
                 .p_3()

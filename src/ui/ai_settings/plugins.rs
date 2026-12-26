@@ -1,7 +1,7 @@
 //! The tools of open plugins, and which of them the agent may ask for.
 use super::*;
 use crate::{
-    studio::agent::plugin::{PluginTool, Provider},
+    studio::agent::plugin::{Offers, PluginTool, Provider},
     ui::ai_parts::caption_text,
 };
 
@@ -20,7 +20,7 @@ impl Plugins {
 }
 
 impl AiPanel {
-    fn plugin_line(&self, one: &Provider, cx: &Context<Self>) -> Div {
+    fn plugin_line(&self, one: &Provider, offers: &Offers, cx: &Context<Self>) -> Div {
         let agreed = self.saved.plugins().get(&one.id);
         let on = agreed == Some(&one.digest);
         let (id, digest) = (one.id.clone(), one.digest.clone());
@@ -32,7 +32,22 @@ impl AiPanel {
         };
         let tools = one.tools.iter().map(|tool: &PluginTool| {
             let id = SharedString::from(format!("ai-plugin-tool-{}-{}", one.id, tool.name));
-            caption_text(id, format!("{}：{}", tool.name, tool.description))
+            {
+                let left_out = if on && !offers.has(one, tool) {
+                    tr("（没有提供：与另一个插件的工具重名，或工具总量超过上限）")
+                } else {
+                    ""
+                };
+                caption_text(
+                    id,
+                    tf!(
+                        "{}：{}{left_out}",
+                        "{}: {}{left_out}",
+                        tool.name,
+                        tool.description
+                    ),
+                )
+            }
         });
         column()
             .gap_1()
@@ -41,7 +56,7 @@ impl AiPanel {
             .border_color(hairline())
             .child(
                 row().child(
-                    check_chip(text("on"), one.name.clone(), on)
+                    check_chip(text("on"), one.label(), on)
                         .test_support()
                         .on_click(cx.listener(move |s, _, w, cx| {
                             let (id, digest) = (id.clone(), digest.clone());
@@ -67,10 +82,42 @@ impl AiPanel {
             })
     }
 
+    /// A plugin that is turned on but not open. The user can take back the agreement.
+    fn closed_line(id: &str, cx: &Context<Self>) -> Div {
+        let plugin = id.to_owned();
+        column()
+            .gap_1()
+            .py_1()
+            .border_b_1()
+            .border_color(hairline())
+            .child(
+                row().child(
+                    check_chip(
+                        SharedString::from(format!("ai-plugin-on-{id}")),
+                        id.to_owned(),
+                        true,
+                    )
+                    .test_support()
+                    .on_click(cx.listener(move |s, _, w, cx| {
+                        let id = plugin.clone();
+                        s.write(move || ai::set_plugin(&id, None), w, cx);
+                    })),
+                ),
+            )
+            .child(caption_text(
+                SharedString::from(format!("ai-plugin-closed-{id}")),
+                tr("已启用，但没有打开。在“插件”中加载后才能使用。"),
+            ))
+    }
+
     pub(super) fn plugin_list(&self, cx: &Context<Self>) -> Div {
         let is_shown = self.plugins.is_shown;
         let found = self.plugins.shelf.providers();
-        let on = self.plugins.shelf.enabled(self.saved.plugins()).len();
+        let enabled = self.plugins.shelf.enabled(self.saved.plugins());
+        let on = enabled.len();
+        let offers = Offers::new(&enabled);
+        let chosen = self.saved.plugins().keys();
+        let closed = chosen.filter(|id| found.iter().all(|one| one.id != **id));
         let (icon, label) = if is_shown {
             (I::ChevronUp, tr("收起插件工具").to_owned())
         } else {
@@ -106,6 +153,7 @@ impl AiPanel {
                 tr("没有已打开的插件提供工具。请先在“插件”中加载。"),
             ))
         })
-        .children(found.iter().map(|one| self.plugin_line(one, cx)))
+        .children(found.iter().map(|one| self.plugin_line(one, &offers, cx)))
+        .children(closed.map(|id| Self::closed_line(id, cx)))
     }
 }

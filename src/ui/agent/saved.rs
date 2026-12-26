@@ -164,7 +164,7 @@ impl Agent {
                     Piece::Text(text) => Kept::Answer(text),
                     Piece::Step(step) => Kept::Step {
                         title: &step.title,
-                        sql: step.sql.as_deref(),
+                        sql: step.sql.as_deref().or(step.input.as_deref()),
                         result: &step.result,
                     },
                     Piece::Notice(_) => return None,

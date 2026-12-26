@@ -581,7 +581,9 @@ impl Workspace {
                     div()
                         .text_xs()
                         .text_color(muted())
-                        .child(tr("加载前请确认插件要用的权限。只加载可信的插件。")),
+                        .child(tr("加载前请确认插件要用的权限。每个插件都能读取当前结果，\
+                                   也能在浏览器中打开网页。插件与 Tabula \
+                                   共用窗口，只加载可信的插件。")),
                 )
                 .when(self.plugin_refreshing, |c| {
                     c.child(div().text_color(muted()).child(tr("正在读取插件清单…")))
@@ -602,6 +604,11 @@ impl Workspace {
                 })
                 .children(self.plugin_catalog.iter().map(|plugin| {
                     let id = plugin.id.clone();
+                    let load = if self.is_plugin_running(&id) {
+                        tr("重新加载插件")
+                    } else {
+                        tr("加载插件")
+                    };
                     column()
                         .gap_2()
                         .child(rule())
@@ -619,15 +626,13 @@ impl Workspace {
                                         div().text_xs().text_color(danger()).child(error)
                                     }))
                                     .children(self.agent_tools_hint(&id))
-                                    .child(
-                                        row().child(
-                                            tool(format!("load-{id}"), I::Puzzle, tr("加载插件"))
-                                                .disabled(self.opened_plugins.contains(&id))
-                                                .on_click(cx.listener(move |s, _, w, cx| {
-                                                    s.load_plugin_panel(&id, w, cx)
-                                                })),
+                                    .child(row().child(
+                                        tool(format!("load-{id}"), I::Puzzle, load).on_click(
+                                            cx.listener(move |s, _, w, cx| {
+                                                s.load_plugin_panel(&id, w, cx)
+                                            }),
                                         ),
-                                    )
+                                    ))
                             }
                         })
                 })),
@@ -813,7 +818,7 @@ impl Workspace {
 fn plugin_access(lines: &[String]) -> Div {
     let list = column().gap_1().text_xs().text_color(muted());
     if lines.is_empty() {
-        return list.child(tr("不需要额外权限，只能读取当前结果"));
+        return list.child(tr("没有申请额外权限"));
     }
     list.child(tr("加载后可以：")).children(
         lines

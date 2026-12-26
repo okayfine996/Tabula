@@ -209,7 +209,7 @@ impl Render for Workspace {
                 .detach();
             }
         }
-        if !self.opened_plugins.is_empty() {
+        if self.agent_plugins.has_scripts() {
             self.refresh_plugin_rows(cx);
         }
         if self.dock_area.is_none() && !self.query_tabs.is_empty() {

@@ -7,12 +7,16 @@ use std::{
 
 use gpui_shell::{
     ScriptView, ShellRuntime,
+    components::new_isolated_runtime,
     plugin::{PluginManager, PluginManifest},
 };
 use serde_json::{Value, json};
 use tokio::{fs, time::timeout};
 
-use super::*;
+use super::{
+    agent::{Asking, is_agent_asking},
+    *,
+};
 use crate::{
     config::dirs::project_dirs,
     i18n::{tf, tr},
@@ -23,10 +27,40 @@ pub(super) const PLUGIN_PANEL: &str = "tabula_plugin";
 const MANIFEST: &str = "gpui-shell.json";
 
 /// The dock tab of a plugin. The script draws the content, and Tabula draws the title.
-struct PluginPanel {
+pub(super) struct PluginPanel {
     title: SharedString,
-    view: Entity<ScriptView>,
+    /// `None` after the plugin has closed, for example because it could not load again.
+    view: Option<Entity<ScriptView>>,
     focus: FocusHandle,
+}
+
+/// A plugin that the user has opened. Its panel stays if it loads again.
+pub(super) struct OpenPlugin {
+    id: String,
+    panel: Entity<PluginPanel>,
+    /// Each plugin has a manager of its own, because the interface of a manager is the same for
+    /// all its plugins, and a plugin must not speak for another one. `None` while it does not run.
+    manager: Option<PluginManager>,
+}
+
+/// The JavaScript engines, one for each time that a plugin was loaded. In a common one, a script
+/// can replace the functions that the others use.
+///
+/// They stay until the app ends, because a view that outlives its engine aborts the process.
+#[derive(Default)]
+struct Engines(Vec<Rc<ShellRuntime>>);
+
+impl Global for Engines {}
+
+fn new_engine(cx: &mut App) -> anyhow::Result<Rc<ShellRuntime>> {
+    let engine = new_isolated_runtime().map_err(|error| {
+        anyhow::anyhow!(tf!(
+            "无法启动插件运行环境 · {error}",
+            "Cannot start the plugin runtime · {error}"
+        ))
+    })?;
+    cx.default_global::<Engines>().0.push(engine.clone());
+    Ok(engine)
 }
 
 impl DockBasePanel for PluginPanel {
@@ -58,11 +92,22 @@ impl Focusable for PluginPanel {
     }
 }
 impl Render for PluginPanel {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .track_focus(&self.focus)
-            .size_full()
-            .child(self.view.clone())
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // A script can draw outside its panel. It must not cover what the user decides about.
+        let note = if is_agent_asking(cx) {
+            Some(tr("Agent 正在等待你确认，插件暂时隐藏。"))
+        } else {
+            self.view
+                .is_none()
+                .then(|| tr("插件没有在运行。请在“插件”中重新加载。"))
+        };
+        let page = div().track_focus(&self.focus).size_full();
+        match (note, &self.view) {
+            (None, Some(view)) => page.child(view.clone()),
+            (note, _) => page
+                .p_4()
+                .children(note.map(|note| super::ai_parts::caption_text("plugin-note", note))),
+        }
     }
 }
 
@@ -177,7 +222,14 @@ fn describe_access(manifest: &Value) -> Vec<String> {
         tf!("读取环境变量 · {v}", "Read environment variables · {v}")
     });
     let packages = manifest["dependencies"].as_object().into_iter().flatten();
-    let sources = packages.map(|(name, source)| match source["git"].as_str() {
+    // The short form is only the address.
+    let address = |source: &Value| {
+        source
+            .as_str()
+            .or(source["git"].as_str())
+            .map(str::to_owned)
+    };
+    let sources = packages.map(|(name, source)| match address(source) {
         Some(address) => format!("{name} ({address})"),
         None => name.clone(),
     });
@@ -265,78 +317,112 @@ impl Workspace {
         Ok(())
     }
 
+    pub(super) fn is_plugin_running(&self, id: &str) -> bool {
+        let mut open = self.open_plugins.iter();
+        open.any(|one| one.id == id && one.manager.is_some())
+    }
+
+    /// Opens a plugin, or loads it again if it is open.
     pub(super) fn load_plugin_panel(
         &mut self,
         id: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.opened_plugins.contains(id) {
-            *self.notice.lock() = tf!("插件 {id} 已打开", "Plugin {id} is open");
+        let Some(area) = self.dock_area.clone() else {
+            self.plugin_manager_error = Some(tr("工作区还在加载").into());
             cx.notify();
             return;
-        }
-        if self.plugin_runtime.is_none() {
-            let runtime = gpui_shell::components::components()
-                .map_err(anyhow::Error::from)
-                .and_then(|components| {
-                    gpui_shell::ShellRuntime::new_with_components(&mut *cx, components)
-                });
-            match runtime {
-                Ok(runtime) => self.plugin_runtime = Some(runtime),
-                Err(error) => {
-                    self.plugin_manager_error = Some(tf!(
-                        "无法启动插件运行环境 · {error}",
-                        "Cannot start the plugin runtime · {error}"
-                    ));
-                    cx.notify();
-                    return;
-                }
-            }
-        }
-        let Some(runtime) = self.plugin_runtime.clone() else {
-            return;
         };
+        self.close_plugin(id, cx);
         self.refresh_plugin_rows(cx);
-        let opened = self.open_plugin(&runtime, id, window, &mut *cx);
-        if let Err(error) = &opened {
-            self.agent_plugins.remove(id);
-            if let Some(item) = self.plugin_catalog.iter_mut().find(|item| item.id == id) {
-                item.load_error = Some(tf!("加载失败 · {error:#}", "Could not load · {error:#}"));
-            }
-            cx.notify();
-            return;
-        }
-        if let Some(item) = self.plugin_catalog.iter_mut().find(|item| item.id == id) {
-            item.load_error = None;
-        }
-        let Some(plugin) = self.open_plugins.iter().find_map(|one| one.plugin(id)) else {
-            return;
-        };
-        let title = SharedString::from(plugin.manifest().name().to_owned());
-        let view = plugin.view().clone();
-        let panel = cx.new(|cx| PluginPanel {
-            title: title.clone(),
-            view,
-            focus: cx.focus_handle(),
+        let started = self.start_plugin(id, window, &mut *cx);
+        let failure = started.as_ref().err().map(|error| {
+            // A script can have used the interface before it failed.
+            self.forget_plugin(id);
+            tf!("加载失败 · {error:#}", "Could not load · {error:#}")
         });
-        if let Some(area) = self.dock_area.clone() {
+        if let Some(item) = self.plugin_catalog.iter_mut().find(|item| item.id == id) {
+            item.load_error = failure;
+        }
+        if let Ok((manager, title, view)) = started {
+            self.show_plugin(id, manager, title, view, &area, window, cx);
+        }
+        self.note_scripts();
+        cx.notify();
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "The parts of one plugin that has just loaded"
+    )]
+    fn show_plugin(
+        &mut self,
+        id: &str,
+        manager: PluginManager,
+        title: SharedString,
+        view: Entity<ScriptView>,
+        area: &Entity<DockArea>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(open) = self.open_plugins.iter_mut().find(|one| one.id == id) {
+            open.manager = Some(manager);
+            open.panel.update(cx, |panel, cx| {
+                panel.title = title.clone();
+                panel.view = Some(view);
+                cx.notify();
+            });
+        } else {
+            let panel = cx.new(|cx| {
+                cx.observe_global::<Asking>(|_, cx| cx.notify()).detach();
+                PluginPanel {
+                    title: title.clone(),
+                    view: Some(view),
+                    focus: cx.focus_handle(),
+                }
+            });
+            self.open_plugins.push(OpenPlugin {
+                id: id.to_owned(),
+                panel: panel.clone(),
+                manager: Some(manager),
+            });
             area.update(cx, |area, cx| {
                 area.add_panel_view(panel_handle(panel), DockPlacement::Right, None, window, cx);
                 if !area.is_dock_open(DockPlacement::Right) {
                     area.toggle_dock(DockPlacement::Right, window, cx);
                 }
             });
-            self.opened_plugins.insert(id.to_owned());
-            self.plugin_manager_error = None;
-            *self.notice.lock() = tf!(
-                "插件 {title} 已在右侧面板打开",
-                "Plugin {title} opened in the right panel"
-            );
-        } else {
-            self.plugin_manager_error = Some(tr("工作区还在加载").into());
         }
-        cx.notify();
+        self.plugin_manager_error = None;
+        *self.notice.lock() = tf!(
+            "插件 {title} 已在右侧面板打开",
+            "Plugin {title} opened in the right panel"
+        );
+    }
+
+    fn close_plugin(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(open) = self.open_plugins.iter_mut().find(|one| one.id == id) {
+            open.panel.update(cx, |panel, cx| {
+                panel.view = None;
+                cx.notify();
+            });
+            // This ends its tasks.
+            open.manager = None;
+        }
+        self.forget_plugin(id);
+        self.note_scripts();
+    }
+
+    /// Takes away what a plugin has registered.
+    fn forget_plugin(&mut self, id: &str) {
+        self.agent_plugins.remove(id);
+        self.plugin_formatters.lock().retain(|one| one.owner != id);
+    }
+
+    fn note_scripts(&self) {
+        let any = self.open_plugins.iter().any(|one| one.manager.is_some());
+        self.agent_plugins.set_scripts(any);
     }
 
     /// Where the user turns on the tools of an open plugin.
@@ -344,21 +430,20 @@ impl Workspace {
         let provider = self.agent_plugins.providers();
         let count = provider.iter().find(|one| one.id == id)?.tools.len();
         Some(div().text_xs().text_color(muted()).child(tf!(
-            "提供 {count} 个 Agent 工具。在“AI 助手”设置中启用后，Agent 才能请求使用。",
-            "Offers {count} tools for the agent. The agent can only ask for them after you turn \
-             them on in the AI assistant settings."
+            "Agent 工具：{count} 个。在“AI 助手”设置中启用后，新的对话才能请求使用。",
+            "Agent tools: {count}. New conversations can only ask for them after you turn them on \
+             in the AI assistant settings."
         )))
     }
 
     /// Runs a plugin with an interface that only speaks for it. The user has read the access in the
     /// list, so another manifest than the one in the list does not run.
-    fn open_plugin(
-        &mut self,
-        runtime: &Rc<ShellRuntime>,
+    fn start_plugin(
+        &self,
         id: &str,
         window: &mut Window,
         cx: &mut App,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<(PluginManager, SharedString, Entity<ScriptView>)> {
         let missing = || tr("加载插件前请刷新插件列表");
         let catalog = self.plugin_manager.as_ref().context(missing())?;
         let shown = catalog.available().find(|one| one.id() == id);
@@ -388,9 +473,10 @@ impl Workspace {
             .flatten()
             .any(|found| found == shown);
         anyhow::ensure!(is_there, tr("清单在读取时发生了变化，请刷新后再加载"));
-        manager.load(runtime, id, |found| *found == shown, window, cx)?;
-        self.open_plugins.push(manager);
-        Ok(())
+        let engine = new_engine(cx)?;
+        manager.load(&engine, id, |found| *found == shown, window, cx)?;
+        let view = manager.plugin(id).context(missing())?.view().clone();
+        Ok((manager, SharedString::from(shown.name().to_owned()), view))
     }
 
     /// Gives the open plugins the rows of the selected result. A plugin draws from a snapshot, so
@@ -418,7 +504,12 @@ impl Workspace {
         drop(results);
         *self.plugin_rows.lock() = visible_rows;
         self.plugin_rows_cache_key = cache_key;
-        for plugin in self.open_plugins.iter().flat_map(PluginManager::loaded) {
+        for plugin in self
+            .open_plugins
+            .iter()
+            .filter_map(|one| one.manager.as_ref())
+            .flat_map(PluginManager::loaded)
+        {
             plugin.view().update(cx, |view, cx| view.refresh(cx));
         }
     }
@@ -471,7 +562,7 @@ mod tests {
                 "clipboard": {"read": true, "write": true},
                 "process": {"exit": true, "env": ["PATH"]},
             },
-            "dependencies": {"kit": {"git": "https://git.example/kit"}},
+            "dependencies": {"kit": {"git": "https://git.example/kit"}, "short": "one/kit"},
         }));
         assert_eq!(
             lines,
@@ -485,7 +576,7 @@ mod tests {
                 "写入剪贴板",
                 "退出应用",
                 "读取环境变量 · PATH",
-                "使用外部代码 · kit (https://git.example/kit)",
+                "使用外部代码 · kit (https://git.example/kit), short (one/kit)",
             ]
         );
     }

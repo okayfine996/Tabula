@@ -19,7 +19,7 @@ use super::{
     attachment::{self, Attachment},
     chart::Chart,
     permission::{Decisions, Dial, Level, Operation, Verdict},
-    plugin::{Provider, Request as PluginRequest, is_plugin, offered},
+    plugin::{Offers, Provider, Request as PluginRequest, is_plugin},
     recap,
     reference::{self, Reference},
     session::{Access, Session},
@@ -69,6 +69,8 @@ impl Default for Limits {
 pub struct Conversation {
     system: String,
     tools: Vec<Tool>,
+    /// Those of plugins among the tools.
+    plugins: Offers,
     says: Vec<Say>,
     decisions: Decisions,
     /// The address and the model of the last request.
@@ -177,6 +179,7 @@ impl Conversation {
                 command_instructions(config.kind.info().name, &database)
             },
             tools: tools::offered(&config.kind),
+            plugins: Offers::default(),
             says: Vec::new(),
             decisions: Decisions::default(),
             receiver: None,
@@ -293,7 +296,8 @@ impl Conversation {
         if is_new || has_moved || matches!(setting.brain, Brain::External(_)) {
             self.tools = tools::offered(kind);
             self.tools.extend(skill::tool(&setting.skills));
-            self.tools.extend(offered(&setting.plugins));
+            self.plugins = Offers::new(&setting.plugins);
+            self.tools.extend(self.plugins.tools.iter().cloned());
         }
         self.receiver = Some(receiver);
         self.before = self.says.clone();

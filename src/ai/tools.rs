@@ -4,6 +4,9 @@ use std::{borrow::Cow, fmt};
 
 use serde_json::Value;
 
+/// What the names of the tools of plugins begin with, so that none can stand for a tool of ours.
+pub const PLUGIN_PREFIX: &str = "plugin_";
+
 /// A tool that is offered with a request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tool {

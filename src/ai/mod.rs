@@ -23,7 +23,7 @@ pub use self::{
     },
     picture::Picture,
     stream::{EVENT_BUFFER, Event, Finish, Reply, Service, complete, converse, stream},
-    tools::{Call, Original, Tool},
+    tools::{Call, Original, PLUGIN_PREFIX, Tool},
 };
 
 /// Only explicit SQL fences become editor actions. A prose mention of a

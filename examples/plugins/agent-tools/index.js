@@ -5,19 +5,20 @@ const DAY = 24 * 60 * 60 * 1000;
 
 function day(text) {
   const time = Date.parse(`${text}T00:00:00Z`);
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(text) || Number.isNaN(time)) {
+  // JavaScript turns 2026-02-30 into 2 March.
+  if (Number.isNaN(time) || new Date(time).toISOString().slice(0, 10) !== text) {
     throw new Error(`${text} is not a date like 2026-01-31`);
   }
   return time;
 }
 
 /** Counts Monday to Friday, with both days. */
-function countWorkdays({ from, to, holidays = [] }) {
+function countWorkdays({ from, to, holidays }) {
   const [first, last] = [day(from), day(to)];
   if (last < first || last - first > 3660 * DAY) {
     throw new Error("`to` must be after `from`, and at most ten years later");
   }
-  const free = new Set(holidays.map(day));
+  const free = new Set((holidays ?? []).map(day));
   let workdays = 0;
   for (let time = first; time <= last; time += DAY) {
     const weekday = new Date(time).getUTCDay();

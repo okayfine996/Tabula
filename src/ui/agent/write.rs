@@ -85,7 +85,7 @@ impl Agent {
     /// not approve what the user has not read.
     fn approve(&mut self, click: &ClickEvent, w: &mut Window, cx: &mut Context<Self>) {
         if click.click_count() <= 1 {
-            self.decide(Verdict::Once, w, cx);
+            self.accept(click, Verdict::Once, w, cx);
         }
     }
 
@@ -173,7 +173,7 @@ impl Agent {
                     .gap_2()
                     .flex_wrap()
                     .child(
-                        run.disabled(!draft.is_ready(cx))
+                        run.disabled(!draft.is_ready(cx) || !self.takes_yes())
                             .on_click(cx.listener(Self::approve)),
                     )
                     .child(
@@ -189,6 +189,7 @@ impl Agent {
     }
 
     pub(super) fn settle_card(
+        &self,
         sql: &str,
         expected: Option<u64>,
         affected: u64,
@@ -224,6 +225,7 @@ impl Agent {
                             I::Check,
                             tf!("提交 {affected} 行", "Commit {affected} rows"),
                         )
+                        .disabled(!self.takes_yes())
                         .on_click(cx.listener(Self::approve)),
                     ),
             )

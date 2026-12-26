@@ -24,6 +24,7 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 
 mod chart;
 mod files;
+mod guard;
 mod host;
 mod mention;
 mod plugin;
@@ -31,6 +32,9 @@ mod saved;
 mod view;
 mod words;
 mod write;
+
+use guard::Guard;
+pub(super) use guard::{Asking, is_agent_asking};
 
 use super::{
     ai_parts::{Recipient, reader},
@@ -197,6 +201,7 @@ pub(super) struct Agent {
     /// The tokens that the service has counted, in and out.
     usage: (u64, u64),
     focus: FocusHandle,
+    guard: Guard,
 }
 
 /// What a question goes to, after the check.
@@ -335,7 +340,9 @@ impl Agent {
             problem: None,
             usage: (0, 0),
             focus: cx.focus_handle(),
+            guard: Guard::default(),
         };
+        agent.guard_decisions(w, cx);
         agent.list_saved(w, cx);
         agent
     }
@@ -745,6 +752,8 @@ impl Agent {
                 // The first steps read what the user points at, before the model is asked.
                 work.answered |= work.asked;
                 work.status = match step.state {
+                    // Only a step of a plugin has an input.
+                    StepState::Running if step.input.is_some() => tr("正在等待插件"),
                     StepState::Running => tr("正在查看数据库"),
                     StepState::Asking => tr("正在等待你确认"),
                     _ => tr("正在准备"),
@@ -865,6 +874,19 @@ impl Agent {
     }
 
     /// Passes the decision of the user on. It counts once, because the sender is used up.
+    /// Takes a yes, if it is one of the user.
+    fn accept(
+        &mut self,
+        click: &ClickEvent,
+        verdict: Verdict,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_from_user(click, w, cx) {
+            self.decide(verdict, w, cx);
+        }
+    }
+
     fn decide(&mut self, verdict: Verdict, w: &mut Window, cx: &mut Context<Self>) {
         let Phase::Working(work) = &mut self.phase else {
             return;
