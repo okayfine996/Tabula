@@ -7,6 +7,7 @@ use serde_json::{Map, Value, json};
 
 use super::{
     change::{Change, turns_text},
+    chart::{self, Chart, Drawing},
     permission::Operation,
     session::Open,
 };
@@ -23,7 +24,7 @@ use crate::{
     i18n::{tf, tr},
 };
 
-const MAX_TABLES: usize = 10;
+pub(super) const MAX_TABLES: usize = 10;
 const MAX_NAMES: usize = 500;
 const MAX_COLUMNS: usize = 200;
 const MAX_COMMENT: usize = 200;
@@ -44,17 +45,33 @@ const MAX_RESULT: usize = 12_000;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Request {
     Databases,
-    Tables { filter: String },
-    Describe { tables: Vec<String> },
-    Explain { sql: String },
-    Query { sql: String },
-    Write { change: Change, purpose: String },
+    Tables {
+        filter: String,
+    },
+    Describe {
+        /// Another schema than the one of the conversation. Only the user can name one.
+        schema: Option<String>,
+        tables: Vec<String>,
+    },
+    Explain {
+        sql: String,
+    },
+    Query {
+        sql: String,
+        drawing: Option<Drawing>,
+    },
+    Write {
+        change: Change,
+        purpose: String,
+    },
 }
 
-/// What the model gets for a call, and how many rows it holds.
+/// What the model gets for a call, and how many rows were read.
 pub(super) struct Found {
     pub text: String,
     pub rows: u64,
+    /// What the user sees of it.
+    pub chart: Option<Chart>,
 }
 
 #[derive(Deserialize)]
@@ -78,6 +95,14 @@ struct Tables {
 #[serde(deny_unknown_fields)]
 struct Sql {
     sql: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Reading {
+    sql: String,
+    #[serde(default)]
+    chart: Option<Drawing>,
 }
 
 #[derive(Deserialize)]
@@ -127,11 +152,16 @@ pub(super) fn offered(kind: &DatabaseKind) -> Vec<Tool> {
     if kind.engine().read_only() {
         let description = tr("运行一条只读查询，返回前 50 \
                               行。需要“只读”或更高权限。数据库会拒绝写入。请先查看表结构，\
-                              并尽量在 SQL 中汇总，不要读取明细。");
+                              并尽量在 SQL 中汇总，不要读取明细。适合用图表示结果时，用 chart \
+                              让应用根据结果为用户画图：x、y、series 是结果中的列名，每个 x（和 \
+                              series）只能有一行，y 是数值。");
         tools.push(Tool {
             name: "run_query",
             description: description.into(),
-            arguments: schema(json!({"sql": {"type": "string"}}), json!(["sql"])),
+            arguments: schema(
+                json!({"sql": {"type": "string"}, "chart": chart::schema()}),
+                json!(["sql"]),
+            ),
         });
     }
     if kind.engine().writes().is_some() {
@@ -181,13 +211,20 @@ impl Request {
                         .all(|name| !name.is_empty() && name.len() <= MAX_NAME),
                     tr("表名为空或过长")
                 );
-                Ok(Self::Describe { tables })
+                Ok(Self::Describe {
+                    schema: None,
+                    tables,
+                })
             }
             "run_query" => {
-                let sql = arguments_of::<Sql>(arguments)?.sql;
+                let Reading { sql, chart } = arguments_of(arguments)?;
                 ensure!(sql.len() <= MAX_SQL, tr("SQL 过长"));
+                if let Some(drawing) = &chart {
+                    drawing.validate()?;
+                }
                 Ok(Self::Query {
                     sql: read_statement(kind, &sql)?,
+                    drawing: chart,
                 })
             }
             "run_write" => {
@@ -229,20 +266,28 @@ impl Request {
                     "Find tables named like “{filter}”"
                 )
             }
-            Self::Describe { tables } => tf!(
+            Self::Describe {
+                schema: Some(schema),
+                tables,
+            } => tf!(
+                "读取架构 {schema} 的结构：{}",
+                "Read structure in the schema {schema}: {}",
+                tables.join(", ")
+            ),
+            Self::Describe { tables, .. } => tf!(
                 "读取结构：{}",
                 "Read the structure of {}",
                 tables.join(", ")
             ),
             Self::Explain { .. } => tr("读取执行计划，不执行语句").into(),
-            Self::Query { sql } => tf!("查询：{}", "Query: {}", first_words(sql)),
+            Self::Query { sql, .. } => tf!("查询：{}", "Query: {}", first_words(sql)),
             Self::Write { change, .. } => tf!("写入：{}", "Write: {}", first_words(&change.sql)),
         }
     }
 
     pub(super) fn sql(&self) -> Option<&str> {
         match self {
-            Self::Explain { sql } | Self::Query { sql } => Some(sql),
+            Self::Explain { sql } | Self::Query { sql, .. } => Some(sql),
             Self::Write { change, .. } => Some(&change.sql),
             Self::Databases | Self::Tables { .. } | Self::Describe { .. } => None,
         }
@@ -253,14 +298,34 @@ impl Request {
         let text = match self {
             Self::Databases => databases(open).await?,
             Self::Tables { filter } => tables(open, filter).await?,
-            Self::Describe { tables } => describe(open, tables).await?,
+            Self::Describe { schema, tables } => describe(open, schema.as_deref(), tables).await?,
             // It needs a confirmation of its own, which only `Run::write` asks for.
             Self::Write { .. } => anyhow::bail!(tr("没有这个工具")),
-            Self::Query { sql } => {
-                let (set, more) = open.driver.read_only_query(sql, MAX_ROWS).await?;
+            Self::Query { sql, drawing } => {
+                // The chart stays on this computer, so it can show more than the model gets.
+                let limit = drawing.as_ref().map_or(MAX_ROWS, |_| chart::MAX_ROWS);
+                let (set, more) = open.driver.read_only_query(sql, limit).await?;
+                let mut text = rows(&set, more);
+                let chart = match drawing.as_ref().map(|drawing| drawing.draw(&set, more)) {
+                    None => None,
+                    Some(Ok(chart)) => {
+                        text.push('\n');
+                        text.push_str(tr("（已向用户显示图表）"));
+                        Some(chart)
+                    }
+                    Some(Err(error)) => {
+                        let error = shorten(&crate::error_text::error_text(&error), 500);
+                        text.push_str(&tf!(
+                            "\n（查询已执行，但没有画出图表：{error}）",
+                            "\n(The query ran, but there is no chart: {error})"
+                        ));
+                        None
+                    }
+                };
                 return Ok(Found {
-                    text: rows(&set, more),
+                    text,
                     rows: u64::try_from(set.rows.len())?,
+                    chart,
                 });
             }
             Self::Explain { sql } => {
@@ -277,6 +342,7 @@ impl Request {
         Ok(Found {
             text: shorten(&text, MAX_RESULT),
             rows: 0,
+            chart: None,
         })
     }
 }
@@ -320,7 +386,7 @@ fn rows(set: &QueryResultSet, more: bool) -> String {
     let mut text = tf!("列：{}", "Columns: {}", Value::Array(names.collect()));
     let mut length = text.chars().count();
     let mut shown = 0;
-    for row in set.rows.iter() {
+    for row in set.rows.iter().take(MAX_ROWS) {
         let line = Value::Array(row.iter().map(cell).collect()).to_string();
         length += line.chars().count() + 1;
         if length > MAX_RESULT {
@@ -418,11 +484,15 @@ async fn tables(open: &Open, filter: &str) -> Result<String> {
     Ok(text)
 }
 
-async fn describe(open: &Open, tables: &[String]) -> Result<String> {
+async fn describe(open: &Open, schema: Option<&str>, tables: &[String]) -> Result<String> {
+    let namespace = schema.unwrap_or(&open.namespace);
     let mut parts = Vec::with_capacity(tables.len());
     for table in tables {
-        let name = quoted(table);
-        let text = match open.driver.describe_table(&open.namespace, table).await {
+        let name = match schema {
+            Some(schema) => format!("{}.{}", quoted(schema), quoted(table)),
+            None => quoted(table),
+        };
+        let text = match open.driver.describe_table(namespace, table).await {
             Ok(schema) if !schema.columns.is_empty() => structure(&name, &schema),
             Ok(_) => tf!(
                 "{name}：当前数据库中没有这张表",

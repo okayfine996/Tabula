@@ -39,7 +39,11 @@ impl From<Piece> for Entry {
         match piece {
             Piece::Question(text) => Self::Question(text.into()),
             Piece::Text(text) => Self::Text(text),
-            Piece::Step(step) => Self::Step { step, opened: None },
+            Piece::Step(step) => Self::Step {
+                step,
+                opened: None,
+                shows_data: false,
+            },
             Piece::Notice(text) => Self::Notice(text.into()),
         }
     }
@@ -59,13 +63,18 @@ fn read(body: &str) -> anyhow::Result<Vec<Piece>> {
     });
     for (id, step) in (1..).zip(steps) {
         step.id = id;
+        // The file can have been changed by hand.
+        step.chart = step
+            .chart
+            .take()
+            .filter(|chart| chart.graph.validate().is_ok());
     }
     Ok(entries)
 }
 
 impl Agent {
     /// Runs work on the file with the saved conversations and gives the result to `done`.
-    fn with_state<T: Send + 'static>(
+    pub(super) fn with_state<T: Send + 'static>(
         &self,
         work: impl FnOnce(&AppState) -> anyhow::Result<T> + Send + 'static,
         w: &mut Window,

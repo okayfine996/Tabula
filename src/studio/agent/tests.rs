@@ -1,3 +1,4 @@
+mod show;
 mod writes;
 
 use std::{path::Path, sync::Arc, time::Duration};
@@ -105,6 +106,7 @@ async fn play(
     let (news, received) = mpsc::channel(8);
     let question = Question {
         text: "How are they related?".into(),
+        references: Vec::new(),
     };
     let stop = CancellationToken::new();
     let ((conversation, end), seen) = tokio::join!(
@@ -605,6 +607,7 @@ async fn test_should_only_read_at_the_level_that_the_user_has_chosen() -> Result
     let (news, mut received) = mpsc::channel(8);
     let question = Question {
         text: "who?".into(),
+        references: Vec::new(),
     };
     let stop = CancellationToken::new();
     let work = tokio::spawn(run(conversation, question, setting, news, stop));
@@ -690,6 +693,7 @@ async fn test_should_keep_the_conversation_when_it_is_stopped() -> Result<()> {
     let stop = CancellationToken::new();
     let question = Question {
         text: "why?".into(),
+        references: Vec::new(),
     };
     let work = tokio::spawn(run(conversation, question, setting, news, stop.clone()));
     let mut kept = None;

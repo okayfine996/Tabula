@@ -73,6 +73,10 @@ impl App {
         self.keys(&["enter"], cx)
     }
 
+    fn click_step(&self, id: &'static str, cx: &mut TestAppContext) -> anyhow::Result<()> {
+        self.act(cx, |w, cx| w.click((id, 1_usize), cx))
+    }
+
     fn agent(&self, cx: &TestAppContext) -> anyhow::Result<Entity<Agent>> {
         let last = self
             .workspace
@@ -476,6 +480,124 @@ async fn test_should_allow_writes_to_production_in_the_connection(cx: &mut TestA
             })?;
         }
         Ok(())
+    })
+    .await;
+}
+
+/// The marks of the question in the input, as the user sees them.
+fn has_mark(app: &App, label: &str, cx: &mut TestAppContext) -> anyhow::Result<bool> {
+    let agent = app.agent(cx)?;
+    Ok(agent.read_with(cx, |s, cx| s.marks(cx).iter().any(|mark| mark == label)))
+}
+
+#[gpui_kit::test]
+async fn test_should_point_at_a_table_with_the_keyboard(cx: &mut TestAppContext) {
+    with_cities(cx, |app, cx| {
+        let scripts = vec![
+            reply("500 Internal Server Error", "no"),
+            answer(&["三座城市。"]),
+        ];
+        app.agent_answers(scripts, "dev", cx, agreed)?;
+        app.write("SELECT 'mine'", 3, cx)?;
+        app.keys(&["secondary-shift-a"], cx)?;
+        app.act(cx, |w, cx| w.input("看 @", cx))?;
+        app.wait_for("编辑器中的 SQL · 当前内容", cx)?;
+        // Escape closes the list and nothing else.
+        app.keys(&["escape"], cx)?;
+        app.wait("no list", cx, |w, _| w.try_find("agent-mentions").is_none())?;
+        app.act(cx, |w, cx| w.input("x @", cx))?;
+        app.keys(&["down", "up", "enter"], cx)?;
+        app.act(cx, |w, cx| w.input("和 @CIT", cx))?;
+        app.wait_for("city · 表", cx)?;
+        app.keys(&["tab"], cx)?;
+        assert!(has_mark(app, "@编辑器中的 SQL", cx)? && has_mark(app, "@city", cx)?);
+        app.wait_for("city 的结构", cx)?;
+        app.wait_for("SELECT 'mine'", cx)?;
+
+        // Nothing came of it, so the question comes back with its marks.
+        app.keys(&["enter"], cx)?;
+        app.wait("the problem", cx, |w, _| {
+            w.try_find("agent-problem").is_some()
+        })?;
+        assert!(has_mark(app, "@city", cx)?);
+        app.keys(&["enter"], cx)?;
+        app.wait_for("三座城市。", cx)?;
+        app.wait_for("读取结构：city · 完成", cx)?;
+        let sent = journal::records().into_iter().find_map(|record| {
+            let text = record.sent?.transcript();
+            (text.contains("@city") && text.contains("SELECT 'mine'")).then_some(text)
+        });
+        let Some(sent) = sent else {
+            anyhow::bail!("nothing was sent")
+        };
+        assert!(
+            sent.contains("\"name\"") && !sent.contains("北京"),
+            "{sent}"
+        );
+        // The next question starts without marks.
+        assert!(!has_mark(app, "@city", cx)?);
+        Ok(())
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn test_should_show_a_chart_and_open_it_in_the_tool(cx: &mut TestAppContext) {
+    with_cities(cx, |app, cx| {
+        let sql = "SELECT name, id * 10 AS size FROM city ORDER BY id";
+        let chart = json!({"kind": "bar", "x": "name", "y": "size", "title": "城市大小"});
+        let arguments = json!({"sql": sql, "chart": chart}).to_string();
+        let script = vec![
+            head("200 OK"),
+            call(0, "run_query", &arguments),
+            finish("tool_calls"),
+        ];
+        app.agent_answers(vec![script, answer(&["见图。"])], "dev", cx, agreed)?;
+        app.ask_agent("画图", cx)?;
+        app.wait("the question", cx, |w, _| {
+            w.try_find("agent-allow").is_some()
+        })?;
+        app.click("agent-allow", cx)?;
+        app.wait_for("见图。", cx)?;
+        app.wait_for("图表：城市大小", cx)?;
+        app.click_step("agent-chart-table", cx)?;
+        app.wait("the numbers", cx, |w, _| {
+            w.try_find(("agent-chart-data", 1_usize)).is_some()
+        })?;
+        app.click_step("agent-chart-open", cx)?;
+        app.wait("the same chart in the tool", cx, |_, cx| {
+            let workspace = app.workspace.read(cx);
+            let studio = workspace.studio.as_ref();
+            studio.is_some_and(|studio| {
+                studio.read(cx).drawn_chart().is_some_and(|graph| {
+                    let values = graph.points.iter().map(|point| point.value);
+                    graph.title == "城市大小"
+                        && graph.query.as_deref() == Some(sql)
+                        && values.eq([10., 20., 30.])
+                })
+            })
+        })
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn test_should_point_at_a_table_in_another_schema(cx: &mut TestAppContext) {
+    with_cities(cx, |app, cx| {
+        app.agent_answers(vec![answer(&["好。"])], "dev", cx, agreed)?;
+        app.workspace
+            .update(cx, |s, _| s.schemas = vec!["archive".into()]);
+        app.keys(&["secondary-shift-a"], cx)?;
+        app.act(cx, |w, cx| w.input("看 @arch", cx))?;
+        app.wait_for("archive · 架构", cx)?;
+        app.keys(&["enter"], cx)?;
+        app.wait_for("city · 表", cx)?;
+        app.act(cx, |w, cx| w.input("ci", cx))?;
+        app.keys(&["enter"], cx)?;
+        assert!(has_mark(app, "@archive.city", cx)?);
+        app.wait_for("archive.city 的结构", cx)?;
+        app.keys(&["enter"], cx)?;
+        app.wait_for("读取架构 archive 的结构：city · 完成", cx)
     })
     .await;
 }

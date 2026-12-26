@@ -77,7 +77,8 @@ impl Workspace {
         tab.filter(|tab| tab.is_sql() && self.input.as_ref() == Some(&tab.state))
     }
 
-    fn current_scope(&self, cx: &App) -> Option<Scope> {
+    /// The selection of the editor, or the statement at its cursor.
+    pub(in crate::ui) fn current_scope(&self, cx: &App) -> Option<Scope> {
         let editor = self.sql_tab()?.state.read(cx);
         let kind = self.active.as_ref()?.dialect();
         Some(Scope::at(

@@ -17,11 +17,14 @@ mod options;
 mod output;
 use output::Output;
 mod plot;
+pub(in crate::ui) use plot::{data_table as chart_table, plot as chart_plot};
 mod query;
 mod slicer;
 pub(super) struct Charts {
     picker: Picker,
     sample: Option<Sample>,
+    /// The columns that the first chart is made for.
+    started: Option<Sample>,
     spec: Option<Spec>,
     graph: Option<Graph>,
     title: Entity<InputState>,
@@ -60,6 +63,7 @@ impl Charts {
         Self {
             picker: Picker::default(),
             sample: None,
+            started: None,
             spec: None,
             graph: None,
             filter,
@@ -80,7 +84,38 @@ impl Charts {
             timer: None,
         }
     }
+
+    /// Starts with a chart instead of a suggestion. The columns stand in for the rows until the
+    /// query has run. If it returns other columns then, the tool makes a suggestion.
+    pub(super) fn start_with(
+        &mut self,
+        chart: ChartQuery,
+        w: &mut Window,
+        cx: &mut Context<Studio>,
+    ) {
+        let columns = chart
+            .fields
+            .into_iter()
+            .map(|name| crate::db::Column { name });
+        let set = QueryResultSet {
+            columns: columns.collect(),
+            rows: Arc::default(),
+            affected_rows: 0,
+        };
+        self.started = Some(Sample::new(tr("自定义查询").into(), set, 0));
+        self.picker = Picker::query(chart.sql, 1_000);
+        self.spec = Some(chart.spec);
+        self.title
+            .update(cx, |input, cx| input.set_value(chart.title, w, cx));
+    }
 }
+#[cfg(test)]
+impl Studio {
+    pub(in crate::ui) fn drawn_chart(&self) -> Option<&Graph> {
+        self.charts.graph.as_ref()
+    }
+}
+
 impl Studio {
     pub(in crate::ui::studio) fn dismiss_chart_editor(
         &mut self,
@@ -114,7 +149,7 @@ impl Studio {
         self.charts.formula = None;
         let req = self.charts.picker.request(self);
         let saved = self.charts.spec.take();
-        let previous = self.charts.sample.take();
+        let previous = self.charts.sample.take().or(self.charts.started.take());
         self.charts.graph = None;
         self.charts.adding = false;
         self.run(

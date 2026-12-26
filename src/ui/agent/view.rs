@@ -266,7 +266,11 @@ impl Agent {
                 )
                 .into_any_element(),
             Some(Entry::Text(text)) => self.answer(index, text, cx),
-            Some(Entry::Step { step, opened }) => Self::step(step, opened.as_ref(), cx),
+            Some(Entry::Step {
+                step,
+                opened,
+                shows_data,
+            }) => self.step(step, opened.as_ref(), *shows_data, cx),
             Some(Entry::Notice(text)) => row()
                 .id(("agent-notice", index))
                 .test_support()
@@ -348,7 +352,13 @@ impl Agent {
     }
 
     /// One line for each step. It opens to show the statement and everything that was returned.
-    fn step(step: &Step, opened: Option<&Entity<EditorState>>, cx: &Context<Self>) -> AnyElement {
+    fn step(
+        &self,
+        step: &Step,
+        opened: Option<&Entity<EditorState>>,
+        shows_data: bool,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let (icon, color, state) = state_look(&step.state);
         let id = step.id;
         let ended = !matches!(step.state, StepState::Running | StepState::Asking);
@@ -377,8 +387,13 @@ impl Agent {
                 head.child(glyph(arrow, 14.))
                     .on_click(cx.listener(move |s, _, w, cx| s.toggle_step(id, w, cx)))
             });
+        let chart = step
+            .chart
+            .as_ref()
+            .map(|chart| self.chart(id, chart, step.sql.as_deref(), shows_data, cx));
         column()
             .child(head)
+            .children(chart)
             .when_some(opened, |body, text| {
                 let caption = if step.state == StepState::TooLong {
                     tr("返回的内容，没有发送给 AI 服务")
@@ -716,7 +731,7 @@ impl Agent {
                 .on_click(cx.listener(|s, _, w, cx| s.submit(w, cx)))
                 .into_any_element(),
         };
-        column()
+        let composer = column()
             .flex_shrink_0()
             .gap_1()
             .px_3()
@@ -727,6 +742,8 @@ impl Agent {
                     .map(|text| status("agent-problem", I::TriangleAlert, danger(), text)),
             )
             .children(working.map(|text| status("agent-status", I::Loader, muted(), text)))
+            .children(self.mention_list(cx))
+            .children(self.attached(cx))
             .child(Textarea::new(&self.input).aria_label(tr("Agent 问题")))
             .child(
                 row()
@@ -756,7 +773,8 @@ impl Agent {
                                 .on_click(cx.listener(|_, _, _, cx| cx.emit(Ask::OpenSettings))),
                         ),
                 )
-            })
+            });
+        self.with_mention_keys(composer, cx)
     }
 }
 

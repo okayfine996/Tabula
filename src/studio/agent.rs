@@ -13,13 +13,17 @@
 //! and who receives the result are decided here and by the user, never by text from the model or
 //! from the database.
 mod change;
+mod chart;
 pub mod permission;
 mod recap;
+mod reference;
 mod run;
 mod session;
 mod tools;
 
 pub use self::{
+    chart::Chart,
+    reference::{MAX_SQL, MAX_TABLES, Reference},
     run::{
         Conversation, DECISION_WAIT, End, Kept, Limits, News, Proposal, Question, Setting, Step,
         StepState, run,

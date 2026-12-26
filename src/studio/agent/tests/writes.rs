@@ -62,6 +62,7 @@ async fn play_writes(shop: &Shop, scripts: Vec<Vec<Play>>, answers: Answers) -> 
     let (news, mut received) = mpsc::channel(8);
     let question = Question {
         text: "merge them".into(),
+        references: Vec::new(),
     };
     let stop = CancellationToken::new();
     let work = tokio::spawn(run(conversation, question, setting, news, stop.clone()));

@@ -11,12 +11,18 @@ use dbtools::{
         run,
     },
     assistant::service,
+    charts::Spec,
 };
-use gpui_kit::{EventEmitter, component::message_scroller::MessageScrollerState};
+use gpui_kit::{
+    EventEmitter,
+    component::{input::InputContent, message_scroller::MessageScrollerState},
+};
 use tokio::sync::{mpsc::channel, oneshot};
 use tokio_util::sync::{CancellationToken, DropGuard};
 
+mod chart;
 mod host;
+mod mention;
 mod saved;
 mod view;
 mod write;
@@ -42,8 +48,19 @@ pub(super) enum Ask {
     Close,
     OpenSettings,
     OpenSql(String),
+    OpenChart(ChartQuery),
     /// The user agreed to send content, which is part of the settings.
     Saved(AiSettings),
+}
+
+/// A chart to go on with in the chart tool, which reads the rows again.
+#[derive(Clone)]
+pub(super) struct ChartQuery {
+    pub(super) sql: String,
+    pub(super) spec: Spec,
+    pub(super) title: String,
+    /// The columns of the result, which the numbers in `spec` stand for.
+    pub(super) fields: Vec<String>,
 }
 
 /// A row of the conversation.
@@ -54,6 +71,8 @@ enum Entry {
         step: Step,
         /// What the step has returned, while the row is open.
         opened: Option<Entity<EditorState>>,
+        /// The chart shows its numbers as a table.
+        shows_data: bool,
     },
     /// A message of the app. The model has no part in it.
     Notice(SharedString),
@@ -107,6 +126,12 @@ struct Work {
     waiting: Option<Waiting>,
     /// The next piece of text belongs to a new reply.
     fresh: bool,
+    /// The question as it was typed. It goes back to the input if nothing comes of it.
+    typed: InputContent,
+    /// The model has said or done something.
+    answered: bool,
+    /// The first request is on its way.
+    asked: bool,
 }
 
 enum Phase {
@@ -118,10 +143,11 @@ enum Phase {
     Keep,
     /// The user has not confirmed that a saved copy goes.
     Forget(SavedTitle),
-    Working(Work),
+    Working(Box<Work>),
 }
 
 pub(super) struct Agent {
+    owner: WeakEntity<Workspace>,
     access: Access,
     /// The connection is still in the list.
     known: bool,
@@ -131,6 +157,7 @@ pub(super) struct Agent {
     model: Option<ProfileId>,
     runtime: Arc<AppRuntime>,
     input: Entity<TextareaState>,
+    mentions: mention::Mentions,
     entries: Vec<Entry>,
     scroller: Entity<MessageScrollerState>,
     phase: Phase,
@@ -163,16 +190,17 @@ impl Agent {
                 .auto_grow(2, 8)
                 .submit_on_enter(true)
         });
-        cx.subscribe_in(&input, w, |s, _, event: &InputEvent, w, cx| {
-            if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
-                s.submit(w, cx);
-            }
+        cx.subscribe_in(&input, w, |s, _, event: &InputEvent, w, cx| match event {
+            InputEvent::PressEnter { shift: false, .. } => s.submit(w, cx),
+            InputEvent::Change => s.look_for_mention(w, cx),
+            _ => {}
         })
         .detach();
         cx.observe(owner, |s, workspace, cx| s.follow(&workspace, cx))
             .detach();
         let level = Dial::new(access.usual_level());
         let agent = Self {
+            owner: owner.downgrade(),
             access,
             known: true,
             conversation,
@@ -181,6 +209,7 @@ impl Agent {
             model: None,
             runtime,
             input,
+            mentions: mention::Mentions::default(),
             entries: Vec::new(),
             scroller: cx.new(|cx| MessageScrollerState::new(0, cx)),
             phase: Phase::Idle,
@@ -195,9 +224,33 @@ impl Agent {
         agent
     }
 
+    /// Takes over the names of the tables, if the workspace shows the same database.
+    fn learn_names(&mut self, workspace: &Workspace) {
+        if !workspace.is_at(self.access.config()) {
+            return;
+        }
+        let views = workspace.object_views.lock().clone();
+        let tables = workspace.objects.lock().clone();
+        // They are gone for a moment while the workspace reads them again.
+        if !tables.is_empty() {
+            let is_view = |name: &String| views.iter().any(|view| view == name);
+            let (views, tables) = tables.into_iter().partition(is_view);
+            let own = self.access.config().catalog_namespace();
+            let current = workspace.active_schema.as_deref().unwrap_or(own);
+            let schemas = workspace.schemas.iter();
+            let schemas = schemas.filter(|name| *name != current).cloned();
+            self.mentions.know(mention::Catalog {
+                tables,
+                views,
+                schemas: schemas.collect(),
+            });
+        }
+    }
+
     /// Takes over the models and what the user has changed about this connection.
     fn follow(&mut self, workspace: &Entity<Workspace>, cx: &mut Context<Self>) {
         let workspace = workspace.read(cx);
+        self.learn_names(workspace);
         let config = self.access.config();
         let (id, usual) = (&config.id, self.access.usual_level());
         let active = workspace.active.as_ref().map(|active| &active.config);
@@ -362,14 +415,20 @@ impl Agent {
 
     fn begin(&mut self, text: String, target: Target, w: &mut Window, cx: &mut Context<Self>) {
         let stop = CancellationToken::new();
-        self.phase = Phase::Working(Work {
+        let typed = self.input.read(cx).content();
+        let references = self.mentions.references(&typed);
+        self.mentions.close();
+        self.phase = Phase::Working(Box::new(Work {
             stop: stop.clone(),
             _guard: stop.clone().drop_guard(),
             status: tr("正在准备").into(),
             service: target.endpoint.label(),
             waiting: None,
             fresh: true,
-        });
+            typed,
+            answered: false,
+            asked: false,
+        }));
         self.push(Entry::Question(text.clone().into()), cx);
         self.scroller.update(cx, |list, cx| list.scroll_to_end(cx));
         self.input.update(cx, |input, cx| {
@@ -395,7 +454,7 @@ impl Agent {
                 preview,
                 limits: Limits::default(),
             };
-            let question = Question { text };
+            let question = Question { text, references };
             run(conversation, question, setting, sender, stop).await
         });
         cx.spawn_in(w, async move |this, cx| {
@@ -451,6 +510,7 @@ impl Agent {
         match news {
             News::Asking(number) => {
                 work.fresh = true;
+                work.asked = true;
                 work.status = tf!(
                     "正在等待模型回复 · 第 {number} 次请求",
                     "Waiting for the model · request {number}"
@@ -458,6 +518,7 @@ impl Agent {
                 .into();
             }
             News::Text(piece) => {
+                work.answered |= !piece.trim().is_empty();
                 work.status = tr("正在生成").into();
                 let fresh = std::mem::take(&mut work.fresh);
                 match self.entries.last_mut() {
@@ -475,6 +536,8 @@ impl Agent {
                 self.usage.1 += usage.output.unwrap_or_default();
             }
             News::Step(step) => {
+                // The first steps read what the user points at, before the model is asked.
+                work.answered |= work.asked;
                 work.status = match step.state {
                     StepState::Running => tr("正在查看数据库"),
                     StepState::Asking => tr("正在等待你确认"),
@@ -541,6 +604,7 @@ impl Agent {
                 Entry::Step {
                     step: new,
                     opened: None,
+                    shows_data: false,
                 },
                 cx,
             );
@@ -552,10 +616,25 @@ impl Agent {
         }
     }
 
+    fn toggle_chart_data(&mut self, id: usize, cx: &mut Context<Self>) {
+        let entries = self.entries.iter_mut().enumerate();
+        let found = entries.rev().find_map(|(index, entry)| match entry {
+            Entry::Step {
+                step, shows_data, ..
+            } if step.id == id => Some((index, shows_data)),
+            _ => None,
+        });
+        if let Some((index, shows_data)) = found {
+            *shows_data = !*shows_data;
+            self.remeasure(index, cx);
+            cx.notify();
+        }
+    }
+
     fn toggle_step(&mut self, id: usize, w: &mut Window, cx: &mut Context<Self>) {
         let entries = self.entries.iter_mut().enumerate();
         let found = entries.rev().find_map(|(index, entry)| match entry {
-            Entry::Step { step, opened } if step.id == id => Some((index, step, opened)),
+            Entry::Step { step, opened, .. } if step.id == id => Some((index, step, opened)),
             _ => None,
         });
         let Some((index, step, opened)) = found else {
@@ -606,7 +685,10 @@ impl Agent {
     }
 
     fn finish(&mut self, end: End, w: &mut Window, cx: &mut Context<Self>) {
-        self.phase = Phase::Idle;
+        let unanswered = match std::mem::replace(&mut self.phase, Phase::Idle) {
+            Phase::Working(work) if !work.answered => Some(work.typed),
+            _ => None,
+        };
         let problem = match end {
             End::Done => None,
             End::Incomplete(problem) => Some(problem),
@@ -621,22 +703,20 @@ impl Agent {
             End::Failed(error) => Some(error),
         };
         if let Some(problem) = problem {
-            let typed = self.input.read(cx).value();
-            // A question that nothing came of goes back to the input.
-            let last = self
-                .entries
-                .iter()
-                .rposition(|entry| !matches!(entry, Entry::Notice(_)));
-            if typed.trim().is_empty()
-                && let Some(last) = last
-                && let Some(Entry::Question(question)) = self.entries.get(last)
+            let is_empty = self.input.read(cx).value().trim().is_empty();
+            let is_question = |entry: &Entry| matches!(entry, Entry::Question(_));
+            // A question that nothing came of goes back to the input, with what it points at.
+            if is_empty
+                && let Some(typed) = unanswered
+                && let Some(asked) = self.entries.iter().rposition(is_question)
             {
-                let question = question.clone();
-                self.entries.remove(last);
+                let after = self.entries.split_off(asked).into_iter();
+                let notices = after.filter(|entry| matches!(entry, Entry::Notice(_)));
+                self.entries.extend(notices);
                 let rows = self.entries.len();
                 self.scroller.update(cx, |list, cx| list.reset(rows, cx));
                 self.input
-                    .update(cx, |input, cx| input.set_value(question, w, cx));
+                    .update(cx, |input, cx| input.set_value(typed, w, cx));
                 self.problem = Some(problem);
             } else {
                 self.push(Entry::Notice(problem.into()), cx);
@@ -650,6 +730,13 @@ impl Agent {
 impl Agent {
     pub(super) fn typed(&self, cx: &App) -> String {
         self.input.read(cx).value().to_string()
+    }
+
+    pub(super) fn marks(&self, cx: &App) -> Vec<String> {
+        let tokens = self.input.read(cx).tokens().iter();
+        tokens
+            .map(|span| span.token().label().to_string())
+            .collect()
     }
 
     pub(super) fn can_write(&self) -> bool {

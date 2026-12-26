@@ -13,4 +13,5 @@
 - [AI Agent Implementation Plan](ai-agent-impl-plan.md) (Chinese) — Build order and open checks for AI milestone M3.
 - [AI Agent Data Design](ai-agent-data-design.md) (Chinese) — Design and status of AI milestone M4: read-only queries that the database enforces, permission levels, confirmation rules, long and saved conversations.
 - [AI Agent Write Design](ai-agent-write-design.md) (Chinese) — Design and status of AI milestone M5: writes that the user confirms one by one, transactions, unexpected row counts and the switch for production.
+- [AI Agent References and Charts Design](ai-agent-show-design.md) (Chinese) — Design and status of AI milestone M6: pointing at tables and SQL with `@`, and charts drawn from query results.
 - [AI Foundation Review](ai-foundation-review.md) (Chinese) — Findings of the M1 review, the backlog and what still has to be checked with real services.

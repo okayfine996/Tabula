@@ -91,6 +91,7 @@ impl Workspace {
         self.agents.retain(|agent| agent.upgrade().is_some());
         self.agents.push(agent.downgrade());
         agent.update(cx, |agent, cx| {
+            agent.learn_names(self);
             agent.prefill(question.unwrap_or_default(), w, cx);
         });
         Ok(())
@@ -112,24 +113,40 @@ impl Workspace {
             Ask::OpenSettings => self.preferences(3, w, cx),
             Ask::Saved(settings) => self.keep_ai_settings(settings, cx),
             Ask::OpenSql(sql) => {
-                let target = agent.read(cx).access.config().clone();
-                let here = self.active.as_ref().is_some_and(|active| {
-                    active.config.id == target.id
-                        && active.config.catalog_namespace() == target.catalog_namespace()
-                });
-                if here {
+                if self.is_at_target(agent, cx) {
                     self.open_sql_copy(sql, w, cx);
-                } else {
-                    *self.notice.lock() = tf!(
-                        "请先切换到此对话的目标：{} · {}",
-                        "First switch to the target of this conversation: {} · {}",
-                        target.name,
-                        target.catalog_namespace()
-                    );
+                }
+            }
+            Ask::OpenChart(chart) => {
+                if self.is_at_target(agent, cx) {
+                    self.show_chart(chart.clone(), w, cx);
                 }
             }
         }
         cx.notify();
+    }
+
+    /// Whether the workspace shows the database of this connection.
+    pub(super) fn is_at(&self, target: &ConnectionConfig) -> bool {
+        self.active.as_ref().is_some_and(|active| {
+            active.config.id == target.id
+                && active.config.catalog_namespace() == target.catalog_namespace()
+        })
+    }
+
+    /// Whether SQL of the conversation can open here. Otherwise the user reads where it belongs.
+    fn is_at_target(&self, agent: &Entity<Agent>, cx: &App) -> bool {
+        let target = agent.read(cx).access.config();
+        let is_here = self.is_at(target);
+        if !is_here {
+            *self.notice.lock() = tf!(
+                "请先切换到此对话的目标：{} · {}",
+                "First switch to the target of this conversation: {} · {}",
+                target.name,
+                target.catalog_namespace()
+            );
+        }
+        is_here
     }
 
     pub(in crate::ui) fn has_agent_focus(&self, w: &Window, cx: &App) -> bool {
