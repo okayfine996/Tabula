@@ -36,7 +36,11 @@ async fn ask(
     let (address, server) = serve(scripts).await?;
     let setting = Setting {
         access: shop.access(),
-        service: Service::new(address.as_str().try_into()?, "model".try_into()?, None)?,
+        brain: Brain::Service(Service::new(
+            address.as_str().try_into()?,
+            "model".try_into()?,
+            None,
+        )?),
         level: Dial::new(asking.level),
         rules: AgentRules::default(),
         preview: false,
@@ -252,7 +256,11 @@ async fn test_should_not_change_the_tools_of_a_conversation() -> Result<()> {
     for skills in [Vec::new(), skills("orders", "Leave out returned orders.")?] {
         let setting = Setting {
             access: shop.access(),
-            service: Service::new(address.as_str().try_into()?, "model".try_into()?, None)?,
+            brain: Brain::Service(Service::new(
+                address.as_str().try_into()?,
+                "model".try_into()?,
+                None,
+            )?),
             level: Dial::new(Level::Schema),
             rules: AgentRules::default(),
             preview: false,

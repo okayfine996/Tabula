@@ -6,7 +6,7 @@ use std::{collections::BTreeMap, time::Duration};
 
 use dbtools::{
     agent::{
-        Access, Attachment, Conversation, End, Kept, Limits, News, Question, Setting, Step,
+        Access, Attachment, Brain, Conversation, End, Kept, Limits, News, Question, Setting, Step,
         StepState,
         permission::{Dial, Level, Operation, Verdict},
         run,
@@ -31,11 +31,17 @@ mod view;
 mod words;
 mod write;
 
-use super::{ai_parts::reader, *};
+use super::{
+    ai_parts::{Recipient, reader},
+    *,
+};
 use crate::{
-    ai::EVENT_BUFFER,
+    ai::{
+        EVENT_BUFFER,
+        external::{Adapter, Kind},
+    },
     config::{
-        ai::{self, AiSettings, Consent, Profile, ProfileId, Rule, Target},
+        ai::{self, AiSettings, Consent, ExternalAgent, Rule, Target},
         dirs::skills_dir,
         environment::Environment,
     },
@@ -161,7 +167,8 @@ pub(super) struct Agent {
     conversation: Conversation,
     level: Dial,
     models: AiSettings,
-    model: Option<ProfileId>,
+    /// What the user has chosen for this conversation.
+    chosen: Option<Recipient>,
     runtime: Arc<AppRuntime>,
     input: Entity<TextareaState>,
     mentions: mention::Mentions,
@@ -179,6 +186,47 @@ pub(super) struct Agent {
     /// The tokens that the service has counted, in and out.
     usage: (u64, u64),
     focus: FocusHandle,
+}
+
+/// What a question goes to, after the check.
+enum Goal {
+    /// With whether the model can see pictures.
+    Service(Target, bool),
+    External(Kind, ExternalAgent),
+}
+
+impl Goal {
+    /// The name in the agreement and in the confirmations.
+    fn label(&self) -> String {
+        match self {
+            Self::Service(target, _) => target.endpoint.label(),
+            Self::External(kind, _) => kind.name().to_owned(),
+        }
+    }
+
+    fn sees_pictures(&self) -> bool {
+        match self {
+            Self::Service(_, pictures) => *pictures,
+            Self::External(Kind::Claude, _) => true,
+        }
+    }
+
+    async fn brain(self) -> anyhow::Result<Brain> {
+        match self {
+            Self::Service(target, _) => service(&target).await.map(Brain::Service),
+            Self::External(kind, agent) => {
+                let find = move || Adapter::find(kind, agent.path.as_deref());
+                let adapter = tokio::task::spawn_blocking(find).await?;
+                adapter.map(Brain::External).with_context(|| {
+                    tf!(
+                        "没有找到程序。请在终端中运行：{}",
+                        "The program was not found. Run this in a terminal: {}",
+                        kind.install()
+                    )
+                })
+            }
+        }
+    }
 }
 
 /// Two pieces of text with their marks, one below the other.
@@ -253,7 +301,7 @@ impl Agent {
             conversation,
             level,
             models: AiSettings::default(),
-            model: None,
+            chosen: None,
             runtime,
             input,
             mentions: mention::Mentions::default(),
@@ -369,9 +417,50 @@ impl Agent {
         title.into()
     }
 
-    fn profile(&self) -> Option<&Profile> {
-        let chosen = self.model.as_ref().and_then(|id| self.models.get(id));
-        chosen.or_else(|| self.models.default_profile())
+    /// What gets the next question. A choice that the settings do not have any more is dropped.
+    fn receiver(&self) -> Option<Recipient> {
+        let is_there = |receiver: &Recipient| match receiver {
+            Recipient::Profile(id) => self.models.get(id).is_some(),
+            Recipient::External(kind) => self.models.external().contains_key(kind),
+        };
+        let chosen = self.chosen.clone().filter(is_there);
+        let usual = || {
+            let profile = self.models.default_profile();
+            profile.map(|profile| Recipient::Profile(profile.id.clone()))
+        };
+        let agent = || {
+            let kind = self.models.external().keys().next();
+            kind.map(|kind| Recipient::External(*kind))
+        };
+        chosen.or_else(usual).or_else(agent)
+    }
+
+    /// Checks what gets the question. The error is for the user.
+    fn target(&self) -> Result<Goal, String> {
+        let profile = match self.receiver() {
+            None => return Err(tr("请先在设置中添加模型配置").to_owned()),
+            Some(Recipient::External(kind)) => {
+                if self.models.previews() {
+                    return Err(tr("外部 Agent 会自己多次请求模型，无法逐次预览。\
+                                   请关闭“每次发送前预览”，或使用模型配置")
+                    .to_owned());
+                }
+                let agent = self.models.external().get(&kind).cloned();
+                return Ok(Goal::External(kind, agent.unwrap_or_default()));
+            }
+            Some(Recipient::Profile(id)) => self.models.get(&id),
+        };
+        let profile = profile.ok_or_else(|| tr("请先在设置中添加模型配置").to_owned())?;
+        let target = profile.target().map_err(|error| error_text(&error))?;
+        if self.files.has_pictures() && !profile.pictures {
+            return Err(tf!(
+                "模型配置“{}”没有开启图片。如果模型支持，请在设置中开启，或移除图片",
+                "The model configuration “{}” has pictures turned off. Turn them on in the \
+                 settings if the model supports them, or remove the pictures",
+                profile.name
+            ));
+        }
+        Ok(Goal::Service(target, profile.pictures))
     }
 
     /// Puts text into the input. The user decides whether to send it.
@@ -406,35 +495,21 @@ impl Agent {
             self.fail(tr("此对话的连接已删除").to_owned(), cx);
             return;
         }
-        let Some(profile) = self.profile().cloned() else {
-            self.fail(tr("请先在设置中添加模型配置").to_owned(), cx);
-            return;
-        };
-        let target = match profile.target() {
-            Ok(target) => target,
-            Err(error) => {
-                self.fail(error_text(&error), cx);
-                return;
-            }
-        };
         if self.files.is_reading() {
             self.fail(tr("附件还没有读取完").to_owned(), cx);
             return;
         }
-        if self.files.has_pictures() && !profile.pictures {
-            let problem = tf!(
-                "模型配置“{}”没有开启图片。如果模型支持，请在设置中开启，或移除图片",
-                "The model configuration “{}” has pictures turned off. Turn them on in the \
-                 settings if the model supports them, or remove the pictures",
-                profile.name
-            );
-            self.fail(problem, cx);
-            return;
-        }
+        let target = match self.target() {
+            Ok(target) => target,
+            Err(problem) => {
+                self.fail(problem, cx);
+                return;
+            }
+        };
         let config = self.access.config();
         let consent = Consent {
             connection: config.id.clone(),
-            service: target.endpoint.label(),
+            service: target.label(),
             agent: Some(config.environment.trim().to_owned()),
         };
         if !self.models.allows(&consent) {
@@ -479,7 +554,7 @@ impl Agent {
         }
     }
 
-    fn begin(&mut self, text: String, target: Target, w: &mut Window, cx: &mut Context<Self>) {
+    fn begin(&mut self, text: String, target: Goal, w: &mut Window, cx: &mut Context<Self>) {
         let stop = CancellationToken::new();
         let typed = self.input.read(cx).content();
         let references = self.mentions.references(&typed);
@@ -491,7 +566,7 @@ impl Agent {
             stop: stop.clone(),
             _guard: stop.clone().drop_guard(),
             status: tr("正在准备").into(),
-            service: target.endpoint.label(),
+            service: target.label(),
             waiting: None,
             fresh: true,
             typed,
@@ -515,13 +590,13 @@ impl Agent {
         let (access, level) = (self.access.clone(), self.level.clone());
         let rules = self.models.agent_rules(&self.access.config().id);
         let preview = self.models.previews();
-        let pictures = self.profile().is_some_and(|profile| profile.pictures);
+        let pictures = target.sees_pictures();
         let chosen = self.models.skills().clone();
         let (sender, mut news) = channel(EVENT_BUFFER);
         // It ends on its own: every step has a limit, and closing the tab cancels the token.
         let work = self.runtime.spawn(async move {
-            let service = match service(&target).await {
-                Ok(service) => service,
+            let brain = match target.brain().await {
+                Ok(brain) => brain,
                 Err(error) => return (conversation, End::Failed(error_text(&error))),
             };
             let skills = match skills(chosen).await {
@@ -530,7 +605,7 @@ impl Agent {
             };
             let setting = Setting {
                 access,
-                service,
+                brain,
                 level,
                 rules,
                 preview,
@@ -836,7 +911,7 @@ impl Agent {
         self.access.blocked(Level::Write).is_none()
     }
 
-    pub(super) fn target(&self) -> &crate::config::connection::ConnectionConfig {
+    pub(super) fn connection(&self) -> &crate::config::connection::ConnectionConfig {
         self.access.config()
     }
 }

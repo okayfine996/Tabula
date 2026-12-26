@@ -3,6 +3,7 @@ use dbtools::assistant::review::Verdict;
 use gpui_kit::component::tooltip::Tooltip;
 
 use super::*;
+use crate::ui::ai_parts::Recipient;
 
 impl Focusable for Inline {
     fn focus_handle(&self, _: &App) -> FocusHandle {
@@ -22,11 +23,17 @@ impl Inline {
         let settings = owner.clone();
         model_menu(
             "inline",
-            self.profile(),
+            self.profile()
+                .map(|profile| Recipient::Profile(profile.id.clone()))
+                .as_ref(),
             self.models.profiles(),
-            move |id, cx| {
+            // The assistant only writes SQL and has no steps, which is no work for an agent.
+            &[],
+            move |receiver, cx| {
                 owner.update(cx, |s, cx| {
-                    s.model = Some(id);
+                    if let Recipient::Profile(id) = receiver {
+                        s.model = Some(id);
+                    }
                     cx.notify();
                 });
             },

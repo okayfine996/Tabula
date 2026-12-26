@@ -1,4 +1,5 @@
 //! Answers one question: asks the model, runs the steps it wants, and asks again.
+mod external;
 mod write;
 use std::{
     sync::Arc,
@@ -26,7 +27,7 @@ use super::{
 use crate::{
     ai::{
         Call, EVENT_BUFFER, Event, Finish, Original, Outbound, OutboundError, Part, PartSource,
-        Reply, Say, Service, Tool, converse, journal::Usage,
+        Reply, Say, Service, Tool, converse, external::Adapter, journal::Usage,
     },
     config::{
         ai::{AgentRules, Rule},
@@ -253,7 +254,7 @@ impl Conversation {
     /// Prepares for a question with these settings.
     fn begin(&mut self, setting: &Setting, kind: &DatabaseKind) {
         self.decisions.begin_question();
-        let receiver = setting.service.receiver();
+        let receiver = setting.brain.receiver();
         let is_new = self.receiver.is_none() || self.says.is_empty();
         let has_moved = self.receiver.as_ref().is_some_and(|last| *last != receiver);
         // A model that gets no pictures must not get the earlier ones either.
@@ -334,11 +335,30 @@ pub struct Question {
     pub files: Vec<Attachment>,
 }
 
+/// What answers the questions.
+#[derive(Clone, Debug)]
+pub enum Brain {
+    /// A model, which this app asks step by step.
+    Service(Service),
+    /// An agent of another vendor on this computer.
+    External(Adapter),
+}
+
+impl Brain {
+    /// Who gets the content. A conversation that moves to another one starts anew there.
+    fn receiver(&self) -> (String, String) {
+        match self {
+            Self::Service(service) => service.receiver(),
+            Self::External(adapter) => (adapter.label(), String::new()),
+        }
+    }
+}
+
 /// What applies to one question. The model cannot change any of it.
 #[derive(Clone, Debug)]
 pub struct Setting {
     pub access: Access,
-    pub service: Service,
+    pub brain: Brain,
     pub level: Dial,
     pub rules: AgentRules,
     /// Whether the user wants to see each request before it is sent.
@@ -477,7 +497,10 @@ pub async fn run(
         run.conversation.says = std::mem::take(&mut run.conversation.before);
         return (run.conversation, End::Failed(problem));
     }
-    let end = run.work().await;
+    let end = match run.setting.brain.clone() {
+        Brain::Service(service) => run.work(&service).await,
+        Brain::External(adapter) => run.work_external(adapter).await,
+    };
     (run.conversation, end)
 }
 
@@ -524,7 +547,7 @@ impl Run {
         parts
     }
 
-    async fn work(&mut self) -> End {
+    async fn work(&mut self, service: &Service) -> End {
         let mut limit = None;
         for number in 1.. {
             if number >= self.setting.limits.calls.max(1) && limit.is_none() {
@@ -555,7 +578,7 @@ impl Run {
                 self.conversation.take_back_question();
                 return End::Stopped { confirmed: true };
             }
-            let (reply, text) = self.ask(number, &outbound).await;
+            let (reply, text) = self.ask(service, number, &outbound).await;
             let reply = match reply {
                 Ok(reply) => reply,
                 Err(error) => {
@@ -667,7 +690,12 @@ impl Run {
     }
 
     /// Sends a request and passes the text on. Returns the reply and its whole text.
-    async fn ask(&self, number: usize, outbound: &Outbound) -> (anyhow::Result<Reply>, String) {
+    async fn ask(
+        &self,
+        service: &Service,
+        number: usize,
+        outbound: &Outbound,
+    ) -> (anyhow::Result<Reply>, String) {
         self.tell(News::Asking(number)).await;
         let (events, mut received) = mpsc::channel(EVENT_BUFFER);
         let relay = async {
@@ -680,10 +708,7 @@ impl Run {
             }
             text
         };
-        let (reply, text) = tokio::join!(
-            converse(&self.setting.service, outbound, events, &self.stop),
-            relay
-        );
+        let (reply, text) = tokio::join!(converse(service, outbound, events, &self.stop), relay);
         if let Ok(reply) = &reply
             && !reply.usage.is_empty()
         {

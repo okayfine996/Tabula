@@ -3,6 +3,7 @@
 //! Every request goes through [`stream()`], which only accepts an [`Outbound`]: text that has
 //! passed the credential check. This module knows nothing about databases or the interface.
 mod endpoint;
+pub mod external;
 pub mod journal;
 mod models;
 mod outbound;
@@ -14,13 +15,11 @@ pub mod testing;
 mod tools;
 mod wire;
 
-#[cfg(test)]
-pub use self::outbound::Item;
 pub use self::{
     endpoint::{Endpoint, ModelName},
     models::list,
     outbound::{
-        Message, Outbound, OutboundError, Part, PartSource, Role, Say, contains_credential,
+        Item, Message, Outbound, OutboundError, Part, PartSource, Role, Say, contains_credential,
     },
     picture::Picture,
     stream::{EVENT_BUFFER, Event, Finish, Reply, Service, complete, converse, stream},

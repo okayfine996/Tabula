@@ -19,10 +19,12 @@ use crate::{
 };
 
 mod actions;
+mod external;
 mod skills;
 
 pub(super) use actions::ActionsChanged;
 use actions::ActionsPanel;
+use external::ExternalAgents;
 use skills::Skills;
 
 const NEW_ENDPOINT: &str = "https://api.openai.com/v1";
@@ -74,6 +76,7 @@ pub(super) struct AiPanel {
     opened: Option<(u64, Entity<EditorState>)>,
     actions: Entity<ActionsPanel>,
     skills: Skills,
+    external: ExternalAgents,
     /// The choice in the form.
     pictures: bool,
 }
@@ -139,6 +142,7 @@ impl AiPanel {
             opened: None,
             actions,
             skills: Skills::default(),
+            external: ExternalAgents::default(),
             pictures: false,
         }
     }
@@ -442,6 +446,7 @@ impl AiPanel {
             .child(self.preview_choice(cx))
             .child(self.actions.clone())
             .child(self.skill_list(cx))
+            .child(self.external_list(cx))
             .child(self.journal(cx))
     }
 

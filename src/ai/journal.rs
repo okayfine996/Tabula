@@ -132,6 +132,14 @@ impl Entry {
             .change(self.id, |record| record.usage.update(usage));
     }
 
+    /// Takes over what was sent later.
+    pub(super) fn replace(&self, sent: &Outbound) {
+        JOURNAL.lock().change(self.id, |record| {
+            record.contents = sent.contents();
+            record.sent = Some(Arc::new(sent.clone()));
+        });
+    }
+
     pub(super) fn end(mut self, result: Result<&Finish, &anyhow::Error>) {
         self.open = false;
         let outcome = match result {

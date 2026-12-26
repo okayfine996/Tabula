@@ -28,8 +28,8 @@ pub use self::{
     chart::Chart,
     reference::{MAX_SQL, MAX_TABLES, Reference},
     run::{
-        Conversation, DECISION_WAIT, End, Kept, Limits, News, Proposal, Question, Setting, Step,
-        StepState, run,
+        Brain, Conversation, DECISION_WAIT, End, Kept, Limits, News, Proposal, Question, Setting,
+        Step, StepState, run,
     },
     session::Access,
 };

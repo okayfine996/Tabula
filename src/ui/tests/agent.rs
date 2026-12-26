@@ -9,11 +9,12 @@ use tokio::sync::oneshot;
 use super::{super::agent::Agent, App, ai_settings::shows, inline::FIXED, with_cities};
 use crate::{
     ai::{
+        external::Kind,
         journal,
         picture::testing::png,
         testing::{Step, answer, call, finish, head, reply, text},
     },
-    config::ai::{self, AiSettings, testing},
+    config::ai::{self, AiSettings, ExternalAgent, testing},
     local_file::write_atomic,
 };
 
@@ -132,7 +133,7 @@ async fn test_should_answer_about_its_own_connection(cx: &mut TestAppContext) {
         let target = app.agent(cx)?;
         let path = app.folder.path().join("shop.db");
         target.read_with(cx, |s, _| {
-            assert_eq!(s.target().sqlite_path.as_deref(), path.to_str());
+            assert_eq!(s.connection().sqlite_path.as_deref(), path.to_str());
         });
         app.workspace.read_with(cx, |s, _| {
             assert!(s.active.as_ref().is_some_and(|a| a.config.is_demo));
@@ -679,6 +680,44 @@ async fn test_should_attach_files_and_show_what_is_sent(cx: &mut TestAppContext)
         };
         assert!(sent("1,Ann") && !sent("hunter2"));
         Ok(())
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn test_should_hand_a_question_to_an_external_agent(cx: &mut TestAppContext) {
+    with_cities(cx, |app, cx| {
+        let folder = tempfile::tempdir()?;
+        // The adapter is gone since it was turned on.
+        let program = folder.path().join("claude-agent-acp");
+        app.agent_answers(Vec::new(), "local", cx, |_, _, _| {
+            let path = Some(program.clone());
+            ai::set_external(Kind::Claude, Some(ExternalAgent { path }))
+        })?;
+        app.ask_agent("有哪些城市？", cx)?;
+        // The first question says that Tabula cannot list what the agent sends.
+        app.wait("the terms", cx, |w, _| {
+            w.try_find("agent-external-terms").is_some()
+        })?;
+        app.click("agent-agree", cx)?;
+        app.wait_for(
+            "没有找到程序。请在终端中运行：npm install -g \
+             @agentclientprotocol/claude-agent-acp@0.119.2",
+            cx,
+        )?;
+        assert_eq!(app.agent_input(cx)?, "有哪些城市？");
+        // It cannot be used with a preview, because Tabula does not see the requests.
+        app.act(cx, |_, cx| {
+            app.workspace.update(cx, |s, cx| {
+                s.settings_snapshot.ai = s.settings_snapshot.ai.clone().previewed();
+                cx.notify();
+            });
+        })?;
+        app.keys(&["enter"], cx)?;
+        app.wait_for(
+            "外部 Agent 会自己多次请求模型，无法逐次预览。请关闭“每次发送前预览”，或使用模型配置",
+            cx,
+        )
     })
     .await;
 }

@@ -52,7 +52,11 @@ async fn play_writes(shop: &Shop, scripts: Vec<Vec<Play>>, answers: Answers) -> 
     let level = Dial::new(Level::Write);
     let setting = Setting {
         access: shop.access(),
-        service: Service::new(address.as_str().try_into()?, "model".try_into()?, None)?,
+        brain: Brain::Service(Service::new(
+            address.as_str().try_into()?,
+            "model".try_into()?,
+            None,
+        )?),
         level: level.clone(),
         rules: AgentRules::default(),
         preview: false,

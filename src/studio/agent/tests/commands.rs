@@ -132,7 +132,11 @@ async fn live_agent_reads_without_sql() -> Result<()> {
     let (address, server) = serve(scripts).await?;
     let setting = Setting {
         access: Access::new(config, password, state, driver.clone()),
-        service: Service::new(address.as_str().try_into()?, "model".try_into()?, None)?,
+        brain: Brain::Service(Service::new(
+            address.as_str().try_into()?,
+            "model".try_into()?,
+            None,
+        )?),
         level: Dial::new(Level::Read),
         rules: AgentRules::default(),
         preview: false,

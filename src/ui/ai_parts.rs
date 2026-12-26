@@ -1,6 +1,7 @@
 //! What the assistant beside an editor and the agent show in the same way.
 use super::*;
 use crate::{
+    ai::external::Kind,
     config::ai::{Profile, ProfileId},
     i18n::tr,
 };
@@ -73,43 +74,55 @@ pub(super) fn reader(
     })
 }
 
-/// The model that gets the content. It offers a choice if there are several, and the settings if
-/// there is none to choose.
+/// What gets the content of a conversation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Recipient {
+    Profile(ProfileId),
+    External(Kind),
+}
+
+/// The model or the agent that gets the content. It offers a choice if there are several, and the
+/// settings if there is none to choose.
 pub(super) fn model_menu(
     area: &'static str,
-    current: Option<&Profile>,
+    current: Option<&Recipient>,
     profiles: &[Profile],
-    choose: impl Fn(ProfileId, &mut App) + Clone + 'static,
+    agents: &[Kind],
+    choose: impl Fn(Recipient, &mut App) + Clone + 'static,
     open_settings: impl Fn(&mut App) + 'static,
 ) -> AnyElement {
-    let Some(current) = current else {
+    let title = |profile: &Profile| format!("{} · {}", profile.name, profile.host());
+    let models = profiles
+        .iter()
+        .map(|profile| (Recipient::Profile(profile.id.clone()), title(profile)));
+    let agents = agents
+        .iter()
+        .map(|kind| (Recipient::External(*kind), kind.name().to_owned()));
+    let choices = models.chain(agents).collect::<Vec<_>>();
+    let current = choices.iter().find(|(own, _)| Some(own) == current);
+    let Some((current, label)) = current.cloned() else {
         let id = SharedString::from(format!("{area}-add-model"));
         return tool(id, I::Plus, tr("添加模型配置"))
             .on_click(move |_, _, cx| open_settings(cx))
             .into_any_element();
     };
-    let title = |profile: &Profile| format!("{} · {}", profile.name, profile.host());
     let button = Button::new(SharedString::from(format!("{area}-model")))
         .ghost()
         .small()
         .text_size(px(12.))
-        .label(title(current))
+        .label(label)
         .tooltip(tr("接收内容的模型"));
-    if profiles.len() < 2 {
+    if choices.len() < 2 {
         return button
             .on_click(move |_, _, cx| open_settings(cx))
             .into_any_element();
     }
-    let choices = profiles
-        .iter()
-        .map(|p| (p.id.clone(), title(p), p.id == current.id))
-        .collect::<Vec<_>>();
     button
         .dropdown_menu(move |menu, _, _| {
-            choices.iter().cloned().fold(menu, |menu, (id, title, on)| {
+            choices.iter().cloned().fold(menu, |menu, (own, title)| {
                 let choose = choose.clone();
-                let item = PopupMenuItem::new(title).checked(on);
-                menu.item(item.on_click(move |_, _, cx| choose(id.clone(), cx)))
+                let item = PopupMenuItem::new(title).checked(own == current);
+                menu.item(item.on_click(move |_, _, cx| choose(own.clone(), cx)))
             })
         })
         .into_any_element()

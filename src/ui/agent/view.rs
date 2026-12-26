@@ -463,6 +463,17 @@ impl Agent {
             .gap_2()
             .child(status("agent-consent", I::ShieldCheck, ink(), title))
             .child(caption_text("agent-terms", words::terms(self.model())))
+            .children(
+                matches!(self.receiver(), Some(Recipient::External(_))).then(|| {
+                    caption_text(
+                        "agent-external-terms",
+                        tr(
+                            "内容交给这台电脑上的外部 Agent，由它发给自己的 AI 服务。Tabula \
+                             会记录交给它的内容，但无法列出它实际发出的内容。",
+                        ),
+                    )
+                }),
+            )
             .child(caption_text("agent-rules", rules))
             .child(
                 row()
@@ -678,11 +689,12 @@ impl Agent {
         let settings = owner.clone();
         let receiver = model_menu(
             "agent",
-            self.profile(),
+            self.receiver().as_ref(),
             self.models.profiles(),
-            move |id, cx| {
+            &self.models.external().keys().copied().collect::<Vec<_>>(),
+            move |receiver, cx| {
                 owner.update(cx, |s, cx| {
-                    s.model = Some(id);
+                    s.chosen = Some(receiver);
                     cx.notify();
                 });
             },

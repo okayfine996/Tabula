@@ -1,4 +1,5 @@
 mod commands;
+mod external;
 mod files;
 mod show;
 mod writes;
@@ -94,7 +95,7 @@ async fn play(
     let service = Service::new(address.as_str().try_into()?, "model".try_into()?, None)?;
     let mut setting = Setting {
         access: shop.access(),
-        service,
+        brain: Brain::Service(service),
         level: Dial::new(Level::Schema),
         rules: AgentRules::default(),
         preview: false,
@@ -602,7 +603,11 @@ async fn test_should_only_read_at_the_level_that_the_user_has_chosen() -> Result
     let level = Dial::new(Level::Read);
     let setting = Setting {
         access: shop.access(),
-        service: Service::new(address.as_str().try_into()?, "model".try_into()?, None)?,
+        brain: Brain::Service(Service::new(
+            address.as_str().try_into()?,
+            "model".try_into()?,
+            None,
+        )?),
         level: level.clone(),
         rules: AgentRules::default(),
         preview: false,
@@ -690,7 +695,11 @@ async fn test_should_keep_the_conversation_when_it_is_stopped() -> Result<()> {
     .await?;
     let setting = Setting {
         access: shop.access(),
-        service: Service::new(address.as_str().try_into()?, "model".try_into()?, None)?,
+        brain: Brain::Service(Service::new(
+            address.as_str().try_into()?,
+            "model".try_into()?,
+            None,
+        )?),
         level: Dial::new(Level::Schema),
         rules: AgentRules::default(),
         preview: false,

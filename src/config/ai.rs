@@ -5,6 +5,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
+    path::PathBuf,
 };
 
 use anyhow::{Context, Result, ensure};
@@ -15,7 +16,7 @@ use zeroize::Zeroizing;
 
 use super::{connection::ConnectionConfig, keyring, settings};
 use crate::{
-    ai::{Endpoint, ModelName},
+    ai::{Endpoint, ModelName, external::Kind},
     db::value::hex_bytes,
     i18n::tr,
 };
@@ -124,6 +125,18 @@ pub struct AiSettings {
     /// user has turned on.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     skills: BTreeMap<String, String>,
+    /// The agents of other vendors that are on.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    external: BTreeMap<Kind, ExternalAgent>,
+}
+
+/// An agent of another vendor that the user has turned on.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ExternalAgent {
+    /// Its program, if it is not in one of the usual folders.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<PathBuf>,
 }
 
 /// When the agent has to ask before it reads. Later ones are stricter.
@@ -204,6 +217,10 @@ impl AiSettings {
     pub fn allows_production_writes(&self, config: &ConnectionConfig) -> bool {
         let known = self.production_writes.get(&config.id);
         known.is_some_and(|known| *known == target_of(config))
+    }
+
+    pub fn external(&self) -> &BTreeMap<Kind, ExternalAgent> {
+        &self.external
     }
 
     pub fn skills(&self) -> &BTreeMap<String, String> {
@@ -446,6 +463,20 @@ pub fn choose_default(id: &ProfileId) -> Result<AiSettings> {
 pub fn set_preview(preview: bool) -> Result<AiSettings> {
     settings::update_ai(&mut |ai| {
         ai.preview = Some(preview);
+        Ok(())
+    })
+}
+
+/// Turns an agent of another vendor on, or off without one. This blocks.
+///
+/// # Errors
+/// Returns an error if the settings cannot be written.
+pub fn set_external(kind: Kind, agent: Option<ExternalAgent>) -> Result<AiSettings> {
+    settings::update_ai(&mut |ai| {
+        match agent.clone() {
+            Some(agent) => ai.external.insert(kind, agent),
+            None => ai.external.remove(&kind),
+        };
         Ok(())
     })
 }

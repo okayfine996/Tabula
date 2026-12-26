@@ -156,7 +156,11 @@ async fn point_at(
     let (address, server) = serve(scripts).await?;
     let setting = Setting {
         access: shop.access(),
-        service: Service::new(address.as_str().try_into()?, "model".try_into()?, None)?,
+        brain: Brain::Service(Service::new(
+            address.as_str().try_into()?,
+            "model".try_into()?,
+            None,
+        )?),
         level: Dial::new(Level::Schema),
         rules: AgentRules::default(),
         preview: false,
@@ -299,7 +303,11 @@ async fn live_references_to_other_schemas() -> Result<()> {
     let (address, server) = serve(vec![answer(&["ok"])]).await?;
     let setting = Setting {
         access: Access::new(config, password, state, driver.clone()),
-        service: Service::new(address.as_str().try_into()?, "model".try_into()?, None)?,
+        brain: Brain::Service(Service::new(
+            address.as_str().try_into()?,
+            "model".try_into()?,
+            None,
+        )?),
         level: Dial::new(Level::Schema),
         rules: AgentRules::default(),
         preview: false,
