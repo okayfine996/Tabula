@@ -192,11 +192,18 @@ impl MongoDriver {
         mut command: Document,
         log: &str,
         started: Instant,
+        preference: Option<SelectionCriteria>,
     ) -> Result<QueryResultSet> {
         let handle = self.db(db);
         if !prepare(&mut command)? {
             let map_reduce = command.contains_key("mapReduce");
-            let mut result = handle.run_command(command).await?;
+            let mut result = {
+                let run = handle.run_command(command);
+                match preference {
+                    Some(preference) => run.selection_criteria(preference).await?,
+                    None => run.await?,
+                }
+            };
             check_write_result(&result)?;
             // An inline map-reduce returns its rows inside the reply.
             if map_reduce && let Ok(rows) = result.get_array_mut("results") {
@@ -216,7 +223,11 @@ impl MongoDriver {
         let result = async {
             // Use the wire command so projection, collation, hint, batchSize,
             // allowDiskUse etc. are checked by the server, never discarded.
-            let mut cursor = handle.run_cursor_command(command).await?;
+            let run = handle.run_cursor_command(command);
+            let mut cursor = match preference {
+                Some(preference) => run.selection_criteria(preference).await?,
+                None => run.await?,
+            };
             let mut size = 0;
             let mut docs = vec![];
             let mut names = BTreeSet::new();

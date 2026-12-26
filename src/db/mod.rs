@@ -210,6 +210,18 @@ pub struct Entries {
     pub total: u64,
     /// Every name was looked at.
     pub is_whole: bool,
+    /// How many names are not text, so that they are not listed.
+    pub unreadable: u64,
+}
+
+/// What the answer to a reading command leaves out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rest {
+    Nothing,
+    /// There are more rows.
+    Rows,
+    /// The search ended early, so nobody knows whether there are more.
+    Unknown,
 }
 
 /// What a driver tells about something with a name.
@@ -317,6 +329,12 @@ pub trait DatabaseDriver: Send + Sync {
     /// [`Engine::read_only`](crate::engine::Engine::read_only).
     async fn read_only_query(&self, _sql: &str, _limit: usize) -> Result<(QueryResultSet, bool)> {
         anyhow::bail!(tr("该数据库没有经过验证的只读会话"))
+    }
+    /// The same as [`DatabaseDriver::read_only_query`] for an engine that can also give up a
+    /// search.
+    async fn read_for_agent(&self, query: &str, limit: usize) -> Result<(QueryResultSet, Rest)> {
+        let (set, more) = self.read_only_query(query, limit).await?;
+        Ok((set, if more { Rest::Rows } else { Rest::Nothing }))
     }
     /// Runs one statement that writes, in a session of its own, and never twice. The caller
     /// decides whether to keep the change when it knows how many rows were affected.
@@ -527,6 +545,9 @@ impl DatabaseDriver for DriverWithTransport {
     }
     async fn read_only_query(&self, sql: &str, limit: usize) -> Result<(QueryResultSet, bool)> {
         self.limited(self.inner.read_only_query(sql, limit)).await
+    }
+    async fn read_for_agent(&self, query: &str, limit: usize) -> Result<(QueryResultSet, Rest)> {
+        self.limited(self.inner.read_for_agent(query, limit)).await
     }
     /// The caller limits the time, because it includes the decision of the user.
     async fn write_statement(&self, write: Write, decision: Decision) -> Result<Written> {

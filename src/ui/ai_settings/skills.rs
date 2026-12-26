@@ -102,7 +102,14 @@ impl AiPanel {
                         .on_click(cx.listener(move |s, _, w, cx| {
                             let (name, digest) = (toggled.clone(), digest.clone());
                             let digest = (!on).then_some(digest);
-                            s.write(move || ai::set_skill(&name, digest.as_deref()), w, cx);
+                            let found = s.skills.found.iter();
+                            let usable = found.filter(|one| one.skill.is_ok());
+                            let usable = usable.map(|one| one.name.clone()).collect();
+                            s.write(
+                                move || ai::set_skill(&name, digest.as_deref(), &usable),
+                                w,
+                                cx,
+                            );
                         })),
                     )
                     .child(div().flex_1())

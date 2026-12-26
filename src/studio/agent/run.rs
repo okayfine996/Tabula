@@ -166,7 +166,7 @@ impl Conversation {
     /// Returns an error if the agent does not support the engine.
     pub fn new(access: &Access) -> anyhow::Result<Self> {
         let config = access.config();
-        let database = serde_json::to_string(config.catalog_namespace())?;
+        let database = serde_json::to_string(&config.target_name())?;
         Ok(Self {
             system: if config.kind.is_sql() {
                 sql_instructions(engine(&config.kind)?, &database)
@@ -286,7 +286,12 @@ impl Conversation {
     }
 
     /// Adds the question. What the user points at comes before it.
-    fn ask(&mut self, question: &Question, setting: &Setting, tables: Vec<Part>) {
+    fn ask(
+        &mut self,
+        question: &Question,
+        setting: &Setting,
+        tables: Vec<Part>,
+    ) -> Result<(), String> {
         let level = setting.level.get();
         let note = tf!(
             "[当前权限：{}。{}]\n",
@@ -295,16 +300,29 @@ impl Conversation {
             level.explanation()
         );
         let mut parts = vec![Part::new(PartSource::Instruction, note)];
-        parts.extend(tables);
         let files = question.files.iter();
-        parts.extend(files.map(|file| file.part(setting.pictures)));
-        parts.extend(question.references.iter().filter_map(Reference::sql));
+        let files = files.map(|file| file.part(setting.pictures));
+        let sql = question.references.iter().filter_map(Reference::sql);
+        let added = tables.into_iter().chain(files).chain(sql);
+        let added = added.map(Part::with_question).collect::<Vec<_>>();
+        let length = added.iter().map(Part::weight).sum::<usize>();
+        if length > recap::MAX_QUESTION {
+            return Err(tf!(
+                "这个问题附带的内容约 {length} 个字符，最多 {} 个（一张图片算 5,000 \
+                 个）。请减少附件或引用",
+                "What comes with this question has about {length} characters. The limit is {} (a \
+                 picture counts as 5,000). Remove some files or references",
+                recap::MAX_QUESTION
+            ));
+        }
+        parts.extend(added);
         let mut text = Part::new(PartSource::Question, question.text.clone());
         if parts.len() > 1 {
             text = text.after(tr("\n\n用户的问题：\n"));
         }
         parts.push(text);
         self.push_user(parts);
+        Ok(())
     }
 }
 
@@ -455,7 +473,10 @@ pub async fn run(
         let confirmed = run.ended;
         return (run.conversation, End::Stopped { confirmed });
     }
-    run.conversation.ask(&question, &run.setting, tables);
+    if let Err(problem) = run.conversation.ask(&question, &run.setting, tables) {
+        run.conversation.says = std::mem::take(&mut run.conversation.before);
+        return (run.conversation, End::Failed(problem));
+    }
     let end = run.work().await;
     (run.conversation, end)
 }

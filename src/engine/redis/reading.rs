@@ -3,19 +3,18 @@
 //!
 //! That a command only reads is not enough: Redis runs one command at a time, and a command that
 //! walks through a large key stops everyone else. So the list also limits how much a command can
-//! ask for, and [`RedisDriver::read_command`] looks at the size of a key before it reads all of
-//! it. `docs/research/spike-nosql-reading.md` has the measurements.
-use std::sync::Arc;
+//! ask for, and [`RedisDriver::read_command`] reads the entries of a key in small steps until it
+//! has enough. The average size of the entries says nothing about the largest one.
+//! `docs/research/spike-nosql-reading.md` has the measurements.
+use std::collections::HashSet;
 
 use anyhow::{Context, Result, bail, ensure};
 use redis::Value;
 use serde_json::json;
 
-use super::driver::{
-    RedisDriver, list_result, pair_result, parse_commands, result_set, value_cell,
-};
+use super::driver::{RedisDriver, parse_commands, result_set, value_cell};
 use crate::{
-    db::{Entries, QueryResultSet, value::DbValue},
+    db::{Entries, QueryResultSet, Rest, value::DbValue},
     engine::ReadCommands,
     i18n::{tf, tr},
 };
@@ -24,10 +23,13 @@ use crate::{
 const MAX_ENTRIES: i64 = 100;
 /// The most fields or members that a command can name.
 const MAX_NAMED: usize = 51;
-/// A collection with more entries is read in parts.
-const MAX_WHOLE: i64 = 1_000;
-/// The most bytes that a reply can have, as far as the server can tell before.
+/// Reading ends when the entries together have more bytes.
 const MAX_BYTES: i64 = 1024 * 1024;
+/// How many entries one step reads. The bytes are counted after each step.
+const STEP: i64 = 10;
+/// Old servers need exponential time for a pattern with many of them.
+const MAX_STARS: usize = 4;
+const MAX_PATTERN: usize = 128;
 const MAX_KEY: usize = 4 * 1024;
 /// How often one search asks the server for the next keys, and for how many each time.
 const MAX_ROUNDS: usize = 100;
@@ -94,10 +96,11 @@ impl ReadCommands for Reading {
             "可用的命令：TYPE、TTL、EXISTS、DBSIZE、OBJECT ENCODING、MEMORY \
              USAGE；GET、GETRANGE、STRLEN；HGET、HMGET、HGETALL、HKEYS、HVALS、HLEN、HSCAN；\
              LRANGE、LINDEX、LLEN；SMEMBERS、SISMEMBER、SCARD、SSCAN；ZRANGE、ZREVRANGE、ZSCORE、\
-             ZRANK、ZCOUNT、ZCARD、ZSCAN；XRANGE、XREVRANGE、XLEN、XINFO STREAM、XINFO \
+             ZRANK、ZCOUNT、ZCARD、ZSCAN；XRANGE、XREVRANGE、XLEN、XINFO \
              GROUPS；GEOPOS、GEODIST。范围最多 100 个元素，例如 LRANGE key 0 99；XRANGE 必须有 \
-             COUNT。HSCAN、SSCAN 和 ZSCAN 的游标只能是 0，应用会自动继续，可以用 MATCH 筛选。超过 \
-             1,000 个元素的键不能一次读完。",
+             COUNT。大的键只返回前一部分。HSCAN、SSCAN 和 ZSCAN 的游标只能是 \
+             0，应用会自动继续，可以用 MATCH 筛选。模式最多 128 个字符和 4 个 \
+             *。键名中的控制字符写成 \\xHH。",
         )
     }
 }
@@ -107,6 +110,9 @@ fn one(script: &str) -> Result<Vec<String>> {
     let mut commands = parse_commands(script)?;
     let command = commands.pop().context(tr("请写一条 Redis 命令"))?;
     ensure!(commands.is_empty(), tr("每次只能执行一条命令"));
+    // The names of keys are shown as JSON, which has escapes that Redis does not know. It would
+    // look for another key without saying so.
+    ensure!(!script.contains("\\u"), tr("请把 \\u 写成 \\xHH"));
     allow(&command)?;
     Ok(command)
 }
@@ -150,7 +156,7 @@ fn allow(command: &[String]) -> Result<()> {
     match name.as_str() {
         "MEMORY" => subcommand(command, &["USAGE"]),
         "OBJECT" => subcommand(command, &["ENCODING", "FREQ", "IDLETIME"]),
-        "XINFO" => subcommand(command, &["STREAM", "GROUPS"]),
+        "XINFO" => subcommand(command, &["GROUPS"]),
         "GETRANGE" => span(command, MAX_BYTES).map(|_| ()),
         "LRANGE" => span(command, MAX_ENTRIES).map(|_| ()),
         "ZRANGE" => {
@@ -178,7 +184,7 @@ fn allow(command: &[String]) -> Result<()> {
                 argument(command, 2) == "0",
                 tr("游标只能是 0，应用会自动读取后面的内容")
             );
-            pattern(command).map(|_| ())
+            pattern(command)?.map_or(Ok(()), |pattern| cheap(pattern).map(|_| ()))
         }
         _ => Ok(()),
     }
@@ -272,11 +278,89 @@ fn cell(value: Value) -> DbValue {
 }
 
 /// Finds keys whatever is around the text, unless it has signs of its own.
-fn glob(filter: &str) -> String {
+fn glob(filter: &str) -> Result<String> {
     if filter.contains(['*', '?', '[']) {
-        filter.to_owned()
+        cheap(filter)
     } else {
-        format!("*{}*", filter.replace('\\', "\\\\"))
+        cheap(&format!("*{}*", filter.replace('\\', "\\\\")))
+    }
+}
+
+/// A pattern that no server needs long for.
+fn cheap(pattern: &str) -> Result<String> {
+    let mut short = String::with_capacity(pattern.len());
+    for sign in pattern.chars() {
+        // Two stars mean the same as one.
+        if sign != '*' || !short.ends_with('*') {
+            short.push(sign);
+        }
+    }
+    ensure!(
+        short.len() <= MAX_PATTERN && short.matches('*').count() <= MAX_STARS,
+        tf!(
+            "模式最多 {MAX_PATTERN} 个字符和 {MAX_STARS} 个 *",
+            "A pattern can have up to {MAX_PATTERN} characters and {MAX_STARS} *"
+        )
+    );
+    Ok(short)
+}
+
+/// How many bytes of data are in a reply.
+fn bytes(value: &Value) -> i64 {
+    match value {
+        Value::BulkString(text) => i64::try_from(text.len()).unwrap_or(i64::MAX),
+        Value::Array(values) | Value::Set(values) => values.iter().map(bytes).sum(),
+        Value::Map(pairs) => pairs.iter().map(|(a, b)| bytes(a) + bytes(b)).sum(),
+        _ => 8,
+    }
+}
+
+/// The id of a stream entry next to this one.
+fn neighbor(id: &str, forward: bool) -> Option<String> {
+    let (time, number) = id.split_once('-')?;
+    let (time, number) = (time.parse::<u64>().ok()?, number.parse::<u64>().ok()?);
+    let (time, number) = match (forward, number.checked_add(1), number.checked_sub(1)) {
+        (true, Some(next), _) => (time, next),
+        (true, None, _) => (time.checked_add(1)?, 0),
+        (false, _, Some(last)) => (time, last),
+        (false, _, None) => (time.checked_sub(1)?, u64::MAX),
+    };
+    Some(format!("{time}-{number}"))
+}
+
+/// Rows that are read in steps.
+struct Rows {
+    columns: &'static [&'static str],
+    rows: Vec<Vec<DbValue>>,
+    bytes: i64,
+    limit: usize,
+}
+
+impl Rows {
+    fn new(columns: &'static [&'static str], limit: usize) -> Self {
+        Self {
+            columns,
+            rows: Vec::new(),
+            bytes: 0,
+            limit,
+        }
+    }
+
+    fn push(&mut self, entry: Vec<Value>) {
+        self.bytes += entry.iter().map(bytes).sum::<i64>();
+        self.rows.push(entry.into_iter().map(cell).collect());
+    }
+
+    /// One more than asked for shows that there are more.
+    fn is_enough(&self) -> bool {
+        self.rows.len() > self.limit || self.bytes > MAX_BYTES
+    }
+
+    fn finish(mut self, rest: Rest) -> (QueryResultSet, Rest) {
+        let more = self.rows.len() > self.limit;
+        self.rows.truncate(self.limit);
+        let rest = if more { Rest::Rows } else { rest };
+        (result_set(self.columns, self.rows), rest)
     }
 }
 
@@ -289,51 +373,29 @@ impl RedisDriver {
         Ok(number.unwrap_or_default())
     }
 
-    /// Refuses a command whose reply would be too large, as far as the server can tell.
+    /// Refuses a value that is too large. The server knows the size of these exactly.
     async fn check_size(&self, command: &[String]) -> Result<()> {
-        let (key, name) = (argument(command, 1), name(command));
-        let entries = match name.as_str() {
-            "GET" => {
-                let bytes = self.number(&["STRLEN", key]).await?;
-                ensure!(
-                    bytes <= MAX_BYTES,
-                    tf!(
-                        "值有 {bytes} 字节，请用 GETRANGE 读取一部分",
-                        "The value has {bytes} bytes. Read a part of it with GETRANGE"
-                    )
-                );
-                return Ok(());
-            }
+        let key = argument(command, 1);
+        let mut bytes = 0_i64;
+        match name(command).as_str() {
+            "GET" => bytes = self.number(&["STRLEN", key]).await?,
             "HGET" | "HMGET" => {
-                let mut bytes = 0_i64;
                 for field in command.iter().skip(2) {
                     let more = self.number(&["HSTRLEN", key, field]).await?;
                     bytes = bytes.saturating_add(more);
                 }
-                return small(bytes);
             }
-            "HGETALL" | "HKEYS" | "HVALS" => whole(self.number(&["HLEN", key]).await?, "HSCAN")?,
-            "SMEMBERS" => whole(self.number(&["SCARD", key]).await?, "SSCAN")?,
-            "LRANGE" | "ZRANGE" | "ZREVRANGE" => span(command, MAX_ENTRIES)?,
-            "XRANGE" | "XREVRANGE" => integer(command, 5)?,
-            "LINDEX" => 1,
-            "HSCAN" | "SSCAN" | "ZSCAN" => MAX_ENTRIES,
-            // The first and the last entry are part of the reply.
-            "XINFO" => 2,
-            _ => return Ok(()),
-        };
-        let length = match self.kind_of(key).await?.as_str() {
-            "hash" => "HLEN",
-            "list" => "LLEN",
-            "set" => "SCARD",
-            "zset" => "ZCARD",
-            "stream" => "XLEN",
-            // The server explains what is wrong with the key.
-            _ => return Ok(()),
-        };
-        let length = self.number(&[length, key]).await?.max(1);
-        let bytes = self.number(&["MEMORY", "USAGE", key]).await?;
-        small((bytes / length).saturating_mul(entries.min(length)))
+            _ => {}
+        }
+        ensure!(
+            bytes <= MAX_BYTES,
+            tf!(
+                "内容有 {bytes} 字节，最多 {MAX_BYTES} 字节。请用 GETRANGE 或更少的字段读取一部分",
+                "The content has {bytes} bytes. The limit is {MAX_BYTES}. Read a part of it with \
+                 GETRANGE or with fewer fields"
+            )
+        );
+        Ok(())
     }
 
     async fn kind_of(&self, key: &str) -> Result<String> {
@@ -341,90 +403,194 @@ impl RedisDriver {
             .await
     }
 
-    /// Runs one command from the list and returns its first rows and whether there are more.
+    /// Runs one command from the list and returns its first rows and what is left out.
     pub(super) async fn read_command(
         &self,
         script: &str,
         limit: usize,
-    ) -> Result<(QueryResultSet, bool)> {
+    ) -> Result<(QueryResultSet, Rest)> {
         let command = one(script)?;
-        self.check_size(&command).await?;
-        let name = name(&command);
-        if name.ends_with("SCAN") {
-            return self.scan_entries(&command, limit).await;
+        let key = argument(&command, 1);
+        match name(&command).as_str() {
+            "HGETALL" => return self.scan("HSCAN", key, None, &[0, 1], limit).await,
+            "HKEYS" => return self.scan("HSCAN", key, None, &[0], limit).await,
+            "HVALS" => return self.scan("HSCAN", key, None, &[1], limit).await,
+            "SMEMBERS" => return self.scan("SSCAN", key, None, &[0], limit).await,
+            "SSCAN" => {
+                let found = pattern(&command)?.map(cheap).transpose()?;
+                return self.scan("SSCAN", key, found, &[0], limit).await;
+            }
+            scan @ ("HSCAN" | "ZSCAN") => {
+                let found = pattern(&command)?.map(cheap).transpose()?;
+                return self.scan(scan, key, found, &[0, 1], limit).await;
+            }
+            "LRANGE" | "ZRANGE" | "ZREVRANGE" => return self.range(&command, limit).await,
+            "XRANGE" | "XREVRANGE" => return self.stream(&command, limit).await,
+            "DBSIZE" => {
+                let total = i64::try_from(self.count_keys().await?)?;
+                let set = result_set(&["Result"], vec![vec![DbValue::Int(total)]]);
+                return Ok((set, Rest::Nothing));
+            }
+            _ => {}
         }
-        let value = self.command_typed::<Value>(&command).await?;
-        let has_scores = command.iter().skip(4);
-        let has_scores = has_scores
-            .into_iter()
-            .any(|v| v.eq_ignore_ascii_case("WITHSCORES"));
-        let set = match (name.as_str(), value) {
-            ("HGETALL", value) => pair_result(value, "Field", "Value"),
-            ("ZRANGE" | "ZREVRANGE", value) if has_scores => pair_result(value, "Member", "Score"),
-            ("XRANGE" | "XREVRANGE", Value::Array(entries)) => {
-                let rows = entries.into_iter().map(|entry| match entry {
-                    Value::Array(parts) => parts.into_iter().map(cell).collect(),
-                    other => vec![cell(other), DbValue::Null],
-                });
-                result_set(&["ID", "Fields"], rows.collect())
+        self.check_size(&command).await?;
+        let mut rows = Rows::new(&["Result"], limit);
+        match self.command_typed::<Value>(&command).await? {
+            Value::Array(values) | Value::Set(values) => {
+                values.into_iter().for_each(|value| rows.push(vec![value]));
             }
-            (_, Value::Array(values) | Value::Set(values)) => {
-                let rows = values.into_iter().map(|value| vec![cell(value)]);
-                result_set(&["Result"], rows.collect())
-            }
-            (_, Value::Map(pairs)) => pair_result(Value::Map(pairs), "Name", "Value"),
-            (_, value) => list_result(Value::Array(vec![value]), "Result"),
-        };
-        Ok(first(set, limit))
+            value => rows.push(vec![value]),
+        }
+        Ok(rows.finish(Rest::Nothing))
     }
 
-    /// Goes on with a scan until there is enough, the key ends or it takes too long.
-    async fn scan_entries(
-        &self,
-        command: &[String],
-        limit: usize,
-    ) -> Result<(QueryResultSet, bool)> {
-        let (key, kind) = (argument(command, 1), name(command));
-        let pattern = pattern(command)?;
-        let is_pairs = kind != "SSCAN";
-        let columns: &[&str] = match kind.as_str() {
-            "HSCAN" => &["Field", "Value"],
-            "ZSCAN" => &["Member", "Score"],
-            _ => &["Member"],
+    /// Reads a part of a list or a sorted set.
+    async fn range(&self, command: &[String], limit: usize) -> Result<(QueryResultSet, Rest)> {
+        span(command, MAX_ENTRIES)?;
+        let (mut start, stop) = (integer(command, 2)?, integer(command, 3)?);
+        let mut options = command.iter().skip(4);
+        let has_scores = options.any(|option| option.eq_ignore_ascii_case("WITHSCORES"));
+        let columns: &[&str] = if has_scores {
+            &["Member", "Score"]
+        } else {
+            &["Result"]
         };
-        let (mut cursor, mut rows, mut ended) = (0_u64, Vec::new(), false);
-        for _ in 0..MAX_ROUNDS {
-            let mut parts = vec![kind.clone(), key.to_owned(), cursor.to_string()];
-            if let Some(pattern) = pattern {
-                parts.extend(["MATCH".to_owned(), pattern.to_owned()]);
+        let mut rows = Rows::new(columns, limit);
+        while start <= stop {
+            let end = stop.min(start + STEP - 1);
+            let mut step = command.to_vec();
+            step.splice(2..4, [start.to_string(), end.to_string()]);
+            let values: Vec<Value> = self.command_typed(&step).await?;
+            for entry in values.chunks(columns.len()) {
+                rows.push(entry.to_vec());
             }
-            parts.extend(["COUNT".to_owned(), MAX_ENTRIES.to_string()]);
-            let (next, values): (u64, Vec<Value>) = self.command_typed(&parts).await?;
-            for entry in values.chunks(if is_pairs { 2 } else { 1 }) {
-                rows.push(entry.iter().cloned().map(cell).collect::<Vec<_>>());
-            }
-            cursor = next;
-            ended = cursor == 0;
-            if ended || rows.len() > limit {
-                break;
+            start = end + 1;
+            if rows.is_enough() {
+                let rest = if start <= stop {
+                    Rest::Rows
+                } else {
+                    Rest::Nothing
+                };
+                return Ok(rows.finish(rest));
             }
         }
-        let (set, more) = first(result_set(columns, rows), limit);
-        Ok((set, more || !ended))
+        Ok(rows.finish(Rest::Nothing))
+    }
+
+    /// Reads a part of a stream.
+    async fn stream(&self, command: &[String], limit: usize) -> Result<(QueryResultSet, Rest)> {
+        let is_forward = name(command) == "XRANGE";
+        let mut left = integer(command, 5)?;
+        let mut from = argument(command, 2).to_owned();
+        let mut rows = Rows::new(&["ID", "Fields"], limit);
+        while left > 0 {
+            let count = left.min(STEP);
+            let mut step = command.to_vec();
+            step.splice(2..3, [from.clone()]);
+            step.splice(5..6, [count.to_string()]);
+            let entries: Vec<(String, Value)> = self.command_typed(&step).await?;
+            let last = entries.last().map(|(id, _)| id.clone());
+            let is_end = i64::try_from(entries.len())? < count;
+            for (id, fields) in entries {
+                rows.push(vec![Value::BulkString(id.into_bytes()), fields]);
+            }
+            left -= count;
+            let next = last.and_then(|last| neighbor(&last, is_forward));
+            let Some(next) = next.filter(|_| !is_end) else {
+                break;
+            };
+            if rows.is_enough() {
+                return Ok(rows.finish(if left > 0 { Rest::Rows } else { Rest::Nothing }));
+            }
+            from = next;
+        }
+        Ok(rows.finish(Rest::Nothing))
+    }
+
+    /// Goes through a hash or a set until there is enough, it ends or it takes too long.
+    /// `kept` has the parts of an entry that the answer shows.
+    async fn scan(
+        &self,
+        scan: &str,
+        key: &str,
+        pattern: Option<String>,
+        kept: &[usize],
+        limit: usize,
+    ) -> Result<(QueryResultSet, Rest)> {
+        let parts = if scan == "SSCAN" { 1 } else { 2 };
+        let columns: &'static [&'static str] = match (scan, kept) {
+            ("ZSCAN", _) => &["Member", "Score"],
+            ("SSCAN", _) => &["Member"],
+            (_, [0]) => &["Field"],
+            (_, [1]) => &["Value"],
+            _ => &["Field", "Value"],
+        };
+        let mut rows = Rows::new(columns, limit);
+        // The server can return an entry twice while the key grows.
+        let mut seen = HashSet::new();
+        let (mut cursor, mut count) = (0_u64, STEP);
+        for _ in 0..MAX_ROUNDS {
+            let mut step = vec![scan.to_owned(), key.to_owned(), cursor.to_string()];
+            if let Some(pattern) = &pattern {
+                step.extend(["MATCH".to_owned(), pattern.clone()]);
+            }
+            step.extend(["COUNT".to_owned(), count.to_string()]);
+            let (next, values): (u64, Vec<Value>) = self.command_typed(&step).await?;
+            for entry in values.chunks(parts) {
+                let is_new = entry.first().is_some_and(|name| {
+                    let name = match name {
+                        Value::BulkString(name) => name.clone(),
+                        other => format!("{other:?}").into_bytes(),
+                    };
+                    seen.insert(name)
+                });
+                if is_new {
+                    rows.push(
+                        kept.iter()
+                            .filter_map(|part| entry.get(*part).cloned())
+                            .collect(),
+                    );
+                }
+            }
+            cursor = next;
+            if cursor == 0 {
+                return Ok(rows.finish(Rest::Nothing));
+            }
+            if rows.is_enough() {
+                return Ok(rows.finish(Rest::Rows));
+            }
+            count = (count * 2).min(MAX_ENTRIES);
+        }
+        let rest = if pattern.is_some() {
+            Rest::Unknown
+        } else {
+            Rest::Rows
+        };
+        Ok(rows.finish(rest))
+    }
+
+    /// The keys of all nodes. One node of a cluster only knows its own.
+    async fn count_keys(&self) -> Result<u64> {
+        let mut total = 0_u64;
+        for node in &self.primaries().await?.nodes {
+            let mut connection = node.connection.clone();
+            total += redis::cmd("DBSIZE")
+                .query_async::<u64>(&mut connection)
+                .await?;
+        }
+        Ok(total)
     }
 
     /// Finds keys by a part of their name or by a pattern.
     pub(super) async fn find_keys(&self, filter: &str) -> Result<Entries> {
         ensure!(filter.len() <= MAX_KEY, tr("参数过长"));
-        let pattern = glob(filter);
+        let pattern = glob(filter)?;
+        let total = self.count_keys().await?;
+        let mut unreadable = 0;
         let nodes = self.primaries().await?;
         let (mut names, mut rounds, mut is_whole) = (Vec::new(), 0, true);
-        let mut total = 0_u64;
         for node in &nodes.nodes {
             let mut connection = node.connection.clone();
-            total += redis::cmd("DBSIZE")
-                .query_async::<u64>(&mut connection)
-                .await?;
             let mut cursor = 0_u64;
             loop {
                 if rounds >= MAX_ROUNDS || names.len() >= MAX_FOUND {
@@ -440,11 +606,12 @@ impl RedisDriver {
                     .arg(ROUND)
                     .query_async(&mut connection)
                     .await?;
-                names.extend(
-                    batch
-                        .into_iter()
-                        .filter_map(|key| String::from_utf8(key).ok()),
-                );
+                for key in batch {
+                    match String::from_utf8(key) {
+                        Ok(name) => names.push(name),
+                        Err(_) => unreadable += 1,
+                    }
+                }
                 cursor = next;
                 if cursor == 0 {
                     break;
@@ -458,6 +625,7 @@ impl RedisDriver {
             names,
             total,
             is_whole,
+            unreadable,
         })
     }
 
@@ -504,36 +672,6 @@ impl RedisDriver {
         }
         Ok(Some(facts))
     }
-}
-
-fn whole(entries: i64, instead: &str) -> Result<i64> {
-    ensure!(
-        entries <= MAX_WHOLE,
-        tf!(
-            "这个键有 {entries} 个元素，不能一次读完。请用 {instead}",
-            "This key has {entries} entries, which is too much for one command. Use {instead}"
-        )
-    );
-    Ok(entries)
-}
-
-fn small(bytes: i64) -> Result<()> {
-    ensure!(
-        bytes <= MAX_BYTES,
-        tf!(
-            "结果大约有 {bytes} 字节，最多 {MAX_BYTES} 字节。请缩小范围",
-            "The result has about {bytes} bytes. The limit is {MAX_BYTES}. Ask for less"
-        )
-    );
-    Ok(())
-}
-
-fn first(mut set: QueryResultSet, limit: usize) -> (QueryResultSet, bool) {
-    let more = set.rows.len() > limit;
-    if more {
-        set.rows = Arc::new(set.rows.iter().take(limit).cloned().collect());
-    }
-    (set, more)
 }
 
 #[cfg(test)]

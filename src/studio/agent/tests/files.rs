@@ -214,3 +214,67 @@ async fn test_should_not_send_pictures_to_a_model_that_cannot_see() -> Result<()
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn test_should_refuse_a_question_that_carries_too_much() -> Result<()> {
+    let shop = Shop::open("local", TABLES).await?;
+    let mut files = vec![
+        text_file("a.txt", &"a line\n".repeat(1_700))?,
+        text_file("b.txt", &"b line\n".repeat(1_700))?,
+    ];
+    for size in 1..=4 {
+        files.push(Attachment::picture("shot", &png(size, 1, ""))?);
+    }
+    let asking = Asking {
+        files,
+        ..Asking::default()
+    };
+    // The service gets nothing.
+    let outcome = ask(&shop, None, asking, Vec::new()).await?;
+    assert!(matches!(&outcome.end, End::Failed(problem) if problem.contains("附带的内容")));
+    let outcome = ask(
+        &shop,
+        Some(outcome.conversation),
+        Asking::default(),
+        vec![answer(&["ok"])],
+    )
+    .await?;
+    assert!(!outcome.sent[0].to_string().contains("a line"));
+    Ok(())
+}
+
+/// Some models refuse their own thoughts when the tools before them have changed.
+#[tokio::test]
+async fn test_should_not_change_the_tools_of_a_conversation() -> Result<()> {
+    let shop = Shop::open("local", TABLES).await?;
+    let (address, server) = serve(vec![answer(&["one"]), answer(&["two"])]).await?;
+    let mut conversation = Conversation::new(&shop.access())?;
+    for skills in [Vec::new(), skills("orders", "Leave out returned orders.")?] {
+        let setting = Setting {
+            access: shop.access(),
+            service: Service::new(address.as_str().try_into()?, "model".try_into()?, None)?,
+            level: Dial::new(Level::Schema),
+            rules: AgentRules::default(),
+            preview: false,
+            pictures: false,
+            skills,
+            limits: Limits::default(),
+        };
+        let question = Question {
+            text: "Go on".into(),
+            references: Vec::new(),
+            files: Vec::new(),
+        };
+        let (news, received) = mpsc::channel(8);
+        let stop = CancellationToken::new();
+        let ((after, end), _) = tokio::join!(
+            run(conversation, question, setting, news, stop),
+            watch(received, |_| true)
+        );
+        assert_eq!(end, End::Done);
+        conversation = after;
+    }
+    let sent = sent(server).await?;
+    assert_eq!(sent[0]["tools"], sent[1]["tools"]);
+    Ok(())
+}

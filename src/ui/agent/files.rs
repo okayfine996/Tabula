@@ -129,7 +129,7 @@ impl Agent {
     }
 
     /// Adds what fits and returns why the others do not.
-    fn accept_files(&mut self, files: Vec<anyhow::Result<Attachment>>) -> Vec<String> {
+    pub(super) fn accept_files(&mut self, files: Vec<anyhow::Result<Attachment>>) -> Vec<String> {
         let mut problems = Vec::new();
         let added = self.files.added.iter().map(|added| added.file.clone());
         let mut all = added.collect::<Vec<_>>();
@@ -149,7 +149,9 @@ impl Agent {
         let Some(clipboard) = cx.read_from_clipboard() else {
             return;
         };
-        if clipboard.text().is_some_and(|text| !text.is_empty()) {
+        // `text()` would also return the paths of copied files.
+        let is_text = |entry: &ClipboardEntry| matches!(entry, ClipboardEntry::String(text) if !text.text().is_empty());
+        if clipboard.entries().iter().any(is_text) {
             return;
         }
         for entry in clipboard.into_entries() {
@@ -292,6 +294,15 @@ impl Agent {
                     list.child(caption_text("agent-files-reading", tr("正在读取附件…")))
                 })
                 .children(viewed)
+                .when(
+                    self.files.added.iter().any(|one| !one.file.is_picture()),
+                    |list| {
+                        list.child(caption_text(
+                            "agent-files-check",
+                            tr("Tabula 只能发现常见写法的密码和密钥，请自行确认文件内容。"),
+                        ))
+                    },
+                )
                 .when(self.files.has_pictures(), |list| {
                     list.child(caption_text(
                         "agent-files-note",

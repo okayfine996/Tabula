@@ -72,7 +72,7 @@ impl Agent {
             "" => tr("未设置环境").to_owned(),
             name => name.to_owned(),
         };
-        let database = config.catalog_namespace().to_owned();
+        let database = config.target_name();
         let mode = config.read_only.then(|| tr("只读连接"));
         let mut label = tf!(
             "目标：{} · {database} · {environment}",
@@ -507,7 +507,7 @@ impl Agent {
                     "允许在“{} · {}”上{}？",
                     "Allow this on “{} · {}”: {}?",
                     config.name,
-                    config.catalog_namespace(),
+                    config.target_name(),
                     operation.name()
                 );
                 let sent = match operation {

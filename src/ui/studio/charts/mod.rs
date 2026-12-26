@@ -17,7 +17,7 @@ mod options;
 mod output;
 use output::Output;
 mod plot;
-pub(in crate::ui) use plot::{data_table as chart_table, plot as chart_plot};
+pub(in crate::ui) use plot::plot as chart_plot;
 mod query;
 mod slicer;
 pub(super) struct Charts {

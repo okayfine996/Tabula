@@ -25,11 +25,12 @@ const PICTURE_CHARS: usize = 5_000;
 static SECRET: LazyLock<Result<Regex, regex::Error>> = LazyLock::new(|| {
     Regex::new(
         r#"(?ix)
-    \b(?:postgres(?:ql)?|mysql|mariadb|redis[s]?|mongodb(?:\+srv)?|sqlserver|mssql|clickhouses?|odbc|https?)://[^\s:/@]+:[^\s/@]+@
-    | \b(?:(?:ssh[_-]?)?(?:password|passphrase)|passwd|pwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token)\b["']?\s*(?:=|:)\s*["']?[^\s;:'"$?]+
+    \b(?:postgres(?:ql)?|mysql|mariadb|redis[s]?|mongodb(?:\+srv)?|sqlserver|mssql|clickhouses?|odbc|https?)://[^\s:/@]*:[^\s/@]+@
+    | \b[a-z0-9_.-]*(?:password|passphrase|passwd|pwd|secret|api[_-]?key|(?:secret[_-]?)?access[_-]?key|access[_-]?token|auth[_-]?token)\b["']?\s*(?:=|:)\s*["']?[^\s;:'"$?]+
     | \b(?:password|identified\s+by)\s+['"][^'"]+['"]
     | \bauthorization:\s*(?:bearer|basic)\s+\S+
-    | -----BEGIN\s+(?:RSA\s+|EC\s+|OPENSSH\s+)?PRIVATE\s+KEY-----
+    | <[a-z0-9_:.-]*(?:password|passphrase|passwd|secret|api[_-]?key|token)>\s*[^<\s]+
+    | -----BEGIN\s+(?:[A-Z]+\s+)*PRIVATE\s+KEY-----
     "#,
     )
 });
@@ -144,6 +145,8 @@ pub struct Part {
     heading: &'static str,
     text: String,
     picture: Option<Arc<Picture>>,
+    /// It came with a question, and the question means nothing without it.
+    belongs: bool,
 }
 
 impl Part {
@@ -153,6 +156,7 @@ impl Part {
             heading: "",
             text: text.into(),
             picture: None,
+            belongs: false,
         }
     }
 
@@ -163,6 +167,16 @@ impl Part {
             picture: Some(picture),
             ..Self::new(PartSource::Attachment(name.clone()), name)
         }
+    }
+
+    /// Marks what the user has added to a question.
+    pub fn with_question(mut self) -> Self {
+        self.belongs = true;
+        self
+    }
+
+    pub fn is_with_question(&self) -> bool {
+        self.belongs
     }
 
     pub fn as_picture(&self) -> Option<&Arc<Picture>> {
@@ -518,12 +532,26 @@ mod tests {
             "ALTER ROLE user PASSWORD 'pass'",
             "Authorization: Bearer private",
             "api_key: abc",
+            "environment:\n  POSTGRES_PASSWORD: hunter2",
+            "DB_PASSWORD=hunter2",
+            r#"{"client_secret": "abc"}"#,
+            "aws_secret_access_key = abc",
+            "<db:password>x</db:password>",
+            "-----BEGIN ENCRYPTED PRIVATE KEY-----",
+            "redis://:pw@host/0",
         ] {
             assert!(contains_credential(txt), "{txt}");
         }
         assert!(!contains_credential(
             "SELECT password, secret FROM tbl WHERE api_key = :key"
         ));
+        for text in [
+            "SELECT password_hash, reset_token FROM users",
+            "UPDATE users SET password_reset_at = now()",
+            "tokens: 12, monkey: 3",
+        ] {
+            assert!(!contains_credential(text), "{text}");
+        }
         assert!(!contains_credential("Hello, which tables hold orders?"));
         assert!(contains_credential("HELLO 3 AUTH user secret-value"));
     }

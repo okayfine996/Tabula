@@ -10,6 +10,7 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 
+use super::change::turns_text;
 use crate::{
     ai::{Part, PartSource, Picture, picture},
     i18n::{tf, tr},
@@ -140,9 +141,37 @@ fn decode(bytes: &[u8]) -> Result<(String, Option<&'static str>)> {
     Ok((text.into_owned(), other))
 }
 
-/// A name that cannot start a new line in the request.
+/// A column whose values are credentials. The values themselves do not look like that.
+fn secret_column(table: &Attachment) -> Option<String> {
+    let Content::Text(excerpt) = &table.content else {
+        return None;
+    };
+    let header = excerpt.text.lines().next()?;
+    let mut names = header
+        .split([',', ';', '\t'])
+        .map(|name| name.trim().trim_matches('"'));
+    let found = names.find(|name| {
+        let name = name.to_lowercase();
+        [
+            "password",
+            "passwd",
+            "secret",
+            "api_key",
+            "apikey",
+            "access_token",
+            "private_key",
+            "密码",
+        ]
+        .iter()
+        .any(|end| name.ends_with(end))
+    });
+    found.map(str::to_owned)
+}
+
+/// A name that cannot start a new line in the request or look like another one.
 fn clean(name: &str) -> String {
-    let name = name.chars().map(|c| if c.is_control() { ' ' } else { c });
+    let hides = |c: char| c.is_control() || turns_text(c);
+    let name = name.chars().map(|c| if hides(c) { ' ' } else { c });
     name.take(MAX_NAME).collect()
 }
 
@@ -172,6 +201,14 @@ impl Attachment {
             bytes: bytes.len(),
             content: Content::Text(Excerpt::new(&bytes)?),
         };
+        if matches!(kind.as_str(), "csv" | "tsv")
+            && let Some(column) = secret_column(&added)
+        {
+            bail!(tf!(
+                "列“{column}”可能包含凭据，因此没有附加",
+                "The column “{column}” may hold credentials, so the file was not added"
+            ));
+        }
         if let Some(line) = added.part(true).credential_line() {
             // The first line is the name.
             let line = line.saturating_sub(1).max(1);
@@ -385,6 +422,8 @@ mod tests {
             ),
             ("a.txt", b"AUTH hunter2", "第 1 行可能包含凭据"),
             ("a.csv", b"\x00\x01\x02", "不是文本文件"),
+            ("b.csv", b"name,User_Password\nAnn,x", "列“User_Password”"),
+            ("a.yml", b"env:\n  DB_PASSWORD: x", "第 2 行可能包含凭据"),
             ("a.txt", b" \n ", "文件是空的"),
             ("a.exe", b"text", "不支持此类文件"),
             ("SKILL", b"text", "不支持此类文件"),

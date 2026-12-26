@@ -10,7 +10,10 @@ use gpui_kit::component::{
 };
 
 use super::{super::ai_parts::caption_text, *};
-use crate::state::SqlSnippet;
+use crate::{
+    ai::{Part, PartSource},
+    state::SqlSnippet,
+};
 
 /// How many choices the list shows.
 const SHOWN: usize = 8;
@@ -246,11 +249,19 @@ impl Agent {
         let found = typed(&text, cursor, &self.mentions.catalog.schemas)
             .filter(|typed| !in_mark(typed.range.start));
         let Some(typed) = found else {
-            self.mentions.list = None;
+            if self.mentions.list.take().is_some() {
+                cx.notify();
+            }
             self.mentions.dismissed = None;
             return;
         };
-        if self.mentions.dismissed == Some(typed.range.start) {
+        if self.mentions.dismissed == Some(typed.range.start)
+            || self
+                .mentions
+                .list
+                .as_ref()
+                .is_some_and(|list| list.typed == typed)
+        {
             return;
         }
         if self.mentions.list.is_none() {
@@ -460,6 +471,13 @@ impl Agent {
     fn too_much(&self, reference: &Reference, cx: &App) -> Option<String> {
         match reference {
             Reference::Sql { text, .. } => {
+                let part = Part::new(PartSource::Sql, text.as_str());
+                if let Some(line) = part.credential_line() {
+                    return Some(tf!(
+                        "引用的 SQL 第 {line} 行可能包含凭据，请先移除",
+                        "Line {line} of the SQL may contain a credential. Remove it first"
+                    ));
+                }
                 let length = text.chars().count();
                 (length > MAX_SQL).then(|| {
                     tf!(
@@ -491,7 +509,12 @@ impl Agent {
         composer
             .capture_action(cx.listener(|s, _: &MoveDown, _, cx| s.move_choice(true, cx)))
             .capture_action(cx.listener(|s, _: &MoveUp, _, cx| s.move_choice(false, cx)))
-            .capture_action(cx.listener(|s, _: &Enter, w, cx| s.accept_choice(w, cx)))
+            .capture_action(cx.listener(|s, key: &Enter, w, cx| {
+                // With Shift, the key starts a new line.
+                if !key.shift {
+                    s.accept_choice(w, cx);
+                }
+            }))
             .capture_action(cx.listener(|s, _: &IndentInline, w, cx| s.accept_choice(w, cx)))
             .capture_action(cx.listener(|s, _: &Escape, _, cx| s.dismiss_choices(cx)))
             .capture_action(cx.listener(|s, _: &StopQuery, _, cx| s.dismiss_choices(cx)))

@@ -1,15 +1,13 @@
-use std::time::Duration;
-
 use redis::{Value, cmd};
 
 use super::*;
 use crate::{
     config::connection::ConnectionConfig,
-    db::{DatabaseDriver, Facts},
+    db::{DatabaseDriver, Facts, Rest},
 };
 
 /// One command of each kind that is allowed, for the data of [`fill`].
-const ALLOWED: [&str; 48] = [
+const ALLOWED: [&str; 47] = [
     "DBSIZE",
     "EXISTS s h nothing",
     "EXPIRETIME s",
@@ -44,7 +42,6 @@ const ALLOWED: [&str; 48] = [
     "STRLEN s",
     "TTL s",
     "TYPE s",
-    "XINFO STREAM x",
     "XINFO GROUPS x",
     "XLEN x",
     "XRANGE x - + COUNT 10",
@@ -60,7 +57,7 @@ const ALLOWED: [&str; 48] = [
     "ZSCORE z a",
 ];
 
-const REFUSED: [&str; 58] = [
+const REFUSED: [&str; 62] = [
     // They write, some of them although they look like reading.
     "SET s 1",
     "DEL s",
@@ -106,6 +103,10 @@ const REFUSED: [&str; 58] = [
     "XREAD BLOCK 0 STREAMS x $",
     "MEMORY USAGE h SAMPLES 0",
     "XINFO STREAM x FULL",
+    "XINFO STREAM x",
+    "HSCAN h 0 MATCH *a*b*c*d*e",
+    "SSCAN set 0 MATCH *?*?*?*?*?x",
+    "GET a\\u0001b",
     "OBJECT HELP",
     "MEMORY PURGE",
     // They ask for too much.
@@ -147,9 +148,24 @@ fn test_should_only_allow_commands_from_the_list() {
 
 #[test]
 fn test_should_search_for_a_part_of_a_name_or_a_pattern() {
-    assert_eq!(glob("cart"), "*cart*");
-    assert_eq!(glob("user:*:cart"), "user:*:cart");
-    assert_eq!(glob(""), "**");
+    let found = |filter: &str| glob(filter).unwrap_or_default();
+    assert_eq!(found("cart"), "*cart*");
+    assert_eq!(found("user:*:cart"), "user:*:cart");
+    assert_eq!(found(""), "*");
+    // Stars in a row are one. Many of them take old servers exponential time.
+    assert_eq!(found("a****b"), "a*b");
+    assert!(glob("*?*?*?*?*?*?x").is_err());
+    assert!(glob(&"x".repeat(200)).is_err());
+}
+
+#[test]
+fn test_should_go_to_the_next_entry_of_a_stream() {
+    let next = |id, forward| neighbor(id, forward).unwrap_or_default();
+    assert_eq!(next("5-7", true), "5-8");
+    assert_eq!(next("5-18446744073709551615", true), "6-0");
+    assert_eq!(next("5-7", false), "5-6");
+    assert_eq!(next("5-0", false), "4-18446744073709551615");
+    assert_eq!(neighbor("0-0", false), None);
 }
 
 async fn driver() -> Result<RedisDriver> {
@@ -276,7 +292,10 @@ async fn live_reading_commands_do_not_block() -> Result<()> {
             .await?;
     }
     let large = "redis.call('SETRANGE','text',50000000,'x') for i=1,3 do \
-                 redis.call('RPUSH','heavy',string.rep('x',500000)) end";
+                 redis.call('RPUSH','heavy',string.rep('x',500000)) end for i=1,50000 do \
+                 redis.call('RPUSH','skewed','small') end for i=1,100 do \
+                 redis.call('RPUSH','skewed',string.rep('x',200000)) \
+                 redis.call('XADD','entries','*','v',string.rep('x',200000)) end";
     cmd("EVAL")
         .arg(large)
         .arg(0)
@@ -286,20 +305,27 @@ async fn live_reading_commands_do_not_block() -> Result<()> {
         .arg("RESETSTAT")
         .query_async::<Value>(&mut connection)
         .await?;
-    for command in [
-        "SMEMBERS members",
-        "HGETALL fields",
-        "HKEYS fields",
-        "GET text",
-        "LRANGE heavy 0 2",
-    ] {
-        ensure!(
-            driver.read_only_query(command, 50).await.is_err(),
-            "{command}"
-        );
+    cmd("CONFIG")
+        .arg("SET")
+        .arg("slowlog-log-slower-than")
+        .arg(20_000)
+        .query_async::<Value>(&mut connection)
+        .await?;
+    cmd("SLOWLOG")
+        .arg("RESET")
+        .query_async::<Value>(&mut connection)
+        .await?;
+    ensure!(driver.read_only_query("GET text", 50).await.is_err());
+    // The average entry is small, and the last ones are large.
+    for command in ["LRANGE skewed -100 -1", "XREVRANGE entries + - COUNT 100"] {
+        let (set, rest) = driver.read_for_agent(command, 50).await.context(command)?;
+        ensure!(set.rows.len() == 10 && rest == Rest::Rows, "{command}");
     }
     for command in [
         "SSCAN members 0",
+        "SMEMBERS members",
+        "HGETALL fields",
+        "HVALS fields",
         "HSCAN fields 0",
         "GETRANGE text 0 99",
         "LINDEX heavy 0",
@@ -308,27 +334,68 @@ async fn live_reading_commands_do_not_block() -> Result<()> {
         ensure!((1..=50).contains(&set.rows.len()), "{command}");
     }
     // A scan that finds nothing ends, and says that it has not seen everything.
-    let (none, more) = driver
-        .read_only_query("SSCAN members 0 MATCH nothing", 50)
+    let (none, rest) = driver
+        .read_for_agent("SSCAN members 0 MATCH nothing", 50)
         .await?;
-    ensure!(none.rows.is_empty() && more);
+    ensure!(none.rows.is_empty() && rest == Rest::Unknown);
 
     let found = driver.find_entries("item:29999?").await?.context("keys")?;
-    ensure!(found.total == 300_004 && !found.is_whole, "{found:?}");
+    ensure!(found.total == 300_006 && !found.is_whole, "{found:?}");
     let few = driver.find_entries("text").await?.context("keys")?;
     ensure!(few.names.len() <= 1);
 
-    // The longest time that one command has kept the server busy, in microseconds.
-    let stats = cmd("INFO")
-        .arg("commandstats")
-        .query_async::<String>(&mut connection)
+    // No command of the agent has kept the server busy for more than 20 milliseconds.
+    let slow = cmd("SLOWLOG")
+        .arg("GET")
+        .query_async::<Value>(&mut connection)
         .await?;
-    for line in stats.lines().filter(|line| line.starts_with("cmdstat_")) {
-        let time = line.split("usec_per_call=").nth(1);
-        let time = time.and_then(|rest| rest.split(',').next()?.parse::<f64>().ok());
-        let limit = Duration::from_millis(20).as_micros();
-        ensure!(time.is_some_and(|time| time < limit as f64), "{line}");
-    }
+    ensure!(slow == Value::Array(Vec::new()), "{slow:?}");
     driver.execute_sql("FLUSHDB").await?;
     Ok(())
+}
+
+/// Keys of a cluster are spread over its nodes, and a Sentinel names the node to ask.
+async fn read_over_a_topology() -> Result<()> {
+    let driver = driver().await?;
+    for number in 0..60 {
+        let fill = format!("SET agent:{number} {number}\nRPUSH agent:list:{number} a b c");
+        driver.execute_sql(&fill).await?;
+    }
+    let found = driver.find_entries("agent:").await?.context("keys")?;
+    ensure!(found.names.len() == 120 && found.is_whole, "{found:?}");
+    let (size, _) = driver.read_only_query("DBSIZE", 50).await?;
+    ensure!(size.rows[0][0].display() == found.total.to_string());
+    ensure!(found.total >= 120);
+    for number in 0..60 {
+        let (text, _) = driver
+            .read_only_query(&format!("GET agent:{number}"), 50)
+            .await?;
+        ensure!(text.rows[0][0].display() == number.to_string());
+        let (list, _) = driver
+            .read_only_query(&format!("LRANGE agent:list:{number} 0 9"), 50)
+            .await?;
+        ensure!(list.rows.len() == 3);
+        let facts = driver
+            .describe_entry("0", &format!("agent:{number}"))
+            .await?;
+        ensure!(matches!(facts, Facts::Text(_)));
+    }
+    for number in 0..60 {
+        driver
+            .execute_sql(&format!("DEL agent:{number}\nDEL agent:list:{number}"))
+            .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "scripts/docker-tests.py --topologies"]
+async fn live_redis_cluster_topology_reading() -> Result<()> {
+    read_over_a_topology().await
+}
+
+#[tokio::test]
+#[ignore = "scripts/docker-tests.py --topologies"]
+async fn live_redis_sentinel_topology_reading() -> Result<()> {
+    read_over_a_topology().await
 }

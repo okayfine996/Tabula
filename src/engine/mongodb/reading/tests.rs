@@ -174,6 +174,26 @@ async fn live_reading_commands_only_read() -> Result<()> {
     let write = r#"{"explain": {"delete": "t", "deletes": []}, "verbosity": "queryPlanner"}"#;
     ensure!(read(write, 50).await.is_err());
 
+    // To choose an index, the server tries documents and names their values in its error.
+    let mail = db.collection::<Document>("mail");
+    mail.insert_many((0..300).map(|n| doc! {"a": n, "b": n, "mail": "private@example.com"}))
+        .await?;
+    db.run_command(doc! {"createIndexes": "mail", "indexes": [
+        {"key": {"a": 1}, "name": "a"}, {"key": {"b": 1}, "name": "b"},
+    ]})
+    .await?;
+    let plan = explain_sql(
+        &crate::config::connection::DatabaseKind::MongoDb,
+        "db.mail.find({a: {$gte: 0}, b: {$gte: 0}, $expr: {$eq: [{$toInt: '$mail'}, 1]}})",
+        false,
+    )?;
+    let error = read(&plan, 50).await.err().context("no error")?;
+    let error = format!("{error:#}");
+    ensure!(
+        error.contains("ConversionFailure") && !error.contains("private"),
+        "{error}"
+    );
+
     let Facts::Text(facts) = driver.describe_entry("", "t").await? else {
         bail!("no facts");
     };
@@ -209,6 +229,29 @@ async fn live_reading_commands_do_not_block() -> Result<()> {
         "{error}"
     );
     ensure!(started.elapsed() < Duration::from_secs(5));
+
+    // A sort that does not fit in memory fails instead of using the disk of the server.
+    let large = db.collection::<Document>("large");
+    for _ in 0..14 {
+        let text = "x".repeat(1_000_000);
+        large
+            .insert_many((0..10).map(|n| doc! {"n": n, "text": &text}))
+            .await?;
+    }
+    let error = driver
+        .read_only_query("db.large.find({}).sort({n: 1}).skip(130)", 50)
+        .await
+        .err();
+    let error = error.map(|error| format!("{error:#}")).unwrap_or_default();
+    ensure!(
+        error.contains("Sort exceeded memory limit") || error.contains("MaxTimeMS"),
+        "{error}"
+    );
+    // The sample of large documents ends early.
+    let Facts::Text(facts) = driver.describe_entry("", "large").await? else {
+        bail!("no facts");
+    };
+    ensure!(facts.contains("来自 17 个文档的抽样"), "{facts}");
     db.drop().await?;
     Ok(())
 }

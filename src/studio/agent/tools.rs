@@ -15,7 +15,7 @@ use crate::{
     ai::{Call, Tool},
     config::connection::DatabaseKind,
     db::{
-        Entries, Facts, QueryResultSet,
+        Entries, Facts, QueryResultSet, Rest,
         explain::{explain_sql, render_plan},
         reading::read_statement,
         schema::TableSchema,
@@ -446,9 +446,10 @@ impl Request {
             Self::Query { sql, drawing } => {
                 // The chart stays on this computer, so it can show more than the model gets.
                 let limit = drawing.as_ref().map_or(MAX_ROWS, |_| chart::MAX_ROWS);
-                let (set, more) = open.driver.read_only_query(sql, limit).await?;
+                let (set, rest) = open.driver.read_for_agent(sql, limit).await?;
+                let more = rest != Rest::Nothing;
                 let cell = if kind.is_sql() { MAX_CELL } else { MAX_VALUE };
-                let mut text = rows(&set, more, cell);
+                let mut text = rows(&set, rest, cell);
                 let chart = match drawing.as_ref().map(|drawing| drawing.draw(&set, more)) {
                     None => None,
                     Some(Ok(chart)) => {
@@ -524,7 +525,7 @@ pub(super) fn shorten(text: &str, limit: usize) -> String {
 
 /// The rows as JSON, one on each line. It always says whether there are more, because a part of a
 /// result leads to wrong answers when it is taken for the whole.
-fn rows(set: &QueryResultSet, more: bool, longest: usize) -> String {
+fn rows(set: &QueryResultSet, rest: Rest, longest: usize) -> String {
     let names = set.columns.iter().map(|column| json!(column.name));
     let mut text = tf!("列：{}", "Columns: {}", Value::Array(names.collect()));
     let mut length = text.chars().count();
@@ -540,7 +541,12 @@ fn rows(set: &QueryResultSet, more: bool, longest: usize) -> String {
         shown += 1;
     }
     text.push('\n');
-    text.push_str(&if more || shown < set.rows.len() {
+    text.push_str(&if rest == Rest::Unknown && shown == set.rows.len() {
+        tf!(
+            "（找到 {shown} 行，但没有查完，不能确定是否还有）",
+            "(Found {shown} rows, but not everything was searched. There can be more.)"
+        )
+    } else if rest != Rest::Nothing || shown < set.rows.len() {
         tf!(
             "（只有前 {shown} 行，还有更多行没有返回）",
             "(Only the first {shown} rows. There are more that were not returned.)"
@@ -613,6 +619,13 @@ fn entries(found: &Entries) -> String {
     if !found.is_whole {
         text.push_str(tr(
             "\n（键太多，只检查了一部分，可能还有符合条件的键。请缩小模式的范围）"
+        ));
+    }
+    if found.unreadable > 0 {
+        text.push_str(&tf!(
+            "\n（还有 {} 个键的名称不是文本，没有列出）",
+            "\n(The names of {} more keys are not text and are not listed)",
+            found.unreadable
         ));
     }
     text

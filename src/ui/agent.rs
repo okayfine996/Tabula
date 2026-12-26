@@ -181,6 +181,30 @@ pub(super) struct Agent {
     focus: FocusHandle,
 }
 
+/// Two pieces of text with their marks, one below the other.
+fn joined(first: InputContent, second: &InputContent) -> InputContent {
+    if second.text().trim().is_empty() {
+        return first;
+    }
+    let start = first.text().len() + 1;
+    let text = format!("{}\n{}", first.text(), second.text());
+    let shifted = second.tokens().iter().map(|span| {
+        let range = span.range();
+        (range.start + start..range.end + start, span.token().clone())
+    });
+    let own = first.tokens().iter();
+    let own = own.map(|span| (span.range(), span.token().clone()));
+    let mut whole = InputContent::new(text);
+    for (range, token) in own.chain(shifted) {
+        // A mark that does not fit any more stays as plain text.
+        whole = match whole.clone().with_token(range, token) {
+            Ok(marked) => marked,
+            Err(_) => whole,
+        };
+    }
+    whole
+}
+
 /// The skills that are on and still have the text that the user has agreed to.
 async fn skills(chosen: BTreeMap<String, String>) -> anyhow::Result<Vec<Skill>> {
     if chosen.is_empty() {
@@ -210,12 +234,15 @@ impl Agent {
                 .auto_grow(2, 8)
                 .submit_on_enter(true)
         });
-        cx.subscribe_in(&input, w, |s, _, event: &InputEvent, w, cx| match event {
-            InputEvent::PressEnter { shift: false, .. } => s.submit(w, cx),
-            InputEvent::Change => s.look_for_mention(w, cx),
-            _ => {}
+        cx.subscribe_in(&input, w, |s, _, event: &InputEvent, w, cx| {
+            if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
+                s.submit(w, cx);
+            }
         })
         .detach();
+        // The list of `@` also follows the cursor.
+        cx.observe_in(&input, w, |s, _, w, cx| s.look_for_mention(w, cx))
+            .detach();
         cx.observe(owner, |s, workspace, cx| s.follow(&workspace, cx))
             .detach();
         let level = Dial::new(access.usual_level());
@@ -608,7 +635,8 @@ impl Agent {
                 self.show_step(step, cx);
             }
             News::Compacted => {
-                let text = tr("对话较长，已压缩较早的内容。你的问题完整保留，权限不受影响。");
+                let text = tr("对话较长，已压缩较早的内容，其中的结果、附件和引用的 SQL \
+                               可能已移除。你的问题和这次附带的内容完整保留，权限不受影响。");
                 self.push(Entry::Notice(text.into()), cx);
             }
             News::Confirm {
@@ -764,12 +792,10 @@ impl Agent {
             End::Failed(error) => Some(error),
         };
         if let Some(problem) = problem {
-            let is_empty =
-                self.input.read(cx).value().trim().is_empty() && self.files.added.is_empty();
             let is_question = |entry: &Entry| matches!(entry, Entry::Question(_));
-            // A question that nothing came of goes back to the input, with what it points at.
-            if is_empty
-                && let Some((typed, files)) = unanswered
+            // A question that nothing came of goes back to the input, with what it points at. It
+            // comes before what the user has typed since.
+            if let Some((typed, files)) = unanswered
                 && let Some(asked) = self.entries.iter().rposition(is_question)
             {
                 let after = self.entries.split_off(asked).into_iter();
@@ -777,10 +803,14 @@ impl Agent {
                 self.entries.extend(notices);
                 let rows = self.entries.len();
                 self.scroller.update(cx, |list, cx| list.reset(rows, cx));
+                let typed = joined(typed, &self.input.read(cx).content());
                 self.input
                     .update(cx, |input, cx| input.set_value(typed, w, cx));
-                self.files.added = files;
-                self.problem = Some(problem);
+                let newer = std::mem::replace(&mut self.files.added, files);
+                let newer = newer.into_iter().map(|added| Ok(added.file)).collect();
+                let mut problems = vec![problem];
+                problems.extend(self.accept_files(newer));
+                self.problem = Some(problems.join("\n"));
             } else {
                 self.push(Entry::Notice(problem.into()), cx);
             }
@@ -808,5 +838,34 @@ impl Agent {
 
     pub(super) fn target(&self) -> &crate::config::connection::ConnectionConfig {
         self.access.config()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::component::input::InlineToken;
+
+    use super::{InputContent, joined};
+
+    #[test]
+    fn test_should_put_a_question_before_what_was_typed_since() -> anyhow::Result<()> {
+        let marked = |text: &str, id: &str| {
+            let range = text.find('@').unwrap_or_default()..text.len();
+            let token = InlineToken::new(id.to_owned(), text[range.clone()].to_owned());
+            InputContent::new(text.to_owned()).with_token(range, token)
+        };
+        let (first, second) = (marked("看 @a", "1")?, marked("和 @b", "2")?);
+        let whole = joined(first.clone(), &second);
+        assert_eq!(whole.text().as_ref(), "看 @a\n和 @b");
+        let ids = whole
+            .tokens()
+            .iter()
+            .map(|span| span.token().id().to_string());
+        assert_eq!(ids.collect::<Vec<_>>(), ["1", "2"]);
+        assert_eq!(
+            joined(first, &InputContent::new("  ")).text().as_ref(),
+            "看 @a"
+        );
+        Ok(())
     }
 }

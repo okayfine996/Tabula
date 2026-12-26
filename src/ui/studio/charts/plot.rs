@@ -352,7 +352,7 @@ fn table_line(graph: &Graph, point: Option<&Datum>, is_total: bool) -> Div {
     .child(div().w_16().text_right().child(count))
 }
 
-pub(in crate::ui) fn data_table(graph: &Graph) -> Div {
+pub(super) fn data_table(graph: &Graph) -> Div {
     let table = column()
         .flex_shrink_0()
         .child(table_line(graph, None, false))

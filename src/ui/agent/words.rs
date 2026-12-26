@@ -76,8 +76,9 @@ pub(super) fn terms(model: DataModel) -> &'static str {
         ),
         DataModel::Document => tr(
             "Agent 会自己决定查看哪些集合。发送的内容包括你的问题，集合、字段和索引的名称，\
-             类型和执行计划。为了找出字段，会在本机读取每个集合的 100 \
-             个文档，但不发送其中的值。权限为“只读”时，Agent 还可以查询文档，每条查询最多发送 50 \
+             类型和执行计划。字段名本身和查询的错误信息可能含有数据值。为了找出字段，\
+             会在本机读取每个集合的 100 个文档，但不发送文档中的值。权限为“只读”时，Agent \
+             还可以查询文档，每条查询最多发送 50 \
              个。只执行列表中的读取命令，不会写入。你可以随时把权限改为“仅结构”。",
         ),
         DataModel::Relational | DataModel::Analytical | DataModel::Bridge => tr(

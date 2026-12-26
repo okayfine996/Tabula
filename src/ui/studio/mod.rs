@@ -22,7 +22,7 @@ mod object;
 mod picker;
 mod profile;
 mod review;
-pub(super) use charts::{chart_plot, chart_table};
+pub(super) use charts::chart_plot;
 pub(super) use model::Drafts;
 pub(super) use transfer::CopiedTable;
 mod bulk;

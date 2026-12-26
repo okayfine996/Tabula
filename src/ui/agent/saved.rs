@@ -97,8 +97,10 @@ impl Agent {
 
     pub(super) fn list_saved(&self, w: &mut Window, cx: &mut Context<Self>) {
         let config = self.access.config();
-        let (id, database) = (config.id.clone(), config.catalog_namespace().to_owned());
-        let work = move |state: &AppState| state.conversations(&id, &database);
+        let id = config.id.clone();
+        // Older versions only saved the schema.
+        let names = [config.target_name(), config.catalog_namespace().to_owned()];
+        let work = move |state: &AppState| state.conversations(&id, &names);
         self.with_state(work, w, cx, |s, saved, _| s.saved = saved);
     }
 
@@ -133,7 +135,7 @@ impl Agent {
         };
         let conversation = SavedConversation {
             connection: config.id.clone(),
-            database: config.catalog_namespace().to_owned(),
+            database: config.target_name(),
             title: Self::title(self).to_string(),
             body,
         };

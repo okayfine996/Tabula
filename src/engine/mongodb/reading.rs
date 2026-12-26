@@ -10,9 +10,12 @@ use std::{
     time::Instant,
 };
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use futures_util::TryStreamExt;
-use mongodb::bson::{Bson, Document, doc};
+use mongodb::{
+    bson::{Bson, Document, doc},
+    error::ErrorKind,
+};
 
 use super::driver::{MongoDriver, parse_commands};
 use crate::{
@@ -78,6 +81,8 @@ const STAGES: [&str; 26] = [
 const SCRIPTS: [&str; 3] = ["$where", "$function", "$accumulator"];
 /// How many documents show which fields there are.
 const SAMPLE: i64 = 100;
+/// The sample ends when its documents together have more bytes.
+const MAX_SAMPLE: usize = 16 * 1024 * 1024;
 const MAX_FIELDS: usize = 200;
 const MAX_DEPTH: usize = 5;
 
@@ -94,7 +99,9 @@ impl ReadCommands for Reading {
     fn guide(&self) -> &'static str {
         tr(
             "可用的命令：find、aggregate、count 和 distinct，写成 mongosh 语法或 JSON 命令，例如 \
-             db.orders.find({status: 'paid'}, {total: 1}).sort({_id: -1}).limit(20)。不能使用 \
+             db.orders.find({status: 'paid'}, {total: 1}).sort({_id: -1}).limit(20)。_id 是 24 \
+             位十六进制文字时，用 ObjectId('…') 查询。结果中缺少的字段和空值都显示为 null，用 \
+             {$exists: false} 区分。不能使用 \
              $out、$merge、服务器端脚本（$where、$function、$accumulator）、其他数据库和 system. \
              开头的集合。",
         )
@@ -236,12 +243,13 @@ fn limited(mut command: Document, limit: usize) -> Result<Document> {
             let own = i64::try_from(own.unsigned_abs()).unwrap_or(most);
             command.insert("limit", if own == 0 { most } else { own.min(most) });
             command.remove("batchSize");
+            // A sort that needs the disk of the server is too large for an agent.
+            command.insert("allowDiskUse", false);
         }
         Some("aggregate") => {
             let stages = command.get_array_mut("pipeline")?;
             stages.push(doc! {"$limit": most}.into());
             command.insert("cursor", doc! {"batchSize": most});
-            // A sort that needs the disk of the server is too large for an agent.
             command.insert("allowDiskUse", false);
         }
         _ => {}
@@ -264,7 +272,7 @@ fn collect(prefix: &str, document: &Document, depth: usize, fields: &mut BTreeMa
             format!("{prefix}.{name}")
         };
         if fields.len() >= MAX_FIELDS && !fields.contains_key(&path) {
-            return;
+            continue;
         }
         let field = fields.entry(path.clone()).or_default();
         field.kinds.insert(format!("{:?}", value.element_type()));
@@ -310,8 +318,15 @@ impl MongoDriver {
         let started = Instant::now();
         let log = serde_json::to_string(&command).unwrap_or_default();
         let result = self
-            .run_document(self.database(), command, &log, started)
+            .run_document(self.database(), command, &log, started, self.preference())
             .await;
+        // While the server chooses a plan, it can already try documents, and its message has values
+        // from them. A plan is allowed without the permission to read values.
+        let result = if is_plan {
+            result.map_err(|error| without_values(&error))
+        } else {
+            result
+        };
         self.log(
             &log,
             started,
@@ -341,11 +356,21 @@ impl MongoDriver {
         let is_view = entry.get_str("type") == Ok("view");
         let found = self.db(database).collection::<Document>(name);
         let wait = std::time::Duration::from_millis(self.time_limit().unsigned_abs());
-        let sample = found.find(doc! {}).limit(SAMPLE).max_time(wait).await?;
-        let sample = sample.try_collect::<Vec<_>>().await?;
+        let mut sample = found
+            .find(doc! {})
+            .limit(SAMPLE)
+            .batch_size(10)
+            .max_time(wait)
+            .await?;
         let mut fields = BTreeMap::new();
-        for document in &sample {
-            collect("", document, 1, &mut fields);
+        let (mut count, mut bytes) = (0, 0);
+        while let Some(document) = sample.try_next().await? {
+            collect("", &document, 1, &mut fields);
+            count += 1;
+            bytes += mongodb::bson::to_vec(&document)?.len();
+            if bytes > MAX_SAMPLE {
+                break;
+            }
         }
         let mut text = if is_view {
             tr("视图").to_owned()
@@ -360,9 +385,10 @@ impl MongoDriver {
             text,
             "{}",
             tf!(
-                "。以下字段来自 {} 个文档的抽样，其他文档可能不同：",
-                ". These fields are from a sample of {} documents. Others can differ:",
-                sample.len()
+                "。以下字段来自 {} 个文档的抽样，最多 {MAX_DEPTH} 层，其他文档可能不同：",
+                ". These fields are from a sample of {} documents, up to {MAX_DEPTH} levels deep. \
+                 Others can differ:",
+                count
             )
         );
         for (path, field) in &fields {
@@ -387,6 +413,22 @@ impl MongoDriver {
         }
         Ok(Some(text))
     }
+}
+
+/// The error of a plan with its name only.
+fn without_values(error: &anyhow::Error) -> anyhow::Error {
+    let name = error.chain().find_map(|cause| {
+        let cause = cause.downcast_ref::<mongodb::error::Error>()?;
+        match cause.kind.as_ref() {
+            ErrorKind::Command(command) => Some(command.code_name.clone()),
+            _ => None,
+        }
+    });
+    let name = name.unwrap_or_else(|| tr("未知错误").to_owned());
+    anyhow!(tf!(
+        "无法读取执行计划：{name}（详细信息可能含有数据，因此没有列出）",
+        "The plan cannot be read: {name} (the details can hold data and are left out)"
+    ))
 }
 
 /// `distinct` returns one document with a list. As rows it can be cut and drawn.

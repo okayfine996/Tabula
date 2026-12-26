@@ -80,27 +80,29 @@ impl AppState {
         Ok(c.last_insert_rowid())
     }
 
-    /// The saved conversations about a database, the newest first. This blocks.
+    /// The saved conversations about a database with one of these names, the newest first. This
+    /// blocks.
     ///
     /// # Errors
     /// Returns an error if the file cannot be read.
     pub(crate) fn conversations(
         &self,
         connection: &str,
-        database: &str,
+        names: &[String; 2],
     ) -> Result<Vec<SavedTitle>> {
         let c = self.open_conversations()?;
         let mut statement = c.prepare(
             "SELECT id,title,saved_at FROM agent_conversations WHERE connection=?1 AND \
-             database_name=?2 ORDER BY saved_at DESC,id DESC LIMIT ?3",
+             database_name IN (?2,?3) ORDER BY saved_at DESC,id DESC LIMIT ?4",
         )?;
-        let titles = statement.query_map(params![connection, database, MAX_LISTED], |row| {
-            Ok(SavedTitle {
-                id: row.get(0)?,
-                title: row.get(1)?,
-                saved_at: local_time(&row.get::<_, String>(2)?),
-            })
-        })?;
+        let titles =
+            statement.query_map(params![connection, names[0], names[1], MAX_LISTED], |row| {
+                Ok(SavedTitle {
+                    id: row.get(0)?,
+                    title: row.get(1)?,
+                    saved_at: local_time(&row.get::<_, String>(2)?),
+                })
+            })?;
         Ok(titles.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -144,10 +146,14 @@ mod tests {
         let id = state.save_conversation(None, &saved)?;
         saved.title = "Refunds in May".into();
         assert_eq!(state.save_conversation(Some(id), &saved)?, id);
-        let titles = state.conversations("shop", "main")?;
+        let titles = state.conversations("shop", &["main".into(), "main".into()])?;
         assert_eq!(titles.len(), 1);
         assert_eq!(titles[0].title, "Refunds in May");
-        assert!(state.conversations("shop", "other")?.is_empty());
+        assert!(
+            state
+                .conversations("shop", &["other".into(), "other".into()])?
+                .is_empty()
+        );
         assert_eq!(state.conversation(id)?.as_ref(), Some(&saved.body));
 
         state.delete_conversation(id)?;

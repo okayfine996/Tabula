@@ -1,7 +1,7 @@
 //! Conversations with the agent, against a local service and a real SQLite file.
 use gpui_kit::{
-    Entity, InputEvent as _, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, TestAppContext,
-    test::TestWindowExt as _,
+    ClipboardEntry, ClipboardItem, Entity, ExternalPaths, InputEvent as _, Modifiers, MouseButton,
+    MouseDownEvent, MouseUpEvent, TestAppContext, test::TestWindowExt as _,
 };
 use serde_json::json;
 use tokio::sync::oneshot;
@@ -504,6 +504,11 @@ async fn test_should_point_at_a_table_with_the_keyboard(cx: &mut TestAppContext)
         app.keys(&["secondary-shift-a"], cx)?;
         app.act(cx, |w, cx| w.input("看 @", cx))?;
         app.wait_for("编辑器中的 SQL · 当前内容", cx)?;
+        // The list follows the cursor.
+        app.keys(&["left"], cx)?;
+        app.wait("no list", cx, |w, _| w.try_find("agent-mentions").is_none())?;
+        app.keys(&["right"], cx)?;
+        app.wait_for("编辑器中的 SQL · 当前内容", cx)?;
         // Escape closes the list and nothing else.
         app.keys(&["escape"], cx)?;
         app.wait("no list", cx, |w, _| w.try_find("agent-mentions").is_none())?;
@@ -636,8 +641,13 @@ async fn test_should_attach_files_and_show_what_is_sent(cx: &mut TestAppContext)
         app.click("agent-file-view-a.csv", cx)?;
         app.wait_for("将发送的内容", cx)?;
 
-        // This model configuration has no pictures.
-        attach(&["shot.png"], cx);
+        // This model configuration has no pictures. A copied file is pasted, not its path.
+        app.act(cx, |w, cx| {
+            let files = ExternalPaths([path("shot.png")].into_iter().collect());
+            let entries = vec![ClipboardEntry::ExternalPaths(files)];
+            cx.write_to_clipboard(ClipboardItem { entries });
+            w.press("secondary-v", cx);
+        })?;
         app.wait("the picture", cx, |w, _| {
             w.try_find("agent-files-note").is_some()
         })?;

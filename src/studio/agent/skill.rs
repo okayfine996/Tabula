@@ -66,7 +66,7 @@ fn read(folder: &Path, name: &str) -> Result<Skill> {
         description.chars().count() <= MAX_DESCRIPTION,
         tr("SKILL.md 的 description 过长")
     );
-    let part = Part::new(PartSource::Step(name.to_owned()), &*text);
+    let part = Part::new(PartSource::Attachment(name.to_owned()), &*text);
     if let Some(line) = part.credential_line() {
         bail!(tf!(
             "SKILL.md 的第 {line} 行可能包含凭据",
@@ -251,7 +251,7 @@ mod tests {
         install(&folder, "other", &text("Other"))?;
         install(&folder, "bad name", &text(""))?;
         install(&folder, "headless", "No head")?;
-        install(&folder, "secret", &text("password = hunter2"))?;
+        install(&folder, "secret", &text("AUTH hunter2"))?;
         install(&folder, "long", &text(&"x".repeat(MAX_CHARS)))?;
         let found = installed(&folder)?;
         let usable = found.iter().map(|one| (&*one.name, one.skill.is_ok()));

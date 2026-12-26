@@ -128,10 +128,9 @@ impl Workspace {
 
     /// Whether the workspace shows the database of this connection.
     pub(super) fn is_at(&self, target: &ConnectionConfig) -> bool {
-        self.active.as_ref().is_some_and(|active| {
-            active.config.id == target.id
-                && active.config.catalog_namespace() == target.catalog_namespace()
-        })
+        self.active
+            .as_ref()
+            .is_some_and(|active| active.config.is_same_target(target))
     }
 
     /// Whether SQL of the conversation can open here. Otherwise the user reads where it belongs.
@@ -143,7 +142,7 @@ impl Workspace {
                 "请先切换到此对话的目标：{} · {}",
                 "First switch to the target of this conversation: {} · {}",
                 target.name,
-                target.catalog_namespace()
+                target.target_name()
             );
         }
         is_here

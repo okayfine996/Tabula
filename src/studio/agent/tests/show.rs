@@ -39,6 +39,9 @@ async fn test_should_draw_the_numbers_of_the_database() -> Result<()> {
     assert_eq!(chart.graph.title, "By month");
     assert!(!chart.partial);
     chart.graph.validate()?;
+    // The table has the values of the result, and no sums.
+    assert_eq!(chart.columns, ["month", "total"]);
+    assert_eq!(chart.rows, [["2026-02", "7"], ["2026-01", "14.5"]]);
     assert!(told.contains("已向用户显示图表") && told.contains("[\"2026-01\",14.5]"));
 
     let series = json!({"kind": "stacked", "x": "month", "y": "amount", "series": "region"});
@@ -91,6 +94,30 @@ async fn test_should_say_why_there_is_no_chart() -> Result<()> {
         let (step, _) = one(&shop, MONTHS, chart).await?;
         assert_eq!(step.state, StepState::Failed);
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_should_keep_the_exact_numbers_and_refuse_ambiguous_names() -> Result<()> {
+    let shop = Shop::open("local", SALES).await?;
+    let sql = "SELECT 'a' AS name, 9007199254740993 AS big UNION ALL SELECT 'b', 12345678901234567";
+    let (step, _) = one(&shop, sql, json!({"kind": "bar", "x": "name", "y": "big"})).await?;
+    let chart = step.chart.context("no chart")?;
+    assert_eq!(chart.rows[0][1], "9007199254740993");
+    assert_eq!(chart.rows[1][1], "12345678901234567");
+    assert_eq!(chart.graph.title, "big · name");
+
+    let sql = "SELECT month, id AS total, amount AS total FROM \"Order Items\"";
+    let (step, told) = one(
+        &shop,
+        sql,
+        json!({"kind": "bar", "x": "month", "y": "total"}),
+    )
+    .await?;
+    assert!(
+        step.chart.is_none() && told.contains("多个列叫“total”"),
+        "{told}"
+    );
     Ok(())
 }
 

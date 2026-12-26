@@ -100,7 +100,7 @@ impl Agent {
             "在“{} · {}”（{environment}）上执行这条写入？",
             "Run this write on “{} · {}” ({environment})?",
             config.name,
-            config.catalog_namespace()
+            config.target_name()
         );
         let mut effect = if proposal.structure {
             tr("修改结构").to_owned()

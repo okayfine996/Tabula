@@ -15,7 +15,7 @@ use futures_util::TryStreamExt;
 use mongodb::{
     Client,
     bson::{Bson, Document, doc},
-    options::IndexOptions,
+    options::{IndexOptions, SelectionCriteria},
 };
 use parking_lot::Mutex;
 use secrecy::SecretString;
@@ -270,6 +270,10 @@ impl MongoDriver {
     }
     pub(super) fn time_limit(&self) -> i64 {
         self.time_limit
+    }
+    /// Where the user wants to read. A plain command does not follow it by itself.
+    pub(super) fn preference(&self) -> Option<SelectionCriteria> {
+        self.client.selection_criteria().cloned()
     }
     pub(super) fn database(&self) -> &str {
         &self.database
@@ -868,7 +872,7 @@ impl DatabaseDriver for MongoDriver {
                 None => self.database.clone(),
             };
             let result = self
-                .run_document(&db, command, &logged_command, started)
+                .run_document(&db, command, &logged_command, started, None)
                 .await;
             let rows = result.as_ref().map_or(0, |result| result.rows.len() as u64);
             self.log(
@@ -924,7 +928,7 @@ impl DatabaseDriver for MongoDriver {
             request.table, request.offset, request.limit
         );
         let result = self
-            .run_document(&self.database, query, &command, started)
+            .run_document(&self.database, query, &command, started, self.preference())
             .await;
         self.log(
             &command,

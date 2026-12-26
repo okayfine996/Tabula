@@ -11,7 +11,7 @@ use crate::{
         redis::{Mode, Options},
     },
     db::{
-        Column, DatabaseDriver, Entries, Facts, PageQueryRequest, QueryResultSet, ServerInfo,
+        Column, DatabaseDriver, Entries, Facts, PageQueryRequest, QueryResultSet, Rest, ServerInfo,
         schema::{TableColumn, TableSchema},
         value::DbValue,
     },
@@ -576,7 +576,7 @@ fn scalar_result(value: Value) -> QueryResultSet {
     result_set(&["Result"], vec![vec![value_cell(value)]])
 }
 
-pub(super) fn list_result(value: Value, title: &str) -> QueryResultSet {
+fn list_result(value: Value, title: &str) -> QueryResultSet {
     let values = match value {
         Value::Array(values) | Value::Set(values) => values,
         Value::Nil => Vec::new(),
@@ -591,7 +591,7 @@ pub(super) fn list_result(value: Value, title: &str) -> QueryResultSet {
     )
 }
 
-pub(super) fn pair_result(value: Value, left: &str, right: &str) -> QueryResultSet {
+fn pair_result(value: Value, left: &str, right: &str) -> QueryResultSet {
     let pairs = match value {
         Value::Map(pairs) => pairs,
         Value::Array(items) => items
@@ -733,7 +733,12 @@ impl DatabaseDriver for RedisDriver {
     }
 
     async fn read_only_query(&self, sql: &str, limit: usize) -> Result<(QueryResultSet, bool)> {
-        self.read_command(sql, limit).await
+        let (set, rest) = self.read_command(sql, limit).await?;
+        Ok((set, rest != Rest::Nothing))
+    }
+
+    async fn read_for_agent(&self, query: &str, limit: usize) -> Result<(QueryResultSet, Rest)> {
+        self.read_command(query, limit).await
     }
 
     async fn execute_transaction(&self, _statements: &[String]) -> Result<u64> {

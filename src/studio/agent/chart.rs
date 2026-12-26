@@ -2,7 +2,7 @@
 //! rows that the database has returned, so the model cannot put a value into it.
 use std::collections::HashSet;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -48,9 +48,9 @@ impl Shape {
             (Self::Bar, false) => Kind::Bars,
             (Self::Area, false) => Kind::Area,
             (Self::Pie, false) => Kind::Pie,
-            (Self::Stacked, false) => anyhow::bail!(tr("stacked 需要 series")),
+            (Self::Stacked, false) => bail!(tr("stacked 需要 series")),
             (Self::Bar | Self::Area | Self::Pie, true) => {
-                anyhow::bail!(tr("只有 column、line 和 stacked 支持 series"))
+                bail!(tr("只有 column、line 和 stacked 支持 series"))
             }
         })
     }
@@ -76,6 +76,22 @@ pub struct Chart {
     pub graph: Graph,
     /// The query has more rows than the chart was made from.
     pub partial: bool,
+    /// The columns in the chart, and every row as the database wrote it. The numbers of `graph`
+    /// are rounded.
+    #[serde(default)]
+    pub columns: Vec<String>,
+    #[serde(default)]
+    pub rows: Vec<Vec<String>>,
+}
+
+/// The text of a cell. Numbers are never cut.
+fn brief(value: &DbValue) -> String {
+    const LONGEST: usize = 200;
+    let text = value.display();
+    match text.char_indices().nth(LONGEST) {
+        Some((end, _)) => format!("{}…", text.get(..end).unwrap_or_default()),
+        None => text,
+    }
 }
 
 /// The description of the argument for the model.
@@ -119,16 +135,30 @@ impl Drawing {
     /// because the sum would be a number that the result does not have.
     pub(super) fn draw(&self, set: &QueryResultSet, more: bool) -> Result<Chart> {
         let column = |name: &str| {
-            let mut found = set.columns.iter().enumerate();
-            let same = |other: &str| other == name;
-            found
-                .find(|(_, column)| same(&column.name))
-                .or_else(|| {
-                    let mut all = set.columns.iter().enumerate();
-                    all.find(|(_, column)| column.name.eq_ignore_ascii_case(name))
-                })
-                .map(|(index, _)| index)
-                .with_context(|| tf!("结果中没有列“{name}”", "The result has no column “{name}”"))
+            let names = || {
+                set.columns
+                    .iter()
+                    .map(|column| column.name.as_str())
+                    .enumerate()
+            };
+            let mut found = names().filter(|(_, own)| *own == name).collect::<Vec<_>>();
+            if found.is_empty() {
+                found = names()
+                    .filter(|(_, own)| own.eq_ignore_ascii_case(name))
+                    .collect();
+            }
+            match found.as_slice() {
+                [(index, _)] => Ok(*index),
+                [] => bail!(tf!(
+                    "结果中没有列“{name}”",
+                    "The result has no column “{name}”"
+                )),
+                _ => bail!(tf!(
+                    "结果中有多个列叫“{name}”。请在 SQL 中用 AS 取不同的名称",
+                    "The result has several columns called “{name}”. Give them different names \
+                     with AS"
+                )),
+            }
         };
         let (group, measure) = (column(&self.x)?, column(&self.y)?);
         let split = self.series().map(column).transpose()?;
@@ -167,12 +197,25 @@ impl Drawing {
             formula: String::new(),
         };
         let title = self.title.as_deref().unwrap_or_default();
-        let title = title.replace(char::is_control, " ");
+        let title = match title.replace(char::is_control, " ") {
+            // The automatic title speaks of a sum, and nothing is added up here.
+            empty if empty.trim().is_empty() => format!("{} · {}", self.y, self.x),
+            title => title,
+        };
         let sample = Sample::new(tr("查询结果").to_owned(), set.clone(), MAX_ROWS);
         let graph = spec.plot(&sample, None, MAX_ROWS, &title)?;
+        let shown = [Some(group), split, Some(measure)];
+        let shown = shown.into_iter().flatten().collect::<Vec<_>>();
+        let names = shown.iter().filter_map(|index| set.columns.get(*index));
+        let rows = set.rows.iter().map(|row| {
+            let cells = shown.iter().map(|index| row.get(*index).map(brief));
+            cells.map(Option::unwrap_or_default).collect()
+        });
         Ok(Chart {
             graph,
             partial: more,
+            columns: names.map(|column| column.name.clone()).collect(),
+            rows: rows.collect(),
         })
     }
 }

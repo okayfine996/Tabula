@@ -450,13 +450,20 @@ pub fn set_preview(preview: bool) -> Result<AiSettings> {
     })
 }
 
-/// Turns a skill on, for the text with this digest, or off. This blocks.
+/// Turns a skill on, for the text with this digest, or off. `usable` has the skills that the user
+/// can see and turn off. This blocks.
 ///
 /// # Errors
 /// Returns an error if too many skills are on or the settings cannot be written.
-pub fn set_skill(name: &str, digest: Option<&str>) -> Result<AiSettings> {
+pub fn set_skill(
+    name: &str,
+    digest: Option<&str>,
+    usable: &BTreeSet<String>,
+) -> Result<AiSettings> {
     settings::update_ai(&mut |ai| {
-        ai.skills.remove(name);
+        // One that is gone must not count, because the user cannot turn it off.
+        ai.skills
+            .retain(|own, _| own != name && usable.contains(own));
         if let Some(digest) = digest {
             ensure!(
                 ai.skills.len() < MAX_SKILLS,

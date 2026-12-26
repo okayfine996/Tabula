@@ -21,7 +21,7 @@
                          权限和确认（与 SQL 相同）
                                       │
                                       ▼
-              驱动 read_only_query ──▶ 再查一次允许列表 ──▶ 检查大小、加上上限 ──▶ 服务器
+              驱动 read_only_query ──▶ 再查一次允许列表 ──▶ 分批读取、加上上限 ──▶ 服务器
 ```
 
 - 允许列表属于引擎：`engine/<名称>/reading.rs` 实现 `ReadCommands`，其中的说明文字也用于告诉模型有哪些命令。
@@ -46,7 +46,7 @@
 | 内容 | Redis | MongoDB |
 | --- | --- | --- |
 | 发送给模型 | 50 行，每个值 2,000 个字符，总计 12,000 个字符 | 相同 |
-| 一条命令读取 | 范围最多 100 个元素；整体读取最多 1,000 个元素；约 1 MiB | 51 个文档，画图时 1,001 个 |
+| 一条命令读取 | 范围最多 100 个元素；每批约 10 个，超过 1 MiB 时停止 | 51 个文档，画图时 1,001 个 |
 | 时间 | 每条命令的元素数量有限，不依赖时间上限 | `maxTimeMS`：30 秒，或连接设置中更短的时间 |
 
 Redis 命令发出后不能中断，所以必须在执行前限制它的工作量。
@@ -58,14 +58,14 @@ Redis 命令发出后不能中断，所以必须在执行前限制它的工作�
 | N1 | 只执行列表中的命令，写入、脚本和管理命令全部被拒绝 | 两个引擎的 `test_should_only_allow_commands_from_the_list` 和 `live_reading_commands_only_read` |
 | N2 | 列表中的每条 Redis 命令，服务器都标为只读、不阻塞 | `live_reading_commands_only_read` |
 | N3 | 大键和慢查询不会长时间占用服务器 | `live_reading_commands_do_not_block` |
-| N4 | 查看集合时不发送值 | `live_reading_commands_only_read`（MongoDB） |
-| N5 | 模型看到的工具与引擎一致，权限和确认与 SQL 相同 | `test_should_offer_the_tools_of_the_engine`、`live_agent_reads_without_sql` |
+| N4 | “仅结构”权限下不发送文档中的值，包括执行计划的错误信息 | `live_reading_commands_only_read`（MongoDB） |
+| N5 | 没有查完时如实说明；模型看到的工具与引擎一致，权限和确认与 SQL 相同 | `test_should_offer_the_tools_of_the_engine`、`live_agent_reads_without_sql` |
 
 ## 6. 实施状态
 
 | 内容 | 需求 | 状态 |
 | --- | --- | --- |
-| Redis | B24 | 完成，在 Redis 7.4 和 Valkey 8.1 上通过 |
-| MongoDB | B25 | 完成，在 MongoDB 8.0 上通过 |
+| Redis | B24 | 完成，在 Redis 7.4（单机、Cluster、Sentinel）和 Valkey 8.1 上通过 |
+| MongoDB | B25 | 完成，在 MongoDB 8.0（单机、副本集）上通过 |
 
-不提供：写入、RedisJSON 等模块的命令。MongoDB 的图表可以查看数据，但不能在图表工具中打开，因为该工具只接受 SQL。没有验证：Cluster、Sentinel、分片集群、兼容 MongoDB 的其他产品，以及真实模型的效果。
+不提供：写入、RedisJSON 等模块的命令。MongoDB 的图表可以查看数据，但不能在图表工具中打开，因为该工具只接受 SQL。没有验证：MongoDB 分片集群、兼容 MongoDB 的其他产品，以及真实模型的效果。
