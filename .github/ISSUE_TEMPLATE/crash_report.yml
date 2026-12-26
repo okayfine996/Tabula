@@ -1,0 +1,50 @@
+name: Crash Report
+description: Report a crash or unexpected exit in Tabula
+title: "[Crash]: "
+labels: ["bug", "crash"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a crash! Tabula keeps crash reports local and never uploads them automatically.
+        **Review the report before submitting and do not include database credentials or sensitive data.**
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - macOS (Apple Silicon)
+        - macOS (Intel)
+        - Windows (x64)
+        - Windows (ARM64)
+        - Linux (x64)
+        - Linux (ARM64)
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Tabula Version / Commit
+      description: Pre-filled by Settings → About → Report on GitHub…
+      placeholder: "e.g. 0.1.0 (8f2a91c3e)"
+    validations:
+      required: true
+  - type: input
+    id: fingerprint
+    attributes:
+      label: Crash Fingerprint
+      description: 8-character identifier used to group duplicate crash reports.
+      placeholder: "e.g. a1b2c3d4"
+  - type: textarea
+    id: what_happened
+    attributes:
+      label: What were you doing?
+      description: Optional — briefly describe what you were doing right before Tabula closed.
+  - type: textarea
+    id: report
+    attributes:
+      label: Sanitized Crash Report
+      description: >-
+        Pre-filled automatically when small enough, or copied to your clipboard (press Ctrl+V / Cmd+V here).
+    validations:
+      required: true

@@ -102,6 +102,16 @@ impl Workspace {
         if !self.permit_session_change(cx) {
             return false;
         }
+        if let Some(active) = &self.active {
+            crate::diagnostics::record_breadcrumb(
+                crate::diagnostics::BreadcrumbKind::EngineAction(
+                    crate::diagnostics::EngineSlug::from_engine_name(
+                        active.config.kind.info().name,
+                    ),
+                    crate::diagnostics::EngineOp::Disconnect,
+                ),
+            );
+        }
         self.close_connection(cx)
     }
 
@@ -156,6 +166,10 @@ impl Workspace {
         if !self.permit_session_change(cx) {
             return;
         }
+        crate::diagnostics::record_breadcrumb(crate::diagnostics::BreadcrumbKind::EngineAction(
+            crate::diagnostics::EngineSlug::from_engine_name(config.kind.info().name),
+            crate::diagnostics::EngineOp::Connect,
+        ));
         if config.kind.info().has_login() && config.prompt_password && password.is_none() {
             self.prompt_login(config, false, false, cx);
             return;

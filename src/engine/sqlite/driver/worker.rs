@@ -41,6 +41,7 @@ impl Worker {
             .name("tabula-sqlite".into())
             .spawn(move || {
                 while let Some(command) = receiver.blocking_recv() {
+                    let _recoverable = crate::diagnostics::EnterRecoverable::new();
                     if catch_unwind(AssertUnwindSafe(|| command(&mut db))).is_err() {
                         // Never reuse a connection if an operation unwound. Closing
                         // the channel releases any other callers with a reconnect error.

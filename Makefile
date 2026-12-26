@@ -106,7 +106,11 @@ release: check-version
 	@cargo release tag --execute
 	@cargo release push --execute
 
+# Resolves ASLR-independent offsets in a Format 2 crash report using separated release symbols.
+symbolicate:
+	@python3 -I scripts/symbolicate.py --report "$(REPORT)" $(if $(SYMBOLS),--symbols "$(SYMBOLS)")
+
 update-submodule:
 	@git submodule update --init --recursive --remote
 
-.PHONY: build build-cranelift check fmt lint test test-docker test-docker-redis test-docker-secure audit ci doc-backend check-agent-sync check-workflows licenses check-version package changelog site release update-submodule
+.PHONY: build build-cranelift check fmt lint test test-docker test-docker-redis test-docker-secure audit ci doc-backend check-agent-sync check-workflows licenses check-version package changelog site release symbolicate update-submodule

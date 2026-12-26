@@ -136,9 +136,96 @@ jobs:
         env:
           TABULA_COMMIT: ${{ github.sha }}
           MACOSX_DEPLOYMENT_TARGET: "11.0"
+          RUSTFLAGS: "-C force-frame-pointers=yes --remap-path-prefix=${{ github.workspace }}=tabula"
+          CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO: ${{ runner.os == 'macOS' && 'packed' || '' }}
         run: cargo build --locked --release
       - name: List third-party licenses
         run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} -I scripts/third-party-licenses.py target/licenses/THIRD-PARTY-LICENSES.txt
+      - name: Split and strip debug symbols
+        shell: bash
+        env:
+          ARTIFACT: ${{ matrix.artifact }}
+          RUNNER_OS_NAME: ${{ runner.os }}
+        run: |
+          set -euo pipefail
+          version="$(${{ runner.os == 'Windows' && 'python' || 'python3' }} - <<'PY'
+          import re
+          from pathlib import Path
+          text = Path("Cargo.toml").read_text(encoding="utf-8")
+          m = re.search(r'^version\s*=\s*"([^"]+)"', text, re.MULTILINE)
+          if not m:
+              raise SystemExit("version not found in Cargo.toml")
+          print(m.group(1))
+          PY
+          )"
+          mkdir -p release-symbols
+          case "$RUNNER_OS_NAME" in
+            macOS)
+              bin="target/release/tabula"
+              dsym="target/release/tabula.dSYM"
+              if [ ! -d "$dsym" ]; then
+                echo "Expected packed dSYM at $dsym" >&2
+                exit 1
+              fi
+              tar -czf "release-symbols/tabula-symbols-${version}-${ARTIFACT}.tar.gz" -C target/release tabula.dSYM
+              strip -x "$bin"
+              otool_out="$(otool -l "$bin")"
+              if [[ "$otool_out" == *"__DWARF"* ]]; then
+                echo "Stripped macOS binary still contains __DWARF segment" >&2
+                exit 1
+              fi
+              bin_uuid="$(dwarfdump --uuid "$bin" | awk 'NR==1 {u=$2} END {print u}')"
+              dsym_uuid="$(dwarfdump --uuid "$dsym" | awk 'NR==1 {u=$2} END {print u}')"
+              if [ -z "$bin_uuid" ] || [ "$bin_uuid" != "$dsym_uuid" ]; then
+                echo "macOS UUID mismatch: binary=$bin_uuid dSYM=$dsym_uuid" >&2
+                exit 1
+              fi
+              ;;
+            Linux)
+              bin="target/release/tabula"
+              dbg="target/release/tabula.debug"
+              objcopy --only-keep-debug --compress-debug-sections=zlib "$bin" "$dbg"
+              objcopy --strip-all "$bin"
+              sections="$(readelf -SW "$bin")"
+              if [[ "$sections" != *".note.gnu.build-id"* ]]; then
+                echo "Stripped Linux binary is missing .note.gnu.build-id" >&2
+                exit 1
+              fi
+              if [[ "$sections" == *".debug_info"* || "$sections" == *".debug_line"* ]]; then
+                echo "Stripped Linux binary still contains debug sections" >&2
+                exit 1
+              fi
+              bin_id="$(readelf -n "$bin" | awk '/Build ID:/ && !id {id=$3} END {print id}')"
+              dbg_id="$(readelf -n "$dbg" 2>/dev/null | awk '/Build ID:/ && !id {id=$3} END {print id}')"
+              if [ -z "$bin_id" ] || [ "$bin_id" != "$dbg_id" ]; then
+                echo "Linux Build ID mismatch: binary=$bin_id debug=$dbg_id" >&2
+                exit 1
+              fi
+              tar -czf "release-symbols/tabula-symbols-${version}-${ARTIFACT}.tar.gz" -C target/release tabula.debug
+              rm -f "$dbg"
+              ;;
+            Windows)
+              pdb="target/release/tabula.pdb"
+              if [ ! -f "$pdb" ]; then
+                echo "Expected Windows PDB at $pdb" >&2
+                exit 1
+              fi
+              python - "$pdb" "release-symbols/tabula-symbols-${version}-${ARTIFACT}.zip" <<'PY'
+          import sys
+          import zipfile
+          from pathlib import Path
+          pdb = Path(sys.argv[1])
+          out = Path(sys.argv[2])
+          with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+              zf.write(pdb, arcname=pdb.name)
+          PY
+              rm -f "$pdb"
+              ;;
+            *)
+              echo "Unsupported runner OS: $RUNNER_OS_NAME" >&2
+              exit 1
+              ;;
+          esac
       - name: Cache cargo-packager
         uses: actions/cache@v5
         with:
@@ -327,6 +414,11 @@ jobs:
               exit 1
             fi
           fi
+          pdbs=(dist/*.pdb)
+          if (( ${#pdbs[@]} != 0 )); then
+            echo "PDB files must not be shipped inside dist/: ${pdbs[*]}" >&2
+            exit 1
+          fi
       - uses: actions/upload-artifact@v7
         with:
           name: tabula-${{ matrix.artifact }}
@@ -338,6 +430,11 @@ jobs:
             dist/*.deb
             dist/*.tar.gz
             dist/PKGBUILD-*
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        with:
+          name: symbols-${{ matrix.artifact }}
+          path: release-symbols/tabula-symbols-*
           if-no-files-found: error
 
   release:
@@ -354,6 +451,11 @@ jobs:
         with:
           pattern: tabula-*
           path: release-assets
+          merge-multiple: true
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: symbols-*
+          path: release-symbols
           merge-multiple: true
       - name: Verify all 6 platform assets exist
         shell: bash
@@ -387,13 +489,46 @@ jobs:
             ls -la
             exit 1
           fi
-      - name: Write checksums
-        working-directory: release-assets
+      - name: Verify all 6 symbol archives exist
+        shell: bash
         run: |
-          find . -maxdepth 1 -type f \( -name '*.dmg' -o -name '*.msi' -o -name '*-setup.exe' \
-            -o -name '*.AppImage' -o -name '*.deb' -o -name '*.tar.gz' \) -printf '%f\n' \
-            | sort | xargs -r -d '\n' sha256sum > SHA256SUMS.txt
-          cat SHA256SUMS.txt
+          cd release-symbols
+          shopt -s nullglob
+          required=(
+            "tabula-symbols-*-macos-arm64.tar.gz"
+            "tabula-symbols-*-macos-x64.tar.gz"
+            "tabula-symbols-*-windows-x64.zip"
+            "tabula-symbols-*-windows-arm64.zip"
+            "tabula-symbols-*-linux-x64.tar.gz"
+            "tabula-symbols-*-linux-arm64.tar.gz"
+          )
+          missing=0
+          for pattern in "${required[@]}"; do
+            if ! compgen -G "$pattern" >/dev/null; then
+              echo "::error::Missing symbol archive matching $pattern"
+              missing=1
+            fi
+          done
+          if (( missing != 0 )); then
+            echo "Found symbol archives:"
+            ls -la
+            exit 1
+          fi
+      - name: Write checksums
+        run: |
+          (
+            cd release-assets
+            find . -maxdepth 1 -type f \( -name '*.dmg' -o -name '*.msi' -o -name '*-setup.exe' \
+              -o -name '*.AppImage' -o -name '*.deb' -o -name '*.tar.gz' \) -printf '%f\n' \
+              | sort | xargs -r -d '\n' sha256sum > SHA256SUMS.txt
+            cat SHA256SUMS.txt
+          )
+          (
+            cd release-symbols
+            find . -maxdepth 1 -type f \( -name 'tabula-symbols-*.tar.gz' -o -name 'tabula-symbols-*.zip' \) -printf '%f\n' \
+              | sort | xargs -r -d '\n' sha256sum > SYMBOLS-SHA256SUMS.txt
+            cat SYMBOLS-SHA256SUMS.txt
+          )
       - name: Extract release notes from CHANGELOG.md
         shell: bash
         env:
@@ -427,6 +562,9 @@ jobs:
             release-assets/*.tar.gz
             release-assets/PKGBUILD-*
             release-assets/SHA256SUMS.txt
+            release-symbols/tabula-symbols-*.tar.gz
+            release-symbols/tabula-symbols-*.zip
+            release-symbols/SYMBOLS-SHA256SUMS.txt
           body_path: release-notes.md
           draft: true
           prerelease: ${{ contains(github.ref_name, '-') }}

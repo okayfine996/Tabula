@@ -29,6 +29,13 @@ impl Workspace {
         if page == 4 {
             self.refresh_plugin_catalog(cx);
         }
+        crate::diagnostics::record_breadcrumb(crate::diagnostics::BreadcrumbKind::ViewChanged(
+            if page == about::PAGE {
+                crate::diagnostics::ViewArea::About
+            } else {
+                crate::diagnostics::ViewArea::Settings
+            },
+        ));
         self.overlay_feedback = None;
         if let Some(handle) = &self.workspace_focus {
             w.focus(handle, cx);

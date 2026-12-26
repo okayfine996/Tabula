@@ -705,7 +705,29 @@ async fn test_should_keep_pinned_columns_still_while_the_others_scroll(cx: &mut 
 async fn test_should_explain_a_crash_until_the_user_dismisses_it(cx: &mut TestAppContext) {
     with_cities(cx, |app, cx| {
         let name = "crash-20260101-000000000.txt".to_owned();
-        crate::local_file::write_atomic(&crate::diagnostics::folder()?.join(&name), b"")?;
+        let sample = "\
+Tabula Crash Report
+Format: 2
+Kind: native
+Fingerprint: deadbeef
+Version: 0.1.0
+Target: x86_64-unknown-linux-gnu
+Build: debug
+Locale: en-US
+Mode: gui
+Time: 2026-01-01T00:00:00Z
+Uptime: 12s
+Thread: main
+Reason: SIGSEGV
+Location: unknown
+
+Breadcrumbs:
+  +0001.0s app:start
+";
+        crate::local_file::write_atomic(
+            &crate::diagnostics::folder()?.join(&name),
+            sample.as_bytes(),
+        )?;
         app.act(cx, |window, cx| {
             app.workspace
                 .update(cx, |s, cx| s.show_crash(name.clone(), window, cx));
@@ -713,6 +735,26 @@ async fn test_should_explain_a_crash_until_the_user_dismisses_it(cx: &mut TestAp
         // The notice slides in, and the click needs its final position.
         cx.executor().advance_clock(Duration::from_secs(1));
         app.click("crash-details", cx)?;
+        app.wait("the preview loads", cx, |window, _| {
+            window.try_find("crash-preview").is_some()
+                && window
+                    .try_find("crash-copy")
+                    .is_some_and(|el| el.disabled() != Some(true))
+                && window
+                    .try_find("crash-report-github")
+                    .is_some_and(|el| el.disabled() != Some(true))
+        })?;
+        app.act(cx, |window, _| {
+            assert!(window.try_find("crash-report-github").is_some());
+            assert!(window.try_find("crash-copy").is_some());
+            assert!(window.try_find("crash-folder").is_some());
+            assert!(window.try_find("crash-dismiss").is_some());
+        })?;
+        app.click("crash-copy", cx)?;
+        let copied = app.act(cx, |_, cx| {
+            cx.read_from_clipboard().and_then(|item| item.text())
+        })?;
+        assert!(copied.as_deref().is_some_and(|t| t.contains("Format: 2")));
         app.click("crash-dismiss", cx)?;
         app.wait("the report is marked", cx, |_, _| {
             matches!(crate::diagnostics::unseen_crash(), Ok(None))

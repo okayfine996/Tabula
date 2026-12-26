@@ -80,9 +80,16 @@ zeroize = "1"
 secrecy = "0.10.3"
 typed-builder = "0.24"
 validator = { version = "0.21", features = ["derive"] }
+backtrace = "0.3"
 
 [dev-dependencies]
 gpui-kit = { version = "1.1", features = ["test-support"] }
+
+[target.'cfg(not(all(target_os = "windows", target_arch = "aarch64")))'.dependencies]
+crash-handler = "0.8.1"
+minidump = "0.28"
+minidump-unwind = "0.28"
+minidumper = "0.11"
 
 [target.'cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))'.dependencies]
 heap-release = { package = "dreamer-platform", version = "=0.26.0" }
@@ -93,11 +100,20 @@ objc2 = "0.6"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSControl", "NSDockTile", "NSImage", "NSImageView", "NSResponder", "NSView"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSBundle", "NSData", "NSString"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(all(target_os = "windows", not(target_arch = "aarch64")))'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading"] }
+
 [target.'cfg(windows)'.dependencies]
 odbc-api = { version = "30.1", default-features = false, features = ["odbc_version_3_80"] }
 
 [target.'cfg(not(windows))'.dependencies]
 odbc-api = { version = "30.1", default-features = false, features = ["odbc_version_3_80", "vendored-unix-odbc"] }
+
+[profile.release]
+debug = "line-tables-only"
 
 [patch.crates-io]
 # The upstream 0.15.0 manifest enables the removed rsa 0.10 `sha2` feature.
@@ -110,7 +126,7 @@ mongodb = { path = "vendor/mongodb" }
 sqlx-postgres = { path = "vendor/sqlx-postgres" }
 
 [lints.rust]
-unsafe_code = "forbid"
+unsafe_code = "deny"
 missing_docs = "warn"
 missing_debug_implementations = "warn"
 rust_2024_compatibility = { level = "warn", priority = -1 }
