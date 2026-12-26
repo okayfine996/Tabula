@@ -33,10 +33,10 @@
 
 ## 发现
 
-1. **两个适配器都支持 MCP-over-ACP**，初始化时声明 `mcpCapabilities.acp`。工具请求回到 Tabula 进程，不需要开放端口，也不用把数据库信息交给子进程。但它在协议的 Rust 类型中仍标为 **UNSTABLE**，可能改动。
+1. **两个适配器都支持 MCP-over-ACP**，初始化时声明 `mcpCapabilities.acp`。工具请求回到 Tabula 进程，不用把数据库信息交给子进程。适配器内部会在 `127.0.0.1` 开一个带令牌的随机端口。但它在协议的 Rust 类型中仍标为 **UNSTABLE**，可能改动。
 2. **ACP 不能禁止 Agent 自带的工具。** 关闭的方法由各适配器自己决定：
    - Claude：新建会话时传 `_meta.claudeCode.options.tools: []`。它默认还会读取用户、项目和本地设置（`settingSources`），其中可能有钩子和其他 MCP 服务，也要关闭。
-   - Codex：用 `CODEX_CONFIG` 关闭 shell 和联网搜索，`INITIAL_AGENT_MODE` 设为 `read-only`。用户配置中的其他 MCP 服务仍会加载，也要逐个关闭。
+   - Codex：用 `CODEX_CONFIG` 关闭 shell 和联网搜索，`INITIAL_AGENT_MODE` 设为 `read-only`。实测这样仍留有改文件的工具，见验证结果。用户配置中的其他 MCP 服务仍会加载，也要逐个关闭。
 3. 因此**不能接受任意 ACP Agent**。只有测试过的适配器和版本才能保证自带工具已关闭。
 4. **安装**：npm 版需要 Node.js。两个项目都能构建独立可执行文件，Claude 适配器随每次发布提供。两者都能使用用户已经安装的 CLI（`CLAUDE_CODE_EXECUTABLE`、`CODEX_PATH`），有最低版本要求。
 5. **协议版本**：适配器同时支持 v1 和 v2，v2 仍是预览版。
@@ -58,11 +58,6 @@ Anthropic 的[法律与合规页](https://code.claude.com/docs/en/legal-and-comp
 - 不在 Tabula 中提供 Claude.ai 登录，不读取或保存任何登录凭据。
 - 协议使用 v1。MCP-over-ACP 变动时，退路是只属于本次会话的本地 MCP 子进程。
 
-## 待验证
+## 验证结果
 
-`spike-acp-runtime.md`：
-
-- 关闭自带工具、钩子和其他 MCP 服务后，两个适配器是否真的只能使用 Tabula 的工具
-- 用户确认需要几分钟时，工具调用会不会超时
-- 停止对话时，正在等待的工具调用如何结束
-- Rust SDK 与现有 Tokio 运行时和依赖策略是否合适
+见 [`spike-acp-runtime.md`](spike-acp-runtime.md)：两个适配器都能限制为只用 Tabula 的工具，Codex 除功能开关外还要自定义模型目录。
