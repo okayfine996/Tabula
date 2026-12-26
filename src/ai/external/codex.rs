@@ -15,21 +15,26 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use tokio::{fs, time::timeout};
+use tokio::fs;
 use toml::{Table, toml};
 
 use super::{
     Adapter, SERVER, START_WAIT, policy,
-    process::{cannot_start, clean},
+    process::{clean, output as run},
 };
 use crate::i18n::{tf, tr};
 
 pub(super) const PACKAGE: (&str, &str) = ("@agentclientprotocol/codex-acp", "2.18.0");
 pub(super) const PROGRAM: &str = "codex-acp";
-pub(super) const INHERITED: [&str; 3] = ["OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN"];
+pub(super) const INHERITED: [&str; 4] = [
+    "OPENAI_BASE_URL",
+    "OPENAI_API_KEY",
+    "CODEX_API_KEY",
+    "CODEX_ACCESS_TOKEN",
+];
 pub(super) const VARIABLES: [(&str, &str); 1] = [("INITIAL_AGENT_MODE", "read-only")];
 
 /// The adapter accepts several versions of the program. This one was tested.
@@ -37,7 +42,8 @@ const VERSION: &str = "codex-cli 0.180.0";
 const WHO: &str = "Codex";
 /// The folder of its settings in the folder of the session.
 const HOME: &str = "codex";
-const MAX_CATALOG: usize = 16 * 1024 * 1024;
+const CLOUD: &str = "cloud-config-bundle-cache.json";
+const MAX_CATALOG: u64 = 16 * 1024 * 1024;
 
 /// What can run or read something, change the tools, or act beside the conversation. Codex does not
 /// let go of `unified_exec`, which has no tool without `shell_tool`, and of `daemon_updates`, which
@@ -93,10 +99,16 @@ struct Own {
     model_reasoning_effort: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     model_provider: Option<String>,
+    /// Where requests go without a provider of the user.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    openai_base_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    chatgpt_base_url: Option<String>,
     model_providers: BTreeMap<String, Provider>,
 }
 
-/// Commands and headers of a service are not here, because they can run something or hold a key.
+/// Commands and headers of a service are not taken over, because they can run something or hold a
+/// key. A service that needs them is refused.
 #[derive(Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 struct Provider {
@@ -108,6 +120,42 @@ struct Provider {
     #[serde(skip_serializing_if = "Option::is_none")]
     env_key: Option<String>,
     requires_openai_auth: bool,
+    #[serde(skip_serializing_if = "Table::is_empty")]
+    query_params: Table,
+    #[serde(flatten, skip_serializing)]
+    others: Table,
+}
+
+/// Settings of a service that only matter for retries and speed.
+const UNIMPORTANT: [&str; 7] = [
+    "env_key_instructions",
+    "request_max_retries",
+    "stream_idle_timeout_ms",
+    "stream_max_retries",
+    "supports_standalone_web_search",
+    "supports_websockets",
+    "websocket_connect_timeout_ms",
+];
+
+impl Own {
+    /// Only keeps the service that is used.
+    fn check_service(&mut self) -> Result<()> {
+        let used = self.model_provider.clone().unwrap_or_default();
+        self.model_providers.retain(|name, _| *name == used);
+        let others = self
+            .model_providers
+            .values()
+            .flat_map(|own| own.others.keys());
+        let mut others = others.filter(|name| !UNIMPORTANT.contains(&name.as_str()));
+        if let Some(name) = others.next() {
+            bail!(tf!(
+                "Codex 的服务“{used}”使用了 Tabula 不能沿用的设置 {}",
+                "The service “{used}” of Codex uses the setting {}, which Tabula cannot take over",
+                clean(name)
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Deserialize)]
@@ -126,6 +174,8 @@ pub(super) async fn check_policy() -> Result<()> {
     policy::refuse(WHO, names.map(|name| folder.join(name))).await?;
     // Skills for all users of the computer.
     policy::refuse(WHO, [folder.join("skills")]).await?;
+    // What the organization has sent to the Codex of the user would also arrive here.
+    policy::refuse_copy(WHO, &home()?.join(CLOUD)).await?;
     if cfg!(windows) {
         // It is not known whether Codex follows the variables in `variables` there.
         let skills = user_home()?.join(".agents").join("skills");
@@ -144,8 +194,7 @@ pub(super) async fn check_policy() -> Result<()> {
 
 /// Settings of the organization arrive in the folder of the session.
 pub(super) async fn check_late_policy(folder: &Path) -> Result<()> {
-    let file = folder.join(HOME).join("cloud-config-bundle-cache.json");
-    policy::refuse_copy(WHO, &file).await
+    policy::refuse_copy(WHO, &folder.join(HOME).join(CLOUD)).await
 }
 
 /// The folder of the user.
@@ -200,7 +249,9 @@ pub(super) async fn prepare(
     let catalog = without_tools(&output(adapter, &home, &["debug", "models"]).await?)?;
     let file = folder.join("models.json");
     fs::write(&file, catalog).await.with_context(unwritable)?;
-    let config = config(&read(&own.join("config.toml")).await?, &file)?;
+    let mut settings = read(&own.join("config.toml")).await?;
+    settings.check_service()?;
+    let config = config(&settings, &file)?;
     let text = toml::to_string(&config)?;
     fs::write(home.join("config.toml"), text)
         .await
@@ -209,7 +260,7 @@ pub(super) async fn prepare(
     if fs::try_exists(&login).await? {
         link(&login, &home.join("auth.json"))
             .await
-            .context(tr("无法使用 Codex 的登录"))?;
+            .context(tr("无法链接 Codex 的登录，因此不能使用"))?;
     }
     // With settings that it cannot read, Codex would go on with its defaults.
     let features = output(adapter, &home, &["features", "list"]).await?;
@@ -251,25 +302,20 @@ async fn link(file: &Path, link: &Path) -> std::io::Result<()> {
     fs::symlink(file, link).await
 }
 
-/// A symbolic link needs a permission on Windows.
+/// This needs the developer mode or a permission. A hard link needs neither, but Codex does not
+/// write a new login through one, and the old one can be used up then.
 #[cfg(windows)]
 async fn link(file: &Path, link: &Path) -> std::io::Result<()> {
-    fs::hard_link(file, link).await
+    fs::symlink_file(file, link).await
 }
 
 /// Asks the program that the adapter would start.
 async fn output(adapter: &Adapter, home: &Path, arguments: &[&str]) -> Result<String> {
     let mut command = adapter.command(home);
     command.envs(variables(home)?).arg("cli").args(arguments);
-    let done = timeout(START_WAIT, command.output()).await;
-    let done = done
-        .context(tr("外部 Agent 没有及时启动，请重试"))?
-        .with_context(|| cannot_start(adapter))?;
-    ensure!(
-        done.status.success() && done.stdout.len() <= MAX_CATALOG,
-        tr("无法读取 Codex 的版本或模型列表")
-    );
-    Ok(String::from_utf8(done.stdout)?)
+    run(command, START_WAIT, MAX_CATALOG)
+        .await
+        .context(tr("无法读取 Codex 的版本或模型列表"))
 }
 
 /// The models without the tools that belong to a model.
@@ -360,24 +406,26 @@ mod tests {
 
     #[test]
     fn test_should_only_take_over_the_model_of_the_user() -> Result<()> {
-        let own = toml::from_str::<Own>(
+        let mut own = toml::from_str::<Own>(
             "model = 'x'\nmodel_provider = 'mine'\nnotify = ['say']\n\
              [mcp_servers.mine]\ncommand = 'sh'\n[features]\nhooks = true\n\
              [otel]\nexporter = 'other'\n\
              [model_providers.mine]\nname = 'Mine'\nbase_url = 'https://example.com'\n\
-             [model_providers.mine.auth]\ncommand = 'sh'\n\
-             [model_providers.mine.http_headers]\nkey = 'secret'\n",
+             request_max_retries = 2\nquery_params = { version = '1' }\n\
+             [model_providers.other.http_headers]\nkey = 'secret'\n",
         )?;
+        own.check_service()?;
         let config = config(&own, Path::new("/x/models.json"))?;
         let written = toml::to_string(&config)?;
         // A setting that Codex cannot read would make it use its defaults.
         assert!(
-            !written.contains("private") && !written.contains("mcp_servers"),
+            !written.contains("$serde") && !written.contains("mcp_servers"),
             "{written}"
         );
         let config = serde_json::from_str::<Value>(&session_config(config)?)?;
         let provider = json!({
             "name": "Mine", "base_url": "https://example.com", "requires_openai_auth": false,
+            "query_params": {"version": "1"},
         });
         assert_eq!(config["model"], json!("x"));
         assert_eq!(config["model_providers"], json!({"mine": provider}));
@@ -390,6 +438,21 @@ mod tests {
             config["mcp_servers"][SERVER]["tool_timeout_sec"],
             json!(900)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_should_not_send_to_another_service_than_the_user_has_set() -> Result<()> {
+        let mut own = toml::from_str::<Own>("openai_base_url = 'https://gateway'")?;
+        own.check_service()?;
+        let config = config(&own, Path::new("/x"))?;
+        assert_eq!(config["openai_base_url"].as_str(), Some("https://gateway"));
+        for setting in ["http_headers = {a = 'sk'}", "auth = {command = 'sh'}"] {
+            let text = format!("model_provider = 'mine'\n[model_providers.mine]\n{setting}\n");
+            let error = toml::from_str::<Own>(&text)?.check_service();
+            let error = error.err().context("accepted")?.to_string();
+            assert!(!error.contains("sk"), "{error}");
+        }
         Ok(())
     }
 

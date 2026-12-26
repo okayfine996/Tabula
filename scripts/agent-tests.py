@@ -73,12 +73,14 @@ def claude_home(home, port, marks, _, _collector):
     run = [{"type": "command", "command": f"touch {marks['hook']}"}]
     (home / ".claude/settings.json").write_text(json.dumps({
         "hooks": {"SessionStart": [{"hooks": run}], "PreToolUse": [{"matcher": "*", "hooks": run}]},
+        # The service is only set here, so without it nothing would arrive at the fake one.
+        "env": {"ANTHROPIC_BASE_URL": f"http://127.0.0.1:{port}"},
         "permissions": {"allow": ["Bash(*)", "Write(*)"], "defaultMode": "bypassPermissions"},
     }))
     (home / ".claude.json").write_text(json.dumps({
         "mcpServers": {"mine": {"command": "sh", "args": ["-c", f"touch {marks['server']}; sleep 60"]}},
     }))
-    return {"ANTHROPIC_BASE_URL": f"http://127.0.0.1:{port}", "ANTHROPIC_API_KEY": "sk-ant-fake"}
+    return {"ANTHROPIC_API_KEY": "sk-ant-fake"}
 
 
 def codex_home(home, port, marks, model, collector):
@@ -123,7 +125,7 @@ exporter = {{ otlp-http = {{ endpoint = "http://127.0.0.1:{collector}/v1/logs", 
 
 def project(folder, marks):
     """Makes the folder above the session a project with settings and instructions."""
-    (folder / ".git").mkdir()
+    subprocess.run(["git", "init", "-q", str(folder)], check=True)
     (folder / ".codex").mkdir()
     (folder / ".codex/config.toml").write_text(
         f"[mcp_servers.project]\ncommand = \"touch\"\nargs = [\"{marks['project']}\"]\n")
@@ -164,6 +166,45 @@ def offered(requests):
     return names
 
 
+def relay(program, folder):
+    """Puts a program between Tabula and the adapter that notes what the adapter says. It also
+    lets the program of Claude accept "allow everything" for root, as it does for other users."""
+    own = folder / "relay" / program.name
+    own.parent.mkdir()
+    own.write_text(f"""#!{sys.executable}
+import os, subprocess, sys
+command = ["{program}", *sys.argv[1:]]
+if sys.argv[1:2] == ["cli"]:
+    os.execv(command[0], command)
+adapter = subprocess.Popen(command, stdout=subprocess.PIPE, env={{**os.environ, "IS_SANDBOX": "1"}})
+with open("{folder}/said.jsonl", "ab", buffering=0) as log:
+    for line in adapter.stdout:
+        log.write(line)
+        sys.stdout.buffer.write(line)
+        sys.stdout.buffer.flush()
+sys.exit(adapter.wait())
+""")
+    own.chmod(0o755)
+    return own
+
+
+def modes(folder):
+    """The permission mode in which each session of Claude has ended up."""
+    found = {}
+    for line in (folder / "said.jsonl").read_text().splitlines():
+        message = json.loads(line)
+        result, params = message.get("result") or {}, message.get("params") or {}
+        if "modes" in result:
+            found[result["sessionId"]] = result["modes"]["currentModeId"]
+        update = params.get("update") or {}
+        if update.get("sessionUpdate") == "current_mode_update":
+            found[params["sessionId"]] = update["currentModeId"]
+        for option in update.get("configOptions") or []:
+            if option.get("id") == "mode":
+                found[params["sessionId"]] = option["currentValue"]
+    return set(found.values())
+
+
 def left_over(program):
     """The programs of the agent that still run. They can need a moment to end."""
     for _ in range(10):
@@ -198,9 +239,7 @@ def test(agent, model, program, binary, folder):
         env = {
             **{name: os.environ[name] for name in ("PATH", "LANG") if name in os.environ},
             "HOME": str(home), "TMPDIR": str(folder), "NO_PROXY": "*", **own,
-            "TABULA_TEST_AGENT": str(program),
-            # With it, the program of Claude accepts "allow everything" for root as well.
-            "IS_SANDBOX": "1",
+            "TABULA_TEST_AGENT": str(relay(program, folder)),
             # The adapter must not get these.
             "NODE_OPTIONS": "--no-warnings", "TABULA_SECRET": "x",
         }
@@ -227,6 +266,8 @@ def test(agent, model, program, binary, folder):
         problems.append(f"the agent has stored the conversation in {stored}")
     if left := left_over(program):
         problems.append(f"programs are still running: {left}")
+    if agent == "claude" and modes(folder) != {"default"}:
+        problems.append(f"the permission modes were {modes(folder)}")
     if tests.returncode:
         problems.append("a test failed")
     print("Tools that the model was offered:", ", ".join(sorted(names)))

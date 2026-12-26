@@ -438,7 +438,12 @@ impl Agent {
             self.chosen = None;
             let text =
                 tr("所选的模型或 Agent 已从设置中移除，接下来的问题会发送给输入框旁显示的那一个");
-            self.fail(text.to_owned(), cx);
+            // A question that runs goes on as it began.
+            if matches!(self.phase, Phase::Idle) {
+                self.problem = Some(text.to_owned());
+            } else {
+                self.push(Entry::Notice(text.into()), cx);
+            }
         }
     }
 
@@ -575,6 +580,10 @@ impl Agent {
     }
 
     fn begin(&mut self, text: String, target: Goal, w: &mut Window, cx: &mut Context<Self>) {
+        // A new model configuration must not take a conversation away from an agent.
+        if let Goal::External(kind, _) = &target {
+            self.chosen = Some(Recipient::External(*kind));
+        }
         let stop = CancellationToken::new();
         let typed = self.input.read(cx).content();
         let references = self.mentions.references(&typed);
@@ -920,6 +929,12 @@ impl Agent {
 impl Agent {
     pub(super) fn typed(&self, cx: &App) -> String {
         self.input.read(cx).value().to_string()
+    }
+
+    /// The same as a choice in the menu.
+    pub(super) fn choose_first_model(&mut self) {
+        let first = self.models.profiles().first();
+        self.chosen = first.map(|profile| Recipient::Profile(profile.id.clone()));
     }
 
     pub(super) fn marks(&self, cx: &App) -> Vec<String> {

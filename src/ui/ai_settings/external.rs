@@ -52,6 +52,9 @@ impl AiPanel {
             let _ = this.update_in(cx, |s, w, cx| {
                 s.external.checking = None;
                 match checked {
+                    Ok(()) if s.writing => {
+                        s.external.problem = Some(tr("正在保存其他设置，请重试").to_owned());
+                    }
                     Ok(()) => {
                         let agent = ExternalAgent { path };
                         s.write(move || ai::set_external(kind, Some(agent)), w, cx);
@@ -105,14 +108,18 @@ impl AiPanel {
                             on,
                         )
                         .test_support()
-                        .when(is_locked, |chip| chip.opacity(0.5))
-                        .on_click(cx.listener(move |s, _, w, cx| {
-                            if on {
-                                s.write(move || ai::set_external(kind, None), w, cx);
-                            } else {
-                                s.turn_on(kind, None, w, cx);
+                        .map(|chip| {
+                            if is_locked {
+                                return chip.opacity(0.5);
                             }
-                        })),
+                            chip.on_click(cx.listener(move |s, _, w, cx| {
+                                if on {
+                                    s.write(move || ai::set_external(kind, None), w, cx);
+                                } else {
+                                    s.turn_on(kind, None, w, cx);
+                                }
+                            }))
+                        }),
                     )
                     .child(div().flex_1())
                     .child(

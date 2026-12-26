@@ -173,7 +173,11 @@ impl Kind {
     ) -> Result<Vec<(&'static str, OsString)>> {
         match self {
             // On Linux, it would leave a folder for every question behind.
-            Self::Claude => Ok(vec![("XDG_CACHE_HOME", folder.join("cache").into())]),
+            Self::Claude => {
+                let mut variables = claude::service().await?;
+                variables.push(("XDG_CACHE_HOME", folder.join("cache").into()));
+                Ok(variables)
+            }
             Self::Codex => codex::prepare(adapter, folder).await,
         }
     }
@@ -395,6 +399,9 @@ async fn talk(
         )
         .on_receive_request(
             async move |request: MessageMcpRequest, responder, cx: ConnectionTo<Agent>| {
+                if !tools.meter.request() {
+                    return responder.respond_with_error(ProtocolError::request_cancelled());
+                }
                 let (tools, withdrawn) = (tools.clone(), responder.cancellation());
                 let notes = cx.clone();
                 // A call can wait for the user, while other messages arrive.
@@ -419,14 +426,16 @@ async fn talk(
     };
     let result = tokio::select! {
         biased;
-        () = meter.full.cancelled() => Ok(Ended::from(Finish::Limit)),
-        result = connection => match result {
-            Ok(result) => result,
-            Err(error) => Err(running.explain(&error)),
-        },
-        () = overdue => Ok(Ended::from(Finish::Stopped)),
+        () = meter.full.cancelled() => Ok(Ok(Ended::from(Finish::Limit))),
+        result = connection => result,
+        error = running.crash() => Ok(Err(error)),
+        () = overdue => Ok(Ok(Ended::from(Finish::Stopped))),
     };
-    running.end().await;
+    let result = result.unwrap_or_else(|error| Err(running.explain(&error)));
+    // An agent that has sent too much gets no time to end by itself.
+    if !meter.full.is_cancelled() {
+        running.end().await;
+    }
     result
 }
 
@@ -488,9 +497,7 @@ async fn session(
     let cut = tokio::select! {
         end = &mut answer => return Ok(Ok(Ended::from(&end?))),
         () = stop.cancelled() => Finish::Stopped,
-        () = meter.silence() => {
-            Finish::Interrupted(tr("外部 Agent 超过 5 分钟没有响应").to_owned())
-        }
+        reason = meter.overdue() => Finish::Interrupted(reason.to_owned()),
     };
     cx.send_notification(CancelNotification::new(id))?;
     let usage = match timeout(STOP_WAIT, answer).await {

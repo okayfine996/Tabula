@@ -13,6 +13,8 @@ use crate::ai::external::{self, Adapter, Asked, Ended, News as Heard, NoLogin};
 const MAX_CALLS: usize = 40;
 /// An agent that goes on anyway is stopped.
 const PATIENCE: usize = 5;
+/// A longer text is more than an error about the login.
+const MAX_ERROR: usize = 300;
 
 impl Run {
     pub(super) async fn work_external(&mut self, adapter: Adapter) -> End {
@@ -74,6 +76,8 @@ impl Run {
                     self.tell(News::Text(piece)).await;
                 }
                 Heard::Asked(asked) => {
+                    // Or it looks at the database again. The user still confirms every write.
+                    self.halted &= !is_new || asked.call.name == tools::WRITE;
                     calls += 1;
                     if calls > MAX_CALLS + PATIENCE {
                         own_stop.cancel();
@@ -124,11 +128,12 @@ impl Run {
                 let problem = error_text(&error);
                 // The programs also say as an answer what went wrong at their service.
                 let start = text.trim().chars().take(100).collect::<String>();
-                let is_error = error.is::<NoLogin>() || problem.contains(&start);
+                let is_short = text.chars().count() <= MAX_ERROR;
+                let is_error = is_short && error.is::<NoLogin>() || problem.contains(&start);
                 if calls == 0 && is_error {
                     self.conversation.take_back_question();
                     self.tell(News::Unanswered).await;
-                } else {
+                } else if !is_error {
                     self.keep_partial(text);
                 }
                 return End::Failed(problem);

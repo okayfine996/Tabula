@@ -2,6 +2,8 @@
 //! or fail. A shell script plays the adapter.
 use std::{fs::Permissions, os::unix::fs::PermissionsExt};
 
+use tokio::process::Command;
+
 use super::*;
 use crate::ai::external::{Adapter, Kind};
 
@@ -195,14 +197,80 @@ async fn test_should_stop_an_agent_that_sends_too_much() -> Result<()> {
     let line = "yes x | tr -d '\\n'";
     let texts = r#"long=$(printf '%050000d' 0); while text "$long"; do :; done"#;
     let calls = r#"i=0; while call "c$i" nothing '{}'; do i=$((i+1)); done"#;
-    for script in [line, texts, calls] {
+    for (script, is_expected) in [
+        (
+            line,
+            (|end| matches!(end, End::Failed(_))) as fn(&End) -> bool,
+        ),
+        (texts, |end| *end == End::Incomplete("达到长度上限".into())),
+        (calls, |end| *end == End::Incomplete("达到长度上限".into())),
+    ] {
         let limit = Duration::from_secs(20);
         let played = tokio::time::timeout(limit, perform(&shop, script, true)).await;
         let end = played.with_context(|| script.to_owned())??.end;
-        assert!(
-            matches!(end, End::Failed(_) | End::Incomplete(_)),
-            "{script}: {end:?}"
-        );
+        assert!(is_expected(&end), "{script}: {end:?}");
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_should_let_the_agent_correct_a_write_after_another_look() -> Result<()> {
+    let shop = Shop::open("local", TABLES).await?;
+    let script = r#"call c1 run_write "$UPDATE"; hear; call c2 run_write "$UPDATE"; hear
+        call c3 list_tables '{}'; hear
+        call c4 run_write '{"sql":"DELETE FROM orders","purpose":"x"}'; hear; text "Done."; end"#;
+    let played = perform(&shop, script, true).await?;
+    assert_eq!(played.end, End::Done);
+    assert!(played.steps[1].result.contains("前一条写入没有完成"));
+    assert_eq!(played.cards, 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_should_not_keep_an_error_after_a_step_as_an_answer() -> Result<()> {
+    let shop = Shop::open("local", TABLES).await?;
+    let script = r#"call c1 list_tables '{}'; hear; text "API Error: 529 busy"
+        fail -32603 "Internal error: API Error: 529 busy""#;
+    let played = perform(&shop, script, true).await?;
+    assert!(matches!(played.end, End::Failed(_)), "{:?}", played.end);
+    let kept = format!("{:?}", played.conversation);
+    assert!(kept.contains("rename them") && !kept.contains("529"));
+    assert!(!played.unanswered);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_should_end_what_a_crashed_agent_has_started() -> Result<()> {
+    let shop = Shop::open("local", TABLES).await?;
+    let folder = tempfile::tempdir()?;
+    let file = folder.path().join("id");
+    // Text that is not UTF-8 is a problem of the adapter, and not one for the conversation.
+    let script = format!(
+        "printf '\\377 bad\\n' >&2; echo more >&2; text one; sleep 300 & echo $! > '{}'; exit 3",
+        file.display()
+    );
+    let played = perform(&shop, &script, true).await?;
+    assert!(
+        matches!(&played.end, End::Failed(problem) if problem.contains("more")),
+        "{:?}",
+        played.end
+    );
+    assert_eq!(played.text, "one");
+    let id = tokio::fs::read_to_string(&file).await?;
+    let mut is_gone = false;
+    for _ in 0..20 {
+        // A program that has ended can still be listed until somebody asks for its result.
+        let state = Command::new("ps")
+            .args(["-o", "stat=", "-p", id.trim()])
+            .output()
+            .await?;
+        let state = String::from_utf8_lossy(&state.stdout).trim().to_owned();
+        is_gone = state.is_empty() || state.starts_with('Z');
+        if is_gone {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(is_gone, "{id} still runs");
     Ok(())
 }

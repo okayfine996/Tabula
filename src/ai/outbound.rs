@@ -30,7 +30,7 @@ static SECRET: LazyLock<Result<Regex, regex::Error>> = LazyLock::new(|| {
     | \b(?:password|identified\s+by)\s+['"][^'"]+['"]
     | \bauthorization:\s*(?:bearer|basic)\s+\S+
     | <[a-z0-9_:.-]*(?:password|passphrase|passwd|secret|api[_-]?key|token)>\s*[^<\s]+
-    | \b(?:sk-[a-z0-9_-]{24,}|gh[opsur]_[a-z0-9]{30,}|github_pat_[a-z0-9_]{30,}|AKIA[0-9A-Z]{16})\b
+    | \b(?-i:sk-(?:ant|proj|svcacct|admin)-[A-Za-z0-9_-]{20,}|sk-[A-Za-z0-9]{32,}|gh[opsur]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|AKIA[0-9A-Z]{16})
     | -----BEGIN\s+(?:[A-Z]+\s+)*PRIVATE\s+KEY-----
     "#,
     )
@@ -563,6 +563,8 @@ mod tests {
             "SELECT password_hash, reset_token FROM users",
             "UPDATE users SET password_reset_at = now()",
             "tokens: 12, monkey: 3",
+            "SK-2024-WAREHOUSE-NORTH-000123",
+            "https://example.com/sk-zakladne-skoly-bratislava-nove-mesto",
         ] {
             assert!(!contains_credential(text), "{text}");
         }

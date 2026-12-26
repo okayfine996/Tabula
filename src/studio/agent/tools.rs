@@ -26,6 +26,8 @@ use crate::{
 };
 
 pub(super) const MAX_TABLES: usize = 10;
+/// The only tool that changes something.
+pub(super) const WRITE: &str = "run_write";
 const MAX_NAMES: usize = 500;
 const MAX_COLUMNS: usize = 200;
 const MAX_COMMENT: usize = 200;
@@ -182,7 +184,7 @@ pub(super) fn offered(kind: &DatabaseKind) -> Vec<Tool> {
              权限、设置和事务语句。",
         );
         tools.push(Tool {
-            name: "run_write",
+            name: WRITE,
             description: description.into(),
             arguments: schema(
                 json!({"sql": {"type": "string"}, "purpose": {"type": "string"}}),
@@ -351,7 +353,7 @@ impl Request {
                     drawing: chart,
                 })
             }
-            "run_write" => {
+            WRITE => {
                 let Writing { sql, purpose } = arguments_of(arguments)?;
                 ensure!(sql.len() <= MAX_SQL, tr("SQL 过长"));
                 let purpose = purpose.replace(|c: char| c.is_control() || turns_text(c), " ");

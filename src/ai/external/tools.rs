@@ -31,18 +31,24 @@ use crate::{
 /// A call that waits for the user has to show signs of life.
 const PROGRESS: Duration = Duration::from_secs(15);
 /// How long the agent may say nothing while no step runs.
-const MAX_SILENCE: Duration = Duration::from_secs(300);
+const MAX_SILENCE: Duration = Duration::from_secs(600);
+/// How long the agent may take for one question, without the steps.
+const MAX_TIME: Duration = Duration::from_secs(3600);
+const MAX_NAME: usize = 100;
 const MAX_ARGUMENTS: usize = 64 * 1024;
 /// The most text for one question, in bytes.
 const MAX_TEXT: usize = 1024 * 1024;
 /// `studio` stops an agent earlier. This also counts the calls that it does not see.
 const MAX_CALLS: usize = 100;
+/// All other messages to our tools, such as a request for the list.
+const MAX_REQUESTS: usize = 1000;
 
 /// What the agent has used up.
 #[derive(Debug)]
 pub(super) struct Meter {
     text: AtomicUsize,
     calls: AtomicUsize,
+    requests: AtomicUsize,
     /// The calls that wait for a result.
     open: AtomicUsize,
     last: Mutex<Instant>,
@@ -55,6 +61,7 @@ impl Meter {
         Self {
             text: AtomicUsize::new(0),
             calls: AtomicUsize::new(0),
+            requests: AtomicUsize::new(0),
             open: AtomicUsize::new(0),
             last: Mutex::new(Instant::now()),
             full: CancellationToken::new(),
@@ -70,6 +77,12 @@ impl Meter {
         self.count(&self.text, length, MAX_TEXT) <= MAX_TEXT
     }
 
+    /// Counts a message to our tools. This has to happen when it arrives: a task for it can wait
+    /// long if there are many.
+    pub(super) fn request(&self) -> bool {
+        self.count(&self.requests, 1, MAX_REQUESTS) <= MAX_REQUESTS
+    }
+
     fn count(&self, counter: &AtomicUsize, more: usize, limit: usize) -> usize {
         let count = counter
             .fetch_add(more, Ordering::Relaxed)
@@ -80,14 +93,21 @@ impl Meter {
         count
     }
 
-    /// Ends when the agent has said nothing for too long.
-    pub(super) async fn silence(&self) {
+    /// Ends when the agent has said nothing for too long, or has taken too much time. Says which.
+    pub(super) async fn overdue(&self) -> &'static str {
+        let mut taken = Duration::ZERO;
         loop {
             sleep(PROGRESS).await;
             if self.open.load(Ordering::Relaxed) > 0 {
                 self.sign_of_life();
-            } else if self.last.lock().elapsed() > MAX_SILENCE {
-                return;
+                continue;
+            }
+            taken += PROGRESS;
+            if taken > MAX_TIME {
+                return tr("外部 Agent 处理一个问题超过 1 小时，已停止");
+            }
+            if self.last.lock().elapsed() > MAX_SILENCE {
+                return tr("外部 Agent 超过 10 分钟没有响应");
             }
         }
     }
@@ -155,6 +175,12 @@ impl Tools {
         serde_json::from_value(json!({ "result": result })).ok()
     }
 
+    fn record(&self, call: Call, result: &str) {
+        if let Some(log) = &self.log {
+            log.add(call, result.to_owned());
+        }
+    }
+
     async fn call(
         &self,
         request: &MessageMcpRequest,
@@ -173,17 +199,22 @@ impl Tools {
         let arguments = arguments.to_string();
         let number = self.meter.count(&self.meter.calls, 1, MAX_CALLS);
         let _open = Open::new(&self.meter.open);
-        if !self.offered.iter().any(|tool| tool.name == name) {
-            return Some(tr("没有这个工具").to_owned());
-        }
-        if arguments.len() > MAX_ARGUMENTS {
-            return Some(tr("参数过长").to_owned());
-        }
+        let is_offered = self.offered.iter().any(|tool| tool.name == name);
+        let is_long = arguments.len() > MAX_ARGUMENTS;
         let call = Call {
             id: format!("external-{number}"),
-            name: name.to_owned(),
-            arguments,
+            name: name.chars().take(MAX_NAME).collect(),
+            arguments: if is_long { "{}".to_owned() } else { arguments },
         };
+        if is_long || !is_offered {
+            let text = if is_long {
+                tr("参数过长")
+            } else {
+                tr("没有这个工具")
+            };
+            self.record(call, text);
+            return Some(text.to_owned());
+        }
         let gone = CancellationToken::new();
         // Whatever ends this call also takes its question back from the user.
         let _guard = gone.clone().drop_guard();
@@ -204,9 +235,7 @@ impl Tools {
             tokio::select! {
                 result = &mut answered => {
                     let result = result.ok()?;
-                    if let Some(log) = &self.log {
-                        log.add(call, result.clone());
-                    }
+                    self.record(call, &result);
                     return Some(result);
                 }
                 () = &mut withdrawn => {

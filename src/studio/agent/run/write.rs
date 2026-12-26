@@ -94,7 +94,8 @@ impl Run {
             return (StepState::Refused, text.to_owned());
         }
         if self.halted {
-            let text = tr("未执行：前一条写入没有完成，因此后面的写入都不再执行。");
+            let text =
+                tr("未执行：前一条写入没有完成。请先说明情况或重新查看数据，再提出新的写入。");
             return (StepState::Refused, text.to_owned());
         }
         let done = self.confirm_and_run(change, purpose, step).await;

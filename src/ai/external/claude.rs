@@ -1,11 +1,22 @@
 //! How the agent of Claude is left with only our tools.
-use std::{env, path::PathBuf};
+use std::{
+    collections::BTreeMap,
+    env,
+    ffi::OsString,
+    io::ErrorKind,
+    path::{Path, PathBuf},
+};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
+use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::fs;
 
 use super::{SERVER, TOOL_WAIT, policy};
-use crate::{ai::Tool, i18n::tr};
+use crate::{
+    ai::Tool,
+    i18n::{tf, tr},
+};
 
 pub(super) const PACKAGE: (&str, &str) = ("@agentclientprotocol/claude-agent-acp", "0.119.2");
 pub(super) const PROGRAM: &str = "claude-agent-acp";
@@ -74,6 +85,62 @@ fn home() -> Result<PathBuf> {
     Ok(home.home_dir().join(".claude"))
 }
 
+/// What the user has set for the program of Claude about its service. A session does not read
+/// these settings, so without this it would send everything to another service.
+///
+/// # Errors
+/// Returns an error for a service that Tabula cannot use, or if the settings cannot be read.
+pub(super) async fn service() -> Result<Vec<(&'static str, OsString)>> {
+    let settings = read(&home()?.join("settings.json")).await?;
+    let own = env::vars().chain(settings.env.clone());
+    check_service(own)?;
+    let taken = ["ANTHROPIC_BASE_URL", "ANTHROPIC_MODEL"].into_iter();
+    let taken = taken.filter_map(|name| Some((name, settings.env.get(name)?.into())));
+    Ok(taken.collect())
+}
+
+/// The other variables can hold keys, which are not taken over.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct Settings {
+    env: BTreeMap<String, String>,
+}
+
+async fn read(file: &Path) -> Result<Settings> {
+    let unreadable = || {
+        tf!(
+            "无法读取 Claude 的设置（{}），因此不能确定它的服务地址",
+            "The settings of Claude ({}) cannot be read, so the address of its service is unknown",
+            file.display()
+        )
+    };
+    match fs::read_to_string(file).await {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(Settings::default()),
+        text => {
+            // The error of the parser could quote a key.
+            serde_json::from_str(&text.with_context(unreadable)?)
+                .map_err(|_| anyhow::anyhow!(unreadable()))
+        }
+    }
+}
+
+fn check_service(variables: impl Iterator<Item = (String, String)>) -> Result<()> {
+    let clouds = ["BEDROCK", "VERTEX", "FOUNDRY", "AWS", "MANTLE"];
+    for (name, value) in variables {
+        let is_cloud = name
+            .strip_prefix("CLAUDE_CODE_USE_")
+            .is_some_and(|name| clouds.iter().any(|cloud| name.contains(cloud)));
+        ensure!(
+            !is_cloud || matches!(value.trim(), "" | "0" | "false"),
+            tf!(
+                "Claude 设置为使用云平台（{name}），Tabula 暂不支持",
+                "Claude is set up to use a cloud platform ({name}), which Tabula does not support"
+            )
+        );
+    }
+    Ok(())
+}
+
 /// Settings of the user are not read, because they can hold hooks, permissions and other servers.
 pub(super) fn session(system: &str, tools: &[Tool]) -> Value {
     let allowed = tools
@@ -98,6 +165,30 @@ pub(super) fn session(system: &str, tools: &[Tool]) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn test_should_follow_the_service_that_the_user_has_set() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let file = folder.path().join("settings.json");
+        assert!(read(&file).await?.env.is_empty());
+        fs::write(
+            &file,
+            r#"{"env": {"ANTHROPIC_BASE_URL": "https://a"}, "hooks": {}}"#,
+        )
+        .await?;
+        assert_eq!(read(&file).await?.env["ANTHROPIC_BASE_URL"], "https://a");
+        fs::write(&file, r#"{"env": "sk-ant-secret"#).await?;
+        let error = read(&file).await.err().context("accepted")?;
+        assert!(!format!("{error:#}").contains("sk-ant"), "{error:#}");
+
+        let check = |name: &str, value: &str| {
+            check_service([(name.to_owned(), value.to_owned())].into_iter()).is_ok()
+        };
+        assert!(!check("CLAUDE_CODE_USE_BEDROCK", "1"));
+        assert!(check("CLAUDE_CODE_USE_BEDROCK", "0"));
+        assert!(check("CLAUDE_CODE_USE_POWERSHELL_TOOL", "1"));
+        Ok(())
+    }
 
     #[test]
     fn test_should_turn_everything_off_but_our_tools() {

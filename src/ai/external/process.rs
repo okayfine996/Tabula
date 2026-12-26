@@ -9,19 +9,23 @@ use std::{
     process::Stdio,
     sync::Arc,
     task::{Context as TaskContext, Poll, ready},
+    time::Duration,
 };
 
 use agent_client_protocol::Error as ProtocolError;
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use parking_lot::Mutex;
 #[cfg(unix)]
-use rustix::process::{Pid, Signal, kill_process_group};
+use rustix::{
+    io::Errno,
+    process::{Pid, Signal, kill_process_group},
+};
 use tempfile::TempDir;
 use tokio::{
     fs,
-    io::{AsyncBufReadExt, AsyncRead, BufReader, ReadBuf},
+    io::{AsyncRead, AsyncReadExt, ReadBuf},
     process::{Child, ChildStderr, ChildStdin, ChildStdout, Command},
-    time::timeout,
+    time::{sleep, timeout},
 };
 
 use super::{Adapter, Kind, NoLogin, STOP_WAIT};
@@ -32,6 +36,10 @@ use crate::{
 
 /// The most that a message to the user takes over from an adapter, in characters.
 const MAX_COMPLAINT: usize = 300;
+/// What is kept of a line about problems, in bytes.
+const MAX_ERROR_LINE: usize = 4 * 1024;
+/// How long to listen to a program that has crashed.
+const CRASH_WAIT: Duration = Duration::from_millis(500);
 /// The longest message of an adapter, in bytes.
 const MAX_LINE: usize = 4 * 1024 * 1024;
 
@@ -107,7 +115,8 @@ impl Adapter {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true);
+            // On Windows, the programs behind it could not be found without it. See `Group`.
+            .kill_on_drop(cfg!(not(windows)));
         // What it starts belongs to the same group, so that all of it can be ended.
         #[cfg(unix)]
         command.process_group(0);
@@ -172,19 +181,24 @@ pub(super) struct Running {
     pub(super) folder: TempDir,
     complaint: Arc<Mutex<String>>,
     kind: Kind,
-    has_ended: bool,
+    group: Group,
 }
 
 impl Running {
     pub(super) async fn start(adapter: &Adapter) -> Result<Self> {
-        let folder = tempfile::tempdir().context(tr("无法创建临时目录"))?;
-        let work = folder.path().join("work");
-        fs::create_dir(&work)
-            .await
-            .context(tr("无法创建临时目录"))?;
+        let folder = private_folder().context(tr("无法创建临时目录"))?;
+        let [work, scratch] = ["work", "tmp"].map(|name| folder.path().join(name));
+        for folder in [&work, &scratch] {
+            fs::create_dir(folder)
+                .await
+                .context(tr("无法创建临时目录"))?;
+        }
         let mut command = adapter.command(&work);
+        // What the agent leaves there goes with the session.
+        command.envs(["TMPDIR", "TEMP", "TMP"].map(|name| (name, &scratch)));
         command.envs(adapter.kind.prepare(adapter, folder.path()).await?);
         let mut child = command.spawn().with_context(|| cannot_start(adapter))?;
+        let group = Group::of(&child);
         let complaint = Arc::new(Mutex::new(String::new()));
         if let Some(errors) = child.stderr.take() {
             tokio::spawn(listen(errors, complaint.clone()));
@@ -195,7 +209,7 @@ impl Running {
             folder,
             complaint,
             kind: adapter.kind,
-            has_ended: false,
+            group,
         })
     }
 
@@ -208,20 +222,33 @@ impl Running {
 
     /// Lets the adapter end by itself, so that it also ends what it has started.
     pub(super) async fn end(mut self) {
-        self.has_ended = timeout(STOP_WAIT, self.child.wait()).await.is_ok();
+        let _ = timeout(STOP_WAIT, self.child.wait()).await;
+        // The program behind it can still be there, also when the adapter has crashed.
+        self.group.end().await;
+        let _ = self.child.wait().await;
+    }
+
+    /// Ends when the adapter has ended without being asked. Something that it has started can keep
+    /// its output open, so the connection does not always show it.
+    pub(super) async fn crash(&mut self) -> anyhow::Error {
+        let _ = self.child.wait().await;
+        // What it has said before is still on its way.
+        sleep(CRASH_WAIT).await;
+        self.explain(&ProtocolError::new(0, String::new()))
     }
 
     /// Says what went wrong. Everything in it comes from outside.
-    pub(super) fn explain(&mut self, error: &ProtocolError) -> anyhow::Error {
+    pub(super) fn explain(&self, error: &ProtocolError) -> anyhow::Error {
         // -32000 is the code of the protocol for a missing login.
         if i32::from(error.code) == -32000 {
             return anyhow!(NoLogin(self.kind.no_login()));
         }
         let message = clean(&error.message);
         let complaint = self.complaint.lock().clone();
-        let has_crashed = matches!(self.child.try_wait(), Ok(Some(_)));
-        let detail = if complaint.is_empty() || !(has_crashed || message.is_empty()) {
+        let detail = if !message.is_empty() && !message.contains("transport closed") {
             message
+        } else if complaint.is_empty() {
+            tr("程序意外退出").to_owned()
         } else {
             complaint
         };
@@ -232,32 +259,89 @@ impl Running {
     }
 }
 
-impl Drop for Running {
-    /// Ends everything that the adapter has started. Without it, the program behind it can go on.
-    fn drop(&mut self) {
-        if self.has_ended {
-            return;
-        }
-        let Some(id) = self.child.id() else {
-            return;
-        };
-        #[cfg(unix)]
-        if let Some(group) = i32::try_from(id).ok().and_then(Pid::from_raw)
-            && let Err(error) = kill_process_group(group, Signal::KILL)
-        {
-            tracing::warn!(%error, "the external agent was not ended");
-        }
+/// A program and everything that it has started. Dropping it ends all of them.
+struct Group(Option<u32>);
+
+impl Group {
+    fn of(child: &Child) -> Self {
+        Self(child.id())
+    }
+
+    /// Ends the programs, and waits for it where that takes another program.
+    async fn end(&mut self) {
         #[cfg(windows)]
-        if let Err(error) = Command::new(r"C:\Windows\System32\taskkill.exe")
-            .args(["/T", "/F", "/PID", &id.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
+        if let Some(mut kill) = self.take_down() {
+            let _ = timeout(STOP_WAIT, kill.wait()).await;
+        }
+        #[cfg(unix)]
+        self.take_down();
+    }
+
+    #[cfg(unix)]
+    fn take_down(&mut self) {
+        let id = self.0.take().and_then(|id| i32::try_from(id).ok());
+        if let Some(group) = id.and_then(Pid::from_raw)
+            && let Err(error) = kill_process_group(group, Signal::KILL)
+            // Nothing of it is left.
+            && error != Errno::SRCH
         {
             tracing::warn!(%error, "the external agent was not ended");
         }
     }
+
+    #[cfg(windows)]
+    fn take_down(&mut self) -> Option<Child> {
+        let id = self.0.take()?;
+        let killed = Command::new(r"C:\Windows\System32\taskkill.exe")
+            .args(["/T", "/F", "/PID", &id.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        killed
+            .inspect_err(|error| tracing::warn!(%error, "the external agent was not ended"))
+            .ok()
+    }
+}
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        self.take_down();
+    }
+}
+
+impl Drop for Running {
+    /// Before the folder goes, because a program that still runs would create it again.
+    fn drop(&mut self) {
+        self.group.take_down();
+    }
+}
+
+/// A temporary folder that other users of the computer cannot read.
+fn private_folder() -> io::Result<TempDir> {
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
+    builder.tempdir()
+}
+
+/// Runs a short command to its end and returns what it wrote, up to `limit` bytes.
+///
+/// # Errors
+/// Returns an error if it fails, takes too long or writes more.
+pub(super) async fn output(mut command: Command, wait: Duration, limit: u64) -> Result<String> {
+    let mut child = command.stdin(Stdio::null()).stderr(Stdio::null()).spawn()?;
+    let _group = Group::of(&child);
+    let output = child.stdout.take().context("no output")?;
+    let mut text = Vec::new();
+    let work = async {
+        output.take(limit + 1).read_to_end(&mut text).await?;
+        ensure!(u64::try_from(text.len())? <= limit, "too much output");
+        ensure!(child.wait().await?.success(), "the command failed");
+        Ok(())
+    };
+    timeout(wait, work).await??;
+    Ok(String::from_utf8(text)?)
 }
 
 /// Makes text of an adapter fit to be shown: short, in one line and without a credential.
@@ -275,13 +359,23 @@ pub(super) fn clean(text: &str) -> String {
     line.trim().to_owned()
 }
 
-/// Keeps the last line that the adapter writes about its own problems.
-async fn listen(errors: ChildStderr, complaint: Arc<Mutex<String>>) {
-    let mut lines = BufReader::new(Lines::new(errors)).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
-        let line = clean(&line);
-        if !line.is_empty() {
-            *complaint.lock() = line;
+/// Keeps the last line that the adapter writes about its own problems. It reads to the end in any
+/// case, because the adapter could not go on if nobody did.
+async fn listen(mut errors: ChildStderr, complaint: Arc<Mutex<String>>) {
+    let (mut chunk, mut line) = (vec![0; 8 * 1024], Vec::new());
+    while let Ok(length @ 1..) = errors.read(&mut chunk).await {
+        for byte in chunk.iter().take(length) {
+            if *byte != b'\n' {
+                if line.len() < MAX_ERROR_LINE {
+                    line.push(*byte);
+                }
+                continue;
+            }
+            let text = clean(&String::from_utf8_lossy(&line));
+            line.clear();
+            if !text.is_empty() {
+                *complaint.lock() = text;
+            }
         }
     }
 }

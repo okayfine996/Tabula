@@ -721,3 +721,31 @@ async fn test_should_hand_a_question_to_an_external_agent(cx: &mut TestAppContex
     })
     .await;
 }
+
+#[gpui_kit::test]
+async fn test_should_finish_a_question_whose_model_is_removed(cx: &mut TestAppContext) {
+    with_cities(cx, |app, cx| {
+        let scripts = vec![describe(), answer(&["完成了。"])];
+        app.agent_answers(scripts, "生产", cx, agreed)?;
+        app.keys(&["secondary-shift-a"], cx)?;
+        let agent = app.agent(cx)?;
+        app.act(cx, |_, cx| agent.update(cx, |s, _| s.choose_first_model()))?;
+        app.go_on("有哪些列？", cx)?;
+        app.wait_for("读取表结构？", cx)?;
+        app.act(cx, |_, cx| {
+            app.workspace.update(cx, |s, cx| {
+                s.settings_snapshot.ai = testing::quiet(Vec::new());
+                cx.notify();
+            });
+        })?;
+        app.wait_for(
+            "所选的模型或 Agent 已从设置中移除，接下来的问题会发送给输入框旁显示的那一个",
+            cx,
+        )?;
+        // The question still waits for the user, and goes on.
+        app.click("agent-allow", cx)?;
+        app.wait_for("读取结构：city · 完成", cx)?;
+        app.wait_for("完成了。", cx)
+    })
+    .await;
+}
