@@ -372,8 +372,8 @@ pub fn issue_url_for_crash(report_text: &str) -> IssueDraft {
 
     let build_url = |report_field: &str| {
         format!(
-            "{REPOSITORY}/issues/new?template=crash_report.yml\
-             &title={}&os={}&version={}&fingerprint={}&report={}",
+            "{REPOSITORY}/issues/new?template=crash_report.yml&title={}&os={}&version={}&\
+             fingerprint={}&report={}",
             encode_query(&title),
             encode_query(os),
             encode_query(&ver),

@@ -72,7 +72,7 @@ pub(in crate::ui) fn show_unreadable_connections(w: &mut Window, cx: &mut App) {
             .with_type(NotificationType::Error)
             .title(tr("无法读取已保存的连接"))
             .message(tr(
-                "连接文件可能已损坏，或来自更新版本的 Tabula。原文件会保留，保存新连接前会先备份。",
+                "连接文件可能已损坏，或来自更新版本的 Tabula。原文件会保留，保存新连接前会先备份。"
             ))
             .autohide(false),
         cx,
@@ -243,7 +243,7 @@ impl Workspace {
             cx.write_to_clipboard(clipboard_text.into());
             w.push_notification(
                 Notification::info(tr(
-                    "报告内容已复制到剪贴板，请在 GitHub 表单中粘贴（Cmd+V / Ctrl+V）。",
+                    "报告内容已复制到剪贴板，请在 GitHub 表单中粘贴（Cmd+V / Ctrl+V）。"
                 )),
                 cx,
             );
@@ -352,8 +352,9 @@ impl Workspace {
                     .child(div().font_medium().child(tr("上次运行意外退出"))),
             )
             .child(description(tf!(
-                "报告 {name} 保存在本机，不包含 SQL、数据、主机名、密码或本机路径。\
-                 发送前可直接审阅下方内容，并一键预填到 GitHub 问题表单。",
+                "报告 {name} 保存在本机，不包含 \
+                 SQL、数据、主机名、密码或本机路径。发送前可直接审阅下方内容，并一键预填到 GitHub \
+                 问题表单。",
                 "Report {name} stays on this computer and excludes SQL, values, hostnames, \
                  passwords, and local paths. Review it below, then copy it or pre-fill a GitHub \
                  issue."
@@ -485,7 +486,7 @@ impl Workspace {
                     ),
             )
             .child(description(tr(
-                "日志只保存在本机，不包含 SQL、数据、主机名或密码。",
+                "日志只保存在本机，不包含 SQL、数据、主机名或密码。"
             )))
     }
 }
