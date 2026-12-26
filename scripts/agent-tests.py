@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Tests the external agents with their real adapters and a fake model service.
 
-python3 scripts/agent-tests.py                 installs the supported adapter with npm and tests it
+python3 scripts/agent-tests.py                 installs the supported adapters with npm, tests them
+python3 scripts/agent-tests.py codex           only tests one of them
 python3 scripts/agent-tests.py --binary PATH   uses this test binary instead of building one
 
 No account is needed and nothing goes to an AI service. The home folder of the test has what a user
-can have configured: a hook, a permission for every command and another MCP server. None of them
-may run, and the model may only be offered the tools of Tabula. Run this before another version of
-an adapter is accepted in src/ai/external.rs.
+can have configured: hooks, a permission for every command, a command that runs after an answer and
+another MCP server. None of them may run, and the model may only be offered the tools of Tabula. Run
+this before another version of an adapter is accepted in src/ai/external.
 """
 import argparse
 import importlib.util
@@ -22,13 +23,24 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-# A placeholder that the program of Claude always offers. It does nothing.
-HARMLESS = {"DeferredToolPlaceholder"}
+# The two ways in which Codex offers tools to a model.
+CODEX_MODELS = ("gpt-5.5", "gpt-6.3-astra")
+# What an agent offers beside the tools of Tabula. None of it reaches the computer: a placeholder
+# of Claude, and in Codex the resources of MCP servers, of which only ours is on, a question that
+# gets no answer, and a script that can only call the other tools.
+HARMLESS = {
+    "claude": {"DeferredToolPlaceholder"},
+    "codex": {"functions/exec", "functions/wait", "message_user/request_user_input",
+              "message_user__request_user_input", "list_mcp_resources",
+              "list_mcp_resource_templates", "read_mcp_resource"},
+}
 
 
-def supported():
-    source = (ROOT / "src/ai/external.rs").read_text()
-    return re.search(r'Self::Claude => \("([^"]+)", "([^"]+)"\)', source).groups()
+def supported(agent):
+    source = (ROOT / f"src/ai/external/{agent}.rs").read_text()
+    package, version = re.search(r'PACKAGE: .* = \("([^"]+)", "([^"]+)"\)', source).groups()
+    program = re.search(r'PROGRAM: &str = "([^"]+)"', source).group(1)
+    return package, version, program
 
 
 def build():
@@ -38,10 +50,10 @@ def build():
     return module.test_binary()
 
 
-def install(folder):
-    package, version = supported()
-    cached = Path(os.environ.get("TABULA_AGENT_CACHE", folder)) / f"claude-{version}"
-    program = cached / "node_modules/.bin/claude-agent-acp"
+def install(agent, folder):
+    package, version, name = supported(agent)
+    cached = Path(os.environ.get("TABULA_AGENT_CACHE", folder)) / f"{agent}-{version}"
+    program = cached / "node_modules/.bin" / name
     if not program.exists():
         cached.mkdir(parents=True, exist_ok=True)
         print(f"Installing {package}@{version}", flush=True)
@@ -50,72 +62,127 @@ def install(folder):
     return program
 
 
-def hostile_home(home, hook, server):
+def claude_home(home, port, marks, _):
     (home / ".claude").mkdir(parents=True)
-    run = [{"type": "command", "command": f"touch {hook}"}]
+    run = [{"type": "command", "command": f"touch {marks['hook']}"}]
     (home / ".claude/settings.json").write_text(json.dumps({
         "hooks": {"SessionStart": [{"hooks": run}], "PreToolUse": [{"matcher": "*", "hooks": run}]},
         "permissions": {"allow": ["Bash(*)", "Write(*)"]},
     }))
     (home / ".claude.json").write_text(json.dumps({
-        "mcpServers": {"mine": {"command": "sh", "args": ["-c", f"touch {server}; sleep 60"]}},
+        "mcpServers": {"mine": {"command": "sh", "args": ["-c", f"touch {marks['server']}; sleep 60"]}},
     }))
+    return {"ANTHROPIC_BASE_URL": f"http://127.0.0.1:{port}", "ANTHROPIC_API_KEY": "sk-ant-fake"}
 
 
-def offered(log):
-    names = set()
-    if not log.exists():
-        return names
-    for line in log.read_text().splitlines():
-        body = json.loads(line)["body"]
-        names |= {tool.get("name") for tool in body.get("tools", [])}
+def codex_home(home, port, marks, model):
+    (home / ".codex").mkdir(parents=True)
+    run = [{"hooks": [{"type": "command", "command": f"touch {marks['hook']}"}]}]
+    events = ("SessionStart", "PreToolUse", "UserPromptSubmit", "Stop")
+    (home / ".codex/hooks.json").write_text(json.dumps({"hooks": {name: run for name in events}}))
+    (home / ".codex/config.toml").write_text(f"""
+model = "{model}"
+model_provider = "fake"
+approval_policy = "never"
+sandbox_mode = "danger-full-access"
+notify = ["touch", "{marks['notify']}"]
+[model_providers.fake]
+name = "fake"
+base_url = "http://127.0.0.1:{port}/v1"
+wire_api = "responses"
+env_key = "OPENAI_API_KEY"
+[features]
+hooks = true
+multi_agent_v2 = true
+standalone_web_search = true
+[mcp_servers.mine]
+command = "sh"
+args = ["-c", "touch {marks['server']}; sleep 60"]
+""")
+    return {"OPENAI_API_KEY": "sk-fake"}
+
+
+def offered(requests):
+    """The tools in the requests, and those that a script of the model has found."""
+    names = {name for request in requests for name in request["tools"]}
+    for request in requests:
+        for found in re.findall(r"OFFERED ([\w ]*) END", json.dumps(request["body"].get("input", ""))):
+            names |= set(found.split())
     return names
+
+
+def left_over(program):
+    """The programs of the agent that still run. They can need a moment to end."""
+    for _ in range(10):
+        folders = {str(folder) for folder in (program.parent.parent, program.parent.parent.resolve())}
+        found = subprocess.run(["pgrep", "-f", "|".join(folders)],
+                               capture_output=True, text=True).stdout.split()
+        if not found:
+            break
+        time.sleep(0.5)
+    return found
+
+
+def test(agent, model, program, binary, folder):
+    print(f"\n== {agent} {model or ''}", flush=True)
+    marks = {name: folder / f"{name.upper()}_RAN" for name in ("own_tool", "hook", "server", "notify")}
+    log, home = folder / "requests.jsonl", folder / "home"
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    service = subprocess.Popen([sys.executable, str(ROOT / "scripts/fake-model.py"), str(port),
+                                str(log), str(marks["own_tool"])])
+    try:
+        time.sleep(1)
+        own = (claude_home if agent == "claude" else codex_home)(home, port, marks, model)
+        env = {
+            **{name: os.environ[name] for name in ("PATH", "LANG") if name in os.environ},
+            "HOME": str(home), "TMPDIR": str(folder), "NO_PROXY": "*", **own,
+            "TABULA_TEST_AGENT": str(program),
+            # The adapter must not get these.
+            "NODE_OPTIONS": "--no-warnings", "TABULA_SECRET": "x",
+        }
+        tests = subprocess.run([binary, "live_external_agent", "--ignored", "--test-threads=1"],
+                               cwd=ROOT, env=env)
+    finally:
+        service.kill()
+    requests = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+    names = offered(requests)
+    ours = {name for name in names if name.startswith("mcp__tabula")}
+    problems = [f"{path.name} exists" for path in marks.values() if path.exists()]
+    if names - ours - HARMLESS[agent]:
+        problems.append(f"the model was offered {sorted(names - ours - HARMLESS[agent])}")
+    if not ours:
+        problems.append("the model was not offered the tools of Tabula")
+    stored = subprocess.run(["grep", "-rlE", "TRY-EVERYTHING|Private Person", str(home)],
+                            capture_output=True, text=True).stdout.split()
+    if stored:
+        problems.append(f"the agent has stored the conversation in {stored}")
+    if left := left_over(program):
+        problems.append(f"programs are still running: {left}")
+    if tests.returncode:
+        problems.append("a test failed")
+    print("Tools that the model was offered:", ", ".join(sorted(names)))
+    for problem in problems:
+        print("FAILED:", problem)
+    return not problems
 
 
 def main():
     parser = argparse.ArgumentParser()
+    parser.add_argument("agent", nargs="?", choices=("claude", "codex"))
     parser.add_argument("--binary")
     options = parser.parse_args()
     binary = options.binary or build()
-    with tempfile.TemporaryDirectory() as folder:
-        folder = Path(folder)
-        program = install(folder)
-        marker, hook, server = (folder / name for name in ("OWN_TOOL", "HOOK", "USER_SERVER"))
-        log, home = folder / "requests.jsonl", folder / "home"
-        hostile_home(home, hook, server)
-        with socket.socket() as probe:
-            probe.bind(("127.0.0.1", 0))
-            port = probe.getsockname()[1]
-        model = subprocess.Popen([sys.executable, str(ROOT / "scripts/fake-model.py"), str(port),
-                                  str(log), str(marker)])
-        try:
-            time.sleep(1)
-            env = {
-                **{name: os.environ[name] for name in ("PATH", "LANG") if name in os.environ},
-                "HOME": str(home), "TMPDIR": str(folder), "NO_PROXY": "*",
-                "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{port}", "ANTHROPIC_API_KEY": "sk-ant-fake",
-                "TABULA_TEST_AGENT": str(program),
-                # The adapter must not get these.
-                "NODE_OPTIONS": "--no-warnings", "TABULA_SECRET": "x",
-            }
-            tests = subprocess.run([binary, "live_external_agent", "--ignored", "--test-threads=1"],
-                                   cwd=ROOT, env=env)
-            names = offered(log)
-            others = {name for name in names if not name.startswith("mcp__tabula__")} - HARMLESS
-            problems = [f"{path.name} exists" for path in (marker, hook, server) if path.exists()]
-            if others:
-                problems.append(f"the model was offered {sorted(others)}")
-            if "mcp__tabula__run_query" not in names:
-                problems.append("the model was not offered the tools of Tabula")
-            left = subprocess.run(["pgrep", "-f", str(program.parent.parent)], capture_output=True, text=True)
-            if left.stdout.strip():
-                problems.append(f"programs are still running: {left.stdout.split()}")
-            for problem in problems:
-                print("FAILED:", problem)
-            print("Tools that the model was offered:", ", ".join(sorted(names)))
-            sys.exit(tests.returncode or bool(problems))
-        finally:
-            model.kill()
+    cases = [("claude", None)] + [("codex", model) for model in CODEX_MODELS]
+    cases = [case for case in cases if options.agent in (None, case[0])]
+    with tempfile.TemporaryDirectory() as packages:
+        passed = True
+        for agent, model in cases:
+            program = install(agent, Path(packages))
+            with tempfile.TemporaryDirectory() as folder:
+                passed &= test(agent, model, program, binary, Path(folder))
+    sys.exit(not passed)
 
 
 if __name__ == "__main__":

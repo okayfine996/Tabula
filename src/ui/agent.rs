@@ -207,7 +207,7 @@ impl Goal {
     fn sees_pictures(&self) -> bool {
         match self {
             Self::Service(_, pictures) => *pictures,
-            Self::External(Kind::Claude, _) => true,
+            Self::External(Kind::Claude | Kind::Codex, _) => true,
         }
     }
 

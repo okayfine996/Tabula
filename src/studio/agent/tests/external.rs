@@ -6,11 +6,10 @@ use super::*;
 use crate::ai::external::{self, Adapter, Kind};
 
 fn adapter() -> Result<Adapter> {
-    let program = std::env::var("TABULA_TEST_AGENT")?;
-    Ok(Adapter {
-        kind: Kind::Claude,
-        program: PathBuf::from(program),
-    })
+    let program = PathBuf::from(std::env::var("TABULA_TEST_AGENT")?);
+    let is_codex = program.ends_with("codex-acp");
+    let kind = if is_codex { Kind::Codex } else { Kind::Claude };
+    Ok(Adapter { kind, program })
 }
 
 fn setting(shop: &Shop, level: Level) -> Result<Setting> {

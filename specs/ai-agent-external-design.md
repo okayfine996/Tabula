@@ -2,7 +2,7 @@
 
 | 字段 | 值 |
 | --- | --- |
-| **状态** | 草稿，等待评审。Claude 已实现，Codex 尚未开始 |
+| **状态** | 草稿，等待评审。Claude 和 Codex 都已实现 |
 | **日期** | 2026-12-26 |
 | **需求** | [AI 助手和 Agent PRD](ai-modes-prd.md) 的 B26、B27、7.6 和 Q4 到 Q6 |
 | **依据** | [ACP 的验证](../docs/research/spike-acp-runtime.md)、[ACP 调研](../docs/research/survey-acp.md) |
@@ -17,7 +17,7 @@
 ```text
 ┌─ Tabula ────────────────────────────────┐        ┌─ 用户安装的程序 ───────────┐
 │ 对话界面                                │        │                            │
-│    ▲ 步骤、确认                         │  ACP   │  适配器 ──▶ Claude 的程序  │
+│    ▲ 步骤、确认                         │  ACP   │  适配器 ──▶ 厂商的程序     │
 │ studio/agent/run ◀──调用── ai/external ◀┼─stdio─▶│                 │          │
 │    │ 权限、确认、只读、上限     │       │        └─────────────────┼──────────┘
 │    ▼                            └结果──▶│                          ▼
@@ -28,6 +28,7 @@
 | 位置 | 职责 |
 | --- | --- |
 | `ai/external.rs` | 查找和启动适配器，核对版本，关闭自带的工具，提供 Tabula 的工具 |
+| `ai/external/{claude,codex}.rs` | 每个 Agent 各自的版本、环境变量和关闭工具的办法 |
 | `ai/external/policy.rs` | 发现管理员下发的设置时拒绝启动 |
 | `studio/agent/run/external.rs` | 把每次工具调用变成一个步骤，走与模型相同的 `Run::step` |
 | `ui/ai_settings/external.rs` | 启用、停用和选择程序 |
@@ -61,23 +62,45 @@ Tabula                         适配器                      Agent
 
 ACP 不能关闭 Agent 自带的工具，每个适配器的做法不同，也会随版本变化。因此：
 
-1. **只接受测试过的版本**，名称和版本号必须完全一致。适配器的依赖是锁定的，所以 Claude 程序的版本也随之确定。不继承 `CLAUDE_CODE_EXECUTABLE`，用户不能换成另一个程序。
-2. **新会话的设置**关闭自带工具、用户设置、技能和其他 MCP 服务，见 `Kind::session`。
+1. **只接受测试过的版本**，名称和版本号必须完全一致。不继承 `CLAUDE_CODE_EXECUTABLE` 和 `CODEX_PATH`，用户不能换成另一个程序。
+2. **关闭自带的工具**，见下。
 3. **拒绝所有权限请求。** Tabula 的工具已经预先允许，所以请求只会来自别的工具。
-4. **环境变量用允许列表**，数据库密码、`NODE_OPTIONS` 等不会传过去。工作目录是空的临时目录。
+4. **环境变量用允许列表**，数据库密码、`NODE_OPTIONS` 等不会传过去。用户在 Codex 中自定义的密钥变量（`env_key`）目前也不会传。工作目录是空的临时目录。
 
-`python3 scripts/agent-tests.py` 用真实的适配器和模拟的模型服务检查以上各点。测试用的主目录带有钩子、“允许所有命令”和另一个 MCP 服务，模型会先尝试命令行、写文件、读文件、联网和子 Agent。更换支持的版本前必须通过。
+`python3 scripts/agent-tests.py` 用真实的适配器和模拟的模型服务检查以上各点。测试用的主目录带有钩子、“允许所有命令”、每次回答后运行的命令和另一个 MCP 服务，模型会先尝试命令行、读写文件、联网和子 Agent。它还检查对话没有写进用户目录、没有留下进程。更换支持的版本前必须通过。
+
+### Claude
+
+新会话的设置关闭自带工具、用户设置、技能和其他 MCP 服务。适配器锁定了 Claude 程序的版本。
+
+### Codex
+
+Codex 总会读取用户的 `config.toml`，因此要逐项关闭：
+
+| 内容 | 做法 |
+| --- | --- |
+| 命令行、看图片、子 Agent、插件、钩子、浏览器等 | 关闭功能开关。用户自己打开的其他功能也一并关闭，只保留与登录和代理有关的 |
+| 改文件的工具 | 没有开关。从 Codex 导出模型目录，去掉这个工具，再让它使用改过的目录 |
+| 其他 MCP 服务 | 在本地读取 `config.toml` 中的名称，逐个关闭。不用 `codex mcp list`，因为它会连接这些服务。文件无法读取时拒绝启动 |
+| 每次回答后运行的命令（`notify`）、遥测 | 设为空 |
+| 对话记录 | 使用临时会话，不写入用户目录 |
+
+适配器允许多个 Codex 版本，因此启动前另外核对程序的版本（0.180.0）。
+
+较新的模型通过一个 `exec` 工具运行脚本来调用其他工具。脚本不能访问电脑，测试也在脚本中逐一尝试。此外留下的只有读取 MCP 资源的工具（只有 Tabula 一个服务，没有资源）和一个向用户提问的工具（会立即失败）。
 
 ### 管理员下发的设置
 
-实测发现，管理员下发的设置中的钩子会照常运行，上面的设置和 `--bare` 都不能阻止。因此发现下列任何一项时拒绝启动，无法确认时也拒绝：
+实测发现，管理员为 Claude 下发的钩子会照常运行，上面的设置和 `--bare` 都不能阻止。Codex 的同类设置也优先于会话的设置。因此发现下列任何一项时拒绝启动，无法确认时也拒绝：
 
-| 来源 | 检查 |
-| --- | --- |
-| 系统目录 | `managed-settings.json`、`managed-settings.d`、`managed-mcp.json` |
-| macOS 描述文件 | `com.anthropic.claudecode.plist` |
-| Windows 注册表 | `HKLM` 和 `HKCU` 的 `SOFTWARE\Policies\ClaudeCode` |
-| 组织的服务器 | 配置目录中的 `remote-settings.json`。它可能在启动时才到达，因此提问前再查一次 |
+| 来源 | Claude | Codex |
+| --- | --- | --- |
+| 系统目录 | `managed-settings.json`、`managed-settings.d`、`managed-mcp.json` | `config.toml`、`requirements.toml`、`managed_config.toml` |
+| macOS 描述文件 | `com.anthropic.claudecode.plist` | `com.openai.codex.plist` |
+| Windows 注册表 | `HKLM` 和 `HKCU` 的 `SOFTWARE\Policies\ClaudeCode` | 无 |
+| 组织的服务器 | 配置目录中的 `remote-settings.json` | 配置目录中的 `cloud-config-bundle-cache.json` |
+
+服务器的设置可能在启动时才到达，因此提问前再查一次。
 
 剩余的缺口：组织第一次下发设置、本机还没有副本时，会话开始时的钩子可能先运行。它看不到用户的问题，因为提问前的检查会停止。
 
@@ -86,9 +109,11 @@ ACP 不能关闭 Agent 自带的工具，每个适配器的做法不同，也会
 - Agent 得到的内容与模型相同，经过同样的凭据检查。数据库的地址、账号和密码不会给它。
 - **发送记录**有 Tabula 交给它的全部内容，包括工具的结果。它实际发给服务的内容，Tabula 看不到。首次使用时的确认写明这一点（Q4）。
 - 开启“每次发送前预览”时不能使用（Q5）。
-- Tabula 不提供登录，也不读取凭据。启动时带 `--hide-claude-auth`，使用 Free、Pro、Max 或 Team 订阅时，适配器自己会拒绝（Q6）。
+- Tabula 不提供登录，也不读取凭据。启动时带 `--hide-claude-auth`，使用 Free、Pro、Max 或 Team 订阅时，适配器自己会拒绝（Q6）。Codex 使用用户在终端中完成的登录。
+- Codex 会另外请求一次模型来生成对话标题，内容包含用户的问题。启用前的说明写明这一点。
 
 ## 6. 没有验证的部分
 
-- 真实的 Claude 账号和模型
+- 真实的 Claude 和 Codex 账号和模型。Codex 登录后，服务器的模型目录是否会代替改过的目录，没有验证；即使改文件的工具因此出现，它仍需要许可，而 Tabula 拒绝所有许可请求
+- Codex 较新的模型等待用户确认超过 30 秒时，是否会继续等
 - macOS 和 Windows，包括描述文件和注册表的检查

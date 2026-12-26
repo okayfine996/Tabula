@@ -187,7 +187,11 @@ impl AiPanel {
                         .child(tr("用你安装在这台电脑上的 Agent 运行对话。它只能使用 \
                                    Tabula 的数据库工具，权限和确认与使用模型配置时相同。")),
                 )
-                .children(Kind::ALL.map(|kind| self.external_line(kind, cx)))
+                .child(
+                    column()
+                        .gap_3()
+                        .children(Kind::ALL.map(|kind| self.external_line(kind, cx))),
+                )
             })
     }
 }
@@ -196,5 +200,10 @@ fn kind_terms(kind: Kind) -> &'static str {
     match kind {
         Kind::Claude => tr("需要 Node.js 22 或更高版本，以及你自己的 Anthropic API \
                             密钥。不能使用 Free、Pro、Max 或 Team 订阅。安装或更新请运行："),
+        Kind::Codex => tr(
+            "需要 Node.js 22 或更高版本，并用 codex-acp login 登录或设置 \
+             OPENAI_API_KEY。它会另外请求一次模型来生成对话标题，内容包含你的问题。\
+             安装或更新请运行：",
+        ),
     }
 }

@@ -15,6 +15,8 @@
 //!
 //! The adapter gets no address and no password of a database. It runs in an empty folder and only
 //! inherits the variables in [`INHERITED`].
+mod claude;
+mod codex;
 mod policy;
 
 use std::{
@@ -38,7 +40,7 @@ use agent_client_protocol::{
             McpServer, McpServerAcp, MessageMcpNotification, MessageMcpRequest, MessageMcpResponse,
             NewSessionRequest, PromptRequest, PromptResponse, RequestPermissionOutcome,
             RequestPermissionRequest, RequestPermissionResponse, SessionNotification,
-            SessionUpdate, StopReason, TextContent,
+            SessionUpdate, StopReason, SystemPrompt, TextContent,
         },
     },
 };
@@ -47,7 +49,9 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tempfile::TempDir;
 use tokio::{
+    fs,
     io::{AsyncBufReadExt, BufReader},
     process::{Child, ChildStderr, Command},
     sync::{mpsc, oneshot},
@@ -77,9 +81,9 @@ const TOOL_WAIT: &str = "900000";
 const MAX_ARGUMENTS: usize = 64 * 1024;
 const MAX_COMPLAINT: usize = 300;
 
-/// What the adapter may inherit. A variable that runs code, such as `NODE_OPTIONS`, is not here,
-/// and neither is a login with a subscription.
-const INHERITED: [&str; 34] = [
+/// What an adapter may inherit, beside the login of its vendor. A variable that runs code, such as
+/// `NODE_OPTIONS`, is not here.
+const INHERITED: [&str; 29] = [
     "PATH",
     "HOME",
     "USER",
@@ -109,11 +113,6 @@ const INHERITED: [&str; 34] = [
     "no_proxy",
     "SSL_CERT_FILE",
     "NODE_EXTRA_CA_CERTS",
-    "ANTHROPIC_API_KEY",
-    "ANTHROPIC_AUTH_TOKEN",
-    "ANTHROPIC_BASE_URL",
-    "ANTHROPIC_MODEL",
-    "CLAUDE_CONFIG_DIR",
 ];
 
 /// The agents that can run a conversation.
@@ -121,28 +120,25 @@ const INHERITED: [&str; 34] = [
 #[serde(rename_all = "camelCase")]
 pub enum Kind {
     Claude,
+    Codex,
 }
 
 impl Kind {
-    pub const ALL: [Self; 1] = [Self::Claude];
+    pub const ALL: [Self; 2] = [Self::Claude, Self::Codex];
 
-    /// What the user reads. It names the vendor and not a product of theirs.
+    /// What the user reads.
     pub fn name(self) -> &'static str {
         match self {
             Self::Claude => tr("Claude（本机 Agent）"),
+            Self::Codex => tr("Codex（本机 Agent）"),
         }
     }
 
     /// The package of the adapter, and the only version that was tested.
     pub fn package(self) -> (&'static str, &'static str) {
         match self {
-            Self::Claude => ("@agentclientprotocol/claude-agent-acp", "0.119.2"),
-        }
-    }
-
-    fn program(self) -> &'static str {
-        match self {
-            Self::Claude => "claude-agent-acp",
+            Self::Claude => claude::PACKAGE,
+            Self::Codex => codex::PACKAGE,
         }
     }
 
@@ -152,60 +148,72 @@ impl Kind {
         format!("npm install -g {package}@{version}")
     }
 
+    fn program(self) -> &'static str {
+        match self {
+            Self::Claude => claude::PROGRAM,
+            Self::Codex => codex::PROGRAM,
+        }
+    }
+
     fn arguments(self) -> &'static [&'static str] {
         match self {
-            // Refuses a conversation that a personal subscription would pay for. The terms do not
-            // say that another app may use one.
-            Self::Claude => &["--hide-claude-auth"],
+            Self::Claude => &claude::ARGUMENTS,
+            Self::Codex => &[],
+        }
+    }
+
+    fn inherited(self) -> &'static [&'static str] {
+        match self {
+            Self::Claude => &claude::INHERITED,
+            Self::Codex => &codex::INHERITED,
         }
     }
 
     fn variables(self) -> &'static [(&'static str, &'static str)] {
         match self {
-            Self::Claude => &[
-                ("MCP_TOOL_TIMEOUT", TOOL_WAIT),
-                ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
-                ("CLAUDE_CODE_MAX_RETRIES", "3"),
-            ],
+            Self::Claude => &claude::VARIABLES,
+            Self::Codex => &codex::VARIABLES,
         }
     }
 
     /// Refuses a computer on which commands of somebody else would run beside the agent.
     async fn check_policy(self) -> Result<()> {
         match self {
-            Self::Claude => policy::check_none().await,
+            Self::Claude => claude::check_policy().await,
+            Self::Codex => codex::check_policy().await,
         }
     }
 
     /// The part of the policy that can arrive while the agent starts.
     async fn check_late_policy(self) -> Result<()> {
         match self {
-            Self::Claude => policy::check_remote().await,
+            Self::Claude => claude::check_late_policy().await,
+            Self::Codex => codex::check_late_policy().await,
         }
     }
 
-    /// The settings of a session in which the agent only has our tools. Settings of the user are
-    /// not read, because they can hold hooks, permissions and other servers.
-    fn session(self, system: &str, tools: &[Tool]) -> Value {
+    /// A session in which the agent only has our tools.
+    fn session(self, folder: &Path, system: &str, tools: &[Tool]) -> NewSessionRequest {
+        let request = NewSessionRequest::new(folder)
+            .mcp_servers(vec![McpServer::Acp(McpServerAcp::new(SERVER, SERVER))]);
         match self {
-            Self::Claude => {
-                let allowed = tools
-                    .iter()
-                    .map(|tool| format!("mcp__{SERVER}__{}", tool.name));
-                json!({
-                    "systemPrompt": system,
-                    "claudeCode": {"options": {
-                        "tools": [],
-                        "settingSources": [],
-                        "strictMcpConfig": true,
-                        "skills": [],
-                        "persistSession": false,
-                        "permissionMode": "default",
-                        // Tabula asks the user itself, so the agent does not have to.
-                        "allowedTools": allowed.collect::<Vec<_>>(),
-                    }},
-                })
+            Self::Claude => request.meta(claude::session(system, tools).as_object().cloned()),
+            Self::Codex => {
+                let text = vec![ContentBlock::Text(TextContent::new(system))];
+                request
+                    .system_prompt(SystemPrompt::new(text))
+                    .meta(codex::session().as_object().cloned())
             }
+        }
+    }
+
+    fn no_login(self) -> &'static str {
+        match self {
+            Self::Claude => tr(
+                "Claude 没有可用的登录。请在终端中为它设置 API 密钥。Tabula 不能使用 \
+                 Free、Pro、Max 或 Team 订阅",
+            ),
+            Self::Codex => tr("Codex 没有登录。请在终端中运行：codex-acp login"),
         }
     }
 }
@@ -240,6 +248,15 @@ pub struct Ended {
     pub usage: Usage,
 }
 
+impl Ended {
+    fn stopped() -> Self {
+        Self {
+            finish: Finish::Stopped,
+            usage: Usage::default(),
+        }
+    }
+}
+
 impl Adapter {
     /// Finds the adapter where `chosen` says, or in the usual folders. This blocks.
     pub fn find(kind: Kind, chosen: Option<&Path>) -> Option<Self> {
@@ -272,7 +289,7 @@ impl Adapter {
             .args(self.kind.arguments())
             .current_dir(folder)
             .env_clear()
-            .envs(inherited(env::vars_os()))
+            .envs(inherited(self.kind, env::vars_os()))
             .env("PATH", path(&self.program))
             .envs(self.kind.variables().iter().copied())
             .stdin(Stdio::piped())
@@ -283,9 +300,12 @@ impl Adapter {
     }
 }
 
-fn inherited(all: impl Iterator<Item = (OsString, OsString)>) -> BTreeMap<OsString, OsString> {
+fn inherited(
+    kind: Kind,
+    all: impl Iterator<Item = (OsString, OsString)>,
+) -> BTreeMap<OsString, OsString> {
     let is_known = |name: &OsStr| {
-        INHERITED.iter().any(|known| {
+        INHERITED.iter().chain(kind.inherited()).any(|known| {
             if cfg!(windows) {
                 name.eq_ignore_ascii_case(known)
             } else {
@@ -320,31 +340,47 @@ fn path(program: &Path) -> OsString {
     env::join_paths(all).unwrap_or_else(|_| env::var_os("PATH").unwrap_or_default())
 }
 
+fn cannot_start(adapter: &Adapter) -> String {
+    tf!(
+        "无法启动 {}",
+        "{} cannot be started",
+        adapter.program.display()
+    )
+}
+
 /// A running adapter with its folder, which goes when it ends.
 struct Running {
     child: Child,
-    folder: tempfile::TempDir,
+    /// Where the agent works. It is empty.
+    work: PathBuf,
+    _folder: TempDir,
     complaint: Arc<Mutex<String>>,
+    kind: Kind,
 }
 
 impl Running {
-    fn start(adapter: &Adapter) -> Result<Self> {
+    async fn start(adapter: &Adapter) -> Result<Self> {
         let folder = tempfile::tempdir().context(tr("无法创建临时目录"))?;
-        let mut child = adapter.command(folder.path()).spawn().with_context(|| {
-            tf!(
-                "无法启动 {}",
-                "{} cannot be started",
-                adapter.program.display()
-            )
-        })?;
+        let work = folder.path().join("work");
+        fs::create_dir(&work)
+            .await
+            .context(tr("无法创建临时目录"))?;
+        let mut command = adapter.command(&work);
+        if adapter.kind == Kind::Codex {
+            let (name, settings) = codex::settings(adapter, folder.path()).await?;
+            command.env(name, settings);
+        }
+        let mut child = command.spawn().with_context(|| cannot_start(adapter))?;
         let complaint = Arc::new(Mutex::new(String::new()));
         if let Some(errors) = child.stderr.take() {
             tokio::spawn(listen(errors, complaint.clone()));
         }
         Ok(Self {
             child,
-            folder,
+            work,
+            _folder: folder,
             complaint,
+            kind: adapter.kind,
         })
     }
 
@@ -358,8 +394,7 @@ impl Running {
     fn explain(&self, error: &ProtocolError) -> anyhow::Error {
         // -32000 is the code of the protocol for a missing login.
         if i32::from(error.code) == -32000 {
-            return anyhow!(tr("Claude 没有可用的登录。请在终端中为它设置 API \
-                               密钥。Tabula 不能使用 Free、Pro、Max 或 Team 订阅"));
+            return anyhow!(self.kind.no_login());
         }
         let complaint = self.complaint.lock().clone();
         let detail = if complaint.is_empty() {
@@ -517,13 +552,20 @@ async fn talk(
     stop: &CancellationToken,
     said: Said,
 ) -> Result<Ended> {
-    job.kind.check_policy().await?;
-    let mut running = Running::start(adapter)?;
+    let start = async {
+        job.kind.check_policy().await?;
+        Running::start(adapter).await
+    };
+    let mut running = tokio::select! {
+        biased;
+        () = stop.cancelled() => return Ok(Ended::stopped()),
+        running = start => running?,
+    };
     let (Some(input), Some(output)) = (running.child.stdin.take(), running.child.stdout.take())
     else {
         bail!("the adapter has no input or output");
     };
-    let folder = running.folder.path().to_owned();
+    let folder = running.work.clone();
     let (texts, tools) = (events.clone(), Arc::new(Tools::new(&job, events, said)));
     let connection = Client
         .v1()
@@ -581,10 +623,6 @@ async fn session(
     folder: &Path,
     stop: &CancellationToken,
 ) -> Result<Result<Ended>, ProtocolError> {
-    let stopped = || Ended {
-        finish: Finish::Stopped,
-        usage: Usage::default(),
-    };
     let late = || anyhow!(tr("外部 Agent 没有及时启动，请重试"));
     let start = async {
         let started = cx
@@ -597,10 +635,7 @@ async fn session(
         if job.prompt.is_empty() {
             return Ok(Ok(None));
         }
-        let settings = job.kind.session(&job.system, &job.tools);
-        let request = NewSessionRequest::new(folder)
-            .mcp_servers(vec![McpServer::Acp(McpServerAcp::new(SERVER, SERVER))])
-            .meta(settings.as_object().cloned());
+        let request = job.kind.session(folder, &job.system, &job.tools);
         let session = cx.send_request(request).block_task().await?;
         if let Err(error) = job.kind.check_late_policy().await {
             return Ok(Err(error));
@@ -609,12 +644,12 @@ async fn session(
     };
     let id = tokio::select! {
         biased;
-        () = stop.cancelled() => return Ok(Ok(stopped())),
+        () = stop.cancelled() => return Ok(Ok(Ended::stopped())),
         started = timeout(START_WAIT, start) => match started {
             Err(_) => return Ok(Err(late())),
             Ok(started) => match started? {
                 Ok(Some(id)) => id,
-                Ok(None) => return Ok(Ok(stopped())),
+                Ok(None) => return Ok(Ok(Ended::stopped())),
                 Err(error) => return Ok(Err(error)),
             },
         },
@@ -628,7 +663,7 @@ async fn session(
             cx.send_notification(CancelNotification::new(id))?;
             match timeout(STOP_WAIT, answer).await {
                 Ok(end) => end?,
-                Err(_) => return Ok(Ok(stopped())),
+                Err(_) => return Ok(Ok(Ended::stopped())),
             }
         }
     };
@@ -800,28 +835,6 @@ async fn wait_for_step(answered: &mut oneshot::Receiver<String>) {
 mod tests {
     use super::*;
 
-    fn tool() -> Tool {
-        Tool {
-            name: "run_query",
-            description: "Runs a query".into(),
-            arguments: json!({"type": "object"}),
-        }
-    }
-
-    #[test]
-    fn test_should_turn_everything_off_but_our_tools() {
-        let settings = Kind::Claude.session("system", &[tool()]);
-        let options = &settings["claudeCode"]["options"];
-        for name in ["tools", "settingSources", "skills"] {
-            assert_eq!(options[name], json!([]), "{name}");
-        }
-        assert_eq!(options["strictMcpConfig"], json!(true));
-        assert_eq!(options["persistSession"], json!(false));
-        assert_eq!(options["permissionMode"], json!("default"));
-        assert_eq!(options["allowedTools"], json!(["mcp__tabula__run_query"]));
-        assert_eq!(settings["systemPrompt"], json!("system"));
-    }
-
     #[test]
     fn test_should_only_pass_known_variables_on() {
         let all = [
@@ -832,7 +845,9 @@ mod tests {
             "HOME",
         ];
         let all = all.map(|name| (OsString::from(name), OsString::from("x")));
-        let kept = inherited(all.into_iter()).into_keys().collect::<Vec<_>>();
+        let kept = inherited(Kind::Claude, all.into_iter())
+            .into_keys()
+            .collect::<Vec<_>>();
         assert_eq!(kept, ["HOME", "PATH"]);
     }
 
