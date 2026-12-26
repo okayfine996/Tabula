@@ -43,7 +43,7 @@ zip = { version = "9.1", default-features = false, features = ["deflate"] }
 flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
 parquet = { version = "60", default-features = false, features = ["snap", "brotli", "flate2-rust_backend", "lz4", "zstd", "json"] }
 encoding_rs = "0.8"
-rust_xlsxwriter = { version = "0.105", features = ["constant_memory"] }
+rust_xlsxwriter = { version = "0.107", features = ["constant_memory"] }
 lsp-types = { version = "0.97", features = ["proposed"] }
 directories = "6"
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "vendored"] }
