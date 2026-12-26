@@ -12,6 +12,7 @@
 //! The model only names a tool and its arguments. What a tool may do, which database it reaches
 //! and who receives the result are decided here and by the user, never by text from the model or
 //! from the database.
+mod attachment;
 mod change;
 mod chart;
 pub mod permission;
@@ -19,9 +20,11 @@ mod recap;
 mod reference;
 mod run;
 mod session;
+pub mod skill;
 mod tools;
 
 pub use self::{
+    attachment::{Attachment, Content, add as attach},
     chart::Chart,
     reference::{MAX_SQL, MAX_TABLES, Reference},
     run::{

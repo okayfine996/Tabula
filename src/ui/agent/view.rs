@@ -744,6 +744,7 @@ impl Agent {
             .children(working.map(|text| status("agent-status", I::Loader, muted(), text)))
             .children(self.mention_list(cx))
             .children(self.attached(cx))
+            .children(self.file_list(cx))
             .child(Textarea::new(&self.input).aria_label(tr("Agent 问题")))
             .child(
                 row()
@@ -751,6 +752,7 @@ impl Agent {
                     .flex_wrap()
                     .child(self.level_menu(cx))
                     .child(receiver)
+                    .child(self.file_button(cx))
                     .child(div().flex_1())
                     .child(send),
             )
@@ -806,7 +808,7 @@ impl Render for Agent {
                 .child(rows)
                 .into_any_element()
         };
-        column()
+        self.with_dropped_files(column(), cx)
             .id("agent")
             .test_support()
             .role(Role::Group)

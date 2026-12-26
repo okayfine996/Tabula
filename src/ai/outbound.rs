@@ -1,18 +1,26 @@
 //! The text that leaves the computer. [`Outbound::check`] is the only way to make it, so no request
 //! can skip the check for credentials.
-use std::{fmt, sync::LazyLock};
+use std::{
+    fmt,
+    sync::{Arc, LazyLock},
+};
 
 use regex::Regex;
 use serde::Serialize;
 use thiserror::Error;
 
-use super::tools::{Call, Original, Tool};
+use super::{
+    picture::Picture,
+    tools::{Call, Original, Tool},
+};
 use crate::{
     engine::redis::driver::draft_has_credentials,
     i18n::{tf, tr},
 };
 
 const MAX_CHARS: usize = 64_000;
+/// What a picture counts for. A large one costs a model about as much as this many characters.
+const PICTURE_CHARS: usize = 5_000;
 
 static SECRET: LazyLock<Result<Regex, regex::Error>> = LazyLock::new(|| {
     Regex::new(
@@ -67,7 +75,11 @@ impl Say {
 /// A checked message.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Item {
-    User(String),
+    User {
+        text: String,
+        /// They come before the text, which names them in their order.
+        pictures: Vec<Arc<Picture>>,
+    },
     Assistant {
         text: String,
         calls: Vec<Call>,
@@ -93,13 +105,18 @@ pub enum PartSource {
     History(usize),
     /// What a step of the agent returned.
     Step(String),
+    /// A file or a picture of the user.
+    Attachment(String),
 }
 
 impl PartSource {
     /// Redis commands carry passwords without a name for them. Only text that a person wrote is
     /// checked for them, because a column can be called `auth`.
     fn may_hold_commands(&self) -> bool {
-        matches!(self, Self::Instruction | Self::Question | Self::Sql)
+        matches!(
+            self,
+            Self::Instruction | Self::Question | Self::Sql | Self::Attachment(_)
+        )
     }
 }
 
@@ -114,6 +131,7 @@ impl fmt::Display for PartSource {
             Self::Plan => f.write_str(tr("执行计划")),
             Self::Table(name) => f.write_str(&tf!("表 {name} 的结构", "The structure of {name}")),
             Self::History(n) => f.write_str(&tf!("对话历史第 {n} 条", "History message {n}")),
+            Self::Attachment(name) => f.write_str(&tf!("附件 {name}", "Attachment {name}")),
             Self::Step(name) => f.write_str(&tf!("步骤“{name}”的结果", "The result of “{name}”")),
         }
     }
@@ -125,6 +143,7 @@ pub struct Part {
     source: PartSource,
     heading: &'static str,
     text: String,
+    picture: Option<Arc<Picture>>,
 }
 
 impl Part {
@@ -133,7 +152,27 @@ impl Part {
             source,
             heading: "",
             text: text.into(),
+            picture: None,
         }
+    }
+
+    /// A picture. The text around it only names it.
+    pub fn picture(picture: Arc<Picture>) -> Self {
+        let name = picture.name().to_owned();
+        Self {
+            picture: Some(picture),
+            ..Self::new(PartSource::Attachment(name.clone()), name)
+        }
+    }
+
+    pub fn as_picture(&self) -> Option<&Arc<Picture>> {
+        self.picture.as_ref()
+    }
+
+    /// How much of the room in a request it takes, in characters.
+    pub fn weight(&self) -> usize {
+        let picture = self.picture.as_ref().map_or(0, |_| PICTURE_CHARS);
+        self.text.chars().count() + picture
     }
 
     pub fn source(&self) -> &PartSource {
@@ -235,7 +274,7 @@ impl Outbound {
             .collect();
         let items = says.into_iter().map(Item::from).collect::<Vec<_>>();
         let empty = match items.last() {
-            Some(Item::User(text) | Item::Assistant { text, .. }) => text.trim().is_empty(),
+            Some(Item::User { text, .. } | Item::Assistant { text, .. }) => text.trim().is_empty(),
             Some(Item::Results(results)) => results.is_empty(),
             None => true,
         };
@@ -265,9 +304,15 @@ impl Outbound {
         }
         for item in &self.items {
             match item {
-                Item::User(content) => {
+                Item::User {
+                    text: content,
+                    pictures,
+                } => {
                     text.push_str(tr("\n\n用户\n"));
                     text.push_str(content);
+                    if !pictures.is_empty() {
+                        text.push_str(tr("\n（图片随此消息发送。Tabula 无法检查图片中的内容）"));
+                    }
                 }
                 Item::Assistant {
                     text: content,
@@ -324,6 +369,14 @@ impl Outbound {
         self.system.chars().count() + tools.chain(items).sum::<usize>()
     }
 
+    /// The pictures of all messages.
+    pub(super) fn pictures(&self) -> impl Iterator<Item = &Arc<Picture>> {
+        self.items.iter().flat_map(|item| match item {
+            Item::User { pictures, .. } => pictures.as_slice(),
+            Item::Assistant { .. } | Item::Results(_) => &[],
+        })
+    }
+
     pub fn system(&self) -> &str {
         &self.system
     }
@@ -339,7 +392,7 @@ impl Outbound {
     /// The question as it is sent, if the last message is one.
     pub fn question(&self) -> Option<Message> {
         match self.items.last()? {
-            Item::User(content) => Some(Message {
+            Item::User { text: content, .. } => Some(Message {
                 role: Role::User,
                 content: content.clone(),
             }),
@@ -355,10 +408,31 @@ fn join(parts: &[Part]) -> String {
         .collect()
 }
 
+/// Names every picture with the number that it has in the message.
+fn user(parts: Vec<Part>) -> Item {
+    let (mut text, mut pictures) = (String::new(), Vec::new());
+    for part in parts {
+        if let Some(picture) = part.picture {
+            let (width, height) = picture.size();
+            pictures.push(picture);
+            text.push_str(&tf!(
+                "\n\n[用户附加的图片 {}：{}，{width} × {height}]",
+                "\n\n[Picture {} from the user: {}, {width} × {height}]",
+                pictures.len(),
+                part.text
+            ));
+        } else {
+            text.push_str(part.heading);
+            text.push_str(&part.text);
+        }
+    }
+    Item::User { text, pictures }
+}
+
 impl From<Say> for Item {
     fn from(say: Say) -> Self {
         match say {
-            Say::User(parts) => Self::User(join(&parts)),
+            Say::User(parts) => user(parts),
             Say::Assistant {
                 text,
                 calls,
@@ -381,7 +455,7 @@ impl From<Say> for Item {
 impl Item {
     fn chars(&self) -> usize {
         match self {
-            Self::User(text) => text.chars().count(),
+            Self::User { text, pictures } => text.chars().count() + pictures.len() * PICTURE_CHARS,
             // The thoughts in the original come from the service, which limits them itself.
             Self::Assistant { text, calls, .. } => {
                 let calls = calls.iter().map(|call| call.arguments.chars().count());
@@ -504,6 +578,26 @@ mod tests {
     }
 
     #[test]
+    fn test_should_number_pictures_and_count_them() -> anyhow::Result<()> {
+        let bytes = crate::ai::picture::testing::png(4, 3, "");
+        let picture = |name: &str| anyhow::Ok(Arc::new(Picture::new(name.into(), &bytes)?));
+        let (first, second) = (picture("a.png")?, picture("b.png")?);
+        let ask = |count: usize| {
+            let mut parts = vec![Part::picture(first.clone()); count];
+            parts.push(Part::picture(second.clone()));
+            parts.push(Part::new(PartSource::Question, "?").after("\n\n"));
+            Outbound::check(String::new(), vec![(Role::User, parts)])
+        };
+        let sent = ask(1)?;
+        assert_eq!(sent.contents(), ["附件 a.png", "附件 b.png", "问题"]);
+        let text = sent.transcript();
+        assert!(text.contains("图片 1：a.png，4 × 3") && text.contains("图片 2：b.png"));
+        assert_eq!(sent.pictures().collect::<Vec<_>>(), [&first, &second]);
+        assert_eq!(ask(12).err(), Some(OutboundError::TooLong));
+        Ok(())
+    }
+
+    #[test]
     fn test_should_join_parts_and_limit_the_length() -> anyhow::Result<()> {
         let ask = |text: String| {
             let parts = vec![
@@ -513,7 +607,13 @@ mod tests {
             Outbound::check("ab".into(), vec![(Role::User, parts)])
         };
         let sent = ask("this".into())?;
-        assert_eq!(sent.items(), [Item::User("do\n\nthis".into())]);
+        assert_eq!(
+            sent.items(),
+            [Item::User {
+                text: "do\n\nthis".into(),
+                pictures: Vec::new(),
+            }]
+        );
         assert!(!format!("{sent:?}").contains("this"));
         assert!(ask("好".repeat(MAX_CHARS - 6)).is_ok());
         assert_eq!(

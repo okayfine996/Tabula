@@ -7,8 +7,8 @@ use gpui_kit::{
 use super::{App, with_cities};
 use crate::{
     ai::testing::{Step, reply, serve},
-    config::settings,
-    studio::{assistant::Actions, library::Library},
+    config::{dirs::skills_dir, settings},
+    studio::{agent::skill::testing::install, assistant::Actions, library::Library},
 };
 
 impl App {
@@ -183,6 +183,42 @@ async fn test_should_manage_actions_and_offer_them_in_the_editor(cx: &mut TestAp
         app.click("ai-action-remove", cx)?;
         app.wait("the deletion", cx, |_, _| {
             saved_actions().is_ok_and(|a| a.custom.is_empty() && a.pinned.is_empty())
+        })
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn test_should_turn_a_skill_on_for_the_text_that_the_user_saw(cx: &mut TestAppContext) {
+    with_cities(cx, |app, cx| {
+        let folder = skills_dir().ok_or_else(|| anyhow::anyhow!("no folder"))?;
+        let text = |body: &str| format!("---\ndescription: How to count orders\n---\n{body}");
+        install(&folder, "orders", &text("不含退货。"))?;
+        install(&folder, "broken", "没有开头")?;
+        app.act(cx, |w, cx| {
+            app.workspace.update(cx, |s, cx| s.edit_with_ai(w, cx));
+        })?;
+        app.click("inline-actions", cx)?;
+        app.point_at("管理操作…", cx, super::click_position)?;
+        app.click("ai-skills-show", cx)?;
+        app.wait("the skill", cx, |w, _| {
+            w.try_find("ai-skill-orders").is_some()
+        })?;
+        app.act(cx, |w, _| {
+            // A skill that cannot be read has no switch.
+            anyhow::ensure!(w.try_find("ai-skill-broken").is_none(), "a broken skill");
+            Ok(())
+        })??;
+        // Nothing is on until the user says so.
+        assert!(settings::load().ai.skills().is_empty());
+        app.click("ai-skill-orders", cx)?;
+        app.wait("the choice", cx, |_, _| {
+            settings::load().ai.skills().contains_key("orders")
+        })?;
+        install(&folder, "orders", &text("全部发送。"))?;
+        app.click("ai-skills-reload", cx)?;
+        app.wait("the warning", cx, |w, _| {
+            w.try_find("ai-skill-changed-orders").is_some()
         })
     })
     .await;

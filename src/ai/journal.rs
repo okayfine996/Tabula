@@ -3,7 +3,7 @@
 //! [`stream()`](super::stream()) writes it, and every request goes through that function, so no
 //! request is missing here.
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     sync::{Arc, LazyLock},
 };
 
@@ -15,6 +15,8 @@ use super::{Finish, Outbound};
 const MAX_RECORDS: usize = 500;
 /// The text of older records is dropped when all texts together are longer than this.
 const MAX_CHARS: usize = 8_000_000;
+/// The same for their pictures. Requests of one conversation share them.
+const MAX_PICTURES: usize = 64 * 1024 * 1024;
 
 static JOURNAL: LazyLock<Mutex<Journal>> = LazyLock::new(Mutex::default);
 
@@ -82,10 +84,16 @@ impl Journal {
         while self.records.len() > MAX_RECORDS {
             self.records.pop_front();
         }
-        let mut chars = 0_usize;
+        let (mut chars, mut pictures) = (0_usize, 0_usize);
+        let mut known = HashSet::new();
         for record in self.records.iter_mut().rev() {
             chars += record.sent.as_ref().map_or(0, |sent| sent.chars());
-            if chars > MAX_CHARS {
+            for picture in record.sent.iter().flat_map(|sent| sent.pictures()) {
+                if known.insert(picture.address()) {
+                    pictures += picture.bytes().len();
+                }
+            }
+            if chars > MAX_CHARS || pictures > MAX_PICTURES {
                 record.sent = None;
             }
         }

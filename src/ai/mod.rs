@@ -6,6 +6,7 @@ mod endpoint;
 pub mod journal;
 mod models;
 mod outbound;
+pub mod picture;
 mod sse;
 mod stream;
 #[cfg(test)]
@@ -21,6 +22,7 @@ pub use self::{
     outbound::{
         Message, Outbound, OutboundError, Part, PartSource, Role, Say, contains_credential,
     },
+    picture::Picture,
     stream::{EVENT_BUFFER, Event, Finish, Reply, Service, complete, converse, stream},
     tools::{Call, Original, Tool},
 };

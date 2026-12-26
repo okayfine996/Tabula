@@ -205,3 +205,29 @@ fn test_should_refuse_calls_that_cannot_be_sent_back() {
     let events = [chat(json!({"tool_calls": many}), Value::Null)];
     assert!(read(Provider::ChatCompletions, &events).is_err());
 }
+
+#[test]
+fn test_should_send_pictures_before_the_text() -> Result<()> {
+    let bytes = crate::ai::picture::testing::png(2, 1, "");
+    let picture = std::sync::Arc::new(Picture::new("a.png".into(), &bytes)?);
+    let data = encoded(&picture);
+    let parts = vec![Part::picture(picture), Part::new(PartSource::Question, "?")];
+    let outbound = Outbound::converse("system".into(), vec![], vec![Say::User(parts)])?;
+    let send = |provider| anyhow::Ok(body(&endpoint(provider)?, "model", &outbound));
+
+    let chat = send(Provider::ChatCompletions)?;
+    let content = &chat["messages"][1]["content"];
+    let url = format!("data:image/png;base64,{data}");
+    assert_eq!(
+        content[0],
+        json!({"type": "image_url", "image_url": {"url": url}})
+    );
+    assert_eq!(content[1]["type"], "text");
+
+    let anthropic = send(Provider::Anthropic)?;
+    let content = &anthropic["messages"][0]["content"];
+    let source = json!({"type": "base64", "media_type": "image/png", "data": data});
+    assert_eq!(content[0], json!({"type": "image", "source": source}));
+    assert_eq!(content[1]["type"], "text");
+    Ok(())
+}

@@ -2,12 +2,14 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, bail, ensure};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Map, Value, json};
 
 use super::{
     endpoint::{Endpoint, Provider},
     journal::Usage,
     outbound::{Item, Outbound},
+    picture::Picture,
     stream::Finish,
     tools::{Call, Original, Tool},
 };
@@ -74,7 +76,18 @@ fn anthropic_tool(tool: &Tool) -> Value {
 
 fn chat_messages(item: &Item) -> Vec<Value> {
     match item {
-        Item::User(text) => vec![json!({"role": "user", "content": text})],
+        Item::User { text, pictures } if pictures.is_empty() => {
+            vec![json!({"role": "user", "content": text})]
+        }
+        Item::User { text, pictures } => {
+            let pictures = pictures.iter().map(|picture| {
+                let url = format!("data:{};base64,{}", picture.media(), encoded(picture));
+                json!({"type": "image_url", "image_url": {"url": url}})
+            });
+            let text = json!({"type": "text", "text": text});
+            let content = pictures.chain([text]).collect::<Vec<_>>();
+            vec![json!({"role": "user", "content": content})]
+        }
         Item::Assistant {
             original: Some(original),
             ..
@@ -91,6 +104,10 @@ fn chat_messages(item: &Item) -> Vec<Value> {
             .map(|(id, text)| json!({"role": "tool", "tool_call_id": id, "content": text}))
             .collect(),
     }
+}
+
+fn encoded(picture: &Picture) -> String {
+    STANDARD.encode(picture.bytes())
 }
 
 fn chat_call(call: &Call, extra: Option<&Value>) -> Value {
@@ -110,13 +127,26 @@ fn anthropic_messages(items: &[Item]) -> Vec<Value> {
     let mut after_results = false;
     for item in items {
         match item {
-            Item::User(text) => {
+            Item::User { text, pictures } => {
                 let last = messages
                     .last_mut()
                     .and_then(|message| message["content"].as_array_mut())
                     .filter(|_| after_results);
+                let blocks = pictures
+                    .iter()
+                    .map(|picture| {
+                        json!({"type": "image", "source": {
+                            "type": "base64", "media_type": picture.media(),
+                            "data": encoded(picture),
+                        }})
+                    })
+                    .chain([json!({"type": "text", "text": text})]);
                 match last {
-                    Some(content) => content.push(json!({"type": "text", "text": text})),
+                    Some(content) => content.extend(blocks),
+                    None if !pictures.is_empty() => {
+                        let content = blocks.collect::<Vec<_>>();
+                        messages.push(json!({"role": "user", "content": content}));
+                    }
                     None => messages.push(json!({"role": "user", "content": text})),
                 }
             }

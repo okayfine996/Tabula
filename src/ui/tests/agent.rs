@@ -10,9 +10,11 @@ use super::{super::agent::Agent, App, ai_settings::shows, inline::FIXED, with_ci
 use crate::{
     ai::{
         journal,
+        picture::testing::png,
         testing::{Step, answer, call, finish, head, reply, text},
     },
     config::ai::{self, AiSettings, testing},
+    local_file::write_atomic,
 };
 
 const SEEN: &str = "城市在 city 表中。\n```sql\nSELECT name FROM city;\n```";
@@ -598,6 +600,75 @@ async fn test_should_point_at_a_table_in_another_schema(cx: &mut TestAppContext)
         app.wait_for("archive.city 的结构", cx)?;
         app.keys(&["enter"], cx)?;
         app.wait_for("读取架构 archive 的结构：city · 完成", cx)
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn test_should_attach_files_and_show_what_is_sent(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir();
+    with_cities(cx, |app, cx| {
+        let folder = folder
+            .as_ref()
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+        let path = |name: &str| folder.path().join(name);
+        write_atomic(&path("a.csv"), b"id,name\n1,Ann\n")?;
+        write_atomic(&path("key.sql"), b"SET PASSWORD = 'hunter2'")?;
+        write_atomic(&path("shot.png"), &png(8, 6, ""))?;
+        app.agent_answers(
+            vec![
+                reply("500 Internal Server Error", "no"),
+                answer(&["看到了。"]),
+            ],
+            "dev",
+            cx,
+            agreed,
+        )?;
+        app.keys(&["secondary-shift-a"], cx)?;
+        let agent = app.agent(cx)?;
+        let attach = |names: &[&str], cx: &mut TestAppContext| {
+            let paths = names.iter().map(|name| path(name)).collect();
+            agent.update(cx, |s, cx| s.attach_paths(paths, cx));
+        };
+        attach(&["a.csv", "key.sql"], cx);
+        app.wait_for("a.csv · 14 B · 全部 2 行", cx)?;
+        app.wait_for("key.sql: 第 1 行可能包含凭据，因此没有附加", cx)?;
+        app.click("agent-file-view-a.csv", cx)?;
+        app.wait_for("将发送的内容", cx)?;
+
+        // This model configuration has no pictures.
+        attach(&["shot.png"], cx);
+        app.wait("the picture", cx, |w, _| {
+            w.try_find("agent-files-note").is_some()
+        })?;
+        app.go_on("看看这些", cx)?;
+        app.wait("the reason", cx, |w, _| {
+            w.try_find("agent-problem").is_some()
+        })?;
+        assert_eq!(app.agent_input(cx)?, "看看这些");
+        app.click("agent-file-drop-shot.png", cx)?;
+        app.keys(&["enter"], cx)?;
+
+        // Nothing came of it, so the question comes back with its file.
+        app.wait("the problem", cx, |w, _| {
+            w.try_find("agent-problem").is_some()
+        })?;
+        app.wait_for("a.csv · 14 B · 全部 2 行", cx)?;
+        app.keys(&["enter"], cx)?;
+        app.wait_for("看到了。", cx)?;
+        app.wait("no files", cx, |w, _| {
+            w.try_find("agent-file-a.csv").is_none()
+        })?;
+        let sent = |text: &str| {
+            let mut records = journal::records().into_iter();
+            records.any(|record| {
+                record
+                    .sent
+                    .is_some_and(|sent| sent.transcript().contains(text))
+            })
+        };
+        assert!(sent("1,Ann") && !sent("hunter2"));
+        Ok(())
     })
     .await;
 }

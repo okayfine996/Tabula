@@ -62,7 +62,7 @@ async fn test_should_send_exactly_what_the_preview_shows() -> Result<()> {
     let turn = follow(&request, &token).await?;
     let mut expected = vec![json!({"role":"system","content":request.outbound.system()})];
     expected.extend(request.outbound.items().iter().map(|item| match item {
-        Item::User(text) => json!({"role": "user", "content": text}),
+        Item::User { text, .. } => json!({"role": "user", "content": text}),
         Item::Assistant { text, .. } => json!({"role": "assistant", "content": text}),
         Item::Results(_) => json!(null),
     }));

@@ -23,6 +23,8 @@ use crate::{
 const MAX_PROFILES: usize = 20;
 const MAX_NAME_CHARS: usize = 40;
 const MAX_ALLOWED: usize = 1_000;
+/// Every request carries their descriptions.
+const MAX_SKILLS: usize = 10;
 /// The address that older versions filled in before the user had chosen a service.
 const LEGACY_ENDPOINT: &str = "https://api.openai.com/v1";
 
@@ -58,6 +60,9 @@ pub struct Profile {
     /// Whether to send no key. It only counts for a service on this computer.
     #[serde(default)]
     pub keyless: bool,
+    /// Whether the model can see pictures. Services do not say so, so the user does.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pictures: bool,
 }
 
 /// A valid configuration, ready for a request.
@@ -115,6 +120,10 @@ pub struct AiSettings {
     /// the user has seen. Another target under the same id needs another decision.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     production_writes: BTreeMap<String, String>,
+    /// The skills that the agent may read, by name, each with the digest of the text that the
+    /// user has turned on.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    skills: BTreeMap<String, String>,
 }
 
 /// When the agent has to ask before it reads. Later ones are stricter.
@@ -195,6 +204,10 @@ impl AiSettings {
     pub fn allows_production_writes(&self, config: &ConnectionConfig) -> bool {
         let known = self.production_writes.get(&config.id);
         known.is_some_and(|known| *known == target_of(config))
+    }
+
+    pub fn skills(&self) -> &BTreeMap<String, String> {
+        &self.skills
     }
 
     /// Whether removing this configuration leaves its key without a use.
@@ -294,6 +307,7 @@ impl From<LegacyAi> for AiSettings {
                 endpoint: old.ai_endpoint,
                 model: old.ai_model,
                 keyless: old.ai_keyless,
+                pictures: false,
             }],
             ..Self::default()
         }
@@ -436,6 +450,24 @@ pub fn set_preview(preview: bool) -> Result<AiSettings> {
     })
 }
 
+/// Turns a skill on, for the text with this digest, or off. This blocks.
+///
+/// # Errors
+/// Returns an error if too many skills are on or the settings cannot be written.
+pub fn set_skill(name: &str, digest: Option<&str>) -> Result<AiSettings> {
+    settings::update_ai(&mut |ai| {
+        ai.skills.remove(name);
+        if let Some(digest) = digest {
+            ensure!(
+                ai.skills.len() < MAX_SKILLS,
+                tr("最多同时启用 10 项技能，请先关闭一项")
+            );
+            ai.skills.insert(name.to_owned(), digest.to_owned());
+        }
+        Ok(())
+    })
+}
+
 /// Keeps the agreement to send the structure of a connection to a service. This blocks.
 ///
 /// # Errors
@@ -509,6 +541,7 @@ pub mod testing {
             endpoint: endpoint.to_owned(),
             model: model.to_owned(),
             keyless: true,
+            pictures: false,
         }
     }
 

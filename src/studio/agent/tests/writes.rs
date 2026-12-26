@@ -56,6 +56,8 @@ async fn play_writes(shop: &Shop, scripts: Vec<Vec<Play>>, answers: Answers) -> 
         level: level.clone(),
         rules: AgentRules::default(),
         preview: false,
+        pictures: false,
+        skills: Vec::new(),
         limits: Limits::default(),
     };
     let conversation = Conversation::new(&setting.access)?;
@@ -63,6 +65,7 @@ async fn play_writes(shop: &Shop, scripts: Vec<Vec<Play>>, answers: Answers) -> 
     let question = Question {
         text: "merge them".into(),
         references: Vec::new(),
+        files: Vec::new(),
     };
     let stop = CancellationToken::new();
     let work = tokio::spawn(run(conversation, question, setting, news, stop.clone()));

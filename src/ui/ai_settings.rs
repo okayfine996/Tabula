@@ -19,9 +19,11 @@ use crate::{
 };
 
 mod actions;
+mod skills;
 
 pub(super) use actions::ActionsChanged;
 use actions::ActionsPanel;
+use skills::Skills;
 
 const NEW_ENDPOINT: &str = "https://api.openai.com/v1";
 /// A longer list is narrowed by typing.
@@ -71,6 +73,9 @@ pub(super) struct AiPanel {
     /// The record of the log that is open, with its text.
     opened: Option<(u64, Entity<EditorState>)>,
     actions: Entity<ActionsPanel>,
+    skills: Skills,
+    /// The choice in the form.
+    pictures: bool,
 }
 
 impl EventEmitter<Changed> for AiPanel {}
@@ -133,6 +138,8 @@ impl AiPanel {
             focus: cx.focus_handle(),
             opened: None,
             actions,
+            skills: Skills::default(),
+            pictures: false,
         }
     }
 
@@ -140,6 +147,7 @@ impl AiPanel {
     pub(super) fn begin(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.show_list(w, cx);
         self.actions.update(cx, |actions, cx| actions.reload(cx));
+        self.load_skills(cx);
     }
 
     /// Takes over settings that were saved elsewhere.
@@ -188,6 +196,7 @@ impl AiPanel {
             input.update(cx, |input, cx| input.set_value(value.to_owned(), w, cx));
         }
         w.focus(self.name.read(cx).presentation().focus_handle(), cx);
+        self.pictures = saved.as_ref().is_some_and(|saved| saved.pictures);
         self.form = Some(Form { id, saved });
         self.problem = None;
         self.confirm_remove = false;
@@ -279,6 +288,7 @@ impl AiPanel {
             endpoint: self.text(&self.endpoint, cx),
             model,
             keyless: address.is_local() && (was_keyless || moved),
+            pictures: self.pictures,
         };
         let key = zeroize::Zeroizing::new(self.key.read(cx).value().to_string());
         self.write(move || ai::save(profile, &key), w, cx);
@@ -431,6 +441,7 @@ impl AiPanel {
             )
             .child(self.preview_choice(cx))
             .child(self.actions.clone())
+            .child(self.skill_list(cx))
             .child(self.journal(cx))
     }
 
@@ -691,6 +702,25 @@ impl AiPanel {
             )
             .children(self.problem_at(Spot::Model))
             .children(self.model_list(cx))
+            .child(
+                column()
+                    .gap_1()
+                    .child(
+                        check_chip("ai-pictures", tr("此模型可以看图片"), self.pictures)
+                            .test_support()
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                s.pictures = !s.pictures;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted())
+                            .child(tr("开启后可以在 Agent 对话中附加图片。服务不会告诉 \
+                                       Tabula 模型是否支持，请查看服务商的说明。")),
+                    ),
+            )
             .children(self.problem_at(Spot::Page))
             .child(
                 row()

@@ -133,6 +133,8 @@ async fn point_at(
         level: Dial::new(Level::Schema),
         rules: AgentRules::default(),
         preview: false,
+        pictures: false,
+        skills: Vec::new(),
         limits: Limits::default(),
     };
     let conversation = Conversation::new(&setting.access)?;
@@ -140,6 +142,7 @@ async fn point_at(
     let question = Question {
         text: "What is in @Order Items?".into(),
         references,
+        files: Vec::new(),
     };
     let stop = CancellationToken::new();
     let ((conversation, end), (steps, ..)) = tokio::join!(
@@ -273,6 +276,8 @@ async fn live_references_to_other_schemas() -> Result<()> {
         level: Dial::new(Level::Schema),
         rules: AgentRules::default(),
         preview: false,
+        pictures: false,
+        skills: Vec::new(),
         limits: Limits::default(),
     };
     let conversation = Conversation::new(&setting.access)?;
@@ -283,6 +288,7 @@ async fn live_references_to_other_schemas() -> Result<()> {
     let question = Question {
         text: "Compare them".into(),
         references: vec![table(None), table(Some("Old Sales"))],
+        files: Vec::new(),
     };
     let (news, received) = mpsc::channel(8);
     let stop = CancellationToken::new();

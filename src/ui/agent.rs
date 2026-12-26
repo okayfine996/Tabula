@@ -2,13 +2,15 @@
 //!
 //! The conversation belongs to one connection and one database for its whole life. The tab follows
 //! the settings of that connection, but never the connection that the sidebar shows.
-use std::time::Duration;
+use std::{collections::BTreeMap, time::Duration};
 
 use dbtools::{
     agent::{
-        Access, Conversation, End, Kept, Limits, News, Question, Setting, Step, StepState,
+        Access, Attachment, Conversation, End, Kept, Limits, News, Question, Setting, Step,
+        StepState,
         permission::{Dial, Level, Operation, Verdict},
         run,
+        skill::{self, Skill},
     },
     assistant::service,
     charts::Spec,
@@ -21,6 +23,7 @@ use tokio::sync::{mpsc::channel, oneshot};
 use tokio_util::sync::{CancellationToken, DropGuard};
 
 mod chart;
+mod files;
 mod host;
 mod mention;
 mod saved;
@@ -32,6 +35,7 @@ use crate::{
     ai::EVENT_BUFFER,
     config::{
         ai::{self, AiSettings, Consent, Profile, ProfileId, Rule, Target},
+        dirs::skills_dir,
         environment::Environment,
     },
     i18n::{tf, tr},
@@ -128,6 +132,7 @@ struct Work {
     fresh: bool,
     /// The question as it was typed. It goes back to the input if nothing comes of it.
     typed: InputContent,
+    files: Vec<files::Added>,
     /// The model has said or done something.
     answered: bool,
     /// The first request is on its way.
@@ -158,6 +163,7 @@ pub(super) struct Agent {
     runtime: Arc<AppRuntime>,
     input: Entity<TextareaState>,
     mentions: mention::Mentions,
+    files: files::Files,
     entries: Vec<Entry>,
     scroller: Entity<MessageScrollerState>,
     phase: Phase,
@@ -171,6 +177,18 @@ pub(super) struct Agent {
     /// The tokens that the service has counted, in and out.
     usage: (u64, u64),
     focus: FocusHandle,
+}
+
+/// The skills that are on and still have the text that the user has agreed to.
+async fn skills(chosen: BTreeMap<String, String>) -> anyhow::Result<Vec<Skill>> {
+    if chosen.is_empty() {
+        return Ok(Vec::new());
+    }
+    let read = tokio::task::spawn_blocking(move || {
+        let folder = skills_dir().context(tr("找不到用户主目录"))?;
+        Ok(skill::enabled(&folder, &chosen))
+    });
+    read.await?
 }
 
 impl EventEmitter<Ask> for Agent {}
@@ -210,6 +228,7 @@ impl Agent {
             runtime,
             input,
             mentions: mention::Mentions::default(),
+            files: files::Files::default(),
             entries: Vec::new(),
             scroller: cx.new(|cx| MessageScrollerState::new(0, cx)),
             phase: Phase::Idle,
@@ -365,6 +384,20 @@ impl Agent {
                 return;
             }
         };
+        if self.files.is_reading() {
+            self.fail(tr("附件还没有读取完").to_owned(), cx);
+            return;
+        }
+        if self.files.has_pictures() && !profile.pictures {
+            let problem = tf!(
+                "模型配置“{}”没有开启图片。如果模型支持，请在设置中开启，或移除图片",
+                "The model configuration “{}” has pictures turned off. Turn them on in the \
+                 settings if the model supports them, or remove the pictures",
+                profile.name
+            );
+            self.fail(problem, cx);
+            return;
+        }
         let config = self.access.config();
         let consent = Consent {
             connection: config.id.clone(),
@@ -418,6 +451,9 @@ impl Agent {
         let typed = self.input.read(cx).content();
         let references = self.mentions.references(&typed);
         self.mentions.close();
+        let added = self.files.take();
+        let files = added.iter().map(|added| added.file.clone());
+        let files = files.collect::<Vec<_>>();
         self.phase = Phase::Working(Box::new(Work {
             stop: stop.clone(),
             _guard: stop.clone().drop_guard(),
@@ -426,10 +462,17 @@ impl Agent {
             waiting: None,
             fresh: true,
             typed,
+            files: added,
             answered: false,
             asked: false,
         }));
-        self.push(Entry::Question(text.clone().into()), cx);
+        let names = files.iter().map(Attachment::name).collect::<Vec<_>>();
+        let shown = if names.is_empty() {
+            text.clone()
+        } else {
+            tf!("{text}\n附件：{}", "{text}\nAttached: {}", names.join(", "))
+        };
+        self.push(Entry::Question(shown.into()), cx);
         self.scroller.update(cx, |list, cx| list.scroll_to_end(cx));
         self.input.update(cx, |input, cx| {
             input.set_value("", w, cx);
@@ -439,11 +482,17 @@ impl Agent {
         let (access, level) = (self.access.clone(), self.level.clone());
         let rules = self.models.agent_rules(&self.access.config().id);
         let preview = self.models.previews();
+        let pictures = self.profile().is_some_and(|profile| profile.pictures);
+        let chosen = self.models.skills().clone();
         let (sender, mut news) = channel(EVENT_BUFFER);
         // It ends on its own: every step has a limit, and closing the tab cancels the token.
         let work = self.runtime.spawn(async move {
             let service = match service(&target).await {
                 Ok(service) => service,
+                Err(error) => return (conversation, End::Failed(error_text(&error))),
+            };
+            let skills = match skills(chosen).await {
+                Ok(skills) => skills,
                 Err(error) => return (conversation, End::Failed(error_text(&error))),
             };
             let setting = Setting {
@@ -452,9 +501,15 @@ impl Agent {
                 level,
                 rules,
                 preview,
+                pictures,
+                skills,
                 limits: Limits::default(),
             };
-            let question = Question { text, references };
+            let question = Question {
+                text,
+                references,
+                files,
+            };
             run(conversation, question, setting, sender, stop).await
         });
         cx.spawn_in(w, async move |this, cx| {
@@ -686,7 +741,7 @@ impl Agent {
 
     fn finish(&mut self, end: End, w: &mut Window, cx: &mut Context<Self>) {
         let unanswered = match std::mem::replace(&mut self.phase, Phase::Idle) {
-            Phase::Working(work) if !work.answered => Some(work.typed),
+            Phase::Working(work) if !work.answered => Some((work.typed, work.files)),
             _ => None,
         };
         let problem = match end {
@@ -703,11 +758,12 @@ impl Agent {
             End::Failed(error) => Some(error),
         };
         if let Some(problem) = problem {
-            let is_empty = self.input.read(cx).value().trim().is_empty();
+            let is_empty =
+                self.input.read(cx).value().trim().is_empty() && self.files.added.is_empty();
             let is_question = |entry: &Entry| matches!(entry, Entry::Question(_));
             // A question that nothing came of goes back to the input, with what it points at.
             if is_empty
-                && let Some(typed) = unanswered
+                && let Some((typed, files)) = unanswered
                 && let Some(asked) = self.entries.iter().rposition(is_question)
             {
                 let after = self.entries.split_off(asked).into_iter();
@@ -717,6 +773,7 @@ impl Agent {
                 self.scroller.update(cx, |list, cx| list.reset(rows, cx));
                 self.input
                     .update(cx, |input, cx| input.set_value(typed, w, cx));
+                self.files.added = files;
                 self.problem = Some(problem);
             } else {
                 self.push(Entry::Notice(problem.into()), cx);
