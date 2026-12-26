@@ -633,9 +633,12 @@ fn test_should_capture_native_crash_in_sidecar() -> Result<()> {
     assert!(body.contains("Format: 2"), "{body}");
     assert!(body.contains("app:start"), "{body}");
     assert!(
-        body.contains("Backtrace:") || body.contains("minidump capture failed"),
-        "{body}"
+        !body.contains("minidump capture failed"),
+        "sidecar failed to capture minidump:\n{body}"
     );
+    assert!(body.contains("Modules:"), "expected non-empty Modules section:\n{body}");
+    assert!(body.contains("Backtrace:"), "expected non-empty Backtrace section:\n{body}");
+    assert!(body.contains("  #0  "), "expected at least one unwound frame (#0):\n{body}");
     let pending = logs.join("pending-dumps");
     if pending.exists() {
         let dumps: Vec<_> = std::fs::read_dir(pending)?.collect();

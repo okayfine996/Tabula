@@ -133,12 +133,18 @@ jobs:
         if: runner.os == 'Linux'
         uses: ./.github/actions/linux-libraries
       - name: Build release binary
+        shell: bash
         env:
           TABULA_COMMIT: ${{ github.sha }}
           MACOSX_DEPLOYMENT_TARGET: "11.0"
+          RUNNER_OS_NAME: ${{ runner.os }}
           RUSTFLAGS: "-C force-frame-pointers=yes --remap-path-prefix=${{ github.workspace }}=tabula"
-          CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO: ${{ runner.os == 'macOS' && 'packed' || '' }}
-        run: cargo build --locked --release
+        run: |
+          set -euo pipefail
+          if [ "$RUNNER_OS_NAME" = "macOS" ]; then
+            export CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO=packed
+          fi
+          cargo build --locked --release
       - name: List third-party licenses
         run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} -I scripts/third-party-licenses.py target/licenses/THIRD-PARTY-LICENSES.txt
       - name: Split and strip debug symbols
@@ -205,18 +211,25 @@ jobs:
               rm -f "$dbg"
               ;;
             Windows)
+              exe="target/release/tabula.exe"
               pdb="target/release/tabula.pdb"
+              if [ ! -f "$exe" ]; then
+                echo "Expected Windows binary at $exe" >&2
+                exit 1
+              fi
               if [ ! -f "$pdb" ]; then
                 echo "Expected Windows PDB at $pdb" >&2
                 exit 1
               fi
-              python - "$pdb" "release-symbols/tabula-symbols-${version}-${ARTIFACT}.zip" <<'PY'
+              python - "$exe" "$pdb" "release-symbols/tabula-symbols-${version}-${ARTIFACT}.zip" <<'PY'
           import sys
           import zipfile
           from pathlib import Path
-          pdb = Path(sys.argv[1])
-          out = Path(sys.argv[2])
+          exe = Path(sys.argv[1])
+          pdb = Path(sys.argv[2])
+          out = Path(sys.argv[3])
           with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+              zf.write(exe, arcname=exe.name)
               zf.write(pdb, arcname=pdb.name)
           PY
               rm -f "$pdb"

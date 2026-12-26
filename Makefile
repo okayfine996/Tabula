@@ -108,7 +108,7 @@ release: check-version
 
 # Resolves ASLR-independent offsets in a Format 2 crash report using separated release symbols.
 symbolicate:
-	@python3 -I scripts/symbolicate.py --report "$(REPORT)" $(if $(SYMBOLS),--symbols "$(SYMBOLS)")
+	@python3 -I scripts/symbolicate.py --report "$(REPORT)" $(if $(SYMBOLS),--symbols "$(SYMBOLS)") $(if $(EXE),--exe "$(EXE)")
 
 update-submodule:
 	@git submodule update --init --recursive --remote

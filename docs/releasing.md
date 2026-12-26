@@ -63,7 +63,7 @@ make package FORMATS=app,dmg OUT_DIR=/tmp/tabula-package
 
 This needs `cargo install cargo-packager --version 0.11.8 --locked`. `OUT_DIR` must be an absolute path. Local packages have an ad hoc signature.
 
-Release packages ship stripped binaries to stay small. Separated debug symbols are archived alongside each draft release as `tabula-symbols-<version>-<target>.{tar.gz,zip}` (`.dSYM` on macOS, `.pdb` on Windows, compressed `.debug` on Linux). Resolve a user's crash report offline with:
+Release packages ship stripped binaries to stay small. Separated debug symbols are archived alongside each draft release as `tabula-symbols-<version>-<target>.{tar.gz,zip}` (`.dSYM` on macOS, `tabula.exe` + `.pdb` on Windows, compressed `.debug` on Linux). Resolve a user's crash report offline with:
 
 ```sh
 make symbolicate REPORT=/path/to/crash.txt
