@@ -1,4 +1,6 @@
 //! Where Tabula keeps its files.
+use std::path::PathBuf;
+
 use directories::ProjectDirs;
 
 /// The directories of the application, or `None` if the system does not name a home directory.
@@ -15,6 +17,18 @@ pub(crate) fn project_dirs() -> Option<ProjectDirs> {
     static ROOT: OnceLock<Option<tempfile::TempDir>> = OnceLock::new();
     let root = ROOT.get_or_init(|| tempfile::tempdir().ok()).as_ref()?;
     ProjectDirs::from_path(root.path().to_owned())
+}
+
+/// Where agents on this computer share their skills.
+#[cfg(not(test))]
+pub(crate) fn skills_dir() -> Option<PathBuf> {
+    let home = directories::BaseDirs::new()?;
+    Some(home.home_dir().join(".agents").join("skills"))
+}
+
+#[cfg(test)]
+pub(crate) fn skills_dir() -> Option<PathBuf> {
+    Some(project_dirs()?.data_dir().join("skills"))
 }
 
 #[cfg(test)]

@@ -33,4 +33,5 @@ pub(super) static RULES: EditorRules = EditorRules {
         "IIF",
     ],
     snippets: SNIPPETS,
+    names: None,
 };

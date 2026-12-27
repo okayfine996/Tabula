@@ -5,6 +5,7 @@ use super::*;
 use crate::{
     db::sql_splitter::FormatProfile,
     i18n::{tf, tr},
+    studio::assistant::inline::Task,
 };
 
 /// Which commands the menu of one editor has, and which of them can run now.
@@ -129,9 +130,12 @@ impl EditorMenu {
             ))
         })
         .when(self.sql, |m| {
-            m.item(item(owner, tr("SQL 助手…"), I::Sparkles, |s, w, cx| {
-                s.show_tool(studio::Page::Assistant, None, w, cx)
-            }))
+            m.item(item(
+                owner,
+                tr("用 AI 解释语句"),
+                I::Sparkles,
+                |s, w, cx| s.ai_task(Task::Explain, w, cx),
+            ))
         })
     }
 

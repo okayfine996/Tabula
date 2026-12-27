@@ -197,7 +197,6 @@ impl Studio {
             | Page::Jobs
             | Page::Refactor
             | Page::Groups
-            | Page::Assistant
             | Page::Redis
             | Page::RedisDiagnostics
             | Page::Channels

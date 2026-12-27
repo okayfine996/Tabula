@@ -117,6 +117,7 @@ impl Render for Workspace {
                     output,
                     execution_plan,
                     selected_result: 0,
+                    ai: Default::default(),
                 });
             }
             for (title, mut grid_context, mut structure_context) in saved_objects {
@@ -159,6 +160,7 @@ impl Render for Workspace {
                     output: Arc::new(Mutex::new(String::new())),
                     execution_plan: Arc::new(Mutex::new(None)),
                     selected_result: 0,
+                    ai: Default::default(),
                 });
             }
             self.next_tab_number = if welcome {
@@ -222,7 +224,7 @@ impl Render for Workspace {
                 .detach();
             }
         }
-        if !self.opened_plugins.is_empty() {
+        if self.agent_plugins.has_scripts() {
             self.refresh_plugin_rows(cx);
         }
         if self.dock_area.is_none() && !self.query_tabs.is_empty() {
@@ -655,7 +657,10 @@ impl Render for Workspace {
             .clone();
         let overlay = self.has_overlay();
         if window.focused(cx).is_none()
-            || self.overlay_was_open && !overlay && !self.has_tool_focus(window, cx)
+            || self.overlay_was_open
+                && !overlay
+                && !self.has_tool_focus(window, cx)
+                && !self.has_agent_focus(window, cx)
         {
             window.focus(&focus, cx);
             if !overlay && self.editing_cell.is_some() {
@@ -749,6 +754,9 @@ impl Render for Workspace {
         root = root.on_action(
             cx.listener(|this, _: &ExecuteQuery, window, cx| this.run_current_query(window, cx)),
         );
+        root = root
+            .on_action(cx.listener(|s, _: &EditWithAi, w, cx| s.edit_with_ai(w, cx)))
+            .on_action(cx.listener(|s, _: &NewAgent, w, cx| s.open_agent(None, w, cx)));
         root = root
             .on_action(cx.listener(|this, _: &ExecuteAllQuery, w, cx| this.run_all_query(w, cx)));
         root = root.on_action(cx.listener(|this, _: &CommitGridChanges, window, cx| {

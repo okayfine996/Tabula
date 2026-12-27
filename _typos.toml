@@ -9,6 +9,12 @@ IIF = "IIF"
 iy = "iy"
 nin = "nin"
 SELEC = "SELEC"
+# A database product, and wrong names on purpose, which the AI assistant has to notice.
+Vertica = "Vertica"
+amont = "amont"
+nam = "nam"
+nmae = "nmae"
+ordr = "ordr"
 
 [files]
 extend-exclude = ["CHANGELOG.md", "vendor/", "vendors/", "site/assets/archivo-OFL.txt"]

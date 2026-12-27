@@ -75,6 +75,11 @@ impl TablePicker {
     }
 }
 impl Studio {
+    fn clear_picks(&mut self) {
+        self.picker.selected.clear();
+        self.picker.only_selected = false;
+        self.picker.reset_page();
+    }
     pub(super) fn table_picker(&self, cx: &Context<Self>) -> Div {
         let p = &self.picker;
         let filter = p.filter.read(cx).value().trim().to_lowercase();
@@ -103,10 +108,11 @@ impl Studio {
         } else {
             Toggled::False
         };
+        let no_room = p.selected.len() >= p.cap;
         let mut body = column().w_full();
         for (i, name) in visible.iter().enumerate() {
             let on = p.selected.contains(name);
-            let enabled = on || p.selected.len() < p.cap;
+            let enabled = on || !no_room;
             let is_view = self.views.contains(name);
             let name = name.clone();
             body =
@@ -156,9 +162,7 @@ impl Studio {
                 tool("pick-clear", I::X, tr("清空选择"))
                     .disabled(p.empty())
                     .on_click(cx.listener(|s, _, _, cx| {
-                        s.picker.selected.clear();
-                        s.picker.only_selected = false;
-                        s.picker.reset_page();
+                        s.clear_picks();
                         cx.notify()
                     })),
             );

@@ -3,7 +3,7 @@ use std::sync::LazyLock;
 use lsp_types::{Diagnostic, DiagnosticSeverity, Position, Range as LspRange};
 use regex::Regex;
 
-use super::{refactor::Query, *};
+use super::{parse::parse, refactor::Query, *};
 use crate::{
     db::sql_splitter::statement_range,
     i18n::{tf, tr},
@@ -135,12 +135,7 @@ pub fn warning(sql: &str, kind: &Db) -> Option<Diagnostic> {
             previous = Some(&lexeme.token);
         }
     }
-    let err = Parser::new(kind.engine().parser())
-        .with_recursion_limit(64)
-        .try_with_sql(sql)
-        .and_then(|mut p| p.parse_statements())
-        .err()?
-        .to_string();
+    let err = parse(sql, kind.engine().parser(), 64).err()?.to_string();
     static AT: LazyLock<Result<Regex, regex::Error>> =
         LazyLock::new(|| Regex::new(r" at Line: ([0-9]+), Column: ([0-9]+)"));
     let Some(caps) = AT.as_ref().ok()?.captures(&err) else {

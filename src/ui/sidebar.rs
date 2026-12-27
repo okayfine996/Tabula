@@ -1413,8 +1413,9 @@ impl Workspace {
         let language = self.session.language();
         let excerpt = SharedString::from(sql_excerpt(&sql));
         let hint = SharedString::from(format!("{source} · {}", entry.created_at));
+        let author = if entry.by_agent { "Agent · " } else { "" };
         let facts = format!(
-            "{outcome} · {} · {source}",
+            "{author}{outcome} · {} · {source}",
             duration_label(entry.elapsed_ms)
         );
         column()

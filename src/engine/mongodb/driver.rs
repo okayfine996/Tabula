@@ -16,7 +16,7 @@ use mongodb::{
     Client,
     bson::{Bson, Document, doc},
     error::ErrorKind,
-    options::IndexOptions,
+    options::{IndexOptions, SelectionCriteria},
 };
 use parking_lot::Mutex;
 use secrecy::SecretString;
@@ -25,7 +25,7 @@ use tokio::task::spawn_blocking;
 use crate::{
     config::connection::ConnectionConfig,
     db::{
-        Column, DatabaseDriver, PageQueryRequest, QueryResultSet, ServerInfo,
+        Column, DatabaseDriver, Facts, PageQueryRequest, QueryResultSet, ServerInfo,
         schema::{IndexSchema, TableColumn, TableSchema},
         value::DbValue,
     },
@@ -41,6 +41,8 @@ const NOT_ON_VIEW: i32 = 166;
 pub struct MongoDriver {
     client: Client,
     database: String,
+    /// The longest time for a query of the agent, in milliseconds.
+    time_limit: i64,
     /// The server, when the driver connects to it directly.
     address: Option<(String, u16)>,
     _ssh_tunnel: Option<Arc<crate::db::ssh_tunnel::SshTunnel>>,
@@ -251,6 +253,11 @@ impl MongoDriver {
         let driver = Self {
             client,
             database: database.to_owned(),
+            time_limit: config
+                .query_timeout_secs
+                .map_or(30, i64::from)
+                .clamp(1, 600)
+                * 1_000,
             address,
             _ssh_tunnel: ssh_tunnel,
             _tls_cert_file: tls_cert_file,
@@ -265,14 +272,24 @@ impl MongoDriver {
         self.logger = Some(logger);
         self
     }
-    fn db(&self, name: &str) -> mongodb::Database {
+    pub(super) fn time_limit(&self) -> i64 {
+        self.time_limit
+    }
+    /// Where the user wants to read. A plain command does not follow it by itself.
+    pub(super) fn preference(&self) -> Option<SelectionCriteria> {
+        self.client.selection_criteria().cloned()
+    }
+    pub(super) fn database(&self) -> &str {
+        &self.database
+    }
+    pub(super) fn db(&self, name: &str) -> mongodb::Database {
         self.client.database(if name.is_empty() {
             &self.database
         } else {
             name
         })
     }
-    async fn collection_catalog(&self, database: &str) -> Result<Vec<Document>> {
+    pub(super) async fn collection_catalog(&self, database: &str) -> Result<Vec<Document>> {
         let command = format!("{{ listCollections: 1, nameOnly: false, $db: {database:?} }}");
         let started = Instant::now();
         let result = async {
@@ -291,7 +308,7 @@ impl MongoDriver {
         );
         result.context("list MongoDB collections")
     }
-    fn log(&self, command: &str, started: Instant, rows: u64, error: Option<String>) {
+    pub(super) fn log(&self, command: &str, started: Instant, rows: u64, error: Option<String>) {
         if let Some(logger) = &self.logger {
             logger.record(command, started.elapsed().as_millis() as u64, rows, error);
         }
@@ -865,7 +882,7 @@ impl DatabaseDriver for MongoDriver {
                 None => self.database.clone(),
             };
             let result = self
-                .run_document(&db, command, &logged_command, started)
+                .run_document(&db, command, &logged_command, started, None)
                 .await;
             let rows = result.as_ref().map_or(0, |result| result.rows.len() as u64);
             self.log(
@@ -877,6 +894,15 @@ impl DatabaseDriver for MongoDriver {
             results.push(crate::db::batch_step(result, index, total)?);
         }
         Ok(results)
+    }
+
+    async fn describe_entry(&self, database: &str, name: &str) -> Result<Facts> {
+        let facts = self.collection_facts(database, name).await?;
+        Ok(facts.map_or(Facts::Missing, Facts::Text))
+    }
+
+    async fn read_only_query(&self, sql: &str, limit: usize) -> Result<(QueryResultSet, bool)> {
+        self.read_command(sql, limit).await
     }
 
     async fn execute_transaction(&self, _statements: &[String]) -> Result<u64> {
@@ -912,7 +938,7 @@ impl DatabaseDriver for MongoDriver {
             request.table, request.offset, request.limit
         );
         let result = self
-            .run_document(&self.database, query, &command, started)
+            .run_document(&self.database, query, &command, started, self.preference())
             .await;
         self.log(
             &command,

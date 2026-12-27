@@ -2,12 +2,13 @@
 //! Only one SELECT scope is supported. Refuse shadowing instead of guessing.
 use std::collections::{BTreeMap, BTreeSet};
 
-use anyhow::bail;
-use sqlparser::ast::{
-    Ident, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, Statement, TableFactor,
+use anyhow::{anyhow, bail};
+use sqlparser::{
+    ast::{Ident, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, Statement, TableFactor},
+    parser::ParserError,
 };
 
-use super::*;
+use super::{parse::parse, *};
 use crate::{
     db::{quote_identifier, schema::TableSchema},
     engine::TableName,
@@ -81,11 +82,11 @@ fn field_name(kind: &Db, id: &Ident) -> String {
     }
 }
 
-fn parse(sql: &str, kind: &Db) -> Result<Vec<Statement>> {
-    Ok(Parser::new(kind.engine().parser())
-        .with_recursion_limit(64)
-        .try_with_sql(sql)?
-        .parse_statements()?)
+fn read(sql: &str, kind: &Db) -> Result<Vec<Statement>> {
+    parse(sql, kind.engine().parser(), 64).map_err(|error| match error {
+        ParserError::RecursionLimitExceeded => anyhow!(tr("SQL 过长或嵌套过深")),
+        error => error.into(),
+    })
 }
 
 impl Query {
@@ -94,7 +95,7 @@ impl Query {
             sql.len() <= 256 * 1024,
             tr("请只选择一条不超过 256 KiB 的查询")
         );
-        let statements = parse(&sql, kind).context(tr("请先选择完整的 SELECT 语句"))?;
+        let statements = read(&sql, kind).context(tr("请先选择完整的 SELECT 语句"))?;
         let [Statement::Query(query)] = statements.as_slice() else {
             bail!(tr("请选择一条 SELECT 查询"));
         };
@@ -271,7 +272,7 @@ impl Query {
             .collect::<Vec<_>>()
             .join("\n");
         let out = format!("WITH {quoted} AS (\n{indented}\n)\nSELECT * FROM {quoted};");
-        parse(&out, &self.kind).context(tr("无法验证生成的 CTE 语句"))?;
+        read(&out, &self.kind).context(tr("无法验证生成的 CTE 语句"))?;
         Ok(out)
     }
 
@@ -341,7 +342,7 @@ impl Query {
         for (range, replacement) in edits.into_iter().rev() {
             out.replace_range(range, &replacement);
         }
-        parse(&out, &self.kind).context(tr("无法验证限定列后的 SQL"))?;
+        read(&out, &self.kind).context(tr("无法验证限定列后的 SQL"))?;
         Ok(out)
     }
 
@@ -373,7 +374,7 @@ impl Query {
         for range in edits.into_iter().rev() {
             out.replace_range(range, &replacement);
         }
-        parse(&out, &self.kind).context(tr("无法验证重命名后的 SQL"))?;
+        read(&out, &self.kind).context(tr("无法验证重命名后的 SQL"))?;
         Ok(out)
     }
 
@@ -428,7 +429,7 @@ impl Query {
             result.len() <= 2 * 1024 * 1024,
             tr("展开结果过长，请减少通配符")
         );
-        parse(&result, &self.kind).context(tr("无法验证展开后的 SQL"))?;
+        read(&result, &self.kind).context(tr("无法验证展开后的 SQL"))?;
         Ok(result)
     }
 }

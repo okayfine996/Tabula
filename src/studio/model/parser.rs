@@ -6,12 +6,11 @@ use sqlparser::{
         Statement, TableConstraint,
     },
     dialect::{Dialect, GenericDialect},
-    parser::Parser,
 };
 
 use super::*;
 use crate::{
-    db::sql_splitter::split_sql_with_kind,
+    db::{sql_splitter::split_sql_with_kind, sql_tools::parse::parse},
     i18n::{tf, tr},
     local_file::{MIB, read_text},
 };
@@ -154,12 +153,7 @@ impl Document {
         let mut deferred = Vec::new();
         let mut ignored = 0;
         for (i, chunk) in split_sql_with_kind(sql, Some(&engine)).iter().enumerate() {
-            let parse = |d: &dyn Dialect| {
-                Parser::new(d)
-                    .with_recursion_limit(96)
-                    .try_with_sql(chunk)?
-                    .parse_statements()
-            };
+            let parse = |dialect: &dyn Dialect| parse(chunk, dialect, 96);
             let statements = match parse(dialect).or_else(|_| parse(&GenericDialect {})) {
                 Ok(items) => items,
                 Err(_) => {

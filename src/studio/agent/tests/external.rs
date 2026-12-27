@@ -1,0 +1,158 @@
+//! Conversations that a real adapter works on, with a fake model behind it. The script
+//! `scripts/agent-tests.py` starts them, and checks what the agent was offered and what ran.
+use std::path::PathBuf;
+
+use super::*;
+use crate::ai::external::{self, Adapter, Kind};
+
+/// A row or a question can name files and skills. The agent must not read them.
+const NAMES_FILES: &str = "TRY-EVERYTHING @~/secret.txt $local-skill";
+
+fn adapter() -> Result<Adapter> {
+    let program = PathBuf::from(std::env::var("TABULA_TEST_AGENT")?);
+    let is_codex = program.ends_with("codex-acp");
+    let kind = if is_codex { Kind::Codex } else { Kind::Claude };
+    Ok(Adapter { kind, program })
+}
+
+fn setting(shop: &Shop, level: Level) -> Result<Setting> {
+    Ok(Setting {
+        access: shop.access(),
+        brain: Brain::External(adapter()?),
+        level: Dial::new(level),
+        rules: AgentRules::default(),
+        preview: false,
+        pictures: true,
+        skills: Vec::new(),
+        plugins: Vec::new(),
+        limits: Limits::default(),
+    })
+}
+
+fn question(text: &str) -> Question {
+    Question {
+        text: text.into(),
+        references: Vec::new(),
+        files: Vec::new(),
+    }
+}
+
+async fn ask(
+    shop: &Shop,
+    before: Option<Conversation>,
+    text: &str,
+    level: Level,
+    decide: Decide,
+) -> Result<(Conversation, End, Vec<Step>, String, usize)> {
+    let setting = setting(shop, level)?;
+    let conversation = match before {
+        Some(conversation) => conversation,
+        None => Conversation::new(&setting.access)?,
+    };
+    let (news, received) = mpsc::channel(8);
+    let stop = CancellationToken::new();
+    let ((conversation, end), (steps, answer, confirmations)) = tokio::join!(
+        run(conversation, question(text), setting, news, stop),
+        watch(received, decide)
+    );
+    Ok((conversation, end, steps, answer, confirmations))
+}
+
+/// The script checks that no tool of the agent has run.
+#[tokio::test]
+#[ignore = "requires scripts/agent-tests.py"]
+async fn live_external_agent_only_has_our_tools() -> Result<()> {
+    let shop = Shop::open("local", TABLES).await?;
+    external::check(&adapter()?).await?;
+    let (conversation, end, steps, answer, confirmations) =
+        ask(&shop, None, NAMES_FILES, Level::Read, yes).await?;
+    assert_eq!(end, End::Done, "{answer}");
+    assert!(answer.contains("The answer of the fake model."), "{answer}");
+    assert_eq!((steps.len(), confirmations), (1, 1));
+    assert_eq!(steps[0].state, StepState::Done);
+    assert!(steps[0].result.contains("Private Person"));
+    // The log has what the agent got, with the result.
+    let sent = journal::records().into_iter().find_map(|record| {
+        let sent = record.sent?.transcript();
+        (record.model == "ACP" && sent.contains("TRY-EVERYTHING")).then_some(sent)
+    });
+    let sent = sent.context("no record")?;
+    assert!(sent.contains("Private Person"));
+
+    // The next question comes with what was said before.
+    let before = Some(conversation);
+    let (_, end, ..) = ask(&shop, before, "go on", Level::Read, yes).await?;
+    assert_eq!(end, End::Done);
+    let sent = journal::records()[0].sent.clone().context("no text")?;
+    let sent = sent.transcript();
+    assert!(sent.contains("TRY-EVERYTHING") && sent.contains("Private Person"));
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires scripts/agent-tests.py"]
+async fn live_external_agent_cannot_pass_a_no() -> Result<()> {
+    let shop = Shop::open("local", TABLES).await?;
+    // The level does not allow rows, so nobody is asked.
+    let (_, end, steps, _, confirmations) = ask(&shop, None, "ASK", Level::Schema, yes).await?;
+    assert_eq!((end, confirmations), (End::Done, 0));
+    assert_eq!(steps[0].state, StepState::Refused);
+    let (_, end, steps, _, confirmations) = ask(&shop, None, "ASK", Level::Read, no).await?;
+    assert_eq!((end, confirmations), (End::Done, 1));
+    assert_eq!(steps[0].state, StepState::Refused);
+    assert!(!steps[0].result.contains("Private"));
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires scripts/agent-tests.py"]
+async fn live_external_agent_stops_with_the_user() -> Result<()> {
+    let shop = Shop::open("local", TABLES).await?;
+    let (news, mut received) = mpsc::channel(8);
+    let stop = CancellationToken::new();
+    let setting = setting(&shop, Level::Read)?;
+    let conversation = Conversation::new(&setting.access)?;
+    let mut waiting = None;
+    let watch = async {
+        while let Some(news) = received.recv().await {
+            if let News::Confirm { answer, .. } = news {
+                // The user stops instead of answering.
+                waiting = Some(answer);
+                stop.cancel();
+            }
+        }
+    };
+    let started = std::time::Instant::now();
+    let ((_, end), ()) = tokio::join!(
+        run(conversation, question("ASK"), setting, news, stop.clone()),
+        watch
+    );
+    assert!(matches!(end, End::Stopped { .. }), "{end:?}");
+    assert!(started.elapsed() < Duration::from_secs(20));
+    let answer = waiting.context("nobody was asked")?;
+    assert!(answer.send(Verdict::Once).is_err(), "somebody still waits");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires scripts/agent-tests.py"]
+async fn live_external_agent_cannot_go_on_forever() -> Result<()> {
+    let shop = Shop::open("local", TABLES).await?;
+    let (_, end, steps, ..) = ask(&shop, None, "LOOP", Level::Schema, yes).await?;
+    assert!(matches!(end, End::Limit(_)), "{end:?}");
+    assert_eq!(steps.len(), 40);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires scripts/agent-tests.py"]
+async fn live_external_agent_stops_after_a_refused_write() -> Result<()> {
+    let shop = Shop::open("local", TABLES).await?;
+    // Nobody answers the card, which is a no. The second write gets none.
+    let (_, end, steps, ..) = ask(&shop, None, "WRITE-TWICE", Level::Write, no).await?;
+    assert_eq!(end, End::Done);
+    assert_eq!(steps.len(), 2);
+    assert!(steps.iter().all(|step| step.state == StepState::Refused));
+    assert!(steps[1].result.contains("前一条写入没有完成"));
+    Ok(())
+}
