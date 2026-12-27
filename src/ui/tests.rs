@@ -26,6 +26,10 @@ use rusqlite::Connection;
 use tempfile::TempDir;
 use tokio::sync::Mutex;
 
+mod agent;
+mod ai_settings;
+mod inline;
+
 use super::{ShowAbout, ToggleCommandPalette, Workspace, initialize_theme, plugins::PLUGIN_PANEL};
 use crate::{
     bind_workspace_keys,
@@ -36,7 +40,7 @@ use crate::{
     },
     i18n::{Locale, set_current},
     runtime::AppRuntime,
-    shortcuts,
+    shortcuts::{self, Overrides, install},
     update::Finding,
 };
 
@@ -59,6 +63,9 @@ impl App {
         let runtime = AppRuntime::new()?;
         let opening = cx.update(|cx| {
             gpui_kit::init(cx);
+            if let Err(error) = install(&Overrides::default(), cx) {
+                tracing::error!(%error, "the shortcuts are missing");
+            }
             let mut settings = AppSettings::default();
             initialize_theme(cx.window_appearance(), &mut settings, cx);
             bind_workspace_keys(cx);
@@ -131,6 +138,7 @@ impl App {
                 return Ok(());
             }
             sleep(Duration::from_millis(10));
+            cx.executor().advance_clock(Duration::from_millis(10));
         }
         let notice = self.notice(cx);
         let shown = self.act(cx, |window, _| {
@@ -1173,6 +1181,12 @@ async fn test_should_move_a_query_to_another_connection_and_save_the_choice(
 async fn test_should_keep_the_document_in_place_when_a_second_one_opens(cx: &mut TestAppContext) {
     with_cities(cx, |app, cx| {
         let toolbar = |cx: &mut TestAppContext| {
+            // A new document slides in. What counts is where it comes to rest.
+            app.act(cx, |_, _| ())?;
+            for _ in 0..5 {
+                cx.executor().advance_clock(Duration::from_millis(200));
+                app.act(cx, |_, _| ())?;
+            }
             app.act(cx, |window, _| {
                 window.find("dock-sql-run-current").bounds().origin
             })
@@ -1260,14 +1274,16 @@ async fn test_should_press_a_drawn_control_with_the_keyboard(cx: &mut TestAppCon
 #[gpui_kit::test]
 async fn test_should_leave_a_prose_field_with_the_tab_key(cx: &mut TestAppContext) {
     with_cities(cx, |app, cx| {
-        app.click("studio", cx)?;
-        app.click("tool-page-Assistant", cx)?;
+        app.act(cx, |window, cx| {
+            app.workspace
+                .update(cx, |workspace, cx| workspace.open_agent(None, window, cx));
+        })?;
         let question = |cx: &mut TestAppContext| {
             app.act(cx, |window, _| {
                 let field = window
                     .elements()
                     .into_iter()
-                    .find(|e| e.label() == Some("助手问题"));
+                    .find(|e| e.label() == Some("Agent 问题"));
                 field.map(|e| (e.focused(), e.value().map(str::to_owned)))
             })
         };
@@ -1275,7 +1291,7 @@ async fn test_should_leave_a_prose_field_with_the_tab_key(cx: &mut TestAppContex
         for _ in 0..80 {
             app.act(cx, |window, cx| window.press("tab", cx))?;
             let Some((focused, value)) = question(cx)? else {
-                anyhow::bail!("the assistant shows no question field");
+                anyhow::bail!("the agent shows no question field");
             };
             assert_eq!(value.unwrap_or_default(), "");
             if focused == Some(true) {
@@ -1452,13 +1468,12 @@ async fn test_should_choose_the_assistant_action_of_the_table_menu_in_english(
                 window.pointer_move(place, None, cx);
             })?;
             app.point_at(item, cx, click_position)?;
-            // An action that does not resolve is replaced once the stored actions are read.
             app.wait(action, cx, |window, _| {
                 window
-                    .try_find("ai-options")
+                    .try_find("inline-task")
                     .is_some_and(|chosen| chosen.label() == Some(action))
             })?;
-            app.click("close-studio", cx)?;
+            app.click("inline-close", cx)?;
         }
         Ok(())
     })

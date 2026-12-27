@@ -20,6 +20,7 @@ const PAGES: [(I, &str); 7] = [
 impl Workspace {
     pub(super) fn preferences(&mut self, page: usize, w: &mut Window, cx: &mut Context<Self>) {
         if !self.workspace_tools_open {
+            self.ai_panel.update(cx, |panel, cx| panel.begin(w, cx));
             self.shortcut_draft
                 .clone_from(&self.settings_snapshot.shortcut_overrides);
         }
@@ -578,30 +579,7 @@ impl Workspace {
                             ),
                         ),
                 ),
-            3 => column()
-                .gap_3()
-                .child(div().text_size(px(13.)).text_color(subtext()).child(tr(
-                    "支持本机服务、兼容 OpenAI 的接口和 \
-                     Anthropic。发送前可核对问题、SQL、表结构与历史消息。服务地址改变时，\
-                     原密钥不会自动转用。",
-                )))
-                .children(
-                    [
-                        (tr("服务地址"), &self.fields.ai_endpoint),
-                        (tr("模型"), &self.fields.ai_model),
-                        (
-                            tr("API 密钥（远程留空沿用此地址的密钥，本机留空将免密访问）"),
-                            &self.fields.ai_api_key,
-                        ),
-                    ]
-                    .map(|(title, input)| field(title, input).flex_none()),
-                )
-                .child(
-                    row().child(
-                        action_btn("save-ai", I::Check, tr("保存设置"))
-                            .on_click(cx.listener(|s, _, w, cx| s.save_ai_settings(w, cx))),
-                    ),
-                ),
+            3 => column().child(self.ai_panel.clone()),
             4 => column()
                 .gap_3()
                 .child(
@@ -618,7 +596,9 @@ impl Workspace {
                     div()
                         .text_xs()
                         .text_color(muted())
-                        .child(tr("加载前请确认插件要用的权限。只加载可信的插件。")),
+                        .child(tr("加载前请确认插件要用的权限。每个插件都能读取当前结果，\
+                                   也能在浏览器中打开网页。插件与 Tabula \
+                                   共用窗口，只加载可信的插件。")),
                 )
                 .when(self.plugin_refreshing, |c| {
                     c.child(div().text_color(muted()).child(tr("正在读取插件清单…")))
@@ -639,6 +619,11 @@ impl Workspace {
                 })
                 .children(self.plugin_catalog.iter().map(|plugin| {
                     let id = plugin.id.clone();
+                    let load = if self.is_plugin_running(&id) {
+                        tr("重新加载插件")
+                    } else {
+                        tr("加载插件")
+                    };
                     column()
                         .gap_2()
                         .child(rule())
@@ -651,19 +636,18 @@ impl Workspace {
                             Some(error) => item
                                 .child(div().text_xs().text_color(danger()).child(error.clone())),
                             None => {
-                                item.child(plugin_access(&plugin.access))
+                                item.child(plugin_access(&plugin.access.lines))
                                     .children(plugin.load_error.clone().map(|error| {
                                         div().text_xs().text_color(danger()).child(error)
                                     }))
-                                    .child(
-                                        row().child(
-                                            tool(format!("load-{id}"), I::Puzzle, tr("加载插件"))
-                                                .disabled(self.opened_plugins.contains(&id))
-                                                .on_click(cx.listener(move |s, _, w, cx| {
-                                                    s.load_plugin_panel(&id, w, cx)
-                                                })),
+                                    .children(self.agent_tools_hint(&id))
+                                    .child(row().child(
+                                        tool(format!("load-{id}"), I::Puzzle, load).on_click(
+                                            cx.listener(move |s, _, w, cx| {
+                                                s.load_plugin_panel(&id, w, cx)
+                                            }),
                                         ),
-                                    )
+                                    ))
                             }
                         })
                 })),
@@ -690,7 +674,7 @@ impl Workspace {
                             .w(px(168.))
                             .h_full()
                             .bg(panel())
-                            .when(matches!(page, 0 | 5 | about::PAGE), |nav| {
+                            .when(matches!(page, 0 | 3 | 5 | about::PAGE), |nav| {
                                 nav.rounded_bl(px(FRAME_RADIUS - 1.))
                             })
                             .border_r_1()
@@ -740,7 +724,7 @@ impl Workspace {
                     ),
             )
             .when(page == 1, |d| d.child(self.shortcut_footer(cx)))
-            .when((2..=4).contains(&page), |d| {
+            .when(matches!(page, 2 | 4), |d| {
                 d.child(
                     div()
                         .bg(panel())
@@ -879,7 +863,7 @@ impl Workspace {
 fn plugin_access(lines: &[String]) -> Div {
     let list = column().gap_1().text_xs().text_color(muted());
     if lines.is_empty() {
-        return list.child(tr("不需要额外权限，只能读取当前结果"));
+        return list.child(tr("没有申请额外权限"));
     }
     list.child(tr("加载后可以：")).children(
         lines

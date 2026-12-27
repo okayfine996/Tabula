@@ -24,6 +24,20 @@ pub struct Statement {
     pub reads_data: bool,
 }
 
+/// The commands with which the agent reads from an engine without SQL. The server does not refuse
+/// writes there, so everything that is not on a list is refused.
+pub trait ReadCommands: Send + Sync {
+    /// Returns the one command in the script as the user sees it.
+    ///
+    /// # Errors
+    ///
+    /// If it is not on the list, or if it asks for too much.
+    fn check(&self, script: &str) -> Result<String>;
+
+    /// Tells a model which commands there are and how to write them.
+    fn guide(&self) -> &'static str;
+}
+
 /// The commands of an engine without SQL.
 pub trait CommandLanguage: Send + Sync {
     fn parse(&self, script: &str) -> Result<Vec<Statement>>;
@@ -46,6 +60,11 @@ pub trait CommandLanguage: Send + Sync {
     /// The language of the filter above the rows of a table, or `None` if the rows can neither be
     /// filtered nor sorted.
     fn row_filter(&self) -> Option<&'static str>;
+
+    /// What the agent may run. `None` keeps it from reading data.
+    fn reading(&self) -> Option<&'static dyn ReadCommands> {
+        None
+    }
 
     /// Whether the script contains a secret, so that it must not be stored.
     fn has_credentials(&self, _script: &str) -> bool {

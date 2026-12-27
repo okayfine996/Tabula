@@ -1,13 +1,21 @@
 use std::sync::Arc;
 
-use gpui_shell::{HostModule, HostValue};
+use gpui_shell::{HostError, HostModule, HostValue};
 use parking_lot::Mutex;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
-use crate::db::{Column, value::DbValue};
+use crate::{
+    db::{Column, value::DbValue},
+    studio::agent::plugin::Desk,
+};
+
+/// JavaScript has no larger exact whole numbers.
+const MAX_WHOLE: f64 = 9_007_199_254_740_991.0;
 
 #[derive(Clone, Debug)]
 pub struct CellFormatter {
+    /// The id of the plugin, whose formatters go when it closes.
+    pub owner: String,
     pub name: String,
     pub column: Option<String>,
     pub style: String,
@@ -19,19 +27,26 @@ pub struct CellFormatter {
 pub type SharedCellFormatters = Arc<Mutex<Vec<CellFormatter>>>;
 pub type SharedRows = Arc<Mutex<Vec<Value>>>;
 
+/// What a script can import from "tabula".
+const DECLARATIONS: &str =
+    "export function formatCell(value: unknown, style?: string): string;\nexport function \
+     generateMockRows(schema: Array<{name: string, type: string}>, count?: number): \
+     object[];\nexport function maskRows(rows: object[], columns: string[], replacement?: \
+     string): object[];\nexport function currentRows(): object[];\nexport function \
+     registerCellFormatter(formatter: {name: string, column?: string, style?: string, prefix?: \
+     string, suffix?: string, replacement?: string}): boolean;\nexport interface AgentTool {name: \
+     string, description: string, parameters: object}\nexport interface AgentCall {id: number, \
+     tool: string, arguments: any}\nexport function registerAgentTools(tools: AgentTool[]): \
+     boolean;\nexport function nextAgentCall(): Promise<AgentCall>;\nexport function \
+     finishAgentCall(id: number, result: unknown, failed?: boolean): boolean;";
+
 /// The host API granted to local plugins. It exposes current-result data and
 /// pure data helpers; plugins receive no implicit credential, clipboard,
 /// filesystem, or network access.
-pub fn host_module(formatters: SharedCellFormatters, rows: SharedRows) -> HostModule {
-    HostModule::new("tabula")
-        .declarations(
-            "export function formatCell(value: unknown, style?: string): string;\nexport function \
-             generateMockRows(schema: Array<{name: string, type: string}>, count?: number): \
-             object[];\nexport function maskRows(rows: object[], columns: string[], replacement?: \
-             string): object[];\nexport function currentRows(): object[];\nexport function \
-             registerCellFormatter(formatter: {name: string, column?: string, style?: string, \
-             prefix?: string, suffix?: string, replacement?: string}): boolean;",
-        )
+pub fn host_module(formatters: SharedCellFormatters, rows: SharedRows, desk: Desk) -> HostModule {
+    let owner = desk.plugin().to_owned();
+    with_agent_tools(HostModule::new("tabula"), desk)
+        .declarations(DECLARATIONS)
         .function("formatCell", |arguments| {
             let value = host_to_json(arguments.value(0)?);
             let style = arguments
@@ -44,7 +59,7 @@ pub fn host_module(formatters: SharedCellFormatters, rows: SharedRows) -> HostMo
             let schema = host_to_json(arguments.value(0)?);
             let schema = schema
                 .as_array()
-                .ok_or_else(|| gpui_shell::HostError::new("schema must be an array"))?;
+                .ok_or_else(|| HostError::new("schema must be an array"))?;
             let count = arguments
                 .get(1)
                 .and_then(HostValue::as_number)
@@ -75,7 +90,7 @@ pub fn host_module(formatters: SharedCellFormatters, rows: SharedRows) -> HostMo
             let columns = host_to_json(arguments.value(1)?);
             let columns = columns
                 .as_array()
-                .ok_or_else(|| gpui_shell::HostError::new("columns must be an array"))?
+                .ok_or_else(|| HostError::new("columns must be an array"))?
                 .iter()
                 .filter_map(Value::as_str)
                 .collect::<Vec<_>>();
@@ -84,7 +99,7 @@ pub fn host_module(formatters: SharedCellFormatters, rows: SharedRows) -> HostMo
                 .and_then(HostValue::as_str)
                 .unwrap_or("••••••");
             let Some(rows) = rows.as_array() else {
-                return Err(gpui_shell::HostError::new("rows must be an array"));
+                return Err(HostError::new("rows must be an array"));
             };
             let masked = rows
                 .iter()
@@ -111,13 +126,13 @@ pub fn host_module(formatters: SharedCellFormatters, rows: SharedRows) -> HostMo
         .function("registerCellFormatter", move |arguments| {
             let spec = host_to_json(arguments.value(0)?);
             let Some(object) = spec.as_object() else {
-                return Err(gpui_shell::HostError::new("formatter must be an object"));
+                return Err(HostError::new("formatter must be an object"));
             };
             let Some(name) = object.get("name").and_then(Value::as_str) else {
-                return Err(gpui_shell::HostError::new("formatter name is required"));
+                return Err(HostError::new("formatter name is required"));
             };
             if name.trim().is_empty() || name.chars().count() > 64 {
-                return Err(gpui_shell::HostError::new(
+                return Err(HostError::new(
                     "formatter name must contain 1 to 64 characters",
                 ));
             }
@@ -129,11 +144,10 @@ pub fn host_module(formatters: SharedCellFormatters, rows: SharedRows) -> HostMo
                 style,
                 "plain" | "json" | "upper" | "lower" | "bytes" | "timestamp" | "mask"
             ) {
-                return Err(gpui_shell::HostError::new(
-                    "unsupported cell formatter style",
-                ));
+                return Err(HostError::new("unsupported cell formatter style"));
             }
             let formatter = CellFormatter {
+                owner: owner.clone(),
                 name: name.to_owned(),
                 column: object
                     .get("column")
@@ -167,16 +181,54 @@ pub fn host_module(formatters: SharedCellFormatters, rows: SharedRows) -> HostMo
                 .iter()
                 .any(|existing| existing.name == formatter.name)
             {
-                return Err(gpui_shell::HostError::new(
+                return Err(HostError::new(
                     "formatter names must be unique across enabled plugins",
                 ));
             }
             if registered.len() < 128 {
                 registered.push(formatter);
             } else {
-                return Err(gpui_shell::HostError::new("formatter limit reached"));
+                return Err(HostError::new("formatter limit reached"));
             }
             Ok(HostValue::Bool(true))
+        })
+}
+
+/// Lets a plugin offer tools to the agent. It fetches its calls, because a script cannot be called
+/// from outside.
+fn with_agent_tools(module: HostModule, desk: Desk) -> HostModule {
+    let (next, finish) = (desk.clone(), desk.clone());
+    let refused = |error: anyhow::Error| HostError::new(format!("{error:#}"));
+    module
+        .function("registerAgentTools", move |arguments| {
+            let tools = host_to_json(arguments.value(0)?);
+            desk.register(tools).map_err(refused)?;
+            Ok(HostValue::Bool(true))
+        })
+        .async_function("nextAgentCall", move |_| {
+            let desk = next.clone();
+            Ok(async move {
+                let order = desk.next().await.map_err(refused)?;
+                Ok(json_to_host(json!({
+                    "id": order.id, "tool": order.tool, "arguments": order.arguments,
+                })))
+            })
+        })
+        .function("finishAgentCall", move |arguments| {
+            let id = u64::try_from(arguments.integer(0)?);
+            let id = id.map_err(|_| HostError::new("the id is not one of a call"))?;
+            let text = match arguments.get(1) {
+                Some(HostValue::Str(text)) => text.clone(),
+                Some(value) => host_to_json(value).to_string(),
+                None => return Err(HostError::new("a result is required")),
+            };
+            let has_failed = arguments.get(2).and_then(HostValue::as_bool);
+            let result = if has_failed.unwrap_or_default() {
+                Err(text)
+            } else {
+                Ok(text)
+            };
+            Ok(HostValue::Bool(finish.finish(id, result)))
         })
 }
 
@@ -243,7 +295,7 @@ fn format_cell(value: &Value, style: &str) -> String {
     }
 }
 
-fn human_bytes(bytes: u64) -> String {
+pub(crate) fn human_bytes(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
     let mut value = bytes as f64;
     let mut unit = 0;
@@ -279,6 +331,10 @@ fn host_to_json(value: &HostValue) -> Value {
     match value {
         HostValue::Null => Value::Null,
         HostValue::Bool(value) => Value::Bool(*value),
+        // JavaScript has one kind of number. A whole one must not come back as 8.0.
+        HostValue::Number(value) if value.fract() == 0.0 && value.abs() <= MAX_WHOLE => {
+            Value::from(*value as i64)
+        }
         HostValue::Number(value) => serde_json::Number::from_f64(*value)
             .map(Value::Number)
             .unwrap_or(Value::Null),

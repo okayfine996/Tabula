@@ -11,7 +11,7 @@ use crate::{
         redis::{Mode, Options},
     },
     db::{
-        Column, DatabaseDriver, PageQueryRequest, QueryResultSet, ServerInfo,
+        Column, DatabaseDriver, Entries, Facts, PageQueryRequest, QueryResultSet, Rest, ServerInfo,
         schema::{TableColumn, TableSchema},
         value::DbValue,
     },
@@ -537,7 +537,7 @@ pub(crate) fn display_text(text: &str) -> bool {
         .all(|c| matches!(c, '\n' | '\r' | '\t') || !c.is_control())
 }
 
-fn value_cell(value: Value) -> DbValue {
+pub(super) fn value_cell(value: Value) -> DbValue {
     match value {
         Value::Nil => DbValue::Null,
         Value::Int(value) => DbValue::Int(value),
@@ -556,7 +556,7 @@ fn value_cell(value: Value) -> DbValue {
     }
 }
 
-fn result_set(columns: &[&str], rows: Vec<Vec<DbValue>>) -> QueryResultSet {
+pub(super) fn result_set(columns: &[&str], rows: Vec<Vec<DbValue>>) -> QueryResultSet {
     QueryResultSet {
         columns: columns
             .iter()
@@ -719,6 +719,26 @@ impl DatabaseDriver for RedisDriver {
     async fn execute_sql(&self, input: &str) -> Result<Vec<QueryResultSet>> {
         let commands = parse_commands(input)?;
         self.execute_batch(&commands).await
+    }
+
+    async fn find_entries(&self, filter: &str) -> Result<Option<Entries>> {
+        self.find_keys(filter).await.map(Some)
+    }
+
+    async fn describe_entry(&self, _database: &str, name: &str) -> Result<Facts> {
+        Ok(self
+            .key_facts(name)
+            .await?
+            .map_or(Facts::Missing, Facts::Text))
+    }
+
+    async fn read_only_query(&self, sql: &str, limit: usize) -> Result<(QueryResultSet, bool)> {
+        let (set, rest) = self.read_command(sql, limit).await?;
+        Ok((set, rest != Rest::Nothing))
+    }
+
+    async fn read_for_agent(&self, query: &str, limit: usize) -> Result<(QueryResultSet, Rest)> {
+        self.read_command(query, limit).await
     }
 
     async fn execute_transaction(&self, _statements: &[String]) -> Result<u64> {

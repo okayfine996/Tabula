@@ -860,6 +860,7 @@ def suite(binary, engine):
         filters.append("live_large_results")
     if engine in ACCOUNTS:
         filters.extend(["live_connection_options", "live_copy_in_the_same_engine",
+                        "live_assistant_compares_names",
                         "test_should_manage_live_sql_logins_and_direct_grants",
                         "test_should_release_live_sql_sessions_on_a_non_tokio_ui_thread"])
     if engine in ("oracle", "sqlserver"):
@@ -871,8 +872,14 @@ def suite(binary, engine):
         filters.extend(["live_oracle_debugger_steps_through_packages", "live_oracle_debugger_stops_targets"])
     if engine in ("mysql", "mariadb"):
         filters.append("live_mysql_statement_profile")
+    if engine in ("postgres", "mysql", "mariadb", "clickhouse"):
+        filters.append("live_read_only_")
+    if engine in ("postgres", "mysql", "mariadb"):
+        filters.append("live_writes_")
     if engine == "postgres":
         filters.append("test_should_enforce_live_postgres_row_security")
+    if engine in ("redis", "mongodb"):
+        filters.extend([f"engine::{engine}::reading::tests::live_", "live_agent_reads_without_sql"])
     if engine == "redis":
         filters.extend(["live_redis_odd_set_pages_and_binary_values", "live_redis_typed_edits_and_expiration",
                         "live_redis_pubsub_roundtrip", "live_redis_backup_restore_and_corruption",

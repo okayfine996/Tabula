@@ -19,6 +19,9 @@ use crate::{
     runtime::AppRuntime,
 };
 
+mod conversations;
+pub(crate) use conversations::{SavedConversation, SavedTitle};
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum QueryOutcome {
     Success(u64),
@@ -34,6 +37,18 @@ impl QueryOutcome {
             Self::Cancelled => ("cancelled", 0),
         }
     }
+}
+
+/// A statement that has run.
+#[derive(Clone, Debug)]
+pub(crate) struct Ran {
+    pub connection: String,
+    pub database: String,
+    pub sql: String,
+    pub elapsed_ms: u64,
+    pub outcome: QueryOutcome,
+    /// Whether the agent ran it, and not the user.
+    pub by_agent: bool,
 }
 
 const SENSITIVE: &str = "-- 语句可能含有凭据，未保存原文";
@@ -103,6 +118,16 @@ impl RawQueryLogger {
         self.revision.fetch_add(1, Ordering::Relaxed);
     }
 }
+/// The text for the history, which has no use for a dump.
+fn bounded(sql: &str) -> String {
+    const LIMIT: usize = 1024 * 1024;
+    if sql.len() > LIMIT {
+        log_text(sql, LIMIT)
+    } else {
+        sql.to_owned()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct HistoryEntry {
     pub id: i64,
@@ -114,6 +139,7 @@ pub struct HistoryEntry {
     pub status: String,
     pub created_at: String,
     pub favorite: bool,
+    pub by_agent: bool,
 }
 #[derive(Debug, Clone)]
 pub struct SqlSnippet {
@@ -145,6 +171,7 @@ fn history_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryEntry> {
         created_at: local_time(&row.get::<_, String>(6)?),
         favorite: row.get::<_, i64>(7)? != 0,
         database: row.get(8)?,
+        by_agent: row.get(9)?,
     })
 }
 impl Default for AppState {
@@ -161,6 +188,15 @@ impl Default for AppState {
     }
 }
 impl AppState {
+    /// With its own file, so that a test leaves the history of the user alone.
+    #[cfg(test)]
+    pub(crate) fn in_folder(folder: &std::path::Path) -> Self {
+        Self {
+            database: folder.join("history.sqlite"),
+            ..Self::default()
+        }
+    }
+
     pub fn raw_query_logger(&self, connection: impl Into<String>) -> RawQueryLogger {
         RawQueryLogger {
             entries: self.raw_log.clone(),
@@ -196,6 +232,10 @@ impl AppState {
             "ALTER TABLE query_history ADD COLUMN database_name TEXT NOT NULL DEFAULT ''",
             [],
         );
+        let _ = connection.execute(
+            "ALTER TABLE query_history ADD COLUMN by_agent INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
         connection.execute_batch(
             "CREATE INDEX IF NOT EXISTS history_created ON query_history(created_at DESC);",
         )?;
@@ -219,41 +259,43 @@ impl AppState {
         outcome: QueryOutcome,
     ) -> Result<()> {
         let state = self.clone();
-        let connection = connection.to_owned();
-        let database = database.to_owned();
-        // Bound the clone on GPUI's thread. Error details are transient and
-        // must never be written to the history database.
-        let sql = if sql.len() > 1024 * 1024 {
-            log_text(sql, 1024 * 1024)
-        } else {
-            sql.to_owned()
+        let ran = Ran {
+            connection: connection.to_owned(),
+            database: database.to_owned(),
+            sql: bounded(sql),
+            elapsed_ms,
+            outcome,
+            by_agent: false,
         };
-        runtime
-            .run_blocking(move || {
-                let (status, rows) = outcome.fields();
-                let sql = if contains_credential(&sql) {
-                    SENSITIVE
-                } else {
-                    &sql
-                };
-                let c = state.open_history_database()?;
-                c.execute(
-                    "INSERT INTO \
-                     query_history(connection,sql,elapsed_ms,row_count,status,database_name) \
-                     VALUES(?1,?2,?3,?4,?5,?6)",
-                    params![
-                        connection,
-                        sql,
-                        i64::try_from(elapsed_ms)?,
-                        i64::try_from(rows)?,
-                        status,
-                        database
-                    ],
-                )?;
-                state.history_revision.fetch_add(1, Ordering::Relaxed);
-                Ok(())
-            })
-            .await
+        runtime.run_blocking(move || state.record(&ran)).await
+    }
+
+    /// Adds a statement to the history. This blocks. Details of an error are never written.
+    pub(crate) fn record(&self, ran: &Ran) -> Result<()> {
+        let (status, rows) = ran.outcome.fields();
+        let sql = bounded(&ran.sql);
+        let sql = if contains_credential(&sql) {
+            SENSITIVE
+        } else {
+            &sql
+        };
+        let c = self.open_history_database()?;
+        c.execute(
+            "INSERT INTO \
+             query_history(connection,sql,elapsed_ms,row_count,status,database_name,by_agent) \
+             VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            params![
+                ran.connection,
+                sql,
+                i64::try_from(ran.elapsed_ms)?,
+                i64::try_from(rows)?,
+                status,
+                ran.database,
+                ran.by_agent
+            ],
+        )?;
+        self.history_revision.fetch_add(1, Ordering::Relaxed);
+        Ok(())
     }
 
     /// Changes with every recorded query.
@@ -273,7 +315,7 @@ impl AppState {
         let c = self.open_history_database()?;
         let mut stmt = c.prepare(
             "SELECT id,connection,sql,elapsed_ms,row_count,status,created_at,favorite,\
-             database_name FROM query_history WHERE favorite=1 ORDER BY id DESC LIMIT ?1",
+             database_name,by_agent FROM query_history WHERE favorite=1 ORDER BY id DESC LIMIT ?1",
         )?;
         Ok(stmt
             .query_map([limit], history_entry)?
@@ -283,9 +325,9 @@ impl AppState {
         let c = self.open_history_database()?;
         let mut stmt = c.prepare(
             "SELECT id,connection,sql,elapsed_ms,row_count,status,created_at,favorite,\
-             database_name FROM query_history WHERE ?1='' OR instr(lower(sql),lower(?1))>0 OR \
-             instr(lower(connection),lower(?1))>0 OR instr(lower(database_name),lower(?1))>0 \
-             ORDER BY id DESC LIMIT ?2",
+             database_name,by_agent FROM query_history WHERE ?1='' OR \
+             instr(lower(sql),lower(?1))>0 OR instr(lower(connection),lower(?1))>0 OR \
+             instr(lower(database_name),lower(?1))>0 ORDER BY id DESC LIMIT ?2",
         )?;
         Ok(stmt
             .query_map(params![query, limit], history_entry)?
@@ -353,10 +395,7 @@ mod tests {
     #[test]
     fn test_should_hide_sensitive_text_in_both_logs() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let state = AppState {
-            database: dir.path().join("history.sqlite"),
-            ..AppState::default()
-        };
+        let state = AppState::in_folder(dir.path());
         let runtime = AppRuntime::new()?;
         let executor = tokio::runtime::Builder::new_current_thread()
             .enable_all()

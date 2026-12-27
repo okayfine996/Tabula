@@ -2,7 +2,7 @@ use anyhow::{Context, Result, ensure};
 
 use super::{DatabaseKind, object_name, relational, text_literal};
 use crate::{
-    db::{quote_identifier, schema::TableSchema},
+    db::{quote_identifier, schema::TableSchema, sql_tools::parse::parse},
     engine::{Paging, TableName},
     i18n::{tf, tr},
 };
@@ -288,18 +288,10 @@ impl Query {
 
     /// Reverse-parse a simple `SELECT` query into a visual [`Query`] using loaded schemas.
     pub fn from_sql(sql: &str, kind: &DatabaseKind, available: &[TableSchema]) -> Result<Self> {
-        use sqlparser::{
-            ast::{
-                BinaryOperator, Expr, JoinOperator, SelectItem, SetExpr, Statement, TableFactor,
-                Value,
-            },
-            parser::Parser,
+        use sqlparser::ast::{
+            BinaryOperator, Expr, JoinOperator, SelectItem, SetExpr, Statement, TableFactor, Value,
         };
-        let stmts = Parser::new(kind.engine().parser())
-            .with_recursion_limit(32)
-            .try_with_sql(sql)
-            .and_then(|mut p| p.parse_statements())
-            .context(tr("无法解析 SQL 查询"))?;
+        let stmts = parse(sql, kind.engine().parser(), 32).context(tr("无法解析 SQL 查询"))?;
         let [Statement::Query(parsed)] = stmts.as_slice() else {
             anyhow::bail!(tr("仅支持导入单条 SELECT 查询"));
         };

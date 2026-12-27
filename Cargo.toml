@@ -19,14 +19,17 @@ anyhow = "1"
 aes-gcm = "0.11"
 argon2 = "0.6"
 base64 = "0.23"
+# The protocol for agents of other vendors. Adapters are tested with an exact version.
+agent-client-protocol = { version = "=5.10.0", features = ["unstable_mcp_over_acp"] }
 async-trait = "0.1"
 async-channel = "2"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "net", "fs", "io-util"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "net", "fs", "io-util", "process"] }
 # Match the non-poisoning lock implementation used by GPUI and the driver runtime.
 parking_lot = "0.13.0"
 tracing = "0.1.44"
 sys-locale = "0.3.2"
 tracing-subscriber = { version = "0.3.24", default-features = false, features = ["fmt", "std", "json"] }
+similar = "2.7"
 serde = { version = "1", features = ["derive", "rc"] }
 sha2 = "0.11"
 serde_json = { version = "1", features = ["arbitrary_precision", "preserve_order"] }
@@ -52,7 +55,7 @@ lsp-types = { version = "0.97", features = ["proposed"] }
 directories = "6"
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "vendored"] }
 rusqlite = { version = "0.43", features = ["bundled", "backup"] }
-sqlparser = "0.64"
+sqlparser = { version = "0.64", features = ["visitor"] }
 winnow = "1.0.5"
 # SVG chunks must use the same pdf-writer types as svg2pdf.
 pdf-writer = "0.12.1"
@@ -81,6 +84,7 @@ gpui-kit = { version = "1.1", features = ["tree-sitter-sql", "tree-sitter-javasc
 gpui-shell = { version = "=1.1.0", default-features = false, features = ["gpui-pre", "quickjs", "components"] }
 getrandom = "0.4"
 zeroize = "1"
+thiserror = "2"
 secrecy = "0.10.3"
 typed-builder = "0.24"
 validator = { version = "0.21", features = ["derive"] }
@@ -101,6 +105,7 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = ["s
 odbc-api = { version = "30.1", default-features = false, features = ["odbc_version_3_80"] }
 
 [target.'cfg(not(windows))'.dependencies]
+rustix = { version = "1.1", features = ["process"] }
 odbc-api = { version = "30.1", default-features = false, features = ["odbc_version_3_80", "vendored-unix-odbc"] }
 
 [patch.crates-io]

@@ -1398,23 +1398,14 @@ impl Workspace {
                 let name = table.clone();
                 move |mut submenu, _, _| {
                     for (label, action) in [
-                        (tr("补充注释…"), studio::BuiltIn::Comment),
-                        (tr("生成样例数据…"), studio::BuiltIn::SampleData),
-                        (tr("审查表结构…"), studio::BuiltIn::DesignTable),
+                        (tr("补充注释…"), BuiltIn::Comment),
+                        (tr("生成样例数据…"), BuiltIn::SampleData),
+                        (tr("审查表结构…"), BuiltIn::DesignTable),
                     ] {
                         let name = name.clone();
                         submenu =
                             submenu.item(item(&owner, label, I::Sparkles, move |s, w, cx| {
-                                s.ask_assistant(
-                                    studio::Preset {
-                                        action,
-                                        tables: vec![name.clone()],
-                                        question: String::new(),
-                                        with_sql: false,
-                                    },
-                                    w,
-                                    cx,
-                                )
+                                s.ai_for_table(action, name.clone(), w, cx)
                             }));
                     }
                     submenu
@@ -1741,7 +1732,11 @@ impl Workspace {
                             .text_size(px(11.))
                             .text_color(muted())
                             .truncate()
-                            .child(entry.created_at.clone()),
+                            .child(if entry.by_agent {
+                                format!("Agent · {}", entry.created_at)
+                            } else {
+                                entry.created_at.clone()
+                            }),
                     )
                     .on_click(cx.listener(move |s, _, w, cx| s.open_sql_copy(&sql, w, cx)))
             }));

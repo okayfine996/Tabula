@@ -5,7 +5,7 @@ use std::mem;
 use super::*;
 use crate::i18n::{tf, tr};
 
-mod dock;
+pub(in crate::ui) mod dock;
 pub(in crate::ui) mod layout;
 mod navigation;
 mod presentation;

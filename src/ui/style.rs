@@ -5,7 +5,10 @@ use gpui_kit::component::{
 };
 
 use super::*;
-use crate::i18n::{tf, tr};
+use crate::{
+    config::environment::Environment,
+    i18n::{tf, tr},
+};
 
 pub(super) fn tone(light: u32, dark: u32) -> Rgba {
     rgb(if LIGHT_THEME.load(Ordering::Relaxed) {
@@ -77,41 +80,15 @@ pub(super) fn info() -> Rgba {
 pub(super) fn faint_danger() -> Rgba {
     tone(0xffebe9, 0x462a2d)
 }
-/// The environments with a meaning. The field takes any text, and people fill it in both languages.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Environment {
-    Local,
-    Development,
-    Staging,
-    Production,
-}
-
-impl Environment {
-    fn of(name: &str) -> Option<Self> {
-        Some(match name.trim().to_ascii_lowercase().as_str() {
-            "local" | "本地" => Self::Local,
-            "development" | "dev" | "开发" | "开发环境" => Self::Development,
-            "staging" | "stage" | "预发" | "预发布" | "预发布环境" => Self::Staging,
-            "production" | "prod" | "生产" | "生产环境" | "线上" | "正式环境" => {
-                Self::Production
-            }
-            _ => return None,
-        })
-    }
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Local => tr("本地"),
-            Self::Development => tr("开发"),
-            Self::Staging => tr("预发布"),
-            Self::Production => tr("生产"),
-        }
-    }
-}
-
 /// The name of an environment in the language of the app. Any other text stays as it was typed.
 pub(super) fn environment_label(env: &str) -> SharedString {
-    Environment::of(env).map_or_else(|| env.to_owned().into(), |known| known.label().into())
+    match Environment::of(env) {
+        Some(Environment::Local) => tr("本地").into(),
+        Some(Environment::Development) => tr("开发").into(),
+        Some(Environment::Staging) => tr("预发布").into(),
+        Some(Environment::Production) => tr("生产").into(),
+        None => env.to_owned().into(),
+    }
 }
 
 pub(super) fn environment_color(env: &str) -> Rgba {

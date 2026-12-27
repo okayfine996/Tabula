@@ -29,6 +29,71 @@ To update, install the new version over the old one. Connections, drafts and set
 
 `⌘ K` (`Ctrl K`) opens the command palette, which finds every tool, table and setting.
 
+## SQL assistant
+
+The assistant is off until you add one or more models in **Settings → AI assistant**. It works with Anthropic and with services that follow the OpenAI format, including Ollama on your computer. Keys are in the credential store of the system. Remote services need HTTPS.
+
+Press `⌘ I` (`Ctrl I`) in the editor, or choose **AI**, and say what you want. Tabula works on the selection, or on the statement at the cursor. The proposal appears as a comparison in the editor. Accept it, discard it or ask for more changes. One undo restores your text.
+
+- **Fix with AI** appears next to an error, and **Optimize with AI** next to an explain plan.
+- **Explain statement with AI** is in the menu of the editor.
+- In a table, the button beside the filter turns a description into a condition. It is applied when you choose **Filter**.
+- The menu of a table writes comments, sample data and suggestions for its structure in a new query.
+- **Choose an action** in the AI bar lists actions such as review and format. In **Settings → AI assistant** you can write your own and pin those that you use most.
+- Tabula selects the tables that the SQL and your request name, up to 20. Choose a table to remove it. Content that looks like it holds a key is refused, and Tabula says where it is.
+
+The first request for a connection asks whether its structure may be sent to the service. **Settings → AI assistant** has **Preview every request**, and a log of everything that was sent since the app started.
+
+### Check of names
+
+Tabula compares the tables and columns of a proposal in the editor with the connected database:
+
+| Message | Meaning |
+| --- | --- |
+| All tables and columns were found | The names exist. **The SQL can still be wrong** |
+| Names not found | They can be misspelled, or your account may not see them |
+| Names not checked | They come from a subquery or another schema, for example, or a transaction is open |
+
+This works with PostgreSQL, MySQL, MariaDB and SQLite. Other databases say that names cannot be checked yet.
+
+### Agent
+
+Press `⌘ ⇧ A` (`Ctrl Shift A`) or choose **Agent** in the toolbar, and ask about the database. The agent looks at tables, columns, keys, indexes and query plans by itself, then answers. With the permission **Read-only**, it can also run read-only queries. With **Read & write**, it can also change data and structures, and you confirm each statement. Without that permission, it only gives you the SQL to run yourself.
+
+- **Permission**: choose **Structure only**, **Read-only** or **Read & write** below the input. Only you can raise it. A new conversation starts with **Read-only** in a development database, and with **Structure only** in production, in an unknown environment and on a read-only connection. **Read & write** is never the default and only holds for the current conversation. Lowering it counts at once.
+- Queries run in a read-only session, in which the database refuses writes. This works with PostgreSQL, MySQL, MariaDB, ClickHouse and SQLite. With Oracle, SQL Server, Snowflake and ODBC, the agent can only look at the structure.
+- **Redis and MongoDB**: the agent can look at keys or collections, and with **Read-only** it can also read their content. It cannot write. These databases have no read-only session, so Tabula only runs reading commands from a list and limits how much each one reads. A read-only account makes this safer. The name of a key can hold personal data itself, such as an email address, and is also sent with **Structure only**. To find the fields of a MongoDB collection, Tabula reads 100 documents on this computer and sends only the names and types of the fields. Commands of modules such as RedisJSON are not supported.
+- Up to 50 rows of each query go to the AI service, with up to 200 characters for each value (2,000 for Redis and MongoDB). The queries are also in the query history, marked “Agent”.
+- **Point at things**: type `@` to choose a table, a view, a SQL snippet or the SQL in the editor. The structure of the table and the chosen SQL go with the question, and you see them above the input before you send it. Choose a schema to see its tables. A question can point at up to 20 tables.
+- **Charts**: if a chart suits a result, the agent draws it in the conversation. The numbers come straight from the result. **Show data** lets you check them, and **Open in the chart tool** lets you change the chart or add it to a dashboard. A chart uses up to 1,000 rows and does not go to the AI service.
+- **Attachments**: choose **Attach**, or drop or paste files, to add text, CSV, JSON and SQL files and pictures. You see the name, the size and what will be sent before you send it. Only the start of a long file is sent, with a note of how many lines. A file that may contain a credential is not added, but only common forms are found, so check the files yourself. A saved conversation keeps only the names.
+- **Pictures**: first turn on **This model can see pictures** in the model configuration. The location and other hidden data are removed, but Tabula cannot check pictures for passwords, keys or personal data, so check them yourself.
+- **Skills**: put a `SKILL.md` with the rules of your team in `~/.agents/skills/<name>/`, then read it and turn it on under **Settings → AI assistant**. Its description goes with the requests, and its full text goes when the agent needs it. Tabula runs no scripts from it, and a skill cannot change permissions. If the file changes, you have to turn it on again.
+- **External agents**: an agent of Claude or Codex that you have installed on your computer can run the conversation. It needs Node.js 22 or later. Claude needs an Anthropic API key; a Free, Pro, Max or Team subscription cannot be used. Codex needs a login with `codex-acp login`, or an `OPENAI_API_KEY`, and only the model and the service are taken over from your Codex settings. On Windows, an existing login of Codex needs the developer mode. Run the install command shown under **Settings → AI assistant → External agents**, turn the agent on, and choose it beside the input. It can only use the database tools of Tabula, with the same permissions and confirmations. Tabula only accepts the version that was tested, and refuses if an administrator has set settings for the agent. The send log only has what Tabula hands to the agent, so it cannot be used while **Preview every request** is on.
+- **Plugin tools**: a plugin can offer tools to the agent. Load it under **Settings → Plugins**, then turn its tools on under **AI assistant → Plugin tools**. Before each use, you see the plugin, the tool and all arguments, and decide. After a yes, the plugin may send the arguments elsewhere, and what it returns goes to the AI service. If its name, its tools or its access change, you have to turn it on again. This applies to new conversations. While the agent waits for your decision, plugins are hidden. To answer with the keyboard then, go from the text field to the button with Shift-Tab. If a plugin does not respond, load it again under **Plugins**.
+- Each conversation is a tab. It belongs to the connection and the database that were open when you started it. Its header shows the target, the environment and whether the connection is read-only.
+- Each step is one row. Open it to see the SQL, and what was returned and sent to the AI service.
+- If the environment of the connection is production, not set or not known, the agent asks once in a conversation before it reads structures, and each time before it reads a plan or queries data. In other environments it asks before the first query, and you can allow the rest of the conversation. You can change these rules under **Agent access** when you edit the connection.
+- A question can use up to 20 requests, and a step in the database up to 30 seconds. At a limit, the agent sums up what it has found.
+- Press Escape or choose **Stop** at any time.
+- Conversations are not saved on their own. **Save conversation** in the header keeps a copy on this computer, and an empty conversation offers it again. The copy may hold data from the database and is not encrypted. You can delete it at any time.
+- When a conversation gets long, Tabula shortens its older part and tells you. Your questions are kept in full.
+
+#### Letting the agent write
+
+Writes work with PostgreSQL, MySQL, MariaDB and SQLite, and not on read-only connections.
+
+- **You confirm each statement**: before it runs, you see the whole statement, the target, how many rows it should change and whether it can be rolled back. The line “The agent says” comes from the model, so trust the statement and not the line. A confirmation holds for this one statement.
+- **Unexpected rows**: if data changes in a transaction and the number of rows is not the expected one, or could not be known before, nothing is committed yet. You decide whether to commit or roll back. Without a decision, it is rolled back after 2 minutes. A statement that cannot be rolled back takes effect at once.
+- **Large damage**: to drop an object, empty a table or change rows without a condition, you have to type the name of the object.
+- **No second try**: if a write does not go through, the ones after it do not run. If the connection is lost, the step shows **Result unknown**. Open it to find a query with which you can check.
+- **Production**: writes are off. To allow them, edit the connection and choose **Allow writes to this production connection** under **Agent access**. After a change of the server address or the user, you have to do this again.
+- The agent cannot change accounts, permissions or settings of the server.
+
+The expected number does not include rows that triggers or cascading foreign keys change.
+
+A read-only session cannot prevent every side effect, such as a function that calls another service. For important databases, use an account that can only read.
+
 ## Run jobs without a window
 
 ```sh
@@ -62,7 +127,7 @@ To remove everything, uninstall the program, delete these folders, and delete th
 Tabula has no account, no telemetry and no server of its own. It connects only to:
 
 - the databases, proxies and tunnels that you set up;
-- the AI service that you set up, when you send a question. You can check the content before it is sent;
+- the AI service that you set up, when you send a request, ask for suggested comments or load its list of models. A request holds your words, the SQL that you work on, and the names, types and keys of related tables. Fixing and optimizing also send the error message or the explain plan, which can contain values from your data. The assistant never sends query results. The agent also sends the names and comments of the databases, tables, columns and indexes that it reads, and query plans. With the permission **Read-only** or **Read & write**, it also sends query results, up to 50 rows for each query, and the number of rows that a write changed or its error message. The send log in the settings shows the full text of each request, and is kept in memory only. Loading the list sends only the key;
 - the mail server and web addresses that you put into a job;
 - `api.github.com`, when you check for updates. The automatic check is off until you turn it on. The request holds the name `Tabula` and nothing else about you. GitHub sees your IP address, as with any request.
 

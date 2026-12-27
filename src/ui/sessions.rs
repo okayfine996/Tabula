@@ -14,7 +14,6 @@ use crate::{
     },
     engine,
     i18n::{tf, tr},
-    studio::assistant,
 };
 
 /// What belongs to one connection. Without an `active` connection it is an empty place, shown
@@ -43,7 +42,6 @@ pub(super) struct Session {
     pub(super) indexes_expanded: bool,
     pub(super) functions_expanded: bool,
     pub(super) completion_provider: Rc<SqlCompletionProvider>,
-    pub(super) assistant: assistant::Shared,
     pub(super) is_running: bool,
     pub(super) query_cancel: Option<CancellationToken>,
     pub(super) running_editor: Option<EntityId>,
@@ -80,7 +78,6 @@ impl Default for Session {
             views_expanded: false,
             indexes_expanded: false,
             functions_expanded: false,
-            assistant: Default::default(),
             is_running: false,
             query_cancel: None,
             running_editor: None,
@@ -329,6 +326,8 @@ impl Workspace {
                     self.selected_result = 0;
                 }
             }
+            // An open assistant belongs to the old connection.
+            tab.ai = Default::default();
             tab.connection = Some(id.to_owned());
             tab.panel.update(cx, |panel, cx| {
                 panel.connection = Some(id.to_owned());
@@ -836,6 +835,7 @@ impl QueryTab {
         if let Some(grid) = &mut self.grid_context {
             grid.session.loaded = false;
         }
+        self.ai = Default::default();
         self.edit_history.clear();
         self.results.lock().clear();
         self.output.lock().clear();

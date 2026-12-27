@@ -28,6 +28,9 @@ DOCKER_JOBS ?= 1
 test-docker:
 	@python3 scripts/docker-tests.py --jobs $(DOCKER_JOBS) --pairs --topologies --pg-debugger --secure --mail --accounts --kerberos $(if $(PSQLODBC_DRIVER),--odbc-postgres-driver "$$PSQLODBC_DRIVER")
 
+test-agents:
+	@python3 scripts/agent-tests.py
+
 test-docker-redis:
 	@python3 scripts/docker-tests.py redis redis-json --topologies
 
@@ -109,4 +112,4 @@ release: check-version
 update-submodule:
 	@git submodule update --init --recursive --remote
 
-.PHONY: build build-cranelift check fmt lint test test-docker test-docker-redis test-docker-secure audit ci doc-backend check-agent-sync check-workflows licenses check-version package changelog site release update-submodule
+.PHONY: build build-cranelift check fmt lint test test-agents test-docker test-docker-redis test-docker-secure audit ci doc-backend check-agent-sync check-workflows licenses check-version package changelog site release update-submodule

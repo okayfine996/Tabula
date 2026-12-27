@@ -1,7 +1,10 @@
 //! SSH forwarding and TLS settings for the network connection dialog.
 use super::*;
 use crate::{
-    config::ssh::{SshAuth, SshTunnelConfig},
+    config::{
+        ai::AgentRules,
+        ssh::{SshAuth, SshTunnelConfig},
+    },
     i18n::{by_locale, tf, tr},
 };
 
@@ -13,6 +16,7 @@ pub(in crate::ui) enum ConnectionPage {
     Tls,
     Tunnel,
     Advanced,
+    Agent,
 }
 
 #[derive(Debug)]
@@ -268,11 +272,16 @@ impl Workspace {
         cx.notify();
     }
 
-    pub(super) fn connection_tabs(&self, cx: &mut Context<Self>) -> Div {
+    /// The pages other than the general one are only for connections over a network, except for
+    /// the rules of the agent.
+    pub(super) fn connection_tabs(&self, network: bool, cx: &mut Context<Self>) -> Div {
+        let relational = self.connection_form_kind.is_relational();
         row()
             .px_4()
-            .gap_2()
-            .h(px(43.))
+            .gap_1()
+            .min_h(px(43.))
+            .py_1p5()
+            .flex_wrap()
             .flex_shrink_0()
             .border_b_1()
             .border_color(line())
@@ -303,12 +312,27 @@ impl Workspace {
                         tr("高级"),
                         self.tunnel_form.has_custom_color(cx),
                     ),
+                    (
+                        ConnectionPage::Agent,
+                        I::Bot,
+                        tr("Agent 权限"),
+                        self.agent_production || self.agent_rules != AgentRules::default(),
+                    ),
                 ]
                 .into_iter()
                 .enumerate()
+                .filter(move |(_, (page, ..))| match page {
+                    ConnectionPage::General => true,
+                    ConnectionPage::Agent => relational,
+                    _ => network,
+                })
                 .map(|(ix, (page, icon, label, on))| {
                     let active = page == self.connection_page;
                     choice_chip(("connection-page", ix), active)
+                        .test_support()
+                        .role(Role::Tab)
+                        .aria_label(label)
+                        .aria_selected(active)
                         .child(glyph(icon, 15.))
                         .child(label)
                         .when(on, |chip| {

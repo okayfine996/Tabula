@@ -37,6 +37,7 @@ pub mod sqlite;
 pub mod sqlserver;
 #[cfg(test)]
 mod tests;
+mod writes;
 
 pub use accounts::{AccountRules, Accounts, GRANT_LIMIT};
 pub use backup::{BackupRules, ServerBackup};
@@ -50,15 +51,16 @@ pub use dialect::{
     GuardRules, LexicalRules, MetaCommand, NameLimit, NameQuotes, Paging, ScriptStyle, SqlRules,
     TableName, TextRules, UNKNOWN,
 };
-pub use editor::{EditorRules, PLAIN, SNIPPETS};
+pub use editor::{EditorRules, NameRules, PLAIN, SNIPPETS};
 pub use explain::Explain;
 pub use info::{
     ConnectionOption, DataModel, EngineInfo, FormKind, Namespace, Transport, UriScheme,
 };
-pub use language::{CommandLanguage, Statement};
+pub use language::{CommandLanguage, ReadCommands, Statement};
 pub use maintenance::{Maintenance, Target};
 pub use monitor::Monitor;
 pub use objects::{BEFORE_AND_AFTER, ObjectRules, Objects, Parts, TablePart};
+pub use writes::WriteRules;
 
 use crate::{
     config::connection::{ConnectionConfig, DatabaseKind, driver_options},
@@ -132,6 +134,23 @@ pub trait Engine: Send + Sync {
 
     /// The query behind a console shortcut, or `None` if the engine has no such list.
     fn console(&self, _command: MetaCommand<'_>) -> Option<String> {
+        None
+    }
+
+    /// Whether [`DatabaseDriver::read_only_query`] works. The server has to refuse every write in
+    /// it: plain ones, several statements, writing CTEs and functions, and statements that end
+    /// the read-only state. `live_read_only_queries_cannot_write` has to pass first.
+    ///
+    /// No server of an engine without SQL can do that. There the driver only runs commands from
+    /// [`CommandLanguage::reading`], and a live test has to show that each of them reads and that
+    /// the server cannot be stopped with them.
+    fn read_only(&self) -> bool {
+        false
+    }
+
+    /// How [`DatabaseDriver::write_statement`] works here, or `None` if nobody has tested it.
+    /// `live_writes_wait_for_a_decision` has to pass first.
+    fn writes(&self) -> Option<&'static WriteRules> {
         None
     }
 

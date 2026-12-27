@@ -96,17 +96,29 @@ pub(super) fn insert(
     w: &mut Window,
     cx: &mut Context<Workspace>,
 ) -> anyhow::Result<Frame> {
-    let area = workspace.dock_area.clone().context(tr("工作区尚未就绪"))?;
-    let current = workspace
-        .query_tabs
-        .get(workspace.active_tab_index)
-        .map(|t| PanelId::from(t.panel.entity_id()));
     let owner = cx.weak_entity();
     let child = tool.clone();
     let panel = cx.new(|cx| {
         cx.observe(&child, |_, _, cx| cx.notify()).detach();
         Tab { owner, tool: child }
     });
+    place(workspace, &panel, split, w, cx)?;
+    Ok(Frame::Tab(panel))
+}
+
+/// Puts a panel next to the active tab, or beside its group, and selects it.
+pub(in crate::ui) fn place<P: DockPanel>(
+    workspace: &Workspace,
+    panel: &Entity<P>,
+    split: bool,
+    w: &mut Window,
+    cx: &mut App,
+) -> anyhow::Result<()> {
+    let area = workspace.dock_area.clone().context(tr("工作区尚未就绪"))?;
+    let current = workspace
+        .query_tabs
+        .get(workspace.active_tab_index)
+        .map(|t| PanelId::from(t.panel.entity_id()));
     let id = PanelId::from(panel.entity_id());
     area.update(cx, |dock, cx| {
         if dock.zoomed_group().is_some() {
@@ -122,28 +134,23 @@ pub(super) fn insert(
         if let Some(tree) = dock.layout(DockPlacement::Center)
             && let Some(anchor) = current.and_then(|id| tree.find_panel_node(id))
         {
-            if split {
-                dock.move_panel(
-                    id,
-                    InsertTarget::Split {
-                        node: anchor,
-                        placement: Placement::Right,
-                        size: None,
-                    },
-                    w,
-                    cx,
-                );
+            let target = if split {
+                Some(InsertTarget::Split {
+                    node: anchor,
+                    placement: Placement::Right,
+                    size: None,
+                })
             } else if tree.find_panel_node(id) != Some(anchor) {
-                dock.move_panel(
-                    id,
-                    InsertTarget::Tabs {
-                        node: anchor,
-                        ix: None,
-                        activate: true,
-                    },
-                    w,
-                    cx,
-                );
+                Some(InsertTarget::Tabs {
+                    node: anchor,
+                    ix: None,
+                    activate: true,
+                })
+            } else {
+                None
+            };
+            if let Some(target) = target {
+                dock.move_panel(id, target, w, cx);
             }
         }
         dock.select_panel(id, w, cx);
@@ -152,7 +159,7 @@ pub(super) fn insert(
         area.read(cx).panel(id).is_some(),
         tr("无法在当前布局放置工具标签")
     );
-    Ok(Frame::Tab(panel))
+    Ok(())
 }
 
 pub(super) fn show(tool: &Entity<Studio>, w: &mut Window, cx: &mut App) {

@@ -1,92 +1,53 @@
-use serde_json::{Value, json};
-use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    net::TcpListener,
-    time::{Duration, timeout},
-};
+use serde_json::json;
+use tokio::time::{Duration, timeout};
 
 use super::*;
 use crate::{
-    config::connection::DatabaseKind,
+    ai::{
+        Item, OutboundError,
+        testing::{Step, answer, finish, head, reply, serve, text},
+    },
+    config::{ai::testing::local, connection::DatabaseKind},
     i18n::{Locale, set_current},
     studio::checks::named,
 };
 
-fn settings(endpoint: &str) -> AppSettings {
-    AppSettings {
-        ai_endpoint: endpoint.into(),
-        ai_keyless: true,
-        ..Default::default()
-    }
-}
-fn draft() -> Draft {
+fn draft(endpoint: &str) -> Draft {
     Draft {
-        models: vec!["bad-model".into(), "good-model".into()],
+        model: local("first", endpoint, "good-model"),
         action: "审阅 SQL".into(),
         instruction: "审查查询".into(),
         question: "统计每个客户的订单数".into(),
         tables: vec!["orders".into()],
         sql: Some("SELECT customer_id, count(*) FROM orders GROUP BY customer_id".into()),
         history: vec![],
+        material: vec![],
     }
 }
 
-async fn server(listener: TcpListener) -> Result<Vec<Value>> {
-    let mut seen = vec![];
-    for _ in 0..2 {
-        let (stream, _) = listener.accept().await?;
-        let mut reader = BufReader::new(stream);
-        let mut line = String::new();
-        reader.read_line(&mut line).await?;
-        ensure!(line.starts_with("POST /v1/chat/completions "));
-        let mut n = 0;
-        loop {
-            let mut h = String::new();
-            ensure!(reader.read_line(&mut h).await? > 0);
-            if h.trim().is_empty() {
-                break;
-            }
-            let h = h.to_ascii_lowercase();
-            ensure!(!h.starts_with("authorization:") && !h.starts_with("x-api-key:"));
-            if let Some(length) = h.strip_prefix("content-length:") {
-                n = length.trim().parse::<usize>()?;
-            }
+/// Sends a request and follows it to the end, like the panel does.
+async fn follow(request: &Request, token: &CancellationToken) -> Result<Turn> {
+    let mut turn = request.turn()?;
+    let (updates, mut news) = mpsc::channel::<Update>(EVENT_BUFFER);
+    let read = async {
+        while let Some(update) = news.recv().await {
+            turn.answer.apply(update);
         }
-        ensure!(n > 0 && n < 32_768);
-        let mut body = vec![0; n];
-        reader.read_exact(&mut body).await?;
-        let message: Value = serde_json::from_slice(&body)?;
-        let (status, reply) = if message["model"] == "bad-model" {
-            (
-                "503 Service Unavailable",
-                "echo-private-authorization-header".to_owned(),
-            )
-        } else {
-            (
-                "200 OK",
-                serde_json::to_string(&json!({"choices":[{"message":{"content":"good answer"}}]}))?,
-            )
-        };
-        seen.push(message);
-        let response = format!(
-            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nConnection: \
-             close\r\nContent-Length: {}\r\n\r\n{reply}",
-            reply.len()
-        );
-        reader.get_mut().write_all(response.as_bytes()).await?;
-    }
-    Ok(seen)
+    };
+    timeout(Duration::from_secs(8), async {
+        tokio::join!(request.send(updates, token), read)
+    })
+    .await?;
+    Ok(turn)
 }
 
 #[tokio::test]
-async fn preview_precedes_network_every_message_matches_and_failures_are_independent() -> Result<()>
-{
+async fn test_should_send_exactly_what_the_preview_shows() -> Result<()> {
     let db = crate::studio::demo().await?;
     let token = CancellationToken::new();
-    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
-    let endpoint = format!("http://{}/v1", listener.local_addr()?);
-    let r = draft().prepare(&db, settings(&endpoint), &token).await?;
-    let preview = r.preview();
+    let (address, server) = serve(vec![answer(&["good ", "answer"])]).await?;
+    let request = draft(&address).prepare(&db, &token).await?;
+    let preview = request.preview();
     assert!(
         preview.contains("统计每个客户")
             && preview.contains("customer_id")
@@ -97,66 +58,149 @@ async fn preview_precedes_network_every_message_matches_and_failures_are_indepen
             && !preview.contains("已支付")
             && !preview.contains("CREATE TABLE")
     );
+    // The service answers one request, so an earlier one would leave none for this.
+    let turn = follow(&request, &token).await?;
+    let mut expected = vec![json!({"role":"system","content":request.outbound.system()})];
+    expected.extend(request.outbound.items().iter().map(|item| match item {
+        Item::User { text, .. } => json!({"role": "user", "content": text}),
+        Item::Assistant { text, .. } => json!({"role": "assistant", "content": text}),
+        Item::Results(_) => json!(null),
+    }));
+    let received = server.await??;
+    assert_eq!(received[0].body["model"], "good-model");
+    assert_eq!(received[0].body["messages"], json!(expected));
     assert!(
-        timeout(Duration::from_millis(30), listener.accept())
-            .await
-            .is_err()
+        !received[0]
+            .headers
+            .iter()
+            .any(|(name, _)| name == "authorization")
     );
-    let (wire, turn) = timeout(Duration::from_secs(8), async {
-        tokio::join!(server(listener), r.send(&token))
+    for message in &expected {
+        assert!(preview.contains(message["content"].as_str().context("no content")?));
+    }
+    assert_eq!(turn.answer.text, "good answer");
+    assert_eq!(turn.answer.state, AnswerState::Done(Finish::Complete));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_should_not_repeat_what_a_failing_service_says() -> Result<()> {
+    let db = crate::studio::demo().await?;
+    let token = CancellationToken::new();
+    let private = "echo-private-authorization-header";
+    let (address, server) = serve(vec![reply("503 Service Unavailable", private)]).await?;
+    let turn = follow(&draft(&address).prepare(&db, &token).await?, &token).await?;
+    server.await??;
+    assert!(turn.answer.body().contains("503") && !turn.answer.is_usable());
+    assert!(!turn.answer.body().contains("echo-private"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_should_keep_what_arrived_when_stopped() -> Result<()> {
+    let db = crate::studio::demo().await?;
+    let token = CancellationToken::new();
+    let (closed, left) = tokio::sync::oneshot::channel();
+    let part = vec![head("200 OK"), text("part"), Step::UntilClosed(closed)];
+    let (address, server) = serve(vec![part]).await?;
+    let request = draft(&address).prepare(&db, &token).await?;
+    let mut turn = request.turn()?;
+    assert!(turn.answer.is_running());
+    let (updates, mut news) = mpsc::channel::<Update>(EVENT_BUFFER);
+    let read = async {
+        while let Some(update) = news.recv().await {
+            turn.answer.apply(update);
+            if turn.answer.text == "part" {
+                token.cancel();
+            }
+        }
+    };
+    timeout(Duration::from_secs(8), async {
+        tokio::join!(request.send(updates, &token), read)
     })
     .await?;
-    let mut expected = vec![json!({"role":"system","content":r.system})];
-    expected.extend(r.messages.iter().map(|m| json!(m)));
-    for request in wire? {
-        assert_eq!(request["messages"], json!(expected));
-        for m in &expected {
-            assert!(preview.contains(m["content"].as_str().unwrap()));
-        }
-    }
-    let turn = turn?;
-    assert!(turn.answers[0].failed && turn.answers[0].text.contains("503"));
-    assert!(!turn.answers[0].text.contains("echo-private"));
-    assert_eq!(turn.answers[1].text, "good answer");
-    let mut book = Notebook::default();
-    book.append(turn);
-    assert_eq!(book.room().turns[0].selected, 1);
-    let history = book.room().history();
-    assert_eq!(history.len(), 2);
-    assert_eq!(history[1].content, "good answer");
-    book.new_room(Some(0));
-    book.choose(0, 0);
-    assert!(book.room().history().is_empty());
-    book.remove();
-    assert_eq!(book.room().history(), history);
-    book.remove();
-    assert!(book.room().turns.is_empty());
+    left.await?;
+    server.await??;
+    assert_eq!(turn.answer.state, AnswerState::Done(Finish::Stopped));
+    assert_eq!(turn.answer.text, "part");
+    assert!(turn.answer.is_usable() && turn.answer.problem().is_some());
     Ok(())
+}
+
+#[tokio::test]
+async fn test_should_not_use_refused_or_empty_replies() -> Result<()> {
+    let db = crate::studio::demo().await?;
+    let token = CancellationToken::new();
+    let refused = vec![head("200 OK"), text("```sql"), finish("content_filter")];
+    let empty = vec![head("200 OK"), finish("length")];
+    let (address, server) = serve(vec![refused, empty]).await?;
+    for _ in 0..2 {
+        let turn = follow(&draft(&address).prepare(&db, &token).await?, &token).await?;
+        assert!(!turn.answer.is_usable() && turn.answer.problem().is_some());
+    }
+    server.await??;
+    Ok(())
+}
+
+#[test]
+fn test_should_close_an_answer_when_the_task_is_lost() {
+    let mut turn = Turn {
+        sent: Message {
+            role: Role::User,
+            content: String::new(),
+        },
+        answer: Answer::default(),
+        structures: Structures::default(),
+        reviews: OnceLock::new(),
+    };
+    turn.answer.apply(Update::Event(Event::Active));
+    assert_eq!(turn.answer.state, AnswerState::Thinking);
+    let mut started = turn.clone();
+    started.answer.apply(Update::Event(Event::Text("x".into())));
+    turn.close("lost");
+    started.close("lost");
+    assert_eq!(turn.answer.state, AnswerState::Failed("lost".into()));
+    assert!(started.answer.is_usable() && started.answer.problem().is_some());
 }
 
 #[tokio::test]
 async fn invalid_input_credentials_and_cancellation_are_stopped_locally() -> Result<()> {
     let db = crate::studio::demo().await?;
     let token = CancellationToken::new();
-    let config = settings("http://127.0.0.1:9/v1");
+    let draft = || draft("http://127.0.0.1:9/v1");
     let mut q = draft();
-    q.models[0] = "good-model".into();
-    assert!(q.prepare(&db, config.clone(), &token).await.is_err());
+    q.model.model = String::new();
+    assert!(q.prepare(&db, &token).await.is_err());
     let mut q = draft();
     q.question = "q".repeat(64000);
-    assert!(q.prepare(&db, config.clone(), &token).await.is_err());
+    assert!(q.prepare(&db, &token).await.is_err());
     let mut q = draft();
-    q.sql = Some("AUTH local secret".into());
-    assert!(q.prepare(&db, config.clone(), &token).await.is_err());
-    let mut remote = settings("https://example.org/v1");
-    remote.ai_credential_account = Some(ai::account_for("https://example.com/v1")?);
-    assert!(draft().prepare(&db, remote.clone(), &token).await.is_err());
-    remote.ai_credential_account = Some("api-key".into());
-    assert!(draft().prepare(&db, remote, &token).await.is_err());
-    let req = draft().prepare(&db, config.clone(), &token).await?;
+    q.sql = Some("SELECT 1;\nAUTH local secret".into());
+    let error = q.prepare(&db, &token).await.err().context("must fail")?;
+    assert_eq!(
+        error.downcast_ref::<OutboundError>(),
+        Some(&OutboundError::Credential {
+            part: PartSource::Sql,
+            line: 2
+        })
+    );
+    let mut q = draft();
+    q.history = vec![Message {
+        role: Role::Assistant,
+        content: "password = hunter2".into(),
+    }];
+    let error = q.prepare(&db, &token).await.err().context("must fail")?;
+    assert!(error.to_string().contains("对话历史第 1 条"), "{error}");
+    let mut remote = draft();
+    remote.model.endpoint = "https://example.org/v1".into();
+    ::keyring::set_default_credential_builder(::keyring::mock::default_credential_builder());
+    let turn = follow(&remote.prepare(&db, &token).await?, &token).await?;
+    assert!(turn.answer.body().contains("未找到此服务的密钥"));
+    let req = draft().prepare(&db, &token).await?;
     token.cancel();
-    assert!(req.send(&token).await.is_err());
-    assert!(draft().prepare(&db, config, &token).await.is_err());
+    let turn = follow(&req, &token).await?;
+    assert_eq!(turn.answer.state, AnswerState::Done(Finish::Stopped));
+    assert!(draft().prepare(&db, &token).await.is_err());
     Ok(())
 }
 
@@ -174,6 +218,25 @@ fn pinned_custom_prompts_round_trip_without_storing_history() -> Result<()> {
     let saved = lib.load::<Actions>()?.data;
     assert_eq!(saved.names()[0], "新建索引");
     assert_eq!(saved.instruction("新建索引")?, "根据字段类型和查询设计索引");
+    Ok(())
+}
+
+#[test]
+fn test_should_rename_an_action_without_touching_another() -> Result<()> {
+    let mut actions = Actions::default();
+    actions.replace(None, "索引", "设计索引")?;
+    actions.replace(None, "命名", "检查命名")?;
+    actions.pinned.insert("索引".into());
+    assert!(actions.replace(None, "命名", "x").is_err());
+    assert!(actions.replace(Some("索引"), " 命名 ", "x").is_err());
+    assert!(actions.replace(Some("索引"), "新索引", "").is_err());
+    assert_eq!(actions.instruction("索引")?, "设计索引");
+    actions.replace(Some("索引"), "新索引", "设计新索引")?;
+    assert!(!actions.custom.contains_key("索引") && !actions.pinned.contains("索引"));
+    assert_eq!(actions.names()[0], "新索引");
+    actions.replace(Some("新索引"), "新索引", "再改")?;
+    assert_eq!(actions.instruction("新索引")?, "再改");
+    assert_eq!(actions.instruction("命名")?, "检查命名");
     Ok(())
 }
 
@@ -278,12 +341,8 @@ async fn live_assistant_metadata_excludes_rows_comments_and_defaults() -> Result
                 "INSERT INTO orders VALUES (1, 2, 'private-cell')",
             ))
             .await?;
-        let req = draft()
-            .prepare(
-                &db,
-                settings("http://127.0.0.1:9/v1"),
-                &CancellationToken::new(),
-            )
+        let req = draft("http://127.0.0.1:9/v1")
+            .prepare(&db, &CancellationToken::new())
             .await?;
         let text = req.preview();
         ensure!(
@@ -309,47 +368,42 @@ async fn test_should_suggest_comments_from_structure_only() -> Result<()> {
         schema.columns[0].name.clone(),
         schema.columns[1].name.clone(),
     ];
-    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
-    let mut config = settings(&format!("http://{}/v1", listener.local_addr()?));
-    config.ai_model = "good-model".into();
-    let answer = json!({(columns[0].clone()): "编号", "unknown": "忽略"}).to_string();
-    let serve = async {
-        let (stream, _) = listener.accept().await?;
-        let mut reader = BufReader::new(stream);
-        let mut length = 0;
-        loop {
-            let mut line = String::new();
-            ensure!(reader.read_line(&mut line).await? > 0);
-            if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                length = n.trim().parse::<usize>()?;
-            }
-            if line.trim().is_empty() {
-                break;
-            }
-        }
-        let mut body = vec![0; length];
-        reader.read_exact(&mut body).await?;
-        let reply = json!({"choices":[{"message":{"content":answer}}]}).to_string();
-        let head = format!(
-            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
-            reply.len()
-        );
-        reader
-            .get_mut()
-            .write_all((head + &reply).as_bytes())
-            .await?;
-        Ok::<_, anyhow::Error>(String::from_utf8(body)?)
-    };
+    let suggestions = json!({(columns[0].clone()): "编号", "unknown": "忽略"}).to_string();
+    let (address, server) = serve(vec![answer(&[&suggestions])]).await?;
+    let profile = local("model", &address, "good-model");
     let token = CancellationToken::new();
-    let (sent, list) = timeout(Duration::from_secs(8), async {
-        tokio::join!(
-            serve,
-            fill::comments(&db.kind, &schema, &columns, &config, &token)
-        )
-    })
-    .await?;
-    let sent = sent?;
+    let list = fill::comments(&db.kind, &schema, &columns, &profile, &token).await?;
+    let sent = server.await??.remove(0).body.to_string();
     assert!(sent.contains(&columns[1]) && !sent.contains("已支付") && !sent.contains("CREATE"));
-    assert_eq!(list?, [(columns[0].clone(), "编号".to_owned())]);
+    assert_eq!(list, [(columns[0].clone(), "编号".to_owned())]);
+    Ok(())
+}
+
+/// Goal G2 of the PRD: the time of Tabula itself, from the click to the end of a reply that the
+/// service sends at once. Structures are not part of it.
+#[tokio::test]
+#[ignore = "Measures the time. Run it in a release build"]
+async fn test_should_send_a_question_quickly() -> Result<()> {
+    let db = crate::studio::demo().await?;
+    let token = CancellationToken::new();
+    let count = 100;
+    let (address, _server) = serve((0..count).map(|_| answer(&["ok"])).collect()).await?;
+    let mut times = Vec::new();
+    for _ in 0..count {
+        let mut draft = draft(&address);
+        draft.tables.clear();
+        draft.sql = Some(format!("SELECT '{}'", "x".repeat(20_000)));
+        let started = Instant::now();
+        let turn = follow(&draft.prepare(&db, &token).await?, &token).await?;
+        times.push(started.elapsed());
+        assert!(turn.answer.is_usable());
+    }
+    times.sort();
+    eprintln!(
+        "median {:?}, 95 % {:?}",
+        times[count / 2],
+        times[count * 95 / 100]
+    );
+    assert!(times[count * 95 / 100] < Duration::from_millis(300));
     Ok(())
 }

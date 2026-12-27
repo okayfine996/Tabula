@@ -82,6 +82,26 @@ impl Worker {
         self.submit(1, operation).await
     }
 
+    /// Like [`Self::call`], but the work ends when the caller stops waiting for it, so that it
+    /// does not hold up the others who share the connection.
+    pub(super) async fn call_or_interrupt<T: Send + 'static>(
+        &self,
+        operation: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let guard = InterruptOnDrop {
+            running: Arc::default(),
+            worker: self,
+        };
+        let running = guard.running.clone();
+        self.call(move |db| {
+            running.store(true, Ordering::Release);
+            let result = operation(db);
+            running.store(false, Ordering::Release);
+            result
+        })
+        .await
+    }
+
     pub(super) async fn exclusive<T: Send + 'static>(
         &self,
         operation: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
@@ -118,6 +138,19 @@ impl Worker {
         answer
             .await
             .context(tr("SQLite 后台任务中断，请重新连接"))?
+    }
+}
+
+struct InterruptOnDrop<'a> {
+    running: Arc<AtomicBool>,
+    worker: &'a Worker,
+}
+
+impl Drop for InterruptOnDrop<'_> {
+    fn drop(&mut self) {
+        if self.running.load(Ordering::Acquire) {
+            self.worker.interrupt();
+        }
     }
 }
 

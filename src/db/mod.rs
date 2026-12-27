@@ -5,6 +5,7 @@ pub mod erd;
 pub mod explain;
 pub(crate) mod http_tunnel;
 pub(crate) mod proxy;
+pub mod reading;
 pub mod schema;
 pub mod schema_diff;
 pub mod sql_splitter;
@@ -12,6 +13,7 @@ pub mod sql_tools;
 pub mod ssh_tunnel;
 pub mod transaction;
 pub mod value;
+pub mod writing;
 use std::{error::Error, fmt, future::Future, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
@@ -20,6 +22,7 @@ use schema::TableSchema;
 use serde::{Deserialize, Serialize};
 pub use transaction::Transaction;
 use value::DbValue;
+use writing::{Decision, Write, Written};
 
 use crate::{
     config::connection::DatabaseKind,
@@ -82,15 +85,30 @@ pub(crate) fn ensure_result_fits(rows: usize, columns: usize) -> Result<(), Resu
     }
 }
 
+/// Which statement of a script failed. It is part of the error, so that the statement can be found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FailedStatement {
+    /// Counted from 0.
+    pub index: usize,
+    pub total: usize,
+}
+
+impl fmt::Display for FailedStatement {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { index, total } = self;
+        f.write_str(&tf!(
+            "第 {} 条语句执行失败（共 {total} 条），先前的语句可能已生效",
+            "Statement {} failed (of {total}). Earlier statements may have taken effect",
+            index + 1
+        ))
+    }
+}
+
+impl Error for FailedStatement {}
+
 pub(crate) fn batch_step<T>(result: Result<T>, index: usize, total: usize) -> Result<T> {
     if total > 1 {
-        result.map_err(|error| {
-            error.context(tf!(
-                "第 {} 条语句执行失败（共 {total} 条），先前的语句可能已生效",
-                "Statement {} failed (of {total}). Earlier statements may have taken effect",
-                index + 1
-            ))
-        })
+        result.map_err(|error| error.context(FailedStatement { index, total }))
     } else {
         result
     }
@@ -184,6 +202,38 @@ pub(crate) fn ensure_staged_row_was_affected(sql: &str, affected: u64) -> Result
     Ok(())
 }
 
+/// Names of things that are not tables, such as keys.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Entries {
+    pub names: Vec<String>,
+    /// How many there are in the database, whatever their name.
+    pub total: u64,
+    /// Every name was looked at.
+    pub is_whole: bool,
+    /// How many names are not text, so that they are not listed.
+    pub unreadable: u64,
+}
+
+/// What the answer to a reading command leaves out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rest {
+    Nothing,
+    /// There are more rows.
+    Rows,
+    /// The search ended early, so nobody knows whether there are more.
+    Unknown,
+}
+
+/// What a driver tells about something with a name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Facts {
+    /// It is a table, which [`DatabaseDriver::describe_table`] describes.
+    Table,
+    Missing,
+    /// What it is, without any value.
+    Text(String),
+}
+
 #[async_trait]
 pub trait DatabaseDriver: Send + Sync {
     /// A bridge may report a known SQL dialect even when the profile uses a generic driver.
@@ -210,6 +260,10 @@ pub trait DatabaseDriver: Send + Sync {
     }
     fn editor_transaction(&self) -> Transaction {
         Transaction::Idle
+    }
+    /// Whether the editor can see other tables than [`Self::list_tables`], such as temporary ones.
+    fn editor_has_own_tables(&self) -> bool {
+        false
     }
     /// Guard against losing work on disconnect, reconnect or catalog changes.
     fn ensure_can_reopen(&self) -> Result<()> {
@@ -258,6 +312,38 @@ pub trait DatabaseDriver: Send + Sync {
         anyhow::bail!("View DDL is not supported by this database driver")
     }
     async fn execute_sql(&self, sql: &str) -> Result<Vec<QueryResultSet>>;
+    /// Finds names by a part of them. `None` means that the lists of tables and views are complete
+    /// and need no search on the server.
+    async fn find_entries(&self, _filter: &str) -> Result<Option<Entries>> {
+        Ok(None)
+    }
+    /// Describes a collection or a key for the agent.
+    async fn describe_entry(&self, _database: &str, _name: &str) -> Result<Facts> {
+        Ok(Facts::Table)
+    }
+    /// Runs one statement that the server itself keeps from writing, and returns its first rows
+    /// and whether there are more. Looking at the words of a statement is not enough, because a
+    /// function in a query can write.
+    ///
+    /// An engine offers this only after a test against a real server, and says so in
+    /// [`Engine::read_only`](crate::engine::Engine::read_only).
+    async fn read_only_query(&self, _sql: &str, _limit: usize) -> Result<(QueryResultSet, bool)> {
+        anyhow::bail!(tr("该数据库没有经过验证的只读会话"))
+    }
+    /// The same as [`DatabaseDriver::read_only_query`] for an engine that can also give up a
+    /// search.
+    async fn read_for_agent(&self, query: &str, limit: usize) -> Result<(QueryResultSet, Rest)> {
+        let (set, more) = self.read_only_query(query, limit).await?;
+        Ok((set, if more { Rest::Rows } else { Rest::Nothing }))
+    }
+    /// Runs one statement that writes, in a session of its own, and never twice. The caller
+    /// decides whether to keep the change when it knows how many rows were affected.
+    ///
+    /// An engine offers this only after a test against a real server, and says so in
+    /// [`Engine::writes`](crate::engine::Engine::writes).
+    async fn write_statement(&self, _write: Write, _decision: Decision) -> Result<Written> {
+        anyhow::bail!(tr("尚未验证这种数据库的写入"))
+    }
     /// Run SQL generated by the object browser in its configured database,
     /// independent of any temporary objects the user created in the editor.
     async fn execute_object_sql(&self, sql: &str) -> Result<Vec<QueryResultSet>> {
@@ -394,6 +480,9 @@ impl DatabaseDriver for DriverWithTransport {
     fn editor_transaction(&self) -> Transaction {
         self.inner.editor_transaction()
     }
+    fn editor_has_own_tables(&self) -> bool {
+        self.inner.editor_has_own_tables()
+    }
     fn ensure_can_reopen(&self) -> Result<()> {
         self.inner.ensure_can_reopen()
     }
@@ -446,6 +535,23 @@ impl DatabaseDriver for DriverWithTransport {
     }
     async fn execute_sql(&self, sql: &str) -> Result<Vec<QueryResultSet>> {
         self.limited(self.inner.execute_sql(sql)).await
+    }
+    async fn find_entries(&self, filter: &str) -> Result<Option<Entries>> {
+        self.limited(self.inner.find_entries(filter)).await
+    }
+    async fn describe_entry(&self, database: &str, name: &str) -> Result<Facts> {
+        self.limited(self.inner.describe_entry(database, name))
+            .await
+    }
+    async fn read_only_query(&self, sql: &str, limit: usize) -> Result<(QueryResultSet, bool)> {
+        self.limited(self.inner.read_only_query(sql, limit)).await
+    }
+    async fn read_for_agent(&self, query: &str, limit: usize) -> Result<(QueryResultSet, Rest)> {
+        self.limited(self.inner.read_for_agent(query, limit)).await
+    }
+    /// The caller limits the time, because it includes the decision of the user.
+    async fn write_statement(&self, write: Write, decision: Decision) -> Result<Written> {
+        self.inner.write_statement(write, decision).await
     }
     async fn execute_object_sql(&self, sql: &str) -> Result<Vec<QueryResultSet>> {
         self.inner.execute_object_sql(sql).await

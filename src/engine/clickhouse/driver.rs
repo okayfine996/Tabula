@@ -180,7 +180,12 @@ impl ClickHouseDriver {
         }
     }
 
-    async fn request(&self, sql: &str, format_json: bool) -> Result<(String, u64)> {
+    async fn request(
+        &self,
+        sql: &str,
+        format_json: bool,
+        settings: &[(&str, &str)],
+    ) -> Result<(String, u64)> {
         let query_id = self.query_id();
         *self.active_query.lock() = Some(query_id.clone());
         let query = if format_json && !has_format_clause(sql) {
@@ -196,7 +201,8 @@ impl ClickHouseDriver {
             endpoint
                 .query_pairs_mut()
                 .append_pair("database", &self.database)
-                .append_pair("query_id", &query_id);
+                .append_pair("query_id", &query_id)
+                .extend_pairs(settings);
             let mut request = self.client.post(endpoint).body(query).header(
                 "x-clickhouse-user",
                 self.username.as_deref().unwrap_or("default"),
@@ -241,9 +247,13 @@ impl ClickHouseDriver {
     }
 
     async fn query_result(&self, sql: &str) -> Result<QueryResultSet> {
+        self.query_with(sql, &[]).await
+    }
+
+    async fn query_with(&self, sql: &str, settings: &[(&str, &str)]) -> Result<QueryResultSet> {
         let started = std::time::Instant::now();
         let result = async {
-            let (body, _) = self.request(sql, true).await?;
+            let (body, _) = self.request(sql, true, settings).await?;
             let value: Value = match serde_json::from_str(&body) {
                 Ok(value) => value,
                 Err(_) => parse_json_each_row(&body)?,
@@ -566,7 +576,7 @@ impl DatabaseDriver for ClickHouseDriver {
             }
 
             let started = std::time::Instant::now();
-            let request = self.request(&statement, false).await;
+            let request = self.request(&statement, false, &[]).await;
             self.log_query(
                 &statement,
                 started,
@@ -581,6 +591,22 @@ impl DatabaseDriver for ClickHouseDriver {
             });
         }
         Ok(results)
+    }
+
+    async fn read_only_query(&self, sql: &str, limit: usize) -> Result<(QueryResultSet, bool)> {
+        // The server applies the settings together, and then refuses to change any of them.
+        let rows = limit.saturating_add(1).to_string();
+        let settings = [("readonly", "1"), ("limit", rows.as_str())];
+        let mut set = match self.query_with(sql, &settings).await {
+            // An account that is read-only itself cannot set a limit.
+            Err(error) if error.to_string().contains("Code: 164") => {
+                self.query_with(sql, &settings[..1]).await?
+            }
+            result => result?,
+        };
+        let more = set.rows.len() > limit;
+        Arc::make_mut(&mut set.rows).truncate(limit);
+        Ok((set, more))
     }
 
     async fn execute_transaction(&self, _statements: &[String]) -> Result<u64> {
@@ -672,7 +698,7 @@ impl DatabaseDriver for ClickHouseDriver {
             let started = std::time::Instant::now();
             let result = tokio::time::timeout(
                 std::time::Duration::from_millis(800),
-                self.request(&sql, false),
+                self.request(&sql, false, &[]),
             )
             .await
             .map_err(|_| anyhow::anyhow!("ClickHouse cancellation request timed out after 800 ms"))
