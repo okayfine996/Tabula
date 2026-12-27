@@ -900,14 +900,14 @@ impl Workspace {
         let missing = (color == danger())
             .then(|| self.missing_table_note(tab, cx))
             .flatten();
-        let failure = (color == danger()
+        let ai = self.query_tabs.get(self.active_tab_index).map(|t| &t.ai);
+        let fixable = color == danger()
             && missing.is_none()
-            && self
-                .session
-                .active
-                .as_ref()
-                .is_some_and(|a| studio::Page::Assistant.supported(&a.config.kind)))
-        .then(|| text.chars().take(2000).collect::<String>());
+            && self.offers_ai()
+            && ai
+                .and_then(|ai| ai.run.as_ref())
+                .is_some_and(|run| run.failure.is_some());
+        let stuck = fixable && ai.is_some_and(|ai| ai.repairs.is_stuck());
         let (reason, close) = missing.unzip();
         // A condition the server refuses leaves an empty page, so the way back is next to the
         // reason.
@@ -934,22 +934,17 @@ impl Workspace {
                             )
                         })
                         .when_some(close, |r, close| r.child(close))
-                        .when_some(failure, |r, failure| {
+                        .when(stuck, |r| {
                             r.child(
-                                tool("explain-failure", I::Sparkles, tr("用 AI 排查…")).on_click(
-                                    cx.listener(move |s, _, w, cx| {
-                                        s.ask_assistant(
-                                            studio::Preset {
-                                                action: studio::BuiltIn::Diagnose,
-                                                tables: vec![],
-                                                question: failure.clone(),
-                                                with_sql: true,
-                                            },
-                                            w,
-                                            cx,
-                                        )
-                                    }),
+                                tool("ask-agent", I::Bot, tr("交给 Agent 查清原因")).on_click(
+                                    cx.listener(|s, _, w, cx| s.investigate_with_agent(w, cx)),
                                 ),
+                            )
+                        })
+                        .when(fixable, |r| {
+                            r.child(
+                                tool("fix-with-ai", I::Sparkles, tr("用 AI 修复"))
+                                    .on_click(cx.listener(|s, _, w, cx| s.fix_with_ai(w, cx))),
                             )
                         })
                         .when(!text.is_empty(), |r| {

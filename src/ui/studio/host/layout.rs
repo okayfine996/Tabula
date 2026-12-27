@@ -1,4 +1,5 @@
-//! A plugin runs only after the user loads it, so its tab is not kept either.
+//! A plugin runs only after the user loads it, and a conversation with the agent is not saved, so
+//! their tabs are not kept either.
 //!
 //! A tool tab is scoped to its live connection and can contain sensitive
 //! in-memory state. Exclude it from persisted layouts without losing the
@@ -8,7 +9,7 @@ use std::mem;
 use gpui_kit::component::dock::DockState;
 
 use super::*;
-use crate::ui::plugins::PLUGIN_PANEL;
+use crate::ui::{agent::AGENT_PANEL, plugins::PLUGIN_PANEL};
 
 pub(in crate::ui) fn persistent(mut area: DockAreaState) -> DockAreaState {
     if !retain(&mut area.center) {
@@ -38,7 +39,7 @@ pub(in crate::ui) fn persistent(mut area: DockAreaState) -> DockAreaState {
 fn retain(panel: &mut PanelState) -> bool {
     let name = panel.panel_name.as_str();
     // Earlier versions saved the tabs of plugins under the prefix of the script runtime.
-    if [PANEL_NAME, PLUGIN_PANEL].contains(&name) || name.starts_with("shell:") {
+    if [PANEL_NAME, PLUGIN_PANEL, AGENT_PANEL].contains(&name) || name.starts_with("shell:") {
         return false;
     }
     if panel.children.is_empty() {
@@ -85,8 +86,8 @@ fn retain(panel: &mut PanelState) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        DockAreaState, DockPlacement, DockState, PANEL_NAME, PLUGIN_PANEL, PanelInfo, PanelState,
-        persistent, px, retain,
+        AGENT_PANEL, DockAreaState, DockPlacement, DockState, PANEL_NAME, PLUGIN_PANEL, PanelInfo,
+        PanelState, persistent, px, retain,
     };
 
     fn tabs(panels: &[&str], active: usize) -> PanelState {
@@ -99,7 +100,7 @@ mod tests {
     #[test]
     fn test_should_omit_tools_from_mixed_groups_without_shifting_the_active_query() {
         let mut state = DockAreaState {
-            center: tabs(&["first", PANEL_NAME, "second", PANEL_NAME], 2),
+            center: tabs(&["first", PANEL_NAME, "second", AGENT_PANEL], 2),
             ..Default::default()
         };
         state.right_dock = Some(DockState::new(

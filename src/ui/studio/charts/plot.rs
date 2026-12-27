@@ -35,7 +35,7 @@ impl Viewport {
     }
 }
 
-pub(super) fn plot(g: &Graph, height: Option<f32>) -> Stateful<Div> {
+pub(in crate::ui) fn plot(g: &Graph, height: Option<f32>) -> Stateful<Div> {
     let viewport = Rc::new(Viewport::default());
     render_plot(g, Rc::new(g.scene()), viewport, height)
 }

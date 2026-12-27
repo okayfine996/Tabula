@@ -23,6 +23,7 @@ enum Command {
     SaveScript,
     ReopenQuery,
     Query,
+    Agent,
     Connection,
     Refresh,
     SearchObjects,
@@ -410,6 +411,15 @@ impl Workspace {
                 "save sql file",
             );
         }
+        if self.offers_agent() {
+            add(
+                I::Bot,
+                tr("新建 Agent 对话").into(),
+                self.shortcut_hint("new_agent", cx),
+                Command::Agent,
+                "new agent ai chat conversation",
+            );
+        }
         if let Some(a) = &self.session.active {
             for &page in studio::Page::ALL {
                 if page.supported(&a.config.kind) {
@@ -637,6 +647,7 @@ impl Workspace {
             Command::OpenScript => self.open_script(w, cx),
             Command::SaveScript => self.save_script_as(cx),
             Command::Query => self.new_query_tab(w, cx),
+            Command::Agent => self.open_agent(None, w, cx),
             Command::Connection => self.new_connection(w, cx),
             Command::Demo => self.open_demo(w, cx),
             Command::Refresh => self.refresh_objects(cx),

@@ -20,7 +20,7 @@ use crate::{
     engine::{
         Accounts, ConnectContext, ConnectionOption, DataModel, EditorRules, Engine, EngineInfo,
         Explain, FormKind, Maintenance, MetaCommand, Monitor, Namespace, Objects, SqlRules,
-        TableData, TableDesign, Transport, UriScheme, network::NetworkDriver,
+        TableData, TableDesign, Transport, UriScheme, WriteRules, network::NetworkDriver,
     },
 };
 
@@ -92,6 +92,28 @@ impl Engine for Postgres {
 
     fn objects(&self) -> Option<&'static dyn Objects> {
         Some(&objects::Catalog)
+    }
+
+    fn read_only(&self) -> bool {
+        true
+    }
+
+    fn writes(&self) -> Option<&'static WriteRules> {
+        Some(&WriteRules {
+            // https://www.postgresql.org/docs/current/sql-createindex.html and the pages of the
+            // other statements name those that cannot run inside a transaction block.
+            alone: &[
+                &["VACUUM"],
+                &["CREATE", "DATABASE"],
+                &["DROP", "DATABASE"],
+                &["CREATE", "CONCURRENTLY"],
+                &["DROP", "CONCURRENTLY"],
+                &["ALTER", "CONCURRENTLY"],
+                &["REINDEX"],
+                &["CLUSTER"],
+            ],
+            mixed_tables: false,
+        })
     }
 
     async fn connect(&self, context: ConnectContext<'_>) -> Result<Arc<dyn DatabaseDriver>> {

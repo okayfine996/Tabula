@@ -10,7 +10,7 @@ use tokio::runtime::Handle;
 
 use super::*;
 use crate::{
-    db::{ResultTooLarge, ensure_result_fits},
+    db::{ResultTooLarge, ensure_result_fits, transaction::changes_visible_tables},
     i18n::{tf, tr},
 };
 
@@ -37,13 +37,13 @@ impl Drop for Session {
     }
 }
 
-enum Console {
+pub(super) enum Console {
     Postgres(PoolConnection<Postgres>, u64),
     Mysql(PoolConnection<MySql>, u64),
 }
 
 impl NetworkDriver {
-    async fn open_console(&self) -> Result<Console> {
+    pub(super) async fn open_console(&self) -> Result<Console> {
         match self {
             Self::Postgres(pool, ..) => {
                 let mut conn = pool.acquire().await?;
@@ -78,6 +78,38 @@ impl NetworkDriver {
                 Ok(Console::Mysql(conn, result?))
             }
         }
+    }
+
+    /// Runs one statement in a read-only transaction. The session ends with it, so nothing that the
+    /// statement has set can reach the next one.
+    pub(super) async fn read_in_own_session(
+        &self,
+        sql: &str,
+        limit: usize,
+    ) -> Result<(QueryResultSet, bool)> {
+        let mut console = self.open_console().await?;
+        let (active, id) = match (self, &console) {
+            (
+                Self::Postgres(_, active, _) | Self::Mysql(_, active, _),
+                Console::Postgres(_, id) | Console::Mysql(_, id),
+            ) => (active, *id),
+        };
+        active.store(id, Ordering::SeqCst);
+        let started = std::time::Instant::now();
+        let result = console.read(sql, limit).await;
+        if matches!(result, Ok((_, true)))
+            && let Err(error) = self.cancel_running_query().await
+        {
+            tracing::debug!(%error, "cannot stop a query after its first rows");
+        }
+        active.store(0, Ordering::SeqCst);
+        self.log_query(
+            sql,
+            started,
+            result.as_ref().map_or(0, |(set, _)| set.rows.len() as u64),
+            result.as_ref().err().map(|error| format!("{error:#}")),
+        );
+        result
     }
 
     pub(super) async fn execute_in_session(
@@ -130,6 +162,9 @@ impl NetworkDriver {
                 }
             }
             *pending = true;
+            if matches!(target, Target::Editor) && changes_visible_tables(&statement) {
+                context.own_tables.store(true, Ordering::SeqCst);
+            }
             // Stopping a statement can abort the transaction of the user.
             let drain = matches!(target, Target::Editor) && context.transaction.lock().is_open();
             let result = console.execute(&statement, drain).await;
@@ -180,6 +215,54 @@ impl Console {
             }
         }
         Ok(())
+    }
+
+    /// Reads the first rows of one statement. The server parses the text as a single statement
+    /// before it runs, so no other one can follow in it.
+    async fn read(&mut self, sql: &str, limit: usize) -> Result<(QueryResultSet, bool)> {
+        let command = AssertSqlSafe(sql).into_sql_str();
+        match self {
+            Self::Postgres(conn, _) => {
+                let failed = || tr("PostgreSQL 查询失败");
+                (&mut **conn).execute("BEGIN READ ONLY").await?;
+                let statement = (&mut **conn)
+                    .prepare(command.clone())
+                    .await
+                    .with_context(failed)?;
+                let columns = statement.columns().iter().map(named).collect::<Vec<_>>();
+                let (rows, more) = first_rows((&mut **conn).fetch(command), limit)
+                    .await
+                    .with_context(failed)?;
+                let values = rows
+                    .iter()
+                    .map(|row| (0..row.len()).map(|index| pg_value(row, index)).collect())
+                    .collect::<Result<Vec<_>>>()?;
+                let set = QueryResultSet {
+                    columns,
+                    rows: Arc::new(values),
+                    affected_rows: 0,
+                };
+                Ok((set, more))
+            }
+            Self::Mysql(conn, _) => {
+                let failed = || tr("MySQL 查询失败");
+                for begin in [
+                    "SET SESSION TRANSACTION READ ONLY",
+                    "START TRANSACTION READ ONLY",
+                ] {
+                    (&mut **conn).execute(begin).await?;
+                }
+                let statement = (&mut **conn)
+                    .prepare(command.clone())
+                    .await
+                    .with_context(failed)?;
+                let columns = statement.columns().iter().map(named).collect();
+                let (rows, more) = first_rows(sqlx::query(command).fetch(&mut **conn), limit)
+                    .await
+                    .with_context(failed)?;
+                Ok((mysql_set(rows, columns), more))
+            }
+        }
     }
 
     /// Runs one statement. A result that is too large ends with [`ResultTooLarge`]. With `drain`
@@ -239,6 +322,27 @@ impl Console {
             affected_rows,
         })
     }
+}
+
+fn named(column: &impl SqlxColumn) -> Column {
+    Column {
+        name: column.name().to_owned(),
+    }
+}
+
+/// The first rows of a result, and whether it has more.
+async fn first_rows<R: Row>(
+    mut stream: BoxStream<'_, sqlx::Result<R>>,
+    limit: usize,
+) -> sqlx::Result<(Vec<R>, bool)> {
+    let mut rows = Vec::new();
+    while let Some(row) = stream.try_next().await? {
+        if rows.len() >= limit {
+            return Ok((rows, true));
+        }
+        rows.push(row);
+    }
+    Ok((rows, false))
 }
 
 /// Collects the rows of a result up to the limit.

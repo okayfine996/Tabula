@@ -435,63 +435,59 @@ impl Studio {
                     .gap_1()
                     .py_1()
                     .child(
-                        // Room for the focus ring, with the text still in line with the rest.
-                        div().mx(px(-4.)).child(
-                            Button::new(("dbg-var", index))
-                                .ghost()
-                                .small()
-                                .w_full()
-                                .px_1()
-                                .accessibility_label(format!("{} · {shown}", v.name))
-                                .toggled(open)
-                                .child(
-                                    row()
-                                        .w_full()
-                                        .gap_1()
-                                        .child(
-                                            glyph(
-                                                if open {
-                                                    I::ChevronDown
-                                                } else {
-                                                    I::ChevronRight
-                                                },
-                                                12.,
-                                            )
-                                            .text_color(muted()),
+                        Button::new(("dbg-var", index))
+                            .ghost()
+                            .small()
+                            // Room for the focus ring, with the text still in line with the rest.
+                            .mx(px(-4.))
+                            .px_1()
+                            .accessibility_label(format!("{} · {shown}", v.name))
+                            .toggled(open)
+                            .child(
+                                row()
+                                    .w_full()
+                                    .gap_1()
+                                    .child(
+                                        glyph(
+                                            if open {
+                                                I::ChevronDown
+                                            } else {
+                                                I::ChevronRight
+                                            },
+                                            12.,
                                         )
-                                        .child(
+                                        .text_color(muted()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_color(ink())
+                                            .font_family(mono_font())
+                                            .child(v.name.clone()),
+                                    )
+                                    .when(inline, |r| {
+                                        r.child(
                                             div()
                                                 .flex_1()
                                                 .min_w_0()
                                                 .truncate()
-                                                .text_color(ink())
                                                 .font_family(mono_font())
-                                                .child(v.name.clone()),
+                                                .text_color(color)
+                                                .child(shown.clone()),
                                         )
-                                        .when(inline, |r| {
-                                            r.child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .truncate()
-                                                    .font_family(mono_font())
-                                                    .text_color(color)
-                                                    .child(shown.clone()),
-                                            )
-                                        })
-                                        .child(
-                                            caption(v.data_type.clone())
-                                                .truncate()
-                                                .when(inline, |c| {
-                                                    c.w(px(110.)).flex_shrink_0().text_right()
-                                                }),
-                                        ),
-                                )
-                                .on_click(cx.listener(move |s, _, _, cx| {
-                                    s.debugger.expanded = (!open).then_some(index);
-                                    cx.notify()
-                                })),
-                        ),
+                                    })
+                                    .child(
+                                        caption(v.data_type.clone()).truncate().when(inline, |c| {
+                                            c.w(px(110.)).flex_shrink_0().text_right()
+                                        }),
+                                    ),
+                            )
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                s.debugger.expanded = (!open).then_some(index);
+                                cx.notify()
+                            })),
                     )
                     .when(!inline, |r| {
                         r.child(

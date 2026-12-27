@@ -34,4 +34,5 @@ pub(super) static RULES: EditorRules = EditorRules {
         "SYS_CONTEXT",
     ],
     snippets: SNIPPETS,
+    names: None,
 };

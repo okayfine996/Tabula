@@ -21,7 +21,7 @@ use crate::{
     engine::{
         Accounts, ConnectContext, ConnectionOption, DataModel, EditorRules, Engine, EngineInfo,
         Explain, FormKind, Maintenance, MetaCommand, Monitor, Namespace, Objects, SqlRules,
-        TableData, TableDesign, Transport, UriScheme, postgres::connect_network,
+        TableData, TableDesign, Transport, UriScheme, WriteRules, postgres::connect_network,
     },
 };
 
@@ -117,6 +117,17 @@ impl Engine for MySql {
 
     fn objects(&self) -> Option<&'static dyn Objects> {
         Some(self.objects)
+    }
+
+    fn read_only(&self) -> bool {
+        true
+    }
+
+    fn writes(&self) -> Option<&'static WriteRules> {
+        Some(&WriteRules {
+            alone: &[],
+            mixed_tables: true,
+        })
     }
 
     async fn connect(&self, context: ConnectContext<'_>) -> Result<Arc<dyn DatabaseDriver>> {

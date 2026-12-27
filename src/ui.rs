@@ -32,6 +32,7 @@ use parking_lot::Mutex;
 
 use crate::{
     config::{
+        ai::AgentRules,
         connection::{self, ConnectionConfig, DatabaseKind},
         keyring,
     },
@@ -49,6 +50,10 @@ use crate::{
     runtime::AppRuntime,
     sql_completion::SqlCompletionProvider,
     state::{AppState, HistoryEntry, SqlSnippet},
+    studio::{
+        agent::plugin::{Access as PluginAccess, Shelf},
+        assistant::BuiltIn,
+    },
 };
 
 mod lifecycle;
@@ -56,6 +61,9 @@ mod session;
 mod sessions;
 mod style;
 use session::TabSource;
+mod agent;
+mod ai_parts;
+mod ai_settings;
 mod batch;
 mod catalog;
 mod chrome;
@@ -76,8 +84,8 @@ mod field_editor;
 mod fields;
 mod grid;
 mod imports;
+mod inline;
 mod inspector;
-mod integrations;
 mod links;
 mod metadata;
 mod motion;
@@ -133,6 +141,8 @@ gpui_kit::actions!([
     ToggleInspector,
     ExecuteQuery,
     ExecuteAllQuery,
+    EditWithAi,
+    NewAgent,
     CommitGridChanges,
     FindInGrid,
     EditNextCell,
@@ -218,6 +228,7 @@ struct QueryTab {
     output: Arc<Mutex<String>>,
     execution_plan: plan::Shared,
     selected_result: usize,
+    ai: inline::Slot,
 }
 
 impl QueryTab {
@@ -290,7 +301,7 @@ struct PluginCatalogItem {
     id: String,
     name: String,
     version: String,
-    access: Vec<String>,
+    access: PluginAccess,
     manifest_error: Option<String>,
     load_error: Option<String>,
 }
@@ -1485,6 +1496,7 @@ fn format_rows_copy_into_with_schema(
 pub struct Workspace {
     fields: fields::Fields,
     settings_snapshot: crate::config::settings::AppSettings,
+    ai_panel: Entity<ai_settings::AiPanel>,
     about: preferences::about::State,
     configs: Vec<ConnectionConfig>,
     collapsed_connection_folders: BTreeSet<String>,
@@ -1499,15 +1511,18 @@ pub struct Workspace {
     runtime: Arc<AppRuntime>,
     job_hub: crate::studio::jobs::Hub,
     copied_table: Option<studio::CopiedTable>,
+    /// Finds the plugins. It opens none.
     plugin_manager: Option<gpui_shell::plugin::PluginManager>,
-    plugin_runtime: Option<Rc<gpui_shell::ShellRuntime>>,
+    /// Each open plugin has a manager of its own, because the interface of a manager is the same
+    /// for all its plugins, and a plugin must not speak for another one.
+    open_plugins: Vec<plugins::OpenPlugin>,
+    agent_plugins: Shelf,
     plugin_formatters: crate::plugin_api::SharedCellFormatters,
     plugin_rows: crate::plugin_api::SharedRows,
     plugin_rows_cache_key: Option<PluginRowsCacheKey>,
     plugin_catalog: Vec<PluginCatalogItem>,
     plugin_refreshing: bool,
     plugin_manager_error: Option<String>,
-    opened_plugins: BTreeSet<String>,
     shortcut_draft: crate::shortcuts::Overrides,
     shortcut_capture: Option<(usize, Subscription)>,
     vim_mode_enabled: bool,
@@ -1543,6 +1558,10 @@ pub struct Workspace {
     snowflake_form: Option<connections::SnowflakeForm>,
     connection_ssl_mode: u8,
     connection_form_read_only: bool,
+    /// When the agent asks before it uses the connection in the form.
+    agent_rules: AgentRules,
+    /// Whether the agent may write to it although it is production.
+    agent_production: bool,
     editing_connection_id: Option<String>,
     login_request: Option<connections::LoginRequest>,
     prompt_password: bool,
@@ -1621,6 +1640,8 @@ pub struct Workspace {
     workspace_tools_open: bool,
     studio: Option<Entity<studio::Studio>>,
     tools: BTreeMap<EntityId, studio::host::Mounted>,
+    /// The open conversations. Their tabs own them.
+    agents: Vec<WeakEntity<agent::Agent>>,
     model_drafts: studio::Drafts,
     param_prompt: Option<parameters::Prompt>,
     records: Option<Entity<records::Records>>,
@@ -1689,6 +1710,23 @@ impl Workspace {
         // Load small local configuration before the first frame. Deferring this
         // to an async task can leave GPUI parked on the loading view on startup.
         let settings_snapshot = settings.clone();
+        let runtime = Arc::new(runtime);
+        let agent_plugins = Shelf::default();
+        let ai_panel = {
+            let plugins = agent_plugins.clone();
+            let (saved, runtime) = (settings.ai.clone(), runtime.clone());
+            cx.new(|cx| ai_settings::AiPanel::new(saved, plugins, runtime, window, cx))
+        };
+        cx.subscribe(&ai_panel, |s, _, changed: &ai_settings::Changed, cx| {
+            s.settings_snapshot.ai = changed.0.clone();
+            s.offer_ai_models(cx);
+            cx.notify();
+        })
+        .detach();
+        cx.subscribe(&ai_panel, |s, _, _: &ai_settings::ActionsChanged, cx| {
+            s.offer_ai_actions(cx);
+        })
+        .detach();
         let perf_scroll_config = crate::perf_harness::scroll_config();
 
         let mut configs = connection::load_connections().unwrap_or_default();
@@ -1712,6 +1750,7 @@ impl Workspace {
         Self {
             fields: fields::Fields::new(&settings, &editor_font_family, window, cx),
             settings_snapshot,
+            ai_panel,
             about: preferences::about::State::default(),
             configs,
             collapsed_connection_folders: BTreeSet::new(),
@@ -1720,18 +1759,18 @@ impl Workspace {
             opening: BTreeMap::new(),
             connection_errors: BTreeMap::new(),
             wanted_connection: None,
-            runtime: Arc::new(runtime),
+            runtime,
             job_hub: crate::studio::jobs::Hub::default(),
             copied_table: None,
             plugin_manager: None,
-            plugin_runtime: None,
+            open_plugins: Vec::new(),
+            agent_plugins,
             plugin_formatters: Arc::new(Mutex::new(Vec::new())),
             plugin_rows: Arc::new(Mutex::new(Vec::new())),
             plugin_rows_cache_key: None,
             plugin_catalog: Vec::new(),
             plugin_refreshing: false,
             plugin_manager_error: None,
-            opened_plugins: BTreeSet::new(),
             shortcut_draft: BTreeMap::new(),
             shortcut_capture: None,
             vim_mode_enabled: settings.vim_mode_enabled,
@@ -1765,6 +1804,8 @@ impl Workspace {
             snowflake_form: None,
             connection_ssl_mode: 0,
             connection_form_read_only: false,
+            agent_rules: AgentRules::default(),
+            agent_production: false,
             editing_connection_id: None,
             login_request: None,
             prompt_password: false,
@@ -1843,6 +1884,7 @@ impl Workspace {
             workspace_tools_open: false,
             studio: None,
             tools: BTreeMap::new(),
+            agents: Vec::new(),
             model_drafts: Default::default(),
             param_prompt: None,
             records: None,

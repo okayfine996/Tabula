@@ -1269,7 +1269,7 @@ impl Workspace {
         }
         // The columns of a key only say how its value is shown.
         if model != Some(DataModel::KeyValue) {
-            facts.push(tf!("{} 列", "Columns: {}", schema.columns.len()));
+            facts.push(tf!("{} 字段", "Columns: {}", schema.columns.len()));
             if !is_view {
                 facts.push(tf!("{} 索引", "Indexes: {}", schema.indexes.len()));
             }
@@ -1413,8 +1413,9 @@ impl Workspace {
         let language = self.session.language();
         let excerpt = SharedString::from(sql_excerpt(&sql));
         let hint = SharedString::from(format!("{source} · {}", entry.created_at));
+        let author = if entry.by_agent { "Agent · " } else { "" };
         let facts = format!(
-            "{outcome} · {} · {source}",
+            "{author}{outcome} · {} · {source}",
             duration_label(entry.elapsed_ms)
         );
         column()

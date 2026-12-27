@@ -361,6 +361,14 @@ impl Workspace {
                 )
             })
             .child(div().flex_1())
+            .when(self.offers_ai() && tab.ai.run.is_some(), |b| {
+                let report = report.clone();
+                b.child(
+                    tool("optimize-with-ai", I::Sparkles, tr("用 AI 优化")).on_click(cx.listener(
+                        move |s, _, w, cx| s.optimize_with_ai(report.text.clone(), w, cx),
+                    )),
+                )
+            })
             .when(!narrow, |b| {
                 b.child(
                     choice_chip("plan-baseline", has_baseline)

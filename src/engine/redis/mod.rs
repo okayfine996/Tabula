@@ -3,6 +3,7 @@ mod commands;
 pub mod driver;
 mod maintenance;
 mod monitor;
+mod reading;
 
 use std::sync::Arc;
 
@@ -55,6 +56,7 @@ static EDITOR: EditorRules = EditorRules {
         ("查看哈希 HGETALL", "HGETALL key"),
         ("查看流范围 XRANGE", "XRANGE stream - + COUNT 50"),
     ],
+    names: None,
 };
 
 #[async_trait]
@@ -69,6 +71,11 @@ impl Engine for Redis {
 
     fn commands(&self) -> Option<&'static dyn CommandLanguage> {
         Some(&commands::Commands)
+    }
+
+    /// The driver only runs commands from a list. `live_reading_commands_only_read` passes.
+    fn read_only(&self) -> bool {
+        true
     }
 
     fn monitor(&self) -> Option<&'static dyn Monitor> {

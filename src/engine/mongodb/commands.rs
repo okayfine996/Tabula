@@ -6,10 +6,13 @@ use serde_json::{Value, json};
 use crate::{
     db::PageQueryRequest,
     engine::{
-        CommandLanguage, Statement,
-        mongodb::driver::{
-            at_cursor, filter_document, format_commands, is_unsafe_command, is_write_command,
-            parse_commands,
+        CommandLanguage, ReadCommands, Statement,
+        mongodb::{
+            driver::{
+                at_cursor, filter_document, format_commands, is_unsafe_command, is_write_command,
+                parse_commands,
+            },
+            reading::Reading,
         },
     },
     i18n::{tf, tr},
@@ -26,6 +29,10 @@ fn filter_value(filter: Option<&str>) -> Value {
 }
 
 impl CommandLanguage for Commands {
+    fn reading(&self) -> Option<&'static dyn ReadCommands> {
+        Some(&Reading)
+    }
+
     fn row_filter(&self) -> Option<&'static str> {
         Some("JSON")
     }

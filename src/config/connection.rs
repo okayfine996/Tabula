@@ -205,6 +205,35 @@ impl ConnectionConfig {
         }
     }
 
+    /// Names the database of this connection. With schemas, the name of the schema alone would be
+    /// the same in every database.
+    pub fn target_name(&self) -> String {
+        let namespace = self.catalog_namespace();
+        match (self.kind.info().namespace, self.database.as_deref()) {
+            (Namespace::Schema { .. }, Some(database)) if !database.is_empty() => {
+                if namespace.is_empty() {
+                    database.to_owned()
+                } else {
+                    format!("{database}.{namespace}")
+                }
+            }
+            _ => namespace.to_owned(),
+        }
+    }
+
+    /// Whether both reach the same database as the same user. A connection keeps its id when the
+    /// user switches to another database or edits the address.
+    pub fn is_same_target(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.kind == other.kind
+            && self.host == other.host
+            && self.port == other.port
+            && self.username == other.username
+            && self.sqlite_path == other.sqlite_path
+            && self.database == other.database
+            && self.catalog_namespace() == other.catalog_namespace()
+    }
+
     pub fn from_uri(name: impl Into<String>, uri: &str) -> Result<Self> {
         Ok(Self::parse_input(name.into(), uri)?.config)
     }
@@ -655,6 +684,29 @@ pub fn load_connections_from(path: &std::path::Path) -> Result<Vec<ConnectionCon
 #[cfg(test)]
 mod tests {
     use super::{ConnectionConfig, DatabaseKind};
+
+    /// Switching to another database of the same server keeps the id and often the schema.
+    #[test]
+    fn test_should_tell_databases_of_one_connection_apart() -> anyhow::Result<()> {
+        let mut production = ConnectionConfig::from_uri("shop", "postgres://app@db.test/prod")?;
+        production.schema = Some("public".into());
+        let staging = ConnectionConfig {
+            database: Some("staging".into()),
+            ..production.clone()
+        };
+        let moved = ConnectionConfig {
+            host: Some("other.test".into()),
+            ..production.clone()
+        };
+        let renamed = ConnectionConfig {
+            name: "Shop".into(),
+            ..production.clone()
+        };
+        assert!(!production.is_same_target(&staging) && !production.is_same_target(&moved));
+        assert!(production.is_same_target(&renamed));
+        assert_eq!(staging.target_name(), "staging.public");
+        Ok(())
+    }
 
     #[test]
     fn test_should_keep_a_connections_file_that_it_cannot_read() -> anyhow::Result<()> {

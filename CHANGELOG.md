@@ -14,7 +14,15 @@ All notable changes to this project will be documented in this file. See [conven
 - Schema browser, table & index designer, ER relationship diagrams, data import/export, and cross-platform packaging workflows.
 - Query builder, schema and data comparison, data transfer, data generation, charts and dashboards, server monitoring, account management, scheduled jobs, and backup for the open-source databases.
 - Chinese and English interface, which follows the language of the system.
+- AI assistant with several saved models, your own actions, automatic selection of the relevant tables, and a check of the table and column names in a proposal (PostgreSQL, MySQL, MariaDB and SQLite).
+- AI in the SQL editor: write, change, fix, explain and optimize a statement in place, review the change as a comparison, describe a filter in words, and look up everything that was sent in the send log.
+- Agent: ask about a database in a tab of its own. It reads structures and query plans in steps that you can follow, and asks first in production. With your permission it also runs read-only queries on PostgreSQL, MySQL, MariaDB, ClickHouse and SQLite, where the database refuses writes, and sends up to 50 rows of each to the AI service. If you choose **Read & write**, it can change data and structures on PostgreSQL, MySQL, MariaDB and SQLite, after you confirm each statement. For production, you have to allow this in the connection first. You can save a conversation and go on with it later. Type `@` to point at a table, a view or SQL, and see suitable results as charts, which you can open in the chart tool. Attach files and pictures to a question, and turn on skills in the AI settings. The agent can also read Redis keys and MongoDB collections. Instead of a model, an agent of Claude or Codex that you have installed on your computer can run the conversation, with only the tools of Tabula. A plugin can offer tools to the agent, and you confirm each use.
 - About page with version, licenses, update check, and access to logs and crash reports. Nothing is uploaded, and the check at launch is off until you turn it on.
+
+### Upgrade notes
+
+- The page of the SQL assistant is gone. Use the AI in the editor to work on a statement, and the agent to ask about the database. Asking two models at once and branches of a conversation have no replacement. Your own actions are kept: they are in the menu of the AI bar, and you change them in the AI settings.
+- The AI address and model of an earlier version become the first saved model, and its key keeps working. An earlier version cannot read the new settings: after a downgrade, enter the address and the model again. The key stays in the credential store.
 
 ### Known limits
 

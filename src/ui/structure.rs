@@ -194,7 +194,7 @@ impl Workspace {
                 let nullable = col.nullable && !col.primary_key;
                 let default = col.default_value.as_deref().unwrap_or("");
                 let extra = shown_extra(col);
-                let remark = remark(col.comment.as_deref(), &extra);
+                let note = remark(col.comment.as_deref(), &extra);
                 record(i)
                     .child(readable(
                         cell(198.)
@@ -226,9 +226,9 @@ impl Workspace {
                         146.,
                     ))
                     .child(readable(
-                        label(remarks, &one_line(remark)).text_color(subtext()),
+                        label(remarks, &one_line(note)).text_color(subtext()),
                         ("column-remark", col.name.clone()),
-                        remark,
+                        note,
                         remarks - 24.,
                     ))
                     .context_menu(move |m, _, _| {
