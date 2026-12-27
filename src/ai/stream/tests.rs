@@ -1,5 +1,6 @@
 use anyhow::Context;
 use serde_json::{Value, json};
+use tokio::sync::oneshot;
 
 use super::{
     super::{
@@ -108,7 +109,7 @@ async fn test_should_send_what_was_checked_and_read_the_events() -> Result<()> {
             {"role": "user", "content": "earlier"},
             {"role": "assistant", "content": "earlier"},
             {"role": "user", "content": "why?"},
-        ]})
+        ], "stream_options": {"include_usage": true}})
     );
     Ok(())
 }
@@ -383,6 +384,52 @@ fn test_should_require_a_key_for_a_remote_service() {
     assert!(service("https://example.org/v1", None).is_err());
     assert!(service("https://example.org/v1", Some("  ")).is_err());
     assert!(service("https://example.org/v1", Some("key")).is_ok());
+}
+
+/// Ollama sends the usage in an event of its own, after the one that ends the text.
+#[tokio::test]
+async fn test_should_ask_a_local_service_for_the_usage() -> Result<()> {
+    let end = r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#;
+    let usage = r#"{"choices":[],"usage":{"prompt_tokens":7,"completion_tokens":3}}"#;
+    let end = format!("data: {end}\n\n");
+    let usage = format!("data: {usage}\n\ndata: [DONE]\n\n");
+    let send = |events: String| Step::Send(events.into_bytes());
+    let together = vec![head("200 OK"), text("hi"), send(format!("{end}{usage}"))];
+    let (signal, wait) = oneshot::channel();
+    let apart = vec![
+        head("200 OK"),
+        text("hi"),
+        send(end),
+        Step::Wait(wait),
+        send(usage),
+    ];
+    check_usage(together, None).await?;
+    check_usage(apart, Some(signal)).await
+}
+
+/// Gives the signal once the text has arrived.
+async fn check_usage(script: Vec<Step>, signal: Option<oneshot::Sender<()>>) -> Result<()> {
+    let (address, server) = serve(vec![script]).await?;
+    let (events, mut received) = mpsc::channel(8);
+    let (outbound, stop) = (outbound()?, CancellationToken::new());
+    let service = service(&address, None)?;
+    let hear = async {
+        let event = received.recv().await;
+        assert!(matches!(event, Some(Event::Text(piece)) if piece == "hi"));
+        // The end is read before the usage is sent.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if let Some(signal) = signal {
+            let _ = signal.send(());
+        }
+    };
+    let work = converse_within(LIMITS, &service, &outbound, events, &stop);
+    let (reply, ()) = tokio::join!(work, hear);
+    let reply = reply?;
+    let (input, output) = (Some(7), Some(3));
+    assert_eq!(reply.usage, Usage { input, output });
+    let sent = server.await??.remove(0).body;
+    assert_eq!(sent["stream_options"], json!({"include_usage": true}));
+    Ok(())
 }
 
 #[test]

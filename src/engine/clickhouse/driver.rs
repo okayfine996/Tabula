@@ -540,6 +540,7 @@ impl DatabaseDriver for ClickHouseDriver {
             .filter_map(|row| {
                 Some(crate::db::schema::IndexSchema {
                     simple: false,
+                    partial: false,
                     name: row.first()?.display(),
                     index_type: row.get(1)?.display(),
                     columns: vec![row.get(2)?.display()],

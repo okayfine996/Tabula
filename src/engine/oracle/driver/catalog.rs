@@ -78,6 +78,8 @@ fn indexes(set: &QueryResultSet) -> Vec<IndexSchema> {
             unique: text(row, 1) == "UNIQUE",
             index_type: text(row, 2),
             simple: text(row, 2) == "NORMAL",
+            // Oracle has no such indexes.
+            partial: false,
         });
         index
             .columns

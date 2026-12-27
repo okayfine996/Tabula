@@ -82,8 +82,8 @@ impl Agent {
     fn header(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let config = self.access.config();
         let environment = match config.environment.trim() {
-            "" => tr("未设置环境").to_owned(),
-            name => name.to_owned(),
+            "" => tr("未设置环境").into(),
+            name => environment_label(name),
         };
         let database = config.target_name();
         let mode = config.read_only.then(|| tr("只读连接"));
@@ -460,8 +460,8 @@ impl Agent {
     fn consent(&self, consent: &Consent, cx: &Context<Self>) -> Div {
         let config = self.access.config();
         let environment = match config.environment.trim() {
-            "" => tr("未设置"),
-            name => name,
+            "" => tr("未设置").into(),
+            name => environment_label(name),
         };
         let title = tf!(
             "允许 Agent 查看“{}”的结构，并发送到 {}？",

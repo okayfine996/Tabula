@@ -331,14 +331,15 @@ impl DatabaseDriver for SqliteDriver {
                     Ok((
                         r.get::<_, String>(1)?,
                         r.get::<_, i64>(2)? != 0,
-                        r.get::<_, i64>(4)? == 0,
+                        r.get::<_, i64>(4)? != 0,
                     ))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()
             })();
             log_sql_result(logger.as_ref(), indexes_sql, started, index_rows_result.as_ref().map_or(0, |rows| rows.len() as u64), index_rows_result.as_ref().err());
             let index_rows = index_rows_result?;
-            for (name, unique, mut simple) in index_rows {
+            for (name, unique, partial) in index_rows {
+                let mut simple = !partial;
                 let info_sql = "SELECT * FROM pragma_index_xinfo(?1, 'main') ORDER BY seqno";
                 let started = std::time::Instant::now();
                 let info_result = (|| -> rusqlite::Result<Vec<String>> {
@@ -362,6 +363,7 @@ impl DatabaseDriver for SqliteDriver {
                     unique,
                     index_type: "BTREE".into(),
                     simple,
+                    partial,
                 });
             }
             // REFERENCES parent without an explicit column list refers to
@@ -1041,6 +1043,7 @@ mod tests {
         assert_eq!(schema.foreign_keys[0].referenced_column, "b");
         assert_eq!(schema.foreign_keys[1].referenced_column, "a");
         assert_eq!(schema.indexes[0].columns, ["表达式 1", "d"]);
+        assert!(schema.indexes[0].partial);
         assert!(schema.ddl.contains("lower(c),d"));
         Ok(())
     }

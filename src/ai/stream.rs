@@ -350,11 +350,12 @@ async fn receive(
         let decoded = decoder
             .push(&chunk)
             .map_err(|_| anyhow!(tr("模型回复过大")))?;
-        for data in decoded {
+        let mut events = decoded.into_iter();
+        while let Some(data) = events.next() {
             let piece = sink.reader.event(&data)?;
             if let Some(finish) = sink.take(piece).await? {
                 if service.endpoint.reports_usage_on_request() {
-                    let rest = late_usage(&mut response, &mut decoder, sink);
+                    let rest = late_usage(events.collect(), &mut response, &mut decoder, sink);
                     // The reply is complete without it.
                     let _ = timeout(USAGE_LIMIT, rest).await;
                 }
@@ -371,12 +372,15 @@ async fn receive(
     Ok(Finish::Interrupted(tr("连接提前结束").to_owned()))
 }
 
-/// Reads the event with the usage, which comes after the one that ends the text.
-async fn late_usage(response: &mut Response, decoder: &mut Decoder, sink: &mut Sink<'_>) {
-    while let Ok(Some(chunk)) = response.chunk().await {
-        let Ok(events) = decoder.push(&chunk) else {
-            return;
-        };
+/// Reads the event with the usage, which comes after the one that ends the text. Both can arrive
+/// together, so it can already be in `events`.
+async fn late_usage(
+    mut events: Vec<String>,
+    response: &mut Response,
+    decoder: &mut Decoder,
+    sink: &mut Sink<'_>,
+) {
+    loop {
         for data in events {
             match sink.reader.event(&data) {
                 Ok(piece) if !piece.usage.is_empty() => {
@@ -388,6 +392,13 @@ async fn late_usage(response: &mut Response, decoder: &mut Decoder, sink: &mut S
                 _ => return,
             }
         }
+        let Ok(Some(chunk)) = response.chunk().await else {
+            return;
+        };
+        let Ok(next) = decoder.push(&chunk) else {
+            return;
+        };
+        events = next;
     }
 }
 

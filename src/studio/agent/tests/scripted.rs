@@ -32,6 +32,8 @@ struct Played {
     cards: usize,
     /// The cards that went away by themselves.
     expired: usize,
+    /// The steps that the user is told about because the agent did not wait.
+    abandoned: usize,
     unanswered: bool,
     input: u64,
 }
@@ -73,7 +75,8 @@ async fn perform(shop: &Shop, script: &str, refuses: bool) -> Result<Played> {
         CancellationToken::new(),
     );
     let (mut steps, mut text, mut open) = (Vec::<Step>::new(), String::new(), Vec::new());
-    let (mut cards, mut expired, mut unanswered, mut input) = (0, 0, false, 0);
+    let (mut cards, mut expired, mut abandoned) = (0, 0, 0);
+    let (mut unanswered, mut input) = (false, 0);
     let watch = async {
         while let Some(news) = received.recv().await {
             match news {
@@ -91,6 +94,7 @@ async fn perform(shop: &Shop, script: &str, refuses: bool) -> Result<Played> {
                     }
                 }
                 News::Expired => expired += 1,
+                News::Abandoned => abandoned += 1,
                 News::Unanswered => unanswered = true,
                 News::Usage(usage) => input = usage.input.unwrap_or_default(),
                 _ => {}
@@ -105,6 +109,7 @@ async fn perform(shop: &Shop, script: &str, refuses: bool) -> Result<Played> {
         text,
         cards,
         expired,
+        abandoned,
         unanswered,
         input,
     })
@@ -127,7 +132,7 @@ async fn test_should_not_write_after_the_agent_has_withdrawn_the_call() -> Resul
         withdraw c1; sleep 1; text "I gave up."; end"#;
     let played = perform(&shop, script, false).await?;
     assert_eq!(played.end, End::Done);
-    assert_eq!((played.cards, played.expired), (1, 1));
+    assert_eq!((played.cards, played.expired, played.abandoned), (1, 1, 1));
     assert_eq!(played.steps[0].state, StepState::Stopped);
     assert!(
         played.steps[0].result.contains("不是用户停止的"),

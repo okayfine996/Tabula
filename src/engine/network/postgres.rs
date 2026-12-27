@@ -39,6 +39,7 @@ SELECT i.relname AS name, ix.indisunique AS is_unique,
         AND ix.indoption[k.ord::int-1]=0 AND ix.indcollation[k.ord::int-1]=a.attcollation
         AND EXISTS(SELECT 1 FROM pg_opclass oc WHERE oc.oid=ix.indclass[k.ord::int-1] AND oc.opcdefault)
         AND ix.indisvalid AND ix.indisready) AS simple,
+       ix.indpred IS NOT NULL AS partial,
        t.oid::regclass::text AS rendered_table
 FROM pg_class t JOIN pg_namespace n ON n.oid=t.relnamespace
 JOIN pg_index ix ON ix.indrelid=t.oid JOIN pg_class i ON i.oid=ix.indexrelid
@@ -256,6 +257,7 @@ pub(super) async fn describe(
             index_type: row.try_get("index_type")?,
             columns: Vec::new(),
             simple: true,
+            partial: row.try_get("partial")?,
         });
         index.simple &= row.try_get::<bool, _>("simple")?;
         index.columns.push(row.try_get("column_name")?);
@@ -324,11 +326,11 @@ mod tests {
             .map(|s| percent_encoding::percent_decode_str(s).decode_utf8_lossy());
         let driver = Arc::new(NetworkDriver::connect(&settings, secret.as_deref(), None).await?);
         let schemas = driver.list_schemas().await?;
+        let mut found = driver.list_tables("public").await?;
+        found.extend(driver.list_views("public").await?);
         anyhow::ensure!(
-            schemas == ["public"]
-                && driver.list_tables("public").await?.is_empty()
-                && driver.list_views("public").await?.is_empty(),
-            "use a separate empty test database"
+            schemas == ["public"] && found.is_empty(),
+            "use a separate empty test database, not one with {schemas:?} and {found:?}"
         );
         let schema = format!("tabula \"shop {}\"", std::process::id());
         let ns = ident(&schema);
@@ -370,6 +372,11 @@ mod tests {
         }
         let order_schema = driver.describe_table(&schema, "orders").await?;
         assert_eq!(order_schema.foreign_keys.len(), 2);
+        let partial = order_schema.indexes.iter().filter(|index| index.partial);
+        assert_eq!(
+            partial.map(|index| &index.name).collect::<Vec<_>>(),
+            ["idx_positive"]
+        );
         assert_eq!(order_schema.foreign_keys[1].referenced_column, "id");
         assert!(order_schema.ddl.contains("DEFERRABLE INITIALLY DEFERRED"));
         let data = format!("SELECT * FROM {ns}.details ORDER BY id");

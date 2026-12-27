@@ -40,9 +40,10 @@ impl Endpoint {
         }
     }
 
-    /// Whether the service counts the text of a streamed reply only when it is asked to.
+    /// Whether the service counts the text of a streamed reply only when it is asked to. Ollama
+    /// and other programs on this computer do so as well.
     pub(super) fn reports_usage_on_request(&self) -> bool {
-        self.url.host_str() == Some("api.openai.com")
+        self.url.host_str() == Some("api.openai.com") || self.is_local()
     }
 
     /// Whether this is the service of Anthropic itself, and not another with the same format.
@@ -231,6 +232,14 @@ mod tests {
             "http://[::1]:8087",
         ] {
             assert!(Endpoint::try_from(local)?.is_local());
+        }
+        for (address, is_asked) in [
+            ("https://api.openai.com/v1", true),
+            ("http://localhost:11434/v1", true),
+            ("https://example.org/v1", false),
+        ] {
+            let endpoint = Endpoint::try_from(address)?;
+            assert_eq!(endpoint.reports_usage_on_request(), is_asked, "{address}");
         }
         assert_eq!(
             Endpoint::try_from("https://api.anthropic.com/v1")?

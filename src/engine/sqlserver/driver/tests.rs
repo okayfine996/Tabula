@@ -415,6 +415,11 @@ async fn sqlserver_driver_live_describes_and_recreates_tables() -> Result<()> {
         simple.map(|index| &index.name).collect::<Vec<_>>(),
         ["ix_plain"]
     );
+    let partial = before.indexes.iter().filter(|index| index.partial);
+    assert_eq!(
+        partial.map(|index| &index.name).collect::<Vec<_>>(),
+        ["ix_filtered"]
+    );
 
     // The full DDL and the dump DDL must each rebuild the same table.
     let (dump, after) = driver.describe_for_dump("", "dbo.rich", true).await?;

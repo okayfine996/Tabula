@@ -814,6 +814,12 @@ impl Agent {
                 });
             }
             News::Expired => work.waiting = None,
+            News::Abandoned => {
+                let text = tr(
+                    "外部 Agent 没有等这一步完成就继续了，因此应用已停止这一步。需要时请再问一次。",
+                );
+                self.push(Entry::Notice(text.into()), cx);
+            }
             News::Unanswered => work.answered = false,
             News::Thinking => work.status = tr("正在等待外部 Agent").into(),
             News::Preview { outbound, answer } => {

@@ -206,6 +206,7 @@ impl Run {
                 step.result
                     .push_str(tr("（外部 Agent 不再等待此步骤，不是用户停止的）"));
                 self.tell(News::Step(step.clone())).await;
+                self.tell(News::Abandoned).await;
             }
         }
         step.result
