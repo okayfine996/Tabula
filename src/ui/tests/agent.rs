@@ -8,7 +8,8 @@ use std::{
 use anyhow::Context as _;
 use gpui_kit::{
     ClipboardEntry, ClipboardItem, Entity, ExternalPaths, InputEvent as _, Modifiers, MouseButton,
-    MouseDownEvent, MouseUpEvent, TestAppContext, Window, test::TestWindowExt as _,
+    MouseDownEvent, MouseUpEvent, TestAppContext, Window, component::WindowExt as _,
+    test::TestWindowExt as _,
 };
 use serde_json::json;
 use tokio::sync::oneshot;
@@ -883,6 +884,28 @@ fn is_focused(w: &mut Window, id: &'static str) -> bool {
     w.try_find(id).and_then(|one| one.focused()) == Some(true)
 }
 
+/// Puts the focus on a button without a key, as a plugin can.
+fn focus_as_a_script(app: &App, id: &'static str, cx: &mut TestAppContext) -> anyhow::Result<()> {
+    app.act(cx, |w, cx| {
+        for _ in 0..40 {
+            if is_focused(w, id) {
+                return Ok(());
+            }
+            w.focus_prev(cx);
+            w.draw(cx).clear(cx);
+        }
+        anyhow::bail!("the focus did not move")
+    })?
+}
+
+fn is_still_asked(app: &App, cx: &mut TestAppContext) -> anyhow::Result<()> {
+    cx.run_until_parked();
+    app.act(cx, |w, _| {
+        anyhow::ensure!(w.try_find("agent-allow").is_some(), "this was a yes");
+        Ok(())
+    })?
+}
+
 fn echo(text: &str) -> Vec<Step> {
     let call = call(0, "plugin_echo", &json!({"text": text}).to_string());
     vec![head("200 OK"), call, finish("tool_calls")]
@@ -944,24 +967,33 @@ async fn test_should_only_take_a_yes_of_the_user_while_a_plugin_runs(cx: &mut Te
                 .is_some_and(|button| button.disabled() != Some(true))
         })?;
 
-        // A script moves the focus to the button, and the user goes on typing.
-        app.act(cx, |w, cx| {
-            for _ in 0..40 {
-                if is_focused(w, "agent-allow") {
-                    break;
-                }
-                w.focus_prev(cx);
-                w.draw(cx).clear(cx);
-            }
-            anyhow::ensure!(is_focused(w, "agent-allow"), "the focus did not move");
-            Ok(())
-        })??;
+        // A script moves the focus to the button, and the user goes on with other keys.
+        for keys in [&["space"][..], &["ctrl-tab", "space"], &["a", "enter"]] {
+            focus_as_a_script(app, "agent-allow", cx)?;
+            app.keys(keys, cx)?;
+            is_still_asked(app, cx)?;
+        }
+        // The script chooses a place from which one Tab leads to the button.
+        focus_as_a_script(app, "agent-deny", cx)?;
+        app.keys(&["shift-tab"], cx)?;
+        assert!(app.act(cx, |w, _| is_focused(w, "agent-allow"))?);
         app.keys(&["space"], cx)?;
-        cx.run_until_parked();
-        app.act(cx, |w, _| {
-            anyhow::ensure!(w.try_find("agent-allow").is_some(), "the key was a yes");
+        is_still_asked(app, cx)?;
+
+        // A script opens a sheet over the question. It closes, and a yes has to wait again.
+        app.act(cx, |w, cx| {
+            w.open_sheet(cx, |sheet, _, _| sheet.title("Give {}?"))
+        })?;
+        app.act(cx, |w, cx| {
+            w.click("agent-allow", cx);
+            anyhow::ensure!(!w.has_active_sheet(cx), "the sheet stays");
             Ok(())
         })??;
+        is_still_asked(app, cx)?;
+        app.wait("the button", cx, |w, _| {
+            w.try_find("agent-allow")
+                .is_some_and(|button| button.disabled() != Some(true))
+        })?;
 
         // The user goes to the button with the keyboard.
         for _ in 0..40 {
@@ -1007,7 +1039,13 @@ async fn test_should_load_a_plugin_again_after_it_never_ended(cx: &mut TestAppCo
                 assert!(s.is_plugin_running("test.echo"));
             });
         })?;
+        // It is loaded once more while the question is open. The call reaches the new one.
         app.go_on("再试一下", cx)?;
+        app.wait("the card", cx, |w, _| w.try_find("agent-allow").is_some())?;
+        app.act(cx, |w, cx| {
+            app.workspace
+                .update(cx, |s, cx| s.load_plugin_panel("test.echo", w, cx));
+        })?;
         app.click("agent-allow", cx)?;
         app.wait_for("好了。", cx)?;
         app.wait_for("插件“Echo”：echo · 完成", cx)

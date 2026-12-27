@@ -27,25 +27,26 @@ pub struct CellFormatter {
 pub type SharedCellFormatters = Arc<Mutex<Vec<CellFormatter>>>;
 pub type SharedRows = Arc<Mutex<Vec<Value>>>;
 
+/// What a script can import from "tabula".
+const DECLARATIONS: &str =
+    "export function formatCell(value: unknown, style?: string): string;\nexport function \
+     generateMockRows(schema: Array<{name: string, type: string}>, count?: number): \
+     object[];\nexport function maskRows(rows: object[], columns: string[], replacement?: \
+     string): object[];\nexport function currentRows(): object[];\nexport function \
+     registerCellFormatter(formatter: {name: string, column?: string, style?: string, prefix?: \
+     string, suffix?: string, replacement?: string}): boolean;\nexport interface AgentTool {name: \
+     string, description: string, parameters: object}\nexport interface AgentCall {id: number, \
+     tool: string, arguments: any}\nexport function registerAgentTools(tools: AgentTool[]): \
+     boolean;\nexport function nextAgentCall(): Promise<AgentCall>;\nexport function \
+     finishAgentCall(id: number, result: unknown, failed?: boolean): boolean;";
+
 /// The host API granted to local plugins. It exposes current-result data and
 /// pure data helpers; plugins receive no implicit credential, clipboard,
 /// filesystem, or network access.
 pub fn host_module(formatters: SharedCellFormatters, rows: SharedRows, desk: Desk) -> HostModule {
     let owner = desk.plugin().to_owned();
     with_agent_tools(HostModule::new("tabula"), desk)
-        .declarations(
-            "export function formatCell(value: unknown, style?: string): string;\nexport function \
-             generateMockRows(schema: Array<{name: string, type: string}>, count?: number): \
-             object[];\nexport function maskRows(rows: object[], columns: string[], replacement?: \
-             string): object[];\nexport function currentRows(): object[];\nexport function \
-             registerCellFormatter(formatter: {name: string, column?: string, style?: string, \
-             prefix?: string, suffix?: string, replacement?: string}): boolean;\nexport interface \
-             AgentTool {name: string, description: string, parameters: object}\nexport interface \
-             AgentCall {id: number, tool: string, arguments: any}\nexport function \
-             registerAgentTools(tools: AgentTool[]): boolean;\nexport function nextAgentCall(): \
-             Promise<AgentCall>;\nexport function finishAgentCall(id: number, result: unknown, \
-             failed?: boolean): boolean;",
-        )
+        .declarations(DECLARATIONS)
         .function("formatCell", |arguments| {
             let value = host_to_json(arguments.value(0)?);
             let style = arguments

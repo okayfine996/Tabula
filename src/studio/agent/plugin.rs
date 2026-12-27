@@ -15,22 +15,24 @@
 use std::{
     collections::BTreeMap,
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use parking_lot::Mutex;
 use regex::Regex;
 use serde::Deserialize;
 use serde_json::{Number, Value, json};
 use sha2::{Digest, Sha256};
 use tokio::{
+    select,
     sync::{Mutex as AsyncMutex, mpsc, oneshot},
     time::timeout,
 };
+use tokio_util::sync::CancellationToken;
 
 use super::tools::shorten;
 use crate::{
@@ -89,9 +91,21 @@ pub struct Provider {
     pub digest: String,
     calls: mpsc::Sender<Job>,
     open: Arc<Mutex<Open>>,
+    /// Ends when the plugin closes. Its script is gone then, but not what it was waiting for.
+    closed: CancellationToken,
+    /// Where the plugin is again after it was loaded again.
+    shelf: Weak<Mutex<BTreeMap<String, Provider>>>,
 }
 
 impl Provider {
+    /// The plugin as it runs now, if it still has the tools and the access that the user has
+    /// agreed to.
+    fn now(&self) -> Option<Self> {
+        let shelf = self.shelf.upgrade()?;
+        let now = shelf.lock().get(&self.id).cloned()?;
+        (now.digest == self.digest).then_some(now)
+    }
+
     /// The name for the user. The id cannot be the one of another plugin.
     pub fn label(&self) -> String {
         format!("{} ({})", self.name, self.id)
@@ -147,12 +161,14 @@ impl Shelf {
             calls,
             waiting: Arc::new(AsyncMutex::new(waiting)),
             open: Arc::default(),
+            closed: CancellationToken::new(),
         }
     }
 
     /// Takes away the tools of a plugin that closes. Nobody waits for its results any more.
     pub fn remove(&self, id: &str) {
         if let Some(provider) = self.found.lock().remove(id) {
+            provider.closed.cancel();
             provider.open.lock().answers.clear();
         }
     }
@@ -167,6 +183,7 @@ pub struct Desk {
     calls: mpsc::Sender<Job>,
     waiting: Arc<AsyncMutex<mpsc::Receiver<Job>>>,
     open: Arc<Mutex<Open>>,
+    closed: CancellationToken,
 }
 
 #[derive(Debug, Default)]
@@ -238,6 +255,8 @@ impl Desk {
                 digest: hex_bytes(&Sha256::digest(whole)),
                 calls: self.calls.clone(),
                 open: self.open.clone(),
+                closed: self.closed.clone(),
+                shelf: Arc::downgrade(&self.shelf.found),
             },
         );
         Ok(())
@@ -249,13 +268,22 @@ impl Desk {
     /// Returns an error if no call can come any more.
     pub async fn next(&self) -> Result<Order> {
         loop {
-            let job = self.waiting.lock().await.recv().await;
+            let job = select! {
+                biased;
+                () = self.closed.cancelled() => None,
+                job = async { self.waiting.lock().await.recv().await } => job,
+            };
             let job = job.context("no call can come any more")?;
             // Nobody wants a call that the user has stopped in the meantime.
-            if job.answer.is_closed() || job.taken.send(()).is_err() {
+            if job.answer.is_closed() {
                 continue;
             }
             let mut open = self.open.lock();
+            // Closing clears the answers under the same lock, so none is added after it.
+            ensure!(!self.closed.is_cancelled(), "no call can come any more");
+            if job.taken.send(()).is_err() {
+                continue;
+            }
             open.answers.retain(|_, answer| !answer.is_closed());
             open.last += 1;
             let id = open.last;
@@ -286,12 +314,15 @@ fn check(tool: &PluginTool) -> Result<()> {
         "the description of {} has 1 to {MAX_DESCRIPTION} characters",
         tool.name
     );
-    let is_text = |c: char| c == '\n' || !is_hidden(c);
-    ensure!(
-        tool.description.chars().all(is_text) && tool.parameters.to_string().chars().all(is_text),
-        "{} has invisible characters",
-        tool.name
-    );
+    let schema = tool.parameters.to_string();
+    let mut text = tool.description.chars().chain(schema.chars());
+    if let Some(hidden) = text.find(|c| is_hidden(*c) && !is_layout(*c)) {
+        bail!(
+            "{} has the invisible character U+{:04X}",
+            tool.name,
+            u32::from(hidden)
+        );
+    }
     ensure!(
         tool.parameters["type"] == json!("object")
             && tool
@@ -362,16 +393,18 @@ impl Offers {
     }
 
     /// The plugin and the tool that a call means, if the plugin is there and still the same.
-    pub(super) fn find<'a>(
+    pub(super) fn find(
         &self,
-        providers: &'a [Provider],
+        providers: &[Provider],
         call: &Call,
-    ) -> Option<(&'a Provider, &'a PluginTool)> {
+    ) -> Option<(Provider, PluginTool)> {
         let name = call.name.strip_prefix(PREFIX)?;
-        providers.iter().find_map(|provider| {
+        let found = providers.iter().find_map(|provider| {
             let tool = provider.tools.iter().find(|tool| tool.name == name)?;
-            self.has(provider, tool).then_some((provider, tool))
-        })
+            self.has(provider, tool).then_some((provider, tool.clone()))
+        });
+        let (provider, tool) = found?;
+        Some((provider.now()?, tool))
     }
 }
 
@@ -427,6 +460,14 @@ impl Request {
         }
         shown
     }
+}
+
+/// Whether a hidden character is common in a normal text: spaces, line ends and parts of emoji.
+fn is_layout(c: char) -> bool {
+    matches!(
+        c,
+        '\n' | '\r' | '\t' | '\u{a0}' | '\u{3000}' | '\u{200d}' | '\u{fe0f}'
+    )
 }
 
 /// Whether a character looks like nothing or like a space, or changes how others look.
@@ -492,6 +533,8 @@ pub(super) async fn hand_over(
     request: Request,
     limit: Duration,
 ) -> Result<impl Future<Output = Outcome> + use<>> {
+    let gone = || tr("提供这个工具的插件没有打开、已停用或已改变。请让用户在“插件”中查看。");
+    let provider = provider.now().context(gone())?;
     let (taken, mut is_taken) = oneshot::channel();
     let (answer, answered) = oneshot::channel();
     let job = Job {
@@ -501,8 +544,13 @@ pub(super) async fn hand_over(
         answer,
     };
     let handover = timeout(limit, async {
-        provider.calls.send(job).await.ok()?;
-        (&mut is_taken).await.ok()
+        select! {
+            taken = async {
+                provider.calls.send(job).await.ok()?;
+                (&mut is_taken).await.ok()
+            } => taken,
+            () = provider.closed.cancelled() => None,
+        }
     });
     if handover.await.ok().flatten().is_none() {
         // The plugin can fetch the call in the last moment. After this it cannot.
@@ -627,6 +675,10 @@ mod tests {
         let hidden =
             json!([{"name": "a", "description": "b\u{200b}", "parameters": {"type": "object"}}]);
         assert!(desk.register(hidden).is_err());
+        let normal = "⚠️ 发送报表。\u{3000}请先确认\r\n\t收件人 👩\u{200d}💻";
+        let normal =
+            json!([{"name": "a", "description": normal, "parameters": {"type": "object"}}]);
+        assert!(desk.register(normal).is_ok());
     }
 
     #[tokio::test]
@@ -650,6 +702,13 @@ mod tests {
         assert_eq!(order.id, 1);
         assert!(desk.finish(order.id, Ok("sent".into())));
         assert_eq!(outcome.await, Some(Ok("sent".to_owned())));
+        // It is loaded again: the call reaches the new one, although the old one still waits.
+        let old = tokio::spawn(async move { desk.next().await });
+        shelf.remove("a");
+        assert!(old.await?.is_err());
+        assert!(hand_over(&provider, request()?, long).await.is_err());
+        let desk = shelf.desk("a".into(), "A".into(), Access::default());
+        desk.register(json!([tool("send")]))?;
         // The plugin closes while it works.
         let (outcome, order) = tokio::join!(hand_over(&provider, request()?, long), desk.next());
         order?;
@@ -697,7 +756,7 @@ mod tests {
         let request = |arguments: &str| {
             let call = call("plugin_send", arguments);
             let (provider, tool) = offers.find(&found, &call).context("not found")?;
-            Request::new(provider, tool, &call)
+            Request::new(&provider, &tool, &call)
         };
         let hidden = "a\u{202e}b\u{200b}c\u{e0041}\u{3000}d e\n中";
         let shown = request(&json!({"text": hidden}).to_string())?.shown();

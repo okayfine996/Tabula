@@ -25,8 +25,7 @@ impl Run {
     pub(super) async fn use_plugin(&mut self, call: &Call) -> Step {
         let offers = &self.conversation.plugins;
         let found = offers.find(&self.setting.plugins, call);
-        let Some((provider, tool)) = found.map(|(provider, tool)| (provider.clone(), tool.clone()))
-        else {
+        let Some((provider, tool)) = found else {
             let is_known = offers.knows(call);
             let mut step = self.new_step(tr("使用插件").to_owned(), None);
             step.state = StepState::Refused;

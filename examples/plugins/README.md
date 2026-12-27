@@ -17,7 +17,7 @@ from outside, so it fetches its calls:
 
 - `registerAgentTools` offers up to 8 tools, each with a `name`, a `description`
   and `parameters` (a JSON schema of an object). It works once. All tools
-  together have up to 16,000 characters.
+  together have up to 16,000 characters, and none that are invisible.
 - `nextAgentCall` waits for a call and resolves to `{ id, tool, arguments }`.
 - `finishAgentCall(id, result, failed?)` gives back a result within 60 seconds. A
   plugin has 15 seconds to fetch a call.

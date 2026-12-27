@@ -64,6 +64,19 @@ fn state_look(state: &StepState) -> (I, Rgba, &'static str) {
     }
 }
 
+/// A question whose details scroll if there is little room, so that its buttons stay in view.
+pub(super) fn in_view(details: Div, actions: Div) -> Div {
+    column()
+        .gap_2()
+        .child(
+            details
+                .id("agent-question-details")
+                .min_h_0()
+                .overflow_y_scroll(),
+        )
+        .child(actions.flex_shrink_0())
+}
+
 impl Agent {
     /// The target of the conversation. It is always visible.
     fn header(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
@@ -472,7 +485,7 @@ impl Agent {
                  If this is wrong, change the environment in the connection settings first."
             )
         };
-        column()
+        let details = column()
             .gap_2()
             .child(status("agent-consent", I::ShieldCheck, ink(), title))
             .child(caption_text("agent-terms", words::terms(self.model())))
@@ -487,24 +500,25 @@ impl Agent {
                     )
                 }),
             )
-            .child(caption_text("agent-rules", rules))
-            .child(
-                row()
-                    .gap_2()
-                    .child(
-                        action_btn("agent-agree", I::Check, tr("允许并继续"))
-                            .disabled(!self.takes_yes())
-                            .on_click(cx.listener(|s, click, w, cx| {
-                                if s.is_from_user(click, w, cx) {
-                                    s.agree(w, cx);
-                                }
-                            })),
-                    )
-                    .child(
-                        tool("agent-refuse", I::X, tr("取消"))
-                            .on_click(cx.listener(|s, _, w, cx| s.refuse(w, cx))),
-                    ),
-            )
+            .child(caption_text("agent-rules", rules));
+        in_view(
+            details,
+            row()
+                .gap_2()
+                .child(
+                    action_btn("agent-agree", I::Check, tr("允许并继续"))
+                        .disabled(!self.takes_yes())
+                        .on_click(cx.listener(|s, click, w, cx| {
+                            if s.is_from_user(click, w, cx) {
+                                s.agree(w, cx);
+                            }
+                        })),
+                )
+                .child(
+                    tool("agent-refuse", I::X, tr("取消"))
+                        .on_click(cx.listener(|s, _, w, cx| s.refuse(w, cx))),
+                ),
+        )
     }
 
     fn waiting(&self, waiting: &Waiting, cx: &Context<Self>) -> Div {
@@ -572,7 +586,7 @@ impl Agent {
                             s.accept(click, Verdict::Conversation, w, cx);
                         }))
                 });
-                column()
+                let details = column()
                     .gap_2()
                     .child(status("agent-confirm", I::ShieldCheck, ink(), question))
                     .when(sql.is_none(), |card| {
@@ -586,14 +600,15 @@ impl Agent {
                                 .role(Role::Paragraph)
                                 .aria_label(sql.clone())
                                 .max_h(rems(9.))
+                                .flex_shrink_0()
                                 .overflow_y_scroll()
                                 .font_family(mono_font())
                                 .text_size(px(12.))
                                 .child(lines(sql)),
                         )
                     })
-                    .child(caption_text("agent-confirm-scope", sent))
-                    .child(choice(tr("允许这一次"), whole, tr("拒绝")))
+                    .child(caption_text("agent-confirm-scope", sent));
+                in_view(details, choice(tr("允许这一次"), whole, tr("拒绝")))
             }
             Waiting::Write { draft, .. } => self.write_card(draft, cx),
             Waiting::Settle {
@@ -603,16 +618,14 @@ impl Agent {
                 ..
             } => self.settle_card(sql, *expected, *affected, cx),
             Waiting::Plugin { card, service, .. } => self.plugin_card(card, service, cx),
-            Waiting::Preview { text, .. } => column()
-                .gap_2()
-                .child(status(
-                    "agent-preview-title",
-                    I::Eye,
-                    ink(),
-                    tr("即将发送以下内容"),
-                ))
-                .child(full_text("agent-preview", tr("将发送的全文"), text))
-                .child(choice(tr("发送"), None, tr("停止"))),
+            Waiting::Preview { text, .. } => {
+                let title = tr("即将发送以下内容");
+                let details = column()
+                    .gap_2()
+                    .child(status("agent-preview-title", I::Eye, ink(), title))
+                    .child(full_text("agent-preview", tr("将发送的全文"), text));
+                in_view(details, choice(tr("发送"), None, tr("停止")))
+            }
         }
     }
 
@@ -622,7 +635,7 @@ impl Agent {
         yes: Button,
         cx: &Context<Self>,
     ) -> Div {
-        column()
+        let details = column()
             .gap_2()
             .child(status(
                 "agent-question-title",
@@ -630,20 +643,17 @@ impl Agent {
                 ink(),
                 title,
             ))
-            .child(caption_text("agent-question-detail", detail))
-            .child(
-                row().gap_2().child(yes).child(
-                    tool("agent-question-no", I::X, tr("取消"))
-                        .on_click(cx.listener(|s, _, w, cx| s.refuse(w, cx))),
-                ),
-            )
+            .child(caption_text("agent-question-detail", detail));
+        in_view(
+            details,
+            row().gap_2().child(yes).child(
+                tool("agent-question-no", I::X, tr("取消"))
+                    .on_click(cx.listener(|s, _, w, cx| s.refuse(w, cx))),
+            ),
+        )
     }
 
     fn card(&self, cx: &Context<Self>) -> Option<Div> {
-        let is_plugin = matches!(
-            &self.phase,
-            Phase::Working(work) if matches!(work.waiting, Some(Waiting::Plugin { .. }))
-        );
         let body = match &self.phase {
             Phase::Consent(consent) => self.consent(consent, cx),
             Phase::Working(work) => self.waiting(work.waiting.as_ref()?, cx),
@@ -683,9 +693,7 @@ impl Agent {
             Phase::Idle | Phase::Saving => return None,
         };
         Some(
-            // The details of a plugin scroll if they do not fit, so that the buttons stay in view.
-            body.when(is_plugin, |card| card.min_h_0())
-                .when(!is_plugin, |card| card.flex_shrink_0())
+            body.min_h_0()
                 .mx_3()
                 .mb_2()
                 .p_3()

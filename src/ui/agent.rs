@@ -318,7 +318,7 @@ impl Agent {
         cx.observe(owner, |s, workspace, cx| s.follow(&workspace, cx))
             .detach();
         let level = Dial::new(access.usual_level());
-        let agent = Self {
+        let mut agent = Self {
             owner: owner.downgrade(),
             access,
             known: true,
@@ -773,6 +773,7 @@ impl Agent {
                 sql,
                 answer,
             } => {
+                self.guard.questions += 1;
                 work.waiting = Some(Waiting::Confirm {
                     operation,
                     rule,
@@ -785,9 +786,11 @@ impl Agent {
             News::Write { proposal, answer } => {
                 work.status = tr("正在等待你确认").into();
                 let draft = write::Draft::new(proposal, w, cx);
+                self.guard.questions += 1;
                 work.waiting = Some(Waiting::Write { draft, answer });
             }
             News::Plugin { request, answer } => {
+                self.guard.questions += 1;
                 work.waiting = Some(Waiting::Plugin {
                     card: plugin::Card::new(request, w, cx),
                     service: work.service.clone(),
@@ -801,6 +804,7 @@ impl Agent {
                 answer,
             } => {
                 work.status = tr("改动还没有提交，正在等待你决定").into();
+                self.guard.questions += 1;
                 work.waiting = Some(Waiting::Settle {
                     sql,
                     expected,
@@ -814,6 +818,7 @@ impl Agent {
             News::Preview { outbound, answer } => {
                 work.status = tr("正在等待你确认").into();
                 let text = reader(outbound.transcript(), "text", w, cx);
+                self.guard.questions += 1;
                 work.waiting = Some(Waiting::Preview { text, answer });
             }
         }
@@ -873,7 +878,6 @@ impl Agent {
         cx.notify();
     }
 
-    /// Passes the decision of the user on. It counts once, because the sender is used up.
     /// Takes a yes, if it is one of the user.
     fn accept(
         &mut self,
@@ -887,6 +891,7 @@ impl Agent {
         }
     }
 
+    /// Passes the decision of the user on. It counts once, because the sender is used up.
     fn decide(&mut self, verdict: Verdict, w: &mut Window, cx: &mut Context<Self>) {
         let Phase::Working(work) = &mut self.phase else {
             return;

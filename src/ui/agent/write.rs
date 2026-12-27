@@ -4,7 +4,7 @@ use gpui_kit::component::input::{Input, InputState};
 
 use super::{
     super::ai_parts::{caption_text, status},
-    view::lines,
+    view::{in_view, lines},
     *,
 };
 
@@ -31,6 +31,10 @@ impl Draft {
         self.name.read(cx).value().trim().to_owned()
     }
 
+    pub(super) fn field(&self, cx: &App) -> FocusHandle {
+        self.name.focus_handle(cx)
+    }
+
     fn is_ready(&self, cx: &App) -> bool {
         let name = self.proposal.name.as_deref();
         name.is_none_or(|name| self.typed(cx) == name)
@@ -45,6 +49,7 @@ const SHOWN_CHARS: usize = 600;
 fn statement(sql: &str) -> Div {
     let (count, chars) = (sql.lines().count(), sql.chars().count());
     column()
+        .flex_shrink_0()
         .gap_1()
         .child(
             div()
@@ -81,14 +86,6 @@ fn rows_text(expected: Option<u64>) -> String {
 }
 
 impl Agent {
-    /// The next card can take the place of this one at once. The second half of a double click must
-    /// not approve what the user has not read.
-    fn approve(&mut self, click: &ClickEvent, w: &mut Window, cx: &mut Context<Self>) {
-        if click.click_count() <= 1 {
-            self.accept(click, Verdict::Once, w, cx);
-        }
-    }
-
     pub(super) fn write_card(&self, draft: &Draft, cx: &Context<Self>) -> Div {
         let config = self.access.config();
         let proposal = &draft.proposal;
@@ -130,7 +127,7 @@ impl Agent {
             action_btn("agent-write-run", I::Play, tr("执行这一条"))
         };
         let sql = proposal.sql.clone();
-        column()
+        let details = column()
             .gap_2()
             .child(status("agent-write", I::ShieldCheck, ink(), title))
             .when(!proposal.purpose.is_empty(), |card| {
@@ -155,7 +152,9 @@ impl Agent {
                             }),
                         ))
                     }),
-            )
+            );
+        let actions = column()
+            .gap_2()
             .when_some(proposal.name.as_ref(), |card, name| {
                 let ask = tf!(
                     "此操作风险较高。输入“{name}”后才能执行。",
@@ -174,7 +173,9 @@ impl Agent {
                     .flex_wrap()
                     .child(
                         run.disabled(!draft.is_ready(cx) || !self.takes_yes())
-                            .on_click(cx.listener(Self::approve)),
+                            .on_click(cx.listener(|s, click, w, cx| {
+                                s.accept(click, Verdict::Once, w, cx);
+                            })),
                     )
                     .child(
                         tool("agent-write-open", I::SquareTerminal, tr("在查询中打开")).on_click(
@@ -185,7 +186,8 @@ impl Agent {
                         tool("agent-deny", I::X, tr("拒绝"))
                             .on_click(cx.listener(|s, _, w, cx| s.decide(Verdict::Refuse, w, cx))),
                     ),
-            )
+            );
+        in_view(details, actions)
     }
 
     pub(super) fn settle_card(
@@ -206,28 +208,31 @@ impl Agent {
             "The change is not committed yet and keeps these rows locked. It is rolled back if \
              you do not decide within {minutes} minutes."
         );
-        column()
+        let details = column()
             .gap_2()
             .child(status("agent-settle", I::TriangleAlert, warning(), title))
             .child(statement(sql))
-            .child(caption_text("agent-settle-detail", detail))
-            .child(
-                row()
-                    .gap_2()
-                    .flex_wrap()
-                    .child(
-                        action_btn("agent-roll-back", I::Undo2, tr("回滚"))
-                            .on_click(cx.listener(|s, _, w, cx| s.decide(Verdict::Refuse, w, cx))),
+            .child(caption_text("agent-settle-detail", detail));
+        in_view(
+            details,
+            row()
+                .gap_2()
+                .flex_wrap()
+                .child(
+                    action_btn("agent-roll-back", I::Undo2, tr("回滚"))
+                        .on_click(cx.listener(|s, _, w, cx| s.decide(Verdict::Refuse, w, cx))),
+                )
+                .child(
+                    tool(
+                        "agent-commit",
+                        I::Check,
+                        tf!("提交 {affected} 行", "Commit {affected} rows"),
                     )
-                    .child(
-                        tool(
-                            "agent-commit",
-                            I::Check,
-                            tf!("提交 {affected} 行", "Commit {affected} rows"),
-                        )
-                        .disabled(!self.takes_yes())
-                        .on_click(cx.listener(Self::approve)),
-                    ),
-            )
+                    .disabled(!self.takes_yes())
+                    .on_click(cx.listener(|s, click, w, cx| {
+                        s.accept(click, Verdict::Once, w, cx);
+                    })),
+                ),
+        )
     }
 }
