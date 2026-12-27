@@ -232,7 +232,7 @@ impl Studio {
         }
         let m = &self.model;
         let z = m.zoom;
-        out = out.child(self.diagram_header(compact, fit, cx));
+        out = out.child(self.diagram_header(self.short_labels(w), width, fit, cx));
         if layout.nodes.is_empty() && layout.notes.is_empty() && m.sheet.is_some() {
             return out
                 .child(blank(
@@ -354,16 +354,19 @@ impl Studio {
 }
 
 impl Studio {
-    fn diagram_header(&self, compact: bool, fit: f32, cx: &Context<Self>) -> Div {
+    fn diagram_header(&self, short: bool, width: f32, fit: f32, cx: &Context<Self>) -> Div {
         let m = &self.model;
         let z = m.zoom;
+        // The smallest window has the least room beside the list of tools.
+        let smallest = self.place != host::Place::Tab && width < 880.;
+        let table_width = by_locale(126., if smallest { 96. } else { 112. });
         let header = wrapping_toolbar()
             .gap_1()
             .px_2()
-            .child(self.model_table_choice(if compact { by_locale(126., 112.) } else { 160. }, cx))
+            .child(self.model_table_choice(if short { table_width } else { 160. }, cx))
             .child(choice(
                 "diagram-level",
-                by_locale(92., 110.),
+                by_locale(92., 118.),
                 m.doc.level.label(),
                 names(&Level::ALL, Level::label),
                 cx,
@@ -379,7 +382,7 @@ impl Studio {
             ))
             .child(choice(
                 "diagram-notation",
-                114.,
+                if short { 114. } else { by_locale(114., 132.) },
                 m.doc.notation.label(),
                 names(&Notation::ALL, Notation::label),
                 cx,
@@ -393,28 +396,8 @@ impl Studio {
                     );
                 },
             ))
-            .when(m.doc.level != Level::Physical, |bar| {
-                bar.child(
-                    icon_btn("promote-model", I::ArrowUp, tr("提升模型层级")).on_click(
-                        cx.listener(|s, _, _, cx| {
-                            let next = if s.model.doc.level == Level::Conceptual {
-                                Level::Logical
-                            } else {
-                                Level::Physical
-                            };
-                            let _ = s.revise(
-                                |d| {
-                                    d.promote_level(next);
-                                    Ok(())
-                                },
-                                cx,
-                            );
-                        }),
-                    ),
-                )
-            })
             .child(
-                (if compact {
+                (if short {
                     icon_btn("new-entity", I::Plus, tr("添加表"))
                 } else {
                     tool("new-entity", I::Plus, tr("新表"))
@@ -422,7 +405,7 @@ impl Studio {
                 .on_click(cx.listener(|s, _, _, cx| s.create_entity(cx))),
             )
             .child(
-                (if compact {
+                (if short {
                     icon_btn("add-diagram-note", I::FileCode, tr("新建注释…"))
                 } else {
                     tool("add-diagram-note", I::FileCode, tr("注释…"))
@@ -430,7 +413,7 @@ impl Studio {
                 .on_click(cx.listener(|s, _, w, cx| s.edit_note(None, w, cx))),
             )
             .child(
-                (if compact {
+                (if short {
                     icon_btn(
                         "edit-entity",
                         I::Pencil,

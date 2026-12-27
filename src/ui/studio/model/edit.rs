@@ -397,7 +397,8 @@ impl Studio {
                     ),
             );
         }
-        let mut keys = row().flex_wrap().gap_1();
+        // The box of the first column lines up with the heading above it.
+        let mut keys = row().flex_wrap().gap_1().ml_neg_2();
         for (j, name) in fields.iter().enumerate() {
             let order = m.index_fields.iter().position(|&n| n == j);
             let label = if let Some(n) = order {

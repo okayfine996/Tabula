@@ -541,7 +541,7 @@ impl Studio {
                 .child(caption(tr("偏移量")))
                 .child(choice(
                     "offset",
-                    120.,
+                    140.,
                     off_label(q.offset),
                     offsets.into_iter().map(off_label).collect(),
                     cx,

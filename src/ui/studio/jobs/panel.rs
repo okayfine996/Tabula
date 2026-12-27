@@ -1,8 +1,5 @@
 use super::*;
-use crate::i18n::{list_separator, tf, tr};
-
-/// Keeps the name and output fields of a job on one left edge.
-const FIELD_TITLE_WIDTH: f32 = 40.;
+use crate::i18n::{by_locale, list_separator, tf, tr};
 
 impl Studio {
     pub(in crate::ui::studio) fn jobs_body(
@@ -148,9 +145,11 @@ impl Studio {
         } else {
             field(&jobs.name, tr("任务名称"), 0.)
         };
+        // The name and the output share one left edge.
+        let title_width = by_locale(40., 48.);
         let mut first = row()
             .gap_2()
-            .child(caption(tr("名称")).w(px(FIELD_TITLE_WIDTH)).flex_shrink_0())
+            .child(caption(tr("名称")).w(px(title_width)).flex_shrink_0())
             .child(name)
             .child(caption(tr("运行计划")));
         if blocked {
@@ -196,7 +195,7 @@ impl Studio {
         };
         let output = row()
             .gap_2()
-            .child(caption(tr("输出")).w(px(FIELD_TITLE_WIDTH)).flex_shrink_0())
+            .child(caption(tr("输出")).w(px(title_width)).flex_shrink_0())
             .child(folder)
             .child(
                 tool("job-dir", I::FolderOpen, tr("浏览"))

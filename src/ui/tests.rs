@@ -773,6 +773,52 @@ async fn test_should_keep_the_tools_beside_the_query_in_one_pane(cx: &mut TestAp
 }
 
 #[gpui_kit::test]
+async fn test_should_keep_the_diagram_commands_on_one_line_and_raise_the_level_from_the_menu(
+    cx: &mut TestAppContext,
+) {
+    with_cities(cx, |app, cx| {
+        set_current(Locale::EnUs);
+        app.click("studio", cx)?;
+        app.click("tool-page-Model", cx)?;
+        app.wait("the diagram", cx, |window, _| {
+            window.try_find("zoom-model").is_some()
+        })?;
+        app.click("diagram-level", cx)?;
+        app.act(cx, |window, cx| {
+            let item = window.find_by_label("Conceptual").bounds().center();
+            click_position(window, item, cx);
+        })?;
+        // The smallest window, and those on both sides of the change to the long labels.
+        for width in [900., 1020., 1100., 1177., 1180., 1280.] {
+            cx.simulate_window_resize(app.window, size(px(width), px(820.)));
+            cx.run_until_parked();
+            app.act(cx, |window, _| {
+                let first = window.find("diagram-level").bounds().center().y;
+                let last = window.find("zoom-model").bounds().center().y;
+                assert_eq!(first, last, "the toolbar wraps at {width}");
+                let tab = window.find("model-page-Sql").bounds().right();
+                let undo = window.find("undo-model").bounds().left();
+                assert!(
+                    tab <= undo,
+                    "a tab ends at {tab:?} and covers the undo button at {undo:?} in {width}"
+                );
+            })?;
+        }
+        app.click("model-menu", cx)?;
+        app.act(cx, |window, cx| {
+            let item = window.find_by_label("Raise model level").bounds().center();
+            click_position(window, item, cx);
+        })?;
+        app.wait("the logical level", cx, |window, _| {
+            window.try_find_by_label("Logical").is_some()
+        })?;
+        set_current(Locale::ZhCn);
+        Ok(())
+    })
+    .await;
+}
+
+#[gpui_kit::test]
 async fn test_should_export_rows_and_import_them_again(cx: &mut TestAppContext) {
     with_cities(cx, |app, cx| {
         app.open_table("city", cx)?;
