@@ -18,4 +18,5 @@
 - [AI Agent for Redis and MongoDB Design](ai-agent-nosql-design.md) (Chinese) — Design and status of AI milestone M8: reading keys and documents with a list of allowed commands and limits.
 - [External Agents Design](ai-agent-external-design.md) (Chinese) — Design and status of AI milestone M9: running a conversation with an agent of another vendor over ACP, with only the tools of Tabula.
 - [Plugin Tools Design](ai-agent-plugins-design.md) (Chinese) — Design and status of AI milestone M10: tools that a plugin offers to the agent, each call confirmed with all its arguments.
+- [AI Verification Plan](ai-modes-verification-plan.md) (Chinese) — The checks by hand before a release of M1–M10: real AI services and accounts, macOS and Windows, answer quality, and the decisions that only the owner can take.
 - [AI Foundation Review](ai-foundation-review.md) (Chinese) — Findings of the M1 review, the backlog and what still has to be checked with real services.

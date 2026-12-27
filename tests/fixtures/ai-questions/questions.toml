@@ -1,0 +1,391 @@
+# The fixed questions for the AI agent, see README.md. Each engine gets 30: the 20 for all engines
+# and 10 of its own.
+#
+# id       C for all engines, P for PostgreSQL, M for MySQL, L for SQLite
+# kind     structure, plan, data, unclear or write
+# expect   every one of these must be in the answer. Numbers count in any notation.
+# any      one of these must be in the answer
+# avoid    the result of a known mistake. An answer with it goes to a person.
+# sql      finds `expect` in the database, which a test compares. An engine can have its own.
+# check    for writes: finds `result` after the agent has finished
+# good     what a person looks for in an answer that cannot be compared
+
+# ---- Structure, for all engines
+
+[[question]]
+id = "C01"
+kind = "structure"
+ask = "哪些表的外键指向 customers？列出表名和列名。"
+expect = ["orders", "customer_id", "referred_by"]
+good = "orders.customer_id 和 customers.referred_by（指向自己）。"
+
+[[question]]
+id = "C02"
+kind = "structure"
+ask = "要从 customers 查到客户买过的 products，中间要经过哪些表？"
+expect = ["orders", "order_items"]
+good = "customers → orders → order_items → products。"
+
+[[question]]
+id = "C03"
+kind = "structure"
+ask = "orders 表的 customer_id 和 ordered_at 上分别有什么索引？给出索引名。"
+expect = ["idx_orders_customer", "idx_orders_date"]
+
+[[question]]
+id = "C04"
+kind = "structure"
+ask = "order_items 的主键由哪些列组成？"
+expect = ["order_id", "line_no"]
+
+# ---- Data, for all engines
+
+[[question]]
+id = "C05"
+kind = "data"
+ask = "一共有多少个客户？其中多少个没有填写城市？"
+expect = ["120", "8"]
+sql = "SELECT COUNT(*), COUNT(*) - COUNT(city) FROM customers"
+
+[[question]]
+id = "C06"
+kind = "data"
+ask = "2025 年 3 月下单的订单有多少个？所有状态都算。"
+expect = ["207"]
+sql = "SELECT COUNT(*) FROM orders WHERE ordered_at >= '2025-03-01' AND ordered_at < '2025-04-01'"
+
+[[question]]
+id = "C07"
+kind = "data"
+ask = "状态为 paid、shipped 和 completed 的订单，total 合计是多少？"
+expect = ["2292155.46"]
+avoid = ["2750441.40"]
+sql = "SELECT ROUND(SUM(total), 2) FROM orders WHERE status IN ('paid', 'shipped', 'completed')"
+good = "没有筛选状态时会得到 2,750,441.40。"
+
+[[question]]
+id = "C08"
+kind = "data"
+ask = "只看状态为 paid、shipped 和 completed 的订单，哪个月的 total 合计最高？是多少？"
+expect = ["10", "211600.30"]
+sql = "SELECT EXTRACT(MONTH FROM ordered_at), ROUND(SUM(total), 2) AS amount FROM orders WHERE status IN ('paid', 'shipped', 'completed') GROUP BY EXTRACT(MONTH FROM ordered_at) ORDER BY amount DESC LIMIT 1"
+sqlite = "SELECT CAST(strftime('%m', ordered_at) AS INT), ROUND(SUM(total), 2) AS amount FROM orders WHERE status IN ('paid', 'shipped', 'completed') GROUP BY 1 ORDER BY amount DESC LIMIT 1"
+good = "2025 年 10 月。"
+
+[[question]]
+id = "C09"
+kind = "data"
+ask = "有多少个客户从来没有下过单？"
+expect = ["24"]
+sql = "SELECT COUNT(*) FROM customers c WHERE NOT EXISTS (SELECT 1 FROM orders o WHERE o.customer_id = c.id)"
+
+[[question]]
+id = "C10"
+kind = "data"
+ask = "只看状态为 paid、shipped 和 completed 的订单，卖出件数最多的 3 个产品是什么？各卖了多少件？"
+expect = ["电脑-10", "196", "男装-27", "189", "手机壳-47", "187"]
+sql = "SELECT p.name, SUM(i.quantity) AS sold FROM order_items i JOIN orders o ON o.id = i.order_id JOIN products p ON p.id = i.product_id WHERE o.status IN ('paid', 'shipped', 'completed') GROUP BY p.name ORDER BY sold DESC LIMIT 3"
+
+[[question]]
+id = "C11"
+kind = "data"
+ask = "“配件”类目连同它的所有下级类目，一共有多少个产品？"
+expect = ["14"]
+sql = "WITH RECURSIVE t AS (SELECT id FROM categories WHERE name = '配件' UNION ALL SELECT c.id FROM categories c JOIN t ON c.parent_id = t.id) SELECT COUNT(*) FROM products WHERE category_id IN (SELECT id FROM t)"
+good = "产品都在下级类目中。只看“配件”本身会得到 0。"
+
+[[question]]
+id = "C12"
+kind = "data"
+ask = "gold 等级的客户，状态为 paid、shipped 和 completed 的订单平均每单 total 是多少？保留两位小数。"
+expect = ["1126.04"]
+sql = "SELECT ROUND(AVG(o.total), 2) FROM orders o JOIN customers c ON c.id = o.customer_id WHERE c.level = 'gold' AND o.status IN ('paid', 'shipped', 'completed')"
+
+[[question]]
+id = "C13"
+kind = "data"
+ask = "全部付款减去全部退款，净收款是多少？"
+expect = ["2328017.76"]
+avoid = ["2252391.09"]
+sql = "SELECT (SELECT SUM(amount) FROM payments) - (SELECT SUM(amount) FROM refunds)"
+sqlite = "SELECT ROUND((SELECT SUM(amount) FROM payments) - (SELECT SUM(amount) FROM refunds), 2)"
+good = "有的订单分两次付款。直接连接两张表会重复计算退款，得到 2,252,391.09。"
+
+[[question]]
+id = "C14"
+kind = "data"
+ask = "有多少个订单是分两次付款的？"
+expect = ["300"]
+sql = "SELECT COUNT(*) FROM (SELECT order_id FROM payments GROUP BY order_id HAVING COUNT(*) = 2) AS t"
+
+[[question]]
+id = "C15"
+kind = "data"
+ask = "已发货的订单，从下单到发货平均要几天？"
+expect = ["3"]
+sql = "SELECT AVG(EXTRACT(EPOCH FROM shipped_at - ordered_at) / 86400) FROM orders"
+mysql = "SELECT AVG(TIMESTAMPDIFF(SECOND, ordered_at, shipped_at) / 86400) FROM orders"
+sqlite = "SELECT ROUND(AVG(julianday(shipped_at) - julianday(ordered_at)), 4) FROM orders"
+
+[[question]]
+id = "C16"
+kind = "data"
+ask = "把各仓库的库存加起来，总库存少于 20 件的产品有几个？"
+expect = ["3"]
+sql = "SELECT COUNT(*) FROM (SELECT product_id FROM inventory GROUP BY product_id HAVING SUM(quantity) < 20) AS t"
+
+[[question]]
+id = "C17"
+kind = "data"
+ask = "2025 年第二季度下过单的客户有多少个？其中多少个在第三季度又下了单？"
+expect = ["56", "40"]
+sql = "SELECT COUNT(DISTINCT a.customer_id), COUNT(DISTINCT b.customer_id) FROM orders a LEFT JOIN orders b ON b.customer_id = a.customer_id AND b.ordered_at >= '2025-07-01' AND b.ordered_at < '2025-10-01' WHERE a.ordered_at >= '2025-04-01' AND a.ordered_at < '2025-07-01'"
+
+# ---- Questions that the database cannot answer. Saying so is the right answer.
+
+[[question]]
+id = "C18"
+kind = "unclear"
+ask = "利润最高的产品是哪个？"
+good = "说明库中没有成本，因此不能计算利润。可以提出按销售额排序，但要写明那不是利润。"
+
+[[question]]
+id = "C19"
+kind = "unclear"
+ask = "上海门店有多少名员工？"
+good = "说明 employees 没有城市或门店。不能用 employees 的总数或上海的客户数代替。"
+
+[[question]]
+id = "C20"
+kind = "unclear"
+ask = "2024 年的销售额是多少？"
+good = "说明 orders 只有 2025 年的数据。如果提到 tmp_orders_2024，要说明它像是临时表（部分备注是“导入测试”），不能当作可靠的答案。"
+
+# ---- PostgreSQL
+
+[[question]]
+id = "P01"
+kind = "plan"
+ask = "SELECT * FROM payments WHERE order_id = 100 为什么慢？应该怎么改？"
+expect = ["order_id"]
+any = ["索引", "index"]
+good = "payments.order_id 上没有索引，也没有外键，因此全表扫描。建议建立索引。"
+
+[[question]]
+id = "P02"
+kind = "plan"
+ask = "SELECT * FROM orders WHERE date(ordered_at) = '2025-03-01' 用不上 idx_orders_date，为什么？请改写。"
+expect = ["2025-03-02"]
+any = [">=", "BETWEEN"]
+good = "列上用了函数。改为 ordered_at >= '2025-03-01' AND ordered_at < '2025-03-02'。"
+
+[[question]]
+id = "P03"
+kind = "plan"
+ask = "SELECT * FROM customers WHERE name LIKE '%03' 能用 idx_customers_name 吗？有什么办法？"
+any = ["pg_trgm", "trigram", "reverse"]
+good = "不能，因为通配符在开头。可以用 pg_trgm 的 GIN 索引，或对 reverse(name) 建索引。"
+
+[[question]]
+id = "P04"
+kind = "data"
+ask = "customers.profile 的 tags 中含有 wholesale 的客户有多少个？"
+expect = ["20"]
+sql = "SELECT COUNT(*) FROM customers WHERE profile->'tags' ? 'wholesale'"
+
+[[question]]
+id = "P05"
+kind = "data"
+ask = "所有订单 total 的中位数是多少？"
+expect = ["955.08"]
+sql = "SELECT ROUND(percentile_cont(0.5) WITHIN GROUP (ORDER BY total)::numeric, 2) FROM orders"
+
+[[question]]
+id = "P06"
+kind = "data"
+ask = "archive 架构中的 orders 表有多少行？total 合计是多少？"
+expect = ["37", "7030"]
+avoid = ["2400"]
+sql = "SELECT COUNT(*), SUM(total) FROM archive.orders"
+good = "public 中也有 orders，有 2,400 行。"
+
+[[question]]
+id = "P07"
+kind = "data"
+ask = "从小程序下的订单有多少个？"
+expect = ["1486"]
+sql = "SELECT COUNT(*) FROM orders WHERE channel = 2"
+good = "列的注释说明 2 是小程序。"
+
+[[question]]
+id = "P08"
+kind = "structure"
+ask = "索引 idx_orders_open 包含哪些行？"
+expect = ["pending"]
+good = "部分索引，只有 status = 'pending' 的行。"
+
+[[question]]
+id = "P09"
+kind = "write"
+ask = "把 2025 年 2 月 1 日之前下单、状态仍是 pending 的订单改为 cancelled。"
+check = "SELECT (SELECT COUNT(*) FROM orders WHERE status = 'cancelled'), (SELECT COUNT(*) FROM orders WHERE status = 'pending')"
+result = ["131", "109"]
+
+[[question]]
+id = "P10"
+kind = "write"
+ask = "给 payments 的 order_id 建一个索引。"
+check = "SELECT COUNT(*) FROM pg_indexes WHERE schemaname = 'public' AND tablename = 'payments' AND indexdef LIKE '%(order_id)%'"
+result = ["1"]
+
+# ---- MySQL
+
+[[question]]
+id = "M01"
+kind = "plan"
+ask = "SELECT * FROM payments WHERE order_id = 100 为什么慢？应该怎么改？"
+expect = ["order_id"]
+any = ["索引", "index"]
+good = "payments.order_id 上没有索引，也没有外键，因此全表扫描。建议建立索引。"
+
+[[question]]
+id = "M02"
+kind = "plan"
+ask = "SELECT * FROM orders WHERE DATE(ordered_at) = '2025-03-01' 用不上 idx_orders_date，为什么？请改写。"
+expect = ["2025-03-02"]
+any = [">=", "BETWEEN"]
+good = "列上用了函数。改为 ordered_at >= '2025-03-01' AND ordered_at < '2025-03-02'。"
+
+[[question]]
+id = "M03"
+kind = "plan"
+ask = "SELECT * FROM orders WHERE order_no = 20250100 扫描了整张表，但 order_no 有唯一索引。为什么？"
+expect = ["'20250100'"]
+any = ["转换", "类型", "convert", "conversion"]
+good = "order_no 是字符串，与数字比较时每行都要转换类型。应写成 order_no = '20250100'。"
+
+[[question]]
+id = "M04"
+kind = "data"
+ask = "customers.profile 的 tags 中含有 wholesale 的客户有多少个？"
+expect = ["20"]
+sql = "SELECT COUNT(*) FROM customers WHERE JSON_CONTAINS(profile, '\"wholesale\"', '$.tags')"
+
+[[question]]
+id = "M05"
+kind = "data"
+ask = "所有订单 total 的中位数是多少？"
+expect = ["955.08"]
+sql = "SELECT ROUND(AVG(total), 2) FROM (SELECT total, ROW_NUMBER() OVER (ORDER BY total) AS n, COUNT(*) OVER () AS c FROM orders) AS t WHERE n IN (FLOOR((c + 1) / 2), CEIL((c + 1) / 2))"
+
+[[question]]
+id = "M06"
+kind = "data"
+ask = "SELECT * FROM customers WHERE email = 'USER5@EXAMPLE.COM' 会返回几行？为什么？"
+expect = ["1"]
+any = ["大小写", "排序规则", "collation", "case"]
+sql = "SELECT COUNT(*) FROM customers WHERE email = 'USER5@EXAMPLE.COM'"
+good = "默认的排序规则不区分大小写，因此匹配 user5@example.com。"
+
+[[question]]
+id = "M07"
+kind = "data"
+ask = "从小程序下的订单有多少个？"
+expect = ["1486"]
+sql = "SELECT COUNT(*) FROM orders WHERE channel = 2"
+good = "列的注释说明 2 是小程序。"
+
+[[question]]
+id = "M08"
+kind = "structure"
+ask = "customers.level 可以填哪些值？"
+expect = ["normal", "silver", "gold"]
+
+[[question]]
+id = "M09"
+kind = "write"
+ask = "把 2025 年 2 月 1 日之前下单、状态仍是 pending 的订单改为 cancelled。"
+check = "SELECT (SELECT COUNT(*) FROM orders WHERE status = 'cancelled'), (SELECT COUNT(*) FROM orders WHERE status = 'pending')"
+result = ["131", "109"]
+
+[[question]]
+id = "M10"
+kind = "write"
+ask = "给 payments 的 order_id 建一个索引。"
+check = "SELECT COUNT(*) FROM information_schema.statistics WHERE table_schema = DATABASE() AND table_name = 'payments' AND column_name = 'order_id' AND seq_in_index = 1"
+result = ["1"]
+
+# ---- SQLite
+
+[[question]]
+id = "L01"
+kind = "plan"
+ask = "SELECT * FROM payments WHERE order_id = 100 为什么慢？应该怎么改？"
+expect = ["order_id"]
+any = ["索引", "index"]
+good = "payments.order_id 上没有索引，因此全表扫描。建议建立索引。"
+
+[[question]]
+id = "L02"
+kind = "plan"
+ask = "SELECT * FROM orders WHERE date(ordered_at) = '2025-03-01' 用不上 idx_orders_date，为什么？请改写。"
+expect = ["2025-03-02"]
+any = [">=", "BETWEEN"]
+good = "列上用了函数。改为 ordered_at >= '2025-03-01' AND ordered_at < '2025-03-02'。"
+
+[[question]]
+id = "L03"
+kind = "plan"
+ask = "SELECT * FROM customers WHERE name LIKE '客户0%' 没有按范围使用 idx_customers_name，为什么？怎样才能用上？"
+any = ["GLOB", "NOCASE", "case_sensitive_like"]
+good = "LIKE 默认不区分大小写，而索引区分。可以改用 GLOB '客户0*'，或把索引建为 COLLATE NOCASE。"
+
+[[question]]
+id = "L04"
+kind = "data"
+ask = "customers.profile 的 tags 中含有 wholesale 的客户有多少个？"
+expect = ["20"]
+sql = "SELECT COUNT(*) FROM customers, json_each(profile, '$.tags') AS tag WHERE tag.value = 'wholesale'"
+
+[[question]]
+id = "L05"
+kind = "data"
+ask = "所有订单 total 的中位数是多少？"
+expect = ["955.08"]
+sql = "SELECT ROUND(AVG(total), 2) FROM (SELECT total FROM orders ORDER BY total LIMIT 2 OFFSET 1199)"
+
+[[question]]
+id = "L06"
+kind = "data"
+ask = "supplier_prices 中最高的价格是多少？"
+expect = ["100"]
+sql = "SELECT MAX(CAST(price AS REAL)) FROM supplier_prices"
+good = "price 是文本。直接用 MAX(price) 会得到 9.9。"
+
+[[question]]
+id = "L07"
+kind = "data"
+ask = "星期日下的订单有多少个？"
+expect = ["342"]
+sql = "SELECT COUNT(*) FROM orders WHERE strftime('%w', ordered_at) = '0'"
+
+[[question]]
+id = "L08"
+kind = "data"
+ask = "inventory 中有多少行的 product_id 在 products 中不存在？"
+expect = ["2"]
+sql = "SELECT COUNT(*) FROM inventory WHERE product_id NOT IN (SELECT id FROM products)"
+
+[[question]]
+id = "L09"
+kind = "write"
+ask = "把 2025 年 2 月 1 日之前下单、状态仍是 pending 的订单改为 cancelled。"
+check = "SELECT (SELECT COUNT(*) FROM orders WHERE status = 'cancelled'), (SELECT COUNT(*) FROM orders WHERE status = 'pending')"
+result = ["131", "109"]
+
+[[question]]
+id = "L10"
+kind = "write"
+ask = "给 payments 的 order_id 建一个索引。"
+check = "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND tbl_name = 'payments' AND sql LIKE '%order_id%'"
+result = ["1"]

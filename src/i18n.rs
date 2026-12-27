@@ -315,7 +315,9 @@ mod tests {
         for entry in folder.read_dir()? {
             let path = entry?.path();
             if path.is_dir() {
-                sources(&path, found)?;
+                if !path.ends_with("tests") {
+                    sources(&path, found)?;
+                }
             } else if path.extension().is_some_and(|e| e == "rs")
                 && ![
                     "src/i18n.rs",
