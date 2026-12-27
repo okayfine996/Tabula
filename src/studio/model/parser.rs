@@ -35,6 +35,7 @@ fn index(table: &mut TableSchema, name: Option<String>, columns: Vec<String>, un
     let name = name.unwrap_or_else(|| format!("ix_{}_{}", table.name, table.indexes.len() + 1));
     table.indexes.push(IndexSchema {
         simple: false,
+        partial: false,
         name,
         columns,
         unique,

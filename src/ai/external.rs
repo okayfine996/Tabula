@@ -82,7 +82,7 @@ pub enum Kind {
     Codex,
 }
 
-/// The agent has no login that it may use.
+/// The agent has no login that works.
 #[derive(Clone, Copy, Debug, Error)]
 #[error("{0}")]
 pub struct NoLogin(&'static str);
@@ -125,13 +125,6 @@ impl Kind {
         match self {
             Self::Claude => claude::PROGRAM,
             Self::Codex => codex::PROGRAM,
-        }
-    }
-
-    fn arguments(self) -> &'static [&'static str] {
-        match self {
-            Self::Claude => &claude::ARGUMENTS,
-            Self::Codex => &[],
         }
     }
 
@@ -210,8 +203,7 @@ impl Kind {
     fn no_login(self) -> &'static str {
         match self {
             Self::Claude => tr(
-                "Claude 没有可用的登录，或登录被拒绝。请在终端中检查它的 API 密钥。Tabula \
-                 不能使用 Free、Pro、Max 或 Team 订阅",
+                "Claude 没有登录，或登录被拒绝。请在终端中运行：claude-agent-acp --cli auth login",
             ),
             Self::Codex => tr("Codex 没有登录，或登录被拒绝。请在终端中运行：codex-acp login"),
         }

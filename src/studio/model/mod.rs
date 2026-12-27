@@ -752,6 +752,7 @@ impl Document {
         );
         table.indexes.push(IndexSchema {
             simple: false,
+            partial: false,
             name,
             columns,
             unique,

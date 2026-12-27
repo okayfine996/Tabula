@@ -6,6 +6,8 @@ python3 scripts/ai-questions.py check
 python3 scripts/ai-questions.py ask --url URL --model NAME [--engine sqlite] [--only C01,C02]
     asks a model. This costs money, and the questions and rows of the sample shop go to the service.
     The key comes from the variable TABULA_AI_KEY. The answers go to target/ai-questions.
+python3 scripts/ai-questions.py ask --agent codex --model NAME
+    asks the external agent of Codex, with the login of the user and without the other settings.
 python3 scripts/ai-questions.py score FOLDER
     counts the result. A person first fills in `verdict` in FOLDER/review.json.
 
@@ -19,7 +21,9 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -36,8 +40,8 @@ VERDICTS = {
 MIN_RIGHT, MAX_WRONG = 0.80, 0.05
 
 
-def docker_tests():
-    spec = importlib.util.spec_from_file_location("docker_tests", ROOT / "scripts/docker-tests.py")
+def script(name):
+    spec = importlib.util.spec_from_file_location(name.replace("-", "_"), ROOT / f"scripts/{name}.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -48,7 +52,7 @@ def server(tools, engine):
 
 
 def check(options):
-    tools = docker_tests()
+    tools = script("docker-tests")
     binary = options.binary or tools.test_binary()
     for engine in options.engine or ["postgres", "mysql"]:
         if engine == "sqlite":
@@ -58,8 +62,30 @@ def check(options):
             tools.run_checks(binary, engine, uri, [MODULE + "live_agent_questions_have_these_answers"])
 
 
+@contextlib.contextmanager
+def codex(options):
+    """The variables for the external agent. Its settings only name the model, and the login is
+    the one of the user, which Codex keeps up to date through the link."""
+    os.environ.setdefault("TABULA_AGENT_CACHE", str(ROOT / "target/ai-agents"))
+    program = script("agent-tests").install("codex", None)
+    login = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "auth.json"
+    with tempfile.TemporaryDirectory() as home:
+        settings = {"model": options.model}
+        if options.effort:
+            settings["model_reasoning_effort"] = options.effort
+        text = "".join(f"{name} = {json.dumps(value)}\n" for name, value in settings.items())
+        Path(home, "config.toml").write_text(text)
+        if login.exists():
+            Path(home, "auth.json").symlink_to(login.resolve())
+        yield {"TABULA_TEST_AGENT": str(program), "CODEX_HOME": home}
+
+
 def ask(options):
-    tools = docker_tests()
+    if bool(options.url) == bool(options.agent):
+        sys.exit("Use either --url or --agent.")
+    if options.effort and not options.agent:
+        sys.exit("--effort only works with --agent.")
+    tools = script("docker-tests")
     binary = options.binary or tools.test_binary()
     name = re.sub(r"[^\w.-]+", "-", options.model)
     folder = ROOT / "target/ai-questions" / f"{time.strftime('%Y%m%d-%H%M%S')}-{name}"
@@ -69,25 +95,35 @@ def ask(options):
                             capture_output=True, check=True).stdout.strip()
     engines = options.engine or list(ENGINES)
     # The address can hold the name of an account, so only the host is kept.
-    about = {"model": options.model, "service": re.sub(r"^(https?://)([^@/]*@)?([^/]+).*", r"\1\3", options.url),
+    service = (re.sub(r"^(https?://)([^@/]*@)?([^/]+).*", r"\1\3", options.url) if options.url
+               else f"{options.agent}（外部 Agent），推理强度 {options.effort or '默认'}")
+    about = {"model": options.model, "service": service,
              "commit": commit, "engines": engines, "only": options.only}
     (folder / "about.json").write_text(json.dumps(about, ensure_ascii=False, indent=1) + "\n")
     env = {k: v for k, v in os.environ.items() if not k.startswith(("TABULA_TEST_", "TABULA_AI_"))}
-    env.update(TABULA_TEST_AI_URL=options.url, TABULA_TEST_AI_MODEL=options.model,
-               TABULA_TEST_AI_REPORT=str(report), TABULA_TEST_AI_ONLY=options.only or "")
-    if key := os.environ.get("TABULA_AI_KEY"):
+    env.update(TABULA_TEST_AI_REPORT=str(report), TABULA_TEST_AI_ONLY=options.only or "")
+    key = os.environ.get("TABULA_AI_KEY") if options.url else None
+    if options.url:
+        env.update(TABULA_TEST_AI_URL=options.url, TABULA_TEST_AI_MODEL=options.model)
+    if key:
         env["TABULA_TEST_AI_KEY"] = key
-    failed = []
-    for engine in engines:
+
+    def finish(engine):
         print(f"{ENGINES[engine]}: asking {options.model}", flush=True)
         with server(tools, engine) as uri:
             done = subprocess.run([binary, "--ignored", "--exact", MODULE + "live_model_answers_the_questions"],
                                   cwd=ROOT, env={**env, "TABULA_TEST_STUDIO_URI": uri}, text=True,
                                   capture_output=True)
         if done.returncode:
-            failed.append(engine)
             text = re.sub(r"Qa7[0-9a-f]{40}", "[redacted]", done.stdout + done.stderr)
             print((text.replace(key, "[redacted]") if key else text)[-2000:], file=sys.stderr)
+        return done.returncode == 0
+
+    with codex(options) if options.agent else contextlib.nullcontext({}) as own:
+        env.update(own)
+        with ThreadPoolExecutor(len(engines) if options.parallel else 1) as pool:
+            finished = dict(zip(engines, pool.map(finish, engines)))
+    failed = [engine for engine, is_finished in finished.items() if not is_finished]
     write_review(folder)
     summary(folder)
     if failed:
@@ -173,7 +209,10 @@ def main():
         command.add_argument("--engine", action="append", choices=ENGINES, help="only this engine, can be repeated")
         command.add_argument("--binary", help="use this test binary instead of building one")
         if name == "ask":
-            command.add_argument("--url", required=True, help="the address of the service, as in the settings")
+            command.add_argument("--url", help="the address of the service, as in the settings")
+            command.add_argument("--agent", choices=["codex"], help="ask this external agent, not a service")
+            command.add_argument("--effort", help="how much the external agent thinks, such as medium")
+            command.add_argument("--parallel", action="store_true", help="ask for all engines at the same time")
             command.add_argument("--model", required=True)
             command.add_argument("--only", help="only these questions, with commas between them")
     command = commands.add_parser("score")

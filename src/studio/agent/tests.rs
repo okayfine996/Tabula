@@ -74,7 +74,8 @@ fn uri(folder: &Path) -> String {
 const TABLES: &str = "CREATE TABLE customers(id INTEGER PRIMARY KEY, name TEXT NOT NULL DEFAULT \
                       'secret default');CREATE TABLE orders(id INTEGER PRIMARY KEY, customer_id \
                       INTEGER REFERENCES customers(id), status TEXT);CREATE INDEX by_status ON \
-                      orders(status);INSERT INTO customers(name) VALUES ('Private Person')";
+                      orders(status);CREATE INDEX paid ON orders(customer_id) WHERE status = \
+                      'hidden condition';INSERT INTO customers(name) VALUES ('Private Person')";
 
 /// What the test does when the agent waits for the user.
 type Decide = fn(&News) -> bool;
@@ -168,7 +169,7 @@ async fn watch(mut received: mpsc::Receiver<News>, decide: Decide) -> (Vec<Step>
             }
             // The tests of writes answer in their own way. Here nobody does, which is a no.
             News::Write { .. } | News::Settle { .. } | News::Plugin { .. } => {}
-            News::Expired => {}
+            News::Expired | News::Abandoned => {}
             News::Asking(_) | News::Usage(_) | News::Compacted => {}
             News::Thinking | News::Unanswered => {}
         }
@@ -243,6 +244,9 @@ async fn test_should_look_at_the_structure_and_answer() -> Result<()> {
         assert!(results[2].contains(part), "{}", results[2]);
     }
     assert!(!results[2].contains("secret default"), "{}", results[2]);
+    // The model learns that rows are missing from the index, but not which ones.
+    assert_eq!(results[2].matches("部分索引").count(), 1);
+    assert!(!results[2].contains("hidden condition"), "{}", results[2]);
     assert!(results[3].contains("by_status"), "{}", results[3]);
     assert!(outcome.steps[3].sql.is_some());
     // What a step shows is what the service gets, and rows never are among it.

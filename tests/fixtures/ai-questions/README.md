@@ -36,6 +36,14 @@ export TABULA_AI_KEY=...
 python3 scripts/ai-questions.py ask --url https://api.example.com/v1 --model NAME
 ```
 
+也可以测试外部 Agent。它使用本机 Codex 的登录，会占用账号的额度，但不沿用其他设置。第一次运行时，用 npm 把受支持的适配器装到 `target/ai-agents`：
+
+```bash
+python3 scripts/ai-questions.py ask --agent codex --model NAME --effort medium --parallel
+```
+
+`--parallel` 同时测三种数据库。本机模型一次只能答一题，不要使用。
+
 `--engine sqlite` 只测一种数据库，不需要 Docker。`--only C01,C02` 只问其中几题，适合先试一次。本机服务不需要密钥。
 
 每题使用新的对话，权限为“只读”，写入题为“读写”，所有确认都自动同意。

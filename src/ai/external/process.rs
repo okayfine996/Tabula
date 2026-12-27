@@ -106,7 +106,6 @@ impl Adapter {
     pub(super) fn command(&self, folder: &Path) -> Command {
         let mut command = Command::new(&self.program);
         command
-            .args(self.kind.arguments())
             .current_dir(folder)
             .env_clear()
             .envs(inherited(self.kind, env::vars_os()))

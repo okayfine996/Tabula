@@ -186,6 +186,7 @@ async fn synchronize_relations(db: &Source, base: &Document) -> Result<()> {
         unique: false,
         index_type: "BTREE".into(),
         simple: false,
+        partial: false,
     });
     let notes = FieldFilter {
         entities: vec![listed_name(&db.kind, "pets")],

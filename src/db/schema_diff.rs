@@ -544,6 +544,7 @@ mod tests {
             ],
             indexes: vec![IndexSchema {
                 simple: false,
+                partial: false,
                 name: "idx_users_display".into(),
                 columns: vec!["display\"name".into()],
                 unique: true,
@@ -609,6 +610,7 @@ mod tests {
         target.columns.push(column("local_note", "TEXT", false));
         target.indexes.push(IndexSchema {
             simple: false,
+            partial: false,
             name: "idx_local".into(),
             columns: vec!["local_note".into()],
             unique: false,
