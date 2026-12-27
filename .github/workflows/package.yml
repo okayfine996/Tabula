@@ -115,7 +115,35 @@ jobs:
                 echo "Expected packed dSYM at $dsym" >&2
                 exit 1
               fi
-              tar -czf "release-symbols/tabula-symbols-${version}-${ARTIFACT}.tar.gz" -C target/release tabula.dSYM
+              archive="release-symbols/tabula-symbols-${version}-${ARTIFACT}.tar.gz"
+              # Cargo may expose target/release/tabula.dSYM as a symlink into build/; dereference it.
+              tar -chzf "$archive" -C target/release tabula.dSYM
+              python3 - "$archive" <<'PY'
+          import sys
+          import tarfile
+          from pathlib import Path
+          archive = Path(sys.argv[1])
+          size = archive.stat().st_size
+          if size < 1_048_576:
+              raise SystemExit(f"macOS symbol archive unexpectedly small ({size} bytes)")
+          with tarfile.open(archive, "r:gz") as tf:
+              members = tf.getmembers()
+              symlinks = [m.name for m in members if m.issym() or m.islnk()]
+              if symlinks:
+                  raise SystemExit(f"macOS symbol archive contains symlinks: {symlinks}")
+              dwarf = [
+                  m
+                  for m in members
+                  if m.isfile()
+                  and "tabula.dSYM/Contents/Resources/DWARF/" in m.name
+                  and m.size > 1_048_576
+              ]
+              if not dwarf:
+                  raise SystemExit(
+                      f"macOS symbol archive missing DWARF binary: {[m.name for m in members]}"
+                  )
+          print(f"Verified macOS symbol archive: {archive.name} ({size / 1_048_576:.1f} MiB)")
+          PY
               strip -x "$bin"
               otool_out="$(otool -l "$bin")"
               if [[ "$otool_out" == *"__DWARF"* ]]; then
@@ -149,7 +177,13 @@ jobs:
                 echo "Linux Build ID mismatch: binary=$bin_id debug=$dbg_id" >&2
                 exit 1
               fi
-              tar -czf "release-symbols/tabula-symbols-${version}-${ARTIFACT}.tar.gz" -C target/release tabula.debug
+              archive="release-symbols/tabula-symbols-${version}-${ARTIFACT}.tar.gz"
+              tar -chzf "$archive" -C target/release tabula.debug
+              archive_bytes="$(wc -c < "$archive")"
+              if (( archive_bytes < 1048576 )); then
+                echo "Linux symbol archive unexpectedly small (${archive_bytes} bytes)" >&2
+                exit 1
+              fi
               rm -f "$dbg"
               ;;
             Windows)
@@ -170,9 +204,14 @@ jobs:
           exe = Path(sys.argv[1])
           pdb = Path(sys.argv[2])
           out = Path(sys.argv[3])
+          if exe.stat().st_size < 1_048_576 or pdb.stat().st_size < 1_048_576:
+              raise SystemExit(
+                  f"Windows symbol inputs unexpectedly small: exe={exe.stat().st_size} pdb={pdb.stat().st_size}"
+              )
           with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as zf:
               zf.write(exe, arcname=exe.name)
               zf.write(pdb, arcname=pdb.name)
+          print(f"Verified Windows symbol archive: {out.name} ({out.stat().st_size / 1_048_576:.1f} MiB)")
           PY
               rm -f "$pdb"
               ;;
