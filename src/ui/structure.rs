@@ -151,7 +151,7 @@ impl Workspace {
             (tr("字段"), 198.),
             (tr("数据类型"), 167.),
             (tr("约束"), 128.),
-            (tr("允许空值"), 93.),
+            (by_locale(tr("允许空值"), "Nullable"), 93.),
             (tr("默认值"), 170.),
             (tr("备注"), remarks),
         ];
@@ -265,7 +265,7 @@ impl Workspace {
             .child(fields(&[
                 (tr("索引名称"), name),
                 (tr("类型"), kind),
-                (tr("唯一索引"), unique),
+                (by_locale(tr("唯一索引"), "Unique"), unique),
                 (tr("索引字段"), targets),
             ]))
             .children(schema.indexes.iter().enumerate().map(|(i, idx)| {

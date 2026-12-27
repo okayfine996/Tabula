@@ -38,7 +38,7 @@ impl Stage {
     ];
 
     /// The full name, and the one on the tab. All tabs fit on one row with the other commands.
-    fn names(self, compact: bool) -> (&'static str, &'static str) {
+    fn names(self, short: bool) -> (&'static str, &'static str) {
         let same = |name| (name, name);
         match self {
             Self::Diagram | Self::Subset => same(tr("关系图")),
@@ -47,16 +47,12 @@ impl Stage {
                 tr("关系与索引"),
                 by_locale(
                     tr("关系与索引"),
-                    if compact {
-                        "Relations"
-                    } else {
-                        "Relationships"
-                    },
+                    if short { "Relations" } else { "Relationships" },
                 ),
             ),
-            Self::Standards if compact => (tr("模型设置"), tr("设置")),
+            Self::Standards if short => (tr("模型设置"), tr("设置")),
             Self::Standards => (tr("模型设置"), by_locale(tr("模型设置"), "Settings")),
-            Self::Sql if compact => (tr("SQL 与比较"), "SQL"),
+            Self::Sql if short => (tr("SQL 与比较"), "SQL"),
             Self::Sql => same(tr("SQL 与比较")),
         }
     }
@@ -66,6 +62,7 @@ enum Action {
     Open,
     New,
     Refresh,
+    Promote,
     Reverse,
     Subset,
     Import,
@@ -413,7 +410,7 @@ impl Studio {
         }
         cx.notify()
     }
-    fn model_menu(&self, cx: &Context<Self>) -> AnyElement {
+    fn model_menu(&self, short: bool, cx: &Context<Self>) -> AnyElement {
         let owner = cx.weak_entity();
         let m = &self.model;
         let docs = m
@@ -431,9 +428,11 @@ impl Studio {
         let empty = m.doc.entities.is_empty() && m.doc.notes.is_empty() && m.doc.pages.is_empty();
         let has_sheets = !m.doc.pages.is_empty();
         let dirty = m.dirty;
+        let highest = m.doc.level == Level::Physical;
         let raw = m.doc.name.clone();
-        let name = if raw.chars().count() > 10 {
-            format!("{}…", raw.chars().take(9).collect::<String>())
+        let limit = if short { 7 } else { 10 };
+        let name = if raw.chars().count() > limit {
+            format!("{}…", raw.chars().take(limit - 1).collect::<String>())
         } else {
             raw
         };
@@ -478,6 +477,10 @@ impl Studio {
                             0,
                         )
                         .disabled(empty),
+                    )
+                    .item(
+                        button(tr("提升模型层级").into(), I::ArrowUp, Action::Promote, 0)
+                            .disabled(highest),
                     )
                     .item(button(
                         tr("导入 SQL 或 JSON…").into(),
@@ -524,6 +527,17 @@ impl Studio {
             })
             .into_any_element()
     }
+    /// Whether the toolbars use short labels and icons, so that each of them stays on one line.
+    fn short_labels(&self, w: &Window) -> bool {
+        let room = if self.place == host::Place::Tab {
+            930.
+        } else {
+            // The list of tools is beside the page.
+            1130.
+        };
+        self.frame_size(w).0 < room
+    }
+
     pub(super) fn model_body(
         &mut self,
         compact: bool,
@@ -548,10 +562,11 @@ impl Studio {
             return self.diagram_inspector(inspector, cx);
         }
         self.model.reset_inputs(w, cx);
+        let short = self.short_labels(w);
         let m = &self.model;
         let mut stages = row().gap_1();
         for stage in Stage::ALL {
-            let (name, title) = stage.names(compact);
+            let (name, title) = stage.names(short);
             stages = stages.child(
                 Button::new(SharedString::from(format!("model-page-{stage:?}")))
                     .small()
@@ -592,14 +607,14 @@ impl Studio {
                     .on_click(cx.listener(|s, _, _, cx| s.save_model(false, cx))),
             );
         // The stages take a line of their own when the page is too narrow for one toolbar.
-        let bar = toolbar().gap_1().px_2().child(self.model_menu(cx));
+        let bar = toolbar().gap_1().px_2().child(self.model_menu(short, cx));
         let top = if self.half_width() {
             column()
                 .flex_shrink_0()
                 .child(bar.child(div().flex_1()).child(commands))
                 .child(toolbar().px_2().child(stages))
         } else {
-            bar.child(separator())
+            bar.when(!short, |bar| bar.child(separator()))
                 .child(stages)
                 .child(div().flex_1())
                 .child(commands)

@@ -312,12 +312,12 @@ impl Studio {
             args = args
                 .child(rule())
                 .child(
-                    switch("dbg-rw", tr("允许事务内写入"), d.allow_changes).on_click(cx.listener(
-                        |s, _, _, cx| {
+                    leading_switch("dbg-rw", tr("允许事务内写入"), d.allow_changes).on_click(
+                        cx.listener(|s, _, _, cx| {
                             s.debugger.allow_changes = !s.debugger.allow_changes;
                             cx.notify()
-                        },
-                    )),
+                        }),
+                    ),
                 )
                 .child(
                     caption(if d.allow_changes {
