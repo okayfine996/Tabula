@@ -138,7 +138,7 @@ impl Studio {
                 s.message = Some(if missing > 0 {
                     tf!(
                         "已加载 {count} 张表，另有 {missing} 张表未能读取",
-                        "{count} tables loaded. {missing} more could not be read"
+                        "Tables loaded: {count}. Could not be read: {missing}"
                     )
                 } else {
                     tf!("已加载 {count} 张表", "{count} tables loaded")
@@ -416,7 +416,7 @@ impl Studio {
             names.extend(b.data.documents.iter().map(|d| d.name.clone()))
         }
         let target = m.compare.map_or(0, |n| n + 1);
-        let bar = toolbar()
+        let bar = wrapping_toolbar()
             .child(choice(
                 "model-engine",
                 if compact { 104. } else { 135. },
@@ -494,10 +494,9 @@ impl Studio {
                 ))
                 .child(
                     footer()
-                        .child(
-                            caption(tr("仅生成新增表和可空字段，其他差异请手动核对。")).truncate(),
-                        )
-                        .child(div().flex_1())
+                        .child(footer_note(tr(
+                            "仅生成新增表和可空字段，其他差异请手动核对。"
+                        )))
                         .child(tool("model-report", I::FileDown, tr("保存报告")).on_click(
                             cx.listener(move |s, _, _, cx| {
                                 s.save_text("comparison.txt", output.warnings.join("\n"), cx)
@@ -519,7 +518,7 @@ impl Studio {
         if warning > 0 {
             out = out.child(table_header().child(caption(tf!(
                 "{warning} 条提示 · 请先核对类型、约束和默认值",
-                "{warning} notices · check types, constraints and defaults first"
+                "Notices: {warning} · check types, constraints and defaults first"
             ))))
         }
         if same {
@@ -527,8 +526,7 @@ impl Studio {
         } else {
             out.child(
                 footer()
-                    .child(caption(tr("目标方言与当前连接不同")))
-                    .child(div().flex_1())
+                    .child(footer_note(tr("目标方言与当前连接不同")))
                     .child(
                         tool("save-conversion", I::Download, tr("保存 SQL")).on_click(cx.listener(
                             move |s, _, _, cx| s.save_text("converted.sql", output.sql.clone(), cx),

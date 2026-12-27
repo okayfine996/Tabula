@@ -164,7 +164,7 @@ impl Workspace {
     pub(super) fn file_target(&self, revision: u64) -> Option<(Active, TableColumn, Format)> {
         if !self.grid_query
             || self.grid_is_read_only()
-            || self.is_running
+            || self.session.is_running
             || self.is_importing
             || self.selection_revision != revision
             || self.editing_cell.is_some()
@@ -172,7 +172,7 @@ impl Workspace {
         {
             return None;
         }
-        let active = self.active.as_ref()?;
+        let active = self.session.active.as_ref()?;
         let cell = self.selected_cell.as_ref()?;
         if self.staged_row_deletions.contains_key(&cell.row) {
             return None;

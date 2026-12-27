@@ -351,20 +351,20 @@ impl Agent {
         self.access.config().kind.info().model
     }
 
-    /// Takes over the names of the tables, if the workspace shows the same database.
+    /// Takes over the names of the tables, if the workspace has the same database open.
     fn learn_names(&mut self, workspace: &Workspace) {
-        if !workspace.is_at(self.access.config()) {
+        let Some(session) = workspace.session_at(self.access.config()) else {
             return;
-        }
-        let views = workspace.object_views.lock().clone();
-        let tables = workspace.objects.lock().clone();
+        };
+        let views = session.object_views.lock().clone();
+        let tables = session.objects.lock().clone();
         // They are gone for a moment while the workspace reads them again.
         if !tables.is_empty() {
             let is_view = |name: &String| views.iter().any(|view| view == name);
             let (views, tables) = tables.into_iter().partition(is_view);
             let own = self.access.config().catalog_namespace();
-            let current = workspace.active_schema.as_deref().unwrap_or(own);
-            let schemas = workspace.schemas.iter();
+            let current = session.active_schema.as_deref().unwrap_or(own);
+            let schemas = session.schemas.iter();
             let schemas = schemas.filter(|name| *name != current).cloned();
             self.mentions.know(mention::Catalog {
                 tables,
@@ -380,11 +380,12 @@ impl Agent {
         self.learn_names(workspace);
         let config = self.access.config();
         let (id, usual) = (&config.id, self.access.usual_level());
-        let active = workspace.active.as_ref().map(|active| &active.config);
+        let open = workspace.open_sessions();
+        let open = open.filter_map(|session| session.active.as_ref().map(|active| &active.config));
         let now = workspace
             .configs
             .iter()
-            .chain(active)
+            .chain(open)
             .find(|config| config.id == *id);
         let mut changed = self.known != now.is_some();
         self.known = now.is_some();

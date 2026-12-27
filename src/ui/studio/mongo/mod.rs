@@ -4,7 +4,7 @@ use dbtools::{
 };
 
 use super::*;
-use crate::i18n::{tf, tr};
+use crate::i18n::{by_locale, tf, tr};
 mod design;
 mod find;
 pub(in crate::ui::studio) mod gridfs;
@@ -37,7 +37,7 @@ pub(super) fn field(state: &Entity<InputState>, label: &'static str, width: f32)
     div()
         .when(width > 0., |b| b.w(px(width)).flex_shrink_0())
         .when(width <= 0., |b| b.min_w_0().flex_1())
-        .child(Input::new(state).small().aria_label(label))
+        .child(text_field(state).aria_label(label))
 }
 pub(super) fn value(state: &Entity<InputState>, cx: &App) -> String {
     state.read(cx).value().to_string()
@@ -184,11 +184,13 @@ impl Studio {
         if let Some(b) = &m.library {
             lists.extend(b.data.queries.iter().map(|q| q.name.clone()))
         }
+        // The English labels do not fit a narrow page.
+        let tight = compact && by_locale(false, true);
         let mut bar = toolbar()
             .gap_1()
             .child(choice(
                 "query-coll",
-                if compact { 142. } else { 202. },
+                if compact { 130. } else { 202. },
                 if q.collection.is_empty() {
                     tr("选择集合").to_owned()
                 } else {
@@ -205,10 +207,7 @@ impl Studio {
             .child(separator());
         for (i, label) in [tr("查找"), tr("聚合管道")].into_iter().enumerate() {
             bar = bar.child(
-                chip(("mongo-tab", i))
-                    .when(!m.preview && q.aggregate == (i == 1), |r| {
-                        r.bg(selected()).text_color(accent())
-                    })
+                choice_chip(("mongo-tab", i), !m.preview && q.aggregate == (i == 1))
                     .child(label)
                     .on_click(cx.listener(move |s, _, _, cx| {
                         s.mongo.q.aggregate = i == 1;
@@ -220,8 +219,7 @@ impl Studio {
             );
         }
         bar.child(
-            chip("mongo-show")
-                .when(m.preview, |r| r.bg(selected()).text_color(accent()))
+            choice_chip("mongo-show", m.preview)
                 .child(tr("命令"))
                 .on_click(cx.listener(|s, _, _, cx| {
                     s.mongo.preview = true;
@@ -230,13 +228,18 @@ impl Studio {
                 })),
         )
         .child(
-            tool("mongo-schema-validator", I::ShieldCheck, tr("校验规则…"))
-                .disabled(
-                    q.collection.is_empty()
-                        || self.busy.is_some()
-                        || self.views.contains(&q.collection),
-                )
-                .on_click(cx.listener(|s, _, w, cx| s.design_validation(w, cx))),
+            compact_tool(
+                "mongo-schema-validator",
+                I::ShieldCheck,
+                tr("校验规则…"),
+                tight,
+            )
+            .disabled(
+                q.collection.is_empty()
+                    || self.busy.is_some()
+                    || self.views.contains(&q.collection),
+            )
+            .on_click(cx.listener(|s, _, w, cx| s.design_validation(w, cx))),
         )
         .child(div().flex_1())
         .child(choice(
@@ -263,7 +266,7 @@ impl Studio {
             },
         ))
         .child(
-            tool("mongo-save", I::Save, tr("保存"))
+            compact_tool("mongo-save", I::Save, tr("保存"), tight)
                 .disabled(m.library.is_none())
                 .on_click(cx.listener(|s, _, _, cx| {
                     s.mongo.store = !s.mongo.store;
@@ -348,26 +351,31 @@ impl Studio {
         let aggregate = m.q.aggregate;
         let footer = footer()
             .child(
-                tool("job-aggregate", I::Clock, tr("加入批处理"))
-                    .disabled(self.busy.is_some() || m.q.collection.is_empty())
-                    .on_click(cx.listener(|s, _, w, cx| {
-                        match s.mongo.query(cx).and_then(|q| q.json()) {
-                            Ok(sql) => s.add_job_action(
-                                dbtools::jobs::Action::Query {
-                                    sql,
-                                    format: dbtools::jobs::Format::Stream(
-                                        crate::export::StreamFormat::Json,
-                                    ),
-                                },
-                                w,
-                                cx,
-                            ),
-                            Err(e) => {
-                                s.error = Some(error_text(&e));
-                                cx.notify();
-                            }
+                compact_tool(
+                    "job-aggregate",
+                    I::Clock,
+                    tr("加入批处理"),
+                    compact && by_locale(false, true),
+                )
+                .disabled(self.busy.is_some() || m.q.collection.is_empty())
+                .on_click(cx.listener(|s, _, w, cx| {
+                    match s.mongo.query(cx).and_then(|q| q.json()) {
+                        Ok(sql) => s.add_job_action(
+                            dbtools::jobs::Action::Query {
+                                sql,
+                                format: dbtools::jobs::Format::Stream(
+                                    crate::export::StreamFormat::Json,
+                                ),
+                            },
+                            w,
+                            cx,
+                        ),
+                        Err(e) => {
+                            s.error = Some(error_text(&e));
+                            cx.notify();
                         }
-                    })),
+                    }
+                })),
             )
             .when(!aggregate, |r| {
                 r.child(
@@ -394,7 +402,7 @@ impl Studio {
                 r.child(caption(tr("跳过")))
                     .child(field(&m.skip, tr("跳过文档数"), 64.))
             })
-            .child(caption(tr("返回")))
+            .child(caption(by_locale(tr("返回"), "Limit")))
             .child(field(&m.limit, tr("最多返回"), 72.))
             .child(
                 action_btn(

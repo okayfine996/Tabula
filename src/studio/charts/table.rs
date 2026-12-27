@@ -8,11 +8,16 @@ fn field(fields: &[String], ix: usize) -> &str {
     fields.get(ix).map_or("—", String::as_str)
 }
 
+/// Names a statistic of one measure in the word order of the interface language.
+fn measured(measure: &str, metric: Metric) -> String {
+    tf!("{measure} {}", "{} of {measure}", metric.label())
+}
+
 impl Axis {
     fn title(self, fields: &[String]) -> String {
         match self.metric {
             Metric::Count => self.metric.label().to_owned(),
-            metric => format!("{} {}", field(fields, self.measure), metric.label()),
+            metric => measured(field(fields, self.measure), metric),
         }
     }
 }
@@ -20,7 +25,7 @@ impl Axis {
 impl Spec {
     fn primary(&self, fields: &[String]) -> String {
         if !self.formula.is_empty() {
-            return format!("{} {}", self.formula, self.metric.label());
+            return measured(&self.formula, self.metric);
         }
         Axis {
             metric: self.metric,

@@ -1,8 +1,8 @@
 //! Layout and keyboard ownership for pinned tools and separate windows.
-use gpui_kit::component::scroll::ScrollbarAxis;
+use gpui_kit::component::{Side, scroll::ScrollbarAxis};
 
 use super::*;
-use crate::i18n::tr;
+use crate::{i18n::tr, shortcuts::TOOL_CONTEXT};
 
 impl Studio {
     pub(in crate::ui::studio) fn frame_size(&self, w: &Window) -> (f32, f32) {
@@ -92,7 +92,10 @@ impl Studio {
             .accessibility_label(tr("切换工具"))
             .disabled(self.busy.is_some())
             .dropdown_menu(move |mut menu, w, _| {
-                menu = menu.max_h(w.rem_size() * 24.).scrollable(true);
+                menu = menu
+                    .max_h(w.rem_size() * 24.)
+                    .scrollable(true)
+                    .check_side(Side::Right);
                 for page in Page::ALL.iter().copied().filter(|p| p.supported(&kind)) {
                     let (name, icon, _) = page.info();
                     let owner = owner.clone();
@@ -161,7 +164,7 @@ impl Studio {
             return root;
         }
         let root = root
-            .key_context("TabulaStudio")
+            .key_context(TOOL_CONTEXT)
             .on_action(cx.listener(|s, _: &CloseQueryTab, _, cx| {
                 cx.stop_propagation();
                 s.close(cx);
@@ -173,9 +176,6 @@ impl Studio {
                         && !s.writing
                     {
                         cancel.cancel();
-                    } else if s.review.is_some() && s.busy.is_none() {
-                        s.review = None;
-                        cx.notify();
                     } else {
                         w.focus(&s.focus, cx);
                     }

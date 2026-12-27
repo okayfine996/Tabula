@@ -181,7 +181,7 @@ impl Request {
             &schema.name,
             tf!(
                 "对象 · {} 个字段",
-                "Object · {} columns",
+                "Object · Columns: {}",
                 schema.columns.len()
             ),
         );

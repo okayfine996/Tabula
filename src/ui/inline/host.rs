@@ -69,12 +69,15 @@ impl LastRun {
 impl Workspace {
     /// Whether the assistant works with this connection.
     pub(in crate::ui) fn offers_ai(&self) -> bool {
-        self.active.as_ref().is_some_and(|a| a.config.kind.is_sql())
+        self.session
+            .active
+            .as_ref()
+            .is_some_and(|a| a.config.kind.is_sql())
     }
 
     /// Whether the agent works with this connection. It also reads from some engines without SQL.
     pub(in crate::ui) fn offers_agent(&self) -> bool {
-        self.active.as_ref().is_some_and(|active| {
+        self.session.active.as_ref().is_some_and(|active| {
             let commands = active.config.kind.commands();
             commands.is_none_or(|commands| commands.reading().is_some())
         })
@@ -88,7 +91,7 @@ impl Workspace {
     /// The selection of the editor, or the statement at its cursor.
     pub(in crate::ui) fn current_scope(&self, cx: &App) -> Option<Scope> {
         let editor = self.sql_tab()?.state.read(cx);
-        let kind = self.active.as_ref()?.dialect();
+        let kind = self.session.active.as_ref()?.dialect();
         Some(Scope::at(
             editor.value().to_string(),
             editor.selected_range(),
@@ -223,7 +226,7 @@ impl Workspace {
             .get(self.active_tab_index)
             .and_then(|tab| tab.grid_context.as_ref())
             .map(|grid| grid.table.clone());
-        let (Some(table), Some(active)) = (table, self.active.as_ref()) else {
+        let (Some(table), Some(active)) = (table, self.session.active.as_ref()) else {
             return;
         };
         let order = Order {
@@ -239,7 +242,8 @@ impl Workspace {
             return;
         }
         let index = self.active_tab_index;
-        let (Some(active), Some(tab)) = (self.active.clone(), self.query_tabs.get(index)) else {
+        let (Some(active), Some(tab)) = (self.session.active.clone(), self.query_tabs.get(index))
+        else {
             return;
         };
         if !self.offers_ai() {
@@ -258,7 +262,7 @@ impl Workspace {
                 namespace: active.config.catalog_namespace().to_owned(),
             },
             connection: (active.config.id.clone(), active.config.name.clone()),
-            catalog: self.objects.lock().clone(),
+            catalog: self.session.objects.lock().clone(),
             editor: editor.clone(),
             place,
         };

@@ -61,7 +61,7 @@ impl App {
         let address = self.service(scripts, cx)?;
         self.act(cx, |_, cx| {
             self.workspace.update(cx, |s, cx| {
-                let connection = s.active.as_ref().map(|a| a.config.id.clone());
+                let connection = s.session.active.as_ref().map(|a| a.config.id.clone());
                 let models = vec![testing::local("本机", &address, "model")];
                 let host = address.trim_end_matches("/v1");
                 s.settings_snapshot.ai =
@@ -121,7 +121,9 @@ async fn test_should_change_a_statement_and_undo_it_at_once(cx: &mut TestAppCont
         assert_eq!(app.sql(cx), sql);
         assert_eq!(app.cities()?, 3);
         app.workspace.read_with(cx, |s, _| {
-            assert!(!s.is_running && s.query_tabs.iter().all(|tab| last_run(tab).is_none()));
+            assert!(!s.session.is_running, "a query runs");
+            // Accepting and undoing run nothing. The sample query ran in another tab.
+            assert!(last_run(&s.query_tabs[s.active_tab_index]).is_none());
         });
         Ok(())
     })

@@ -153,20 +153,18 @@ impl Editor {
             ))
             .when(self.op.arity() > 0, |r| {
                 r.child(
-                    div().flex_1().min_w_0().child(
-                        Input::new(&self.value)
-                            .h(px(31.))
-                            .aria_label(tr("看板筛选值")),
-                    ),
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(text_field(&self.value).aria_label(tr("看板筛选值"))),
                 )
             })
             .when(self.op.arity() > 1, |r| {
                 r.child(caption(tr("至"))).child(
-                    div().flex_1().min_w_0().child(
-                        Input::new(&self.end)
-                            .h(px(31.))
-                            .aria_label(tr("看板筛选结束值")),
-                    ),
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(text_field(&self.end).aria_label(tr("看板筛选结束值"))),
                 )
             })
             .when(self.op.arity() == 0, |r| r.child(div().flex_1()))
@@ -358,7 +356,7 @@ impl Studio {
                 s.charts.controls = Controls::default();
                 s.message = Some(tf!(
                     "已保存，另有 {changed} 个页面使用了这些条件",
-                    "Saved. {changed} other pages now use these filters"
+                    "Saved. Other pages that now use these filters: {changed}"
                 ));
             },
             cx,

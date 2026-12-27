@@ -154,11 +154,8 @@ impl Studio {
         .enumerate()
         {
             bar = bar.child(
-                chip(("bulk-method", i))
+                choice_chip(("bulk-method", i), options.method == method)
                     .child(name)
-                    .when(options.method == method, |b| {
-                        b.bg(selected()).text_color(accent())
-                    })
                     .on_click(cx.listener(move |s, _, _, cx| {
                         if s.busy.is_some() {
                             return;
@@ -219,19 +216,17 @@ impl Studio {
                     .gap_2()
                     .child(caption(tr("目标表名")))
                     .child(
-                        div().flex_1().min_w_0().child(
-                            Input::new(&self.bulk.prefix)
-                                .small()
-                                .aria_label(tr("目标表前缀")),
-                        ),
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(text_field(&self.bulk.prefix).aria_label(tr("目标表前缀"))),
                     )
                     .child(caption(tr("+  原表名  +")))
                     .child(
-                        div().flex_1().min_w_0().child(
-                            Input::new(&self.bulk.suffix)
-                                .small()
-                                .aria_label(tr("目标表后缀")),
-                        ),
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(text_field(&self.bulk.suffix).aria_label(tr("目标表后缀"))),
                     ),
             );
         let mut rules = section().child(heading(I::GitMerge, tr("传输规则")));
@@ -319,8 +314,7 @@ impl Studio {
             ))
             .child(
                 footer()
-                    .child(caption(tr("预览不会修改目标库")))
-                    .child(div().flex_1())
+                    .child(footer_note(tr("预览不会修改目标库")))
                     .child(
                         tool("schedule-bulk", I::Clock, tr("加入批处理"))
                             .disabled(!ready || self.bulk.rules.delete)
@@ -364,8 +358,7 @@ impl Studio {
                 .child(self.table_picker(cx))
                 .child(
                     footer()
-                        .child(caption(tr("只选择需要传输的表")))
-                        .child(div().flex_1())
+                        .child(footer_note(tr("只选择需要传输的表")))
                         .child(
                             tool("cancel-bulk-tables", I::X, tr("取消")).on_click(cx.listener(
                                 |s, _, _, cx| {
@@ -470,13 +463,13 @@ impl Studio {
             View::Tables => {
                 let mut note = tf!(
                     "新表外键 {} · 相同 {} 行 · 保留 {} 行",
-                    "New table foreign keys {} · {} same rows · {} kept rows",
+                    "New table foreign keys {} · Same rows: {} · Kept rows: {}",
                     counts.links,
                     counts.unchanged,
                     counts.retained
                 );
                 if !batch.warnings.is_empty() {
-                    note.push_str(&tf!(" · {} 条提示", " · {} notices", batch.warnings.len()))
+                    note.push_str(&tf!(" · {} 条提示", " · Notices: {}", batch.warnings.len()))
                 }
                 let mut summary = section()
                     .child(heading(I::ListChecks, sum.clone()))
@@ -506,6 +499,7 @@ impl Studio {
                         list.child(
                             table_row()
                                 .id(("bulk-table", i))
+                                .map(pressable)
                                 .cursor_pointer()
                                 .hover(|r| r.bg(hover()))
                                 .child(cell(34., (i + 1).to_string()).text_color(muted()))

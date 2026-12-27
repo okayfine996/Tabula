@@ -6,7 +6,7 @@ use super::{
     *,
 };
 use crate::{
-    i18n::{tf, tr},
+    i18n::{by_locale, tf, tr},
     studio::mongo::{self as docs, Batch, Mutation, Profile, Write},
 };
 
@@ -327,15 +327,11 @@ impl Studio {
         let busy = self.busy.is_some();
         content.child(
             footer()
-                .child(
-                    caption(match op {
-                        Write::Delete => tr("删除后无法撤销"),
-                        Write::Replace => tr("原始文档变化时停止写入"),
-                        Write::Insert => tr("可省略 _id，自动分配"),
-                    })
-                    .truncate(),
-                )
-                .child(div().flex_1())
+                .child(footer_note(match op {
+                    Write::Delete => tr("删除后无法撤销"),
+                    Write::Replace => tr("原始文档变化时停止写入"),
+                    Write::Insert => tr("可省略 _id，自动分配"),
+                }))
                 .child(
                     tool("doc-discard", I::X, tr("取消"))
                         .disabled(busy)
@@ -505,6 +501,7 @@ impl Studio {
                 list = list.child(
                     column()
                         .id(("doc-item", i))
+                        .map(pressable)
                         .px_2()
                         .py_1()
                         .gap_1()
@@ -632,7 +629,7 @@ impl Studio {
                 0.,
                 tf!(
                     "{} 条文档 · {} 个字段路径{}",
-                    "{} documents · {} field paths{}",
+                    "Documents: {} · Field paths: {}{}",
                     p.sample,
                     p.fields.len(),
                     if p.cropped {
@@ -656,6 +653,8 @@ impl Studio {
         if let Some(op) = d.editing {
             return self.edit_document_body(op, cx);
         }
+        // The English labels do not fit a narrow page.
+        let tight = compact && by_locale(false, true);
         let mut bar = toolbar()
             .gap_1()
             .child(choice(
@@ -719,7 +718,7 @@ impl Studio {
         }
         bar = bar
             .child(
-                tool("doc-index", I::Layers, tr("设计…"))
+                compact_tool("doc-index", I::Layers, tr("设计…"), tight)
                     .tooltip(tr("管理索引、校验规则和视图"))
                     .disabled(d.name.is_empty() || self.busy.is_some())
                     .on_click(cx.listener(|s, _, w, cx| {
@@ -728,7 +727,7 @@ impl Studio {
             )
             .child(div().flex_1())
             .child(
-                action_btn("doc-new", I::Plus, tr("文档"))
+                action_btn("doc-new", I::Plus, by_locale(tr("文档"), "Document"))
                     .disabled(
                         d.name.is_empty()
                             || self.active.config.read_only

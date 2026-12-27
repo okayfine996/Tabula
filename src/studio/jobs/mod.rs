@@ -270,7 +270,7 @@ impl Action {
                 options.suffix
             ),
             Self::Generate { table, count, .. } => {
-                tf!("{table} · {count} 行", "{table} · {count} rows")
+                tf!("{table} · {count} 行", "{table} · Rows: {count}")
             }
             Self::Mask { table, copy, .. } => format!("{table} → {copy}"),
             Self::MongoExport { collection, .. } => format!("{collection} → JSONL"),

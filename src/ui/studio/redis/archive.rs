@@ -87,7 +87,7 @@ impl Studio {
                     |s, (r, path), _| {
                         s.message = Some(tf!(
                             "已保存 {} 个键 · 跳过 {} 个 · {:.1} KiB · {}",
-                            "{} keys saved · {} skipped · {:.1} KiB · {}",
+                            "Keys saved: {} · {} skipped · {:.1} KiB · {}",
                             r.keys,
                             r.skipped,
                             r.bytes as f64 / 1024.,
@@ -211,8 +211,7 @@ impl Studio {
         .enumerate()
         {
             bar = bar.child(
-                chip(("redis-file-mode", i))
-                    .when(mode == f.mode, |r| r.bg(selected()).text_color(accent()))
+                choice_chip(("redis-file-mode", i), mode == f.mode)
                     .child(name)
                     .on_click(cx.listener(move |s, _, _, cx| {
                         if s.busy.is_none() {
@@ -313,7 +312,7 @@ impl Studio {
                         0.,
                         tf!(
                             "共 {} 个键 · {} 个有过期时间 · 预览前 100 个键",
-                            "{} keys · {} with an expiry time · showing the first 100",
+                            "Keys: {} · {} with an expiry time · showing the first 100",
                             r.keys,
                             r.expiring
                         ),

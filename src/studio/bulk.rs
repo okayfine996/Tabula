@@ -529,7 +529,7 @@ impl Batch {
         let c = self.counts();
         tf!(
             "{} 张表 · 新建 {} · 新增 {} · 更新 {} · 删除 {}",
-            "{} tables · {} created · {} inserted · {} updated · {} deleted",
+            "Tables: {} · {} created · {} inserted · {} updated · {} deleted",
             self.plans.len(),
             c.creates,
             c.inserts,

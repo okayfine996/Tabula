@@ -271,7 +271,7 @@ impl Workspace {
                 self.focus_grid(w, cx);
                 *self.notice.lock() = tf!(
                     "已粘贴 {} 个单元格 · 尚未提交",
-                    "{} cells pasted · not committed yet",
+                    "Cells pasted: {} · not committed yet",
                     pasted.count
                 );
             }
@@ -295,8 +295,8 @@ impl Workspace {
             !self.has_overlay()
                 && self.editing_cell.is_none()
                 && !self.is_importing
-                && !self.is_running
-                && self.export_cancel.is_none(),
+                && !self.session.is_running
+                && self.session.export_cancel.is_none(),
             tr("请先完成当前操作")
         );
         let range = self
@@ -315,6 +315,7 @@ impl Workspace {
             result,
             schema,
             kind: &self
+                .session
                 .active
                 .as_ref()
                 .context(tr("请先连接数据库"))?

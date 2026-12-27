@@ -343,12 +343,12 @@ impl Studio {
                 .gap_3()
                 .p_4()
                 .child(heading(I::Pencil, tr("正文")))
-                .child(
+                .child(prose_area(
                     Textarea::new(body)
                         .small()
                         .h(rems(8.))
                         .aria_label(tr("图页注释正文")),
-                )
+                ))
                 .child(caption(tr(
                     "最多 2,000 个字。双击画布上的注释可查看和编辑完整内容。"
                 )))
@@ -456,7 +456,7 @@ impl Studio {
             .border_color(line())
             .child(choice(
                 "diagram-pages",
-                if compact { 132. } else { 181. },
+                if compact { 156. } else { 181. },
                 current,
                 pages,
                 cx,

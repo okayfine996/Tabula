@@ -394,7 +394,7 @@ impl Document {
             .sum();
         tf!(
             "{} 张表 · {fields} 列 · {links} 个关系",
-            "{} tables · {fields} columns · {links} relationships",
+            "Tables: {} · Columns: {fields} · Relationships: {links}",
             self.entities.len()
         )
     }

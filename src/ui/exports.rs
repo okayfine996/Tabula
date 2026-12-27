@@ -4,18 +4,28 @@ use crate::i18n::{tf, tr};
 
 impl Workspace {
     fn begin_export(&mut self) -> Option<tokio_util::sync::CancellationToken> {
-        if self.is_running || self.is_importing || self.export_cancel.is_some() {
+        if self.session.is_running || self.is_importing || self.session.export_cancel.is_some() {
             *self.notice.lock() = tr("请等待当前操作完成").into();
             return None;
         }
         let token = tokio_util::sync::CancellationToken::new();
-        self.export_progress = Arc::new(AtomicU64::new(0));
-        self.export_cancel = Some(token.clone());
+        self.session.export_progress = Arc::new(AtomicU64::new(0));
+        self.session.export_cancel = Some(token.clone());
         Some(token)
     }
 
+    /// Ends an export on the connection that it reads from, which may be parked by now.
+    fn finish_export(&mut self, progress: &Arc<AtomicU64>) {
+        if let Some(session) = self
+            .open_sessions_mut()
+            .find(|session| Arc::ptr_eq(&session.export_progress, progress))
+        {
+            session.export_cancel = None;
+        }
+    }
+
     fn watch_export_progress(&self, cx: &mut Context<Self>, label: String) {
-        let progress = self.export_progress.clone();
+        let progress = self.session.export_progress.clone();
         let notice = self.notice.clone();
         cx.spawn(async move |this, cx| {
             loop {
@@ -24,10 +34,11 @@ impl Workspace {
                     .await;
                 let keep_watching = this
                     .update(cx, |state, cx| {
-                        if !Arc::ptr_eq(&state.export_progress, &progress) {
-                            return false;
-                        }
-                        let Some(cancel) = state.export_cancel.as_ref() else {
+                        let Some(cancel) = state
+                            .open_sessions()
+                            .find(|session| Arc::ptr_eq(&session.export_progress, &progress))
+                            .and_then(|session| session.export_cancel.as_ref())
+                        else {
                             return false;
                         };
                         if cancel.is_cancelled() {
@@ -65,6 +76,7 @@ impl Workspace {
         drop(results);
         let notice = self.notice.clone();
         let kind = self
+            .session
             .active
             .as_ref()
             .map(|active| active.config.kind.clone())
@@ -84,7 +96,8 @@ impl Workspace {
             return;
         };
         let was_cancelled = cancel.clone();
-        let progress = self.export_progress.clone();
+        let progress = self.session.export_progress.clone();
+        let exported = progress.clone();
         self.watch_export_progress(
             cx,
             tf!(
@@ -153,7 +166,7 @@ impl Workspace {
                 if completed.is_some() {
                     state.last_export = completed;
                 }
-                state.export_cancel = None;
+                state.finish_export(&exported);
                 cx.notify();
             });
         })
@@ -168,7 +181,7 @@ impl Workspace {
         options: Option<export::CsvOptions>,
         cx: &mut Context<Self>,
     ) {
-        let Some(active) = self.active.clone() else {
+        let Some(active) = self.session.active.clone() else {
             return;
         };
         if matches!(format, export::StreamFormat::Sql) && !active.config.kind.is_sql() {
@@ -183,7 +196,8 @@ impl Workspace {
         self.watch_export_progress(cx, tf!("正在导出 {table}", "Exporting {table}"));
         let notice = self.notice.clone();
         let runtime = self.runtime.clone();
-        let progress = self.export_progress.clone();
+        let progress = self.session.export_progress.clone();
+        let exported = progress.clone();
         let database = active.config.catalog_namespace().to_owned();
         let kind = active.config.kind.clone();
         let query_schema = (kind.spans_schemas() && !database.is_empty()).then(|| database.clone());
@@ -321,7 +335,7 @@ impl Workspace {
                 if completed.is_some() {
                     state.last_export = completed;
                 }
-                state.export_cancel = None;
+                state.finish_export(&exported);
                 cx.notify();
             });
         })
@@ -334,7 +348,7 @@ impl Workspace {
         destination: std::path::PathBuf,
         cx: &mut Context<Self>,
     ) {
-        let Some(active) = self.active.clone() else {
+        let Some(active) = self.session.active.clone() else {
             return;
         };
         let Some(cancel) = self.begin_export() else {
@@ -352,7 +366,8 @@ impl Workspace {
             cx,
             tf!("正在导出 {table} 到 Excel", "Exporting {table} to Excel"),
         );
-        let progress = self.export_progress.clone();
+        let progress = self.session.export_progress.clone();
+        let exported = progress.clone();
         cx.spawn(async move |this, cx| {
             let result = runtime
                 .run(async move {
@@ -417,7 +432,7 @@ impl Workspace {
                 if completed.is_some() {
                     state.last_export = completed;
                 }
-                state.export_cancel = None;
+                state.finish_export(&exported);
                 cx.notify();
             });
         })
@@ -429,15 +444,15 @@ impl Workspace {
             self.warn_about_transaction(cx);
             return;
         }
-        let Some(active) = self.active.clone() else {
+        let Some(active) = self.session.active.clone() else {
             *self.notice.lock() = tr("执行脚本前请先连接数据库").into();
             return;
         };
         if active.config.read_only {
-            *self.notice.lock() = tr("只读连接无法恢复 SQL 文件").into();
+            *self.notice.lock() = tr("只读连接无法运行 SQL 文件").into();
             return;
         }
-        if self.is_running || self.is_importing || self.export_cancel.is_some() {
+        if self.session.is_running || self.is_importing || self.session.export_cancel.is_some() {
             *self.notice.lock() = tr("请等待当前操作完成").into();
             return;
         }
@@ -466,8 +481,8 @@ impl Workspace {
                             state.pending_restore_path = Some(path.clone());
                             state.pending_sql = None;
                             *notice.lock() = tf!(
-                                "文件包含高风险语句，请核对后再恢复 · {}",
-                                "The file has risky statements. Check them before you restore · {}",
+                                "文件包含高风险语句，请核对后再运行 · {}",
+                                "The file has risky statements. Check them before you run it · {}",
                                 path.display()
                             );
                         }
@@ -499,15 +514,15 @@ impl Workspace {
             self.warn_about_transaction(cx);
             return;
         }
-        let Some(active) = self.active.clone() else {
+        let Some(active) = self.session.active.clone() else {
             *self.notice.lock() = tr("执行脚本前请先连接数据库").into();
             return;
         };
         if active.config.read_only {
-            *self.notice.lock() = tr("只读连接无法恢复 SQL 文件").into();
+            *self.notice.lock() = tr("只读连接无法运行 SQL 文件").into();
             return;
         }
-        if self.is_running || self.is_importing || self.export_cancel.is_some() {
+        if self.session.is_running || self.is_importing || self.session.export_cancel.is_some() {
             *self.notice.lock() = tr("请等待当前操作完成").into();
             return;
         }
@@ -549,7 +564,7 @@ impl Workspace {
                         let count = *progress_receiver.borrow_and_update();
                         if this.update(cx, |state, cx| {
                             if !state.restore_cancel.as_ref().is_some_and(|token| token.is_cancelled()) {
-                                *notice.lock() = tf!("正在执行 {filename} · {count} 条语句", "Running {filename} · {count} statements");
+                                *notice.lock() = tf!("正在执行 {filename} · {count} 条语句", "Running {filename} · Statements: {count}");
                             }
                             cx.notify();
                         }).is_err() {
@@ -592,7 +607,7 @@ impl Workspace {
         destination: std::path::PathBuf,
         cx: &mut Context<Self>,
     ) {
-        let Some(active) = self.active.clone() else {
+        let Some(active) = self.session.active.clone() else {
             *self.notice.lock() = tr("导出前请先连接数据库").into();
             return;
         };
@@ -612,7 +627,8 @@ impl Workspace {
         let mode = self.sql_dump_mode;
         *notice.lock() = tr("正在导出数据库备份…").into();
         self.watch_export_progress(cx, tr("正在导出数据库备份").into());
-        let progress = self.export_progress.clone();
+        let progress = self.session.export_progress.clone();
+        let exported = progress.clone();
         cx.spawn(async move |this, cx| {
             let result = runtime
                 .run(async move {
@@ -637,7 +653,7 @@ impl Workspace {
                 Ok(Ok((path, tables, rows))) => {
                     *notice.lock() = tf!(
                         "已导出 {tables} 个对象、{rows} 行 · {}",
-                        "Exported {tables} objects, {rows} rows · {}",
+                        "Exported · Objects: {tables} · Rows: {rows} · {}",
                         path.file_name().unwrap_or_default().to_string_lossy()
                     );
                 }
@@ -657,7 +673,7 @@ impl Workspace {
                 if completed.is_some() {
                     state.last_export = completed;
                 }
-                state.export_cancel = None;
+                state.finish_export(&exported);
                 cx.notify();
             });
         })

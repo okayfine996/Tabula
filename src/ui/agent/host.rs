@@ -1,5 +1,8 @@
 //! How the workspace opens conversations and answers them, and their tab in the dock.
-use super::{super::studio::host::dock, *};
+use super::{
+    super::{sessions::Session, studio::host::dock},
+    *,
+};
 
 impl DockBasePanel for Agent {
     fn panel_name(&self) -> &'static str {
@@ -66,10 +69,14 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> anyhow::Result<()> {
-        let active = self.active.clone().context(tr("请先连接 SQL 数据库"))?;
+        let active = self
+            .session
+            .active
+            .clone()
+            .context(tr("请先连接 SQL 数据库"))?;
         let mut access = Access::new(
             active.config,
-            self.session_password.clone(),
+            self.session.session_password.clone(),
             self.state.clone(),
             active.driver,
         );
@@ -114,12 +121,12 @@ impl Workspace {
             Ask::OpenSettings => self.preferences(3, w, cx),
             Ask::Saved(settings) => self.keep_ai_settings(settings, cx),
             Ask::OpenSql(sql) => {
-                if self.is_at_target(agent, cx) {
+                if self.go_to_target(agent, cx) {
                     self.open_sql_copy(sql, w, cx);
                 }
             }
             Ask::OpenChart(chart) => {
-                if self.is_at_target(agent, cx) {
+                if self.go_to_target(agent, cx) {
                     self.show_chart(chart.clone(), w, cx);
                 }
             }
@@ -127,21 +134,42 @@ impl Workspace {
         cx.notify();
     }
 
+    /// The open connection to this database, in front or not.
+    pub(super) fn session_at(&self, target: &ConnectionConfig) -> Option<&Session> {
+        self.open_sessions().find(|session| {
+            let active = session.active.as_ref();
+            active.is_some_and(|active| active.config.is_same_target(target))
+        })
+    }
+
     /// Whether the workspace shows the database of this connection.
     pub(super) fn is_at(&self, target: &ConnectionConfig) -> bool {
-        self.active
+        self.session
+            .active
             .as_ref()
             .is_some_and(|active| active.config.is_same_target(target))
     }
 
-    /// Whether SQL of the conversation can open here. Otherwise the user reads where it belongs.
-    fn is_at_target(&self, agent: &Entity<Agent>, cx: &App) -> bool {
-        let target = agent.read(cx).access.config();
-        let is_here = self.is_at(target);
+    /// Brings the database of the conversation to the front, so that SQL can open there. If it is
+    /// not open, the user reads where the SQL belongs.
+    fn go_to_target(&mut self, agent: &Entity<Agent>, cx: &mut Context<Self>) -> bool {
+        let target = agent.read(cx).access.config().clone();
+        let id = self.session_at(&target).and_then(Session::id);
+        if let Some(id) = id.map(str::to_owned)
+            && !self.is_at(&target)
+        {
+            if let Some(reason) = self.switch_blocker() {
+                *self.notice.lock() = reason.into();
+                return false;
+            }
+            self.capture_active_grid_session(cx);
+            self.switch_connection(&id);
+        }
+        let is_here = self.is_at(&target);
         if !is_here {
             *self.notice.lock() = tf!(
-                "请先切换到此对话的目标：{} · {}",
-                "First switch to the target of this conversation: {} · {}",
+                "请先连接此对话的目标：{} · {}",
+                "First connect to the target of this conversation: {} · {}",
                 target.name,
                 target.target_name()
             );

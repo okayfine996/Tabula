@@ -100,7 +100,7 @@ impl Records {
                 self.error = None;
                 self.status = Some(tf!(
                     "已替换 {n} 个字段，暂存后可在表格中撤销。",
-                    "{n} fields replaced. You can undo in the table after staging."
+                    "Fields replaced: {n}. You can undo in the table after staging."
                 ));
                 self.load_fields(w, cx);
             }
@@ -157,9 +157,8 @@ impl Records {
                     ),
                 )
                 .child(
-                    chip("find-case")
+                    choice_chip("find-case", f.sensitive)
                         .child(tr("区分大小写"))
-                        .when(f.sensitive, |r| r.bg(selected()).text_color(accent()))
                         .on_click(cx.listener(|s, _, _, cx| {
                             if !s.busy {
                                 s.find.sensitive = !s.find.sensitive;
@@ -169,9 +168,8 @@ impl Records {
                         })),
                 )
                 .child(
-                    chip("find-exact")
+                    choice_chip("find-exact", f.exact)
                         .child(tr("完全匹配"))
-                        .when(f.exact, |r| r.bg(selected()).text_color(accent()))
                         .on_click(cx.listener(|s, _, _, cx| {
                             if !s.busy {
                                 s.find.exact = !s.find.exact;
@@ -181,9 +179,8 @@ impl Records {
                         })),
                 )
                 .child(
-                    chip("find-regex")
+                    choice_chip("find-regex", f.regex)
                         .child(tr("正则"))
-                        .when(f.regex, |r| r.bg(selected()).text_color(accent()))
                         .on_click(cx.listener(|s, _, _, cx| {
                             if !s.busy {
                                 s.find.regex = !s.find.regex;
@@ -290,7 +287,7 @@ impl Records {
                 .child(note(if result.truncated {
                     tr("仅显示前 10,000 项，请缩小查找范围").into()
                 } else {
-                    tf!("匹配 {count} 个字段", "{count} matching fields")
+                    tf!("匹配 {count} 个字段", "Matching fields: {count}")
                 })),
         )
         .child(div().flex_1().overflow_hidden().child(list))

@@ -118,8 +118,8 @@ impl Studio {
             move |_| async move { library(&config)?.save(saved) },
             move |s, updated, cx| {
                 s.handoff(cx, move |ws, _, cx| {
-                    let next = if group.is_none() && ws.collections.filter != old {
-                        ws.collections.filter.clone()
+                    let next = if group.is_none() && ws.session.collections.filter != old {
+                        ws.session.collections.filter.clone()
                     } else {
                         group
                     };
@@ -188,7 +188,7 @@ impl Studio {
                     div()
                         .flex_1()
                         .min_w_0()
-                        .child(Input::new(&group.name).small().aria_label(tr("分组名称"))),
+                        .child(text_field(&group.name).aria_label(tr("分组名称"))),
                 )
                 .when(group.current.is_some(), |r| {
                     r.child(
@@ -230,11 +230,7 @@ impl Studio {
         root = root.child(self.table_picker(cx));
         root.child(
             footer()
-                .child(
-                    caption(tr("仅保存本地分组，同一对象可加入多个分组。"))
-                        .flex_1()
-                        .truncate(),
-                )
+                .child(footer_note(tr("仅保存本地分组，同一对象可加入多个分组。")))
                 .child(
                     tool("groups-reload", I::RefreshCw, tr("重载"))
                         .disabled(self.busy.is_some())

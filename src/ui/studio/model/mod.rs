@@ -8,7 +8,7 @@ use dbtools::{
 use gpui_kit::component::Selectable as _;
 
 use super::*;
-use crate::i18n::{tf, tr};
+use crate::i18n::{by_locale, tf, tr};
 mod bulk;
 mod canvas;
 mod diagrams;
@@ -314,7 +314,7 @@ fn input(state: &Entity<InputState>, name: &'static str, width: f32) -> Div {
     div()
         .when(width > 0., |r| r.w(px(width)))
         .when(width <= 0., |r| r.flex_1().min_w_0())
-        .child(Input::new(state).small().aria_label(name))
+        .child(text_field(state).aria_label(name))
 }
 impl Studio {
     fn revise(
@@ -535,6 +535,8 @@ impl Studio {
                 "SQL"
             } else if compact && stage == Stage::Standards {
                 tr("设置")
+            } else if compact && stage == Stage::Links {
+                by_locale(tr(label), "Relationships")
             } else {
                 tr(label)
             };
@@ -543,7 +545,7 @@ impl Studio {
                     .small()
                     .ghost()
                     .label(title)
-                    .accessibility_label(label)
+                    .accessibility_label(tr(label))
                     .disabled(self.busy.is_some())
                     .selected(stage == m.stage)
                     .toggled(stage == m.stage)
@@ -598,8 +600,9 @@ impl Studio {
         match m.stage {
             Stage::Subset => out.child(self.table_picker(cx)).child(
                 footer()
-                    .child(caption(tr("仅读取选中表的结构，外部关联将在脚本中提示。")).truncate())
-                    .child(div().flex_1())
+                    .child(footer_note(tr(
+                        "仅读取选中表的结构，外部关联将在脚本中提示。",
+                    )))
                     .child(
                         tool("model-subset-cancel", I::X, tr("取消"))
                             .on_click(cx.listener(|s, _, _, cx| s.model_stage(Stage::Diagram, cx))),

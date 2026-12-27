@@ -178,7 +178,7 @@ th,td{padding:6px;text-align:right;border-bottom:1px solid #dce3e6;overflow-wrap
             } else {
                 tf!(
                     "{} 行参与 · 匹配 {linked} 个筛选条件",
-                    "{} rows used · {linked} filters matched",
+                    "Rows used: {} · Filters matched: {linked}",
                     graph.used
                 )
             };

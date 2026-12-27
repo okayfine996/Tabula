@@ -306,12 +306,12 @@ impl Agent {
         }
         let driver = self.owner.upgrade().and_then(|workspace| {
             let workspace = workspace.read(cx);
-            let is_here = workspace.is_at(self.access.config());
-            let active = workspace.active.as_ref().filter(|_| is_here)?;
+            let session = workspace.session_at(self.access.config())?;
+            let active = session.active.as_ref()?;
             Some(active.driver.clone())
         });
         let Some(driver) = driver else {
-            self.problem = Some(tr("请先切换到此对话的数据库，再引用其他架构中的表").to_owned());
+            self.problem = Some(tr("请先连接此对话的数据库，再引用其他架构中的表").to_owned());
             return;
         };
         let elsewhere = &mut self.mentions.elsewhere;

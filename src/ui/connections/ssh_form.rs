@@ -5,7 +5,7 @@ use crate::{
         ai::AgentRules,
         ssh::{SshAuth, SshTunnelConfig},
     },
-    i18n::{tf, tr},
+    i18n::{by_locale, tf, tr},
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -127,10 +127,9 @@ impl SshForm {
             row()
                 .gap_2()
                 .child(
-                    chip("ssh-enabled")
+                    choice_chip("ssh-enabled", enabled)
                         .border_1()
                         .border_color(line())
-                        .when(enabled, |chip| chip.bg(selected()).text_color(accent()))
                         .child(glyph(if enabled { I::SquareCheck } else { I::Square }, 15.))
                         .child(tr("启用 SSH 隧道"))
                         .on_click(cx.listener(|s, _, w, cx| {
@@ -192,10 +191,9 @@ impl SshForm {
                     .into_iter()
                     .enumerate()
                     .map(|(ix, (mode, label))| {
-                        chip(("ssh-auth", ix))
+                        choice_chip(("ssh-auth", ix), auth == mode)
                             .border_1()
                             .border_color(line())
-                            .when(auth == mode, |b| b.bg(selected()).text_color(accent()))
                             .child(label)
                             .on_click(cx.listener(move |s, _, w, cx| {
                                 if s.ssh_form.auth != mode {
@@ -289,25 +287,34 @@ impl Workspace {
             .border_color(line())
             .children(
                 [
-                    (ConnectionPage::General, tr("常规"), false),
-                    (ConnectionPage::Ssh, tr("SSH 隧道"), self.ssh_form.enabled),
+                    (ConnectionPage::General, I::Database, tr("常规"), false),
+                    (
+                        ConnectionPage::Ssh,
+                        I::Network,
+                        by_locale(tr("SSH 隧道"), "SSH"),
+                        self.ssh_form.enabled,
+                    ),
                     (
                         ConnectionPage::Tls,
+                        I::ShieldCheck,
                         "SSL / TLS",
                         matches!(self.connection_ssl_mode, 1..=3 | 5),
                     ),
                     (
                         ConnectionPage::Tunnel,
+                        I::Globe,
                         tr("隧道与代理"),
                         self.tunnel_form.has_transport(),
                     ),
                     (
                         ConnectionPage::Advanced,
+                        I::SlidersHorizontal,
                         tr("高级"),
                         self.tunnel_form.has_custom_color(cx),
                     ),
                     (
                         ConnectionPage::Agent,
+                        I::Bot,
                         tr("Agent 权限"),
                         self.agent_production || self.agent_rules != AgentRules::default(),
                     ),
@@ -319,14 +326,14 @@ impl Workspace {
                     ConnectionPage::Agent => relational,
                     _ => network,
                 })
-                .map(|(ix, (page, label, on))| {
+                .map(|(ix, (page, icon, label, on))| {
                     let active = page == self.connection_page;
-                    chip(("connection-page", ix))
+                    choice_chip(("connection-page", ix), active)
                         .test_support()
                         .role(Role::Tab)
                         .aria_label(label)
                         .aria_selected(active)
-                        .when(active, |chip| chip.bg(selected()).text_color(accent()))
+                        .child(glyph(icon, 15.))
                         .child(label)
                         .when(on, |chip| {
                             chip.child(dot(

@@ -45,7 +45,7 @@ impl Workspace {
             uri.set_password(Some(&password.replace('%', "%25")))
                 .map_err(|_| anyhow::anyhow!(tr("密码无效")))?;
         }
-        let schema = value(&self.fields.connection_host, cx);
+        let schema = value(&self.fields.connection_schema, cx);
         if !schema.trim().is_empty() {
             uri.query_pairs_mut().append_pair("schema", schema.trim());
         }
@@ -72,17 +72,12 @@ impl Workspace {
                 for (name, driver) in &choices {
                     let dsn = name.clone();
                     menu = menu.item(
-                        item(
-                            &owner,
-                            format!("{name}  ·  {driver}"),
-                            I::Plug,
-                            move |s, w, cx| {
-                                let field = s.fields.connection_database.clone();
-                                field.update(cx, |f, cx| f.set_value(dsn.clone(), w, cx));
-                                s.overlay_feedback = None;
-                                cx.notify();
-                            },
-                        )
+                        option_item(&owner, format!("{name}  ·  {driver}"), move |s, w, cx| {
+                            let field = s.fields.connection_database.clone();
+                            field.update(cx, |f, cx| f.set_value(dsn.clone(), w, cx));
+                            s.overlay_feedback = None;
+                            cx.notify();
+                        })
                         .checked(name == &active),
                     );
                 }
@@ -100,7 +95,7 @@ impl Workspace {
                     ))
                     .child(div().w(px(151.)).child(field(
                         tr("默认 Schema（可选）"),
-                        &self.fields.connection_host,
+                        &self.fields.connection_schema,
                     )))
                     .child(picker)
                     .child(

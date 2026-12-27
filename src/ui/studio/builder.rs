@@ -302,7 +302,7 @@ impl Studio {
                         },
                     ))
                     .child(div().flex_1().min_w_0().when(cond.op.needs_value(), |r| {
-                        r.child(Input::new(input).small().aria_label(tr("筛选条件值")))
+                        r.child(text_field(input).aria_label(tr("筛选条件值")))
                     }))
                     .when(
                         cond.op.needs_value()
@@ -655,10 +655,14 @@ impl Studio {
             .child(scroll_body(
                 column().px_4().pb_4().gap_1().child(match sql {
                     Ok(text) => div()
-                        .font_family(mono_font())
-                        .text_color(subtext())
-                        .text_size(px(12.))
-                        .child(text),
+                        .text_color(ink())
+                        .text_size(px(13.))
+                        .line_height(relative(1.55))
+                        .child(SqlText::new(
+                            "built-sql",
+                            crate::sql_highlighting::language_for(self.kind()),
+                            text,
+                        )),
                     Err(e) => div().text_color(warning()).child(e.to_string()),
                 }),
             ));
@@ -689,15 +693,15 @@ impl Studio {
                     )
                     .when(view, |r| {
                         r.child(
-                            div().w(px(194.)).child(
-                                Input::new(&builder.name).small().aria_label(tr("视图名称")),
-                            ),
+                            div()
+                                .w(px(194.))
+                                .child(text_field(&builder.name).aria_label(tr("视图名称"))),
                         )
                     })
                     .child(div().flex_1())
                     .child(caption(tf!(
                         "{} 张表 · {} 个输出字段",
-                        "{} tables · {} output columns",
+                        "Tables: {} · Output columns: {}",
                         q.tables.len(),
                         q.fields.len() + q.metrics.len()
                     )))
@@ -731,12 +735,11 @@ impl Studio {
             )
             .child(
                 footer()
-                    .child(caption(if view {
+                    .child(footer_note(if view {
                         tr("先在编辑器核对视图定义，再执行。")
                     } else {
                         tr("执行后保留生成的 SQL。")
                     }))
-                    .child(div().flex_1())
                     .child(
                         tool("send-sql", I::SquareTerminal, tr("打开到编辑器"))
                             .disabled(disabled)

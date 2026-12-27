@@ -107,6 +107,10 @@ impl Debugger {
         }
         self.plan.as_ref().and_then(|p| p.issue.clone())
     }
+    /// Closes the confirmation of a call, or else the expression field.
+    fn step_back(&mut self) -> bool {
+        self.confirmation.take().is_some() || self.edit.take().is_some()
+    }
     fn completed(&mut self) {
         self.control = None;
         self.stop = None;
@@ -367,6 +371,17 @@ impl Studio {
         cx.notify();
     }
 
+    /// Leaves the confirmation of a call or the expression field, and keeps the rest of the setup.
+    pub(super) fn dismiss_debug_step(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.debugger.step_back() {
+            return false;
+        }
+        self.error = None;
+        w.focus(&self.focus, cx);
+        cx.notify();
+        true
+    }
+
     fn debug_apply(&mut self, cx: &mut Context<Self>) {
         let d = &mut self.debugger;
         let (Some(edit), Some(input)) = (d.edit.clone(), &d.expression) else {
@@ -444,5 +459,25 @@ impl Studio {
             | Command::Assign { .. } => (),
         }
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Debugger, Edit};
+
+    #[test]
+    fn test_should_leave_only_the_expression_field_and_keep_the_setup() {
+        let mut debugger = Debugger {
+            edit: Some(Edit::Condition(3)),
+            breaks: [3].into(),
+            watches: vec!["amount * 2".into()],
+            ..Debugger::default()
+        };
+        assert!(debugger.step_back());
+        assert_eq!(debugger.edit, None);
+        assert_eq!(debugger.watches, ["amount * 2"]);
+        assert!(debugger.breaks.contains(&3));
+        assert!(!debugger.step_back(), "nothing is left to close");
     }
 }

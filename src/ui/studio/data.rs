@@ -1,7 +1,7 @@
 use dbtools::{Sample, Source, charts::Origin};
 
 use super::*;
-use crate::i18n::{tf, tr};
+use crate::i18n::{by_locale, tf, tr};
 
 #[derive(Clone, Default)]
 pub(super) struct Picker {
@@ -122,7 +122,8 @@ impl Picker {
                 } else if compact {
                     162.
                 } else {
-                    218.
+                    // English labels leave the row less room.
+                    by_locale(218., 184.)
                 },
                 title,
                 options,

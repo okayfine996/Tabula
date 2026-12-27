@@ -14,7 +14,13 @@ use gpui_kit::{
 use serde_json::json;
 use tokio::sync::oneshot;
 
-use super::{super::agent::Agent, App, ai_settings::shows, inline::FIXED, with_cities};
+use super::{
+    super::agent::{Agent, Ask},
+    App,
+    ai_settings::shows,
+    inline::FIXED,
+    with_cities,
+};
 use crate::{
     ai::{
         external::Kind,
@@ -55,14 +61,14 @@ impl App {
     ) -> anyhow::Result<()> {
         let address = self.service(scripts, cx)?;
         let id = self.workspace.read_with(cx, |s, _| {
-            let active = s.active.as_ref();
+            let active = s.session.active.as_ref();
             active.map(|a| a.config.id.clone()).unwrap_or_default()
         });
         let models = models(&address, &id, environment)?;
         self.act(cx, |_, cx| {
             self.workspace.update(cx, |s, cx| {
                 let saved = s.configs.iter_mut().filter(|config| config.id == id);
-                let active = s.active.as_mut().map(|active| &mut active.config);
+                let active = s.session.active.as_mut().map(|active| &mut active.config);
                 for config in saved.chain(active) {
                     config.environment = environment.to_owned();
                 }
@@ -147,7 +153,7 @@ async fn test_should_answer_about_its_own_connection(cx: &mut TestAppContext) {
             assert_eq!(s.connection().sqlite_path.as_deref(), path.to_str());
         });
         app.workspace.read_with(cx, |s, _| {
-            assert!(s.active.as_ref().is_some_and(|a| a.config.is_demo));
+            assert!(s.session.active.as_ref().is_some_and(|a| a.config.is_demo));
         });
         Ok(())
     })
@@ -334,7 +340,7 @@ async fn test_should_take_a_level_back_when_the_connection_is_protected(cx: &mut
         })?;
         app.act(cx, |_, cx| {
             app.workspace.update(cx, |s, cx| {
-                let active = s.active.as_mut().map(|active| &mut active.config);
+                let active = s.session.active.as_mut().map(|active| &mut active.config);
                 for config in s.configs.iter_mut().chain(active) {
                     config.environment = "生产".to_owned();
                 }
@@ -355,7 +361,7 @@ async fn test_should_take_a_level_back_when_the_connection_is_protected(cx: &mut
 async fn test_should_save_when_the_agent_has_to_ask(cx: &mut TestAppContext) {
     with_cities(cx, |app, cx| {
         let id = app.workspace.read_with(cx, |s, _| {
-            let active = s.active.as_ref();
+            let active = s.session.active.as_ref();
             active.map(|a| a.config.id.clone()).unwrap_or_default()
         });
         app.act(cx, |w, cx| {
@@ -469,7 +475,11 @@ async fn test_should_allow_writes_to_production_in_the_connection(cx: &mut TestA
     with_cities(cx, |app, cx| {
         app.agent_answers(Vec::new(), "生产", cx, agreed)?;
         let config = app.workspace.read_with(cx, |s, _| {
-            let id = s.active.as_ref().map(|active| active.config.id.clone());
+            let id = s
+                .session
+                .active
+                .as_ref()
+                .map(|active| active.config.id.clone());
             s.configs
                 .iter()
                 .find(|config| Some(&config.id) == id.as_ref())
@@ -605,7 +615,7 @@ async fn test_should_point_at_a_table_in_another_schema(cx: &mut TestAppContext)
     with_cities(cx, |app, cx| {
         app.agent_answers(vec![answer(&["好。"])], "dev", cx, agreed)?;
         app.workspace
-            .update(cx, |s, _| s.schemas = vec!["archive".into()]);
+            .update(cx, |s, _| s.session.schemas = vec!["archive".into()]);
         app.keys(&["secondary-shift-a"], cx)?;
         app.act(cx, |w, cx| w.input("看 @arch", cx))?;
         app.wait_for("archive · 架构", cx)?;
@@ -1049,6 +1059,48 @@ async fn test_should_load_a_plugin_again_after_it_never_ended(cx: &mut TestAppCo
         app.click("agent-allow", cx)?;
         app.wait_for("好了。", cx)?;
         app.wait_for("插件“Echo”：echo · 完成", cx)
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn test_should_open_sql_on_the_connection_of_the_conversation(cx: &mut TestAppContext) {
+    with_cities(cx, |app, cx| {
+        app.agent_answers(vec![answer(&["好了。"])], "local", cx, agreed)?;
+        app.ask_agent("你好", cx)?;
+        app.wait_for("好了。", cx)?;
+        let agent = app.agent(cx)?;
+        let open = |sql: &'static str, cx: &mut TestAppContext| {
+            app.act(cx, |_, cx| {
+                agent.update(cx, |_, cx| cx.emit(Ask::OpenSql(sql.into())));
+            })
+        };
+        // Another connection with a table of the same name is in front.
+        app.add_archive(cx)?;
+        open("SELECT name FROM city", cx)?;
+        app.wait_for_front("shop.db", cx)?;
+        assert_eq!(app.sql(cx), "SELECT name FROM city");
+        app.click("dock-sql-run-current", cx)?;
+        app.wait("the rows of the shop", cx, |_, cx| {
+            let workspace = app.workspace.read(cx);
+            let results = workspace.results.lock();
+            results.first().is_some_and(|result| result.rows.len() == 3)
+        })?;
+
+        // Without its connection, the SQL does not open on the other one.
+        app.act(cx, |_, cx| {
+            app.workspace.update(cx, |s, cx| {
+                let id = s.session.active.as_ref().map(|a| a.config.id.clone());
+                assert!(s.disconnect(&id.unwrap_or_default(), cx));
+            });
+        })?;
+        app.click_connection("archive.db", cx)?;
+        app.wait_for_front("archive.db", cx)?;
+        let before = app.sql(cx);
+        open("DELETE FROM city", cx)?;
+        assert_eq!(app.sql(cx), before);
+        assert!(app.notice(cx).contains("请先连接此对话的目标"));
+        Ok(())
     })
     .await;
 }
