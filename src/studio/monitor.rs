@@ -110,6 +110,14 @@ impl Report {
         self.fields = pick(&self.fields);
         self
     }
+    /// Leaves out the rows whose value in a column is the request that made this report.
+    pub(crate) fn without_own(mut self, field: &str, own: impl Fn(&str) -> bool) -> Self {
+        if let Some(column) = self.fields.iter().position(|name| name == field) {
+            self.rows
+                .retain(|row| !row.get(column).is_some_and(|value| own(value)));
+        }
+        self
+    }
     pub fn from_set(result: QueryResultSet, started: Instant) -> Self {
         let fields = result.columns.iter().map(|c| c.name.clone()).collect();
         let rows = result
@@ -195,6 +203,17 @@ mod tests {
     fn session(row: &[&str]) -> Report {
         let row = row.iter().map(|s| (*s).to_owned()).collect();
         Report::new(vec![], vec![row], Instant::now())
+    }
+
+    #[test]
+    fn test_should_leave_out_the_request_of_the_report() {
+        let rows = ["SELECT 1", "SELECT 2 FORMAT JSON"].map(|sql| vec![sql.to_owned()]);
+        let report = Report::new(vec!["query".into()], rows.to_vec(), Instant::now());
+        let others = report
+            .clone()
+            .without_own("query", |sql| sql.starts_with("SELECT 2"));
+        assert_eq!(others.rows, [["SELECT 1"]]);
+        assert_eq!(report.without_own("other", |_| true).rows.len(), 2);
     }
 
     #[test]

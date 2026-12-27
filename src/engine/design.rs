@@ -18,6 +18,9 @@ pub struct DesignRules {
     pub default_first: bool,
     /// The comment is part of the column definition.
     pub inline_comments: bool,
+    /// What the designer can set for a new table and for one that exists.
+    pub new_table_options: &'static [TableOption],
+    pub table_options: &'static [TableOption],
     /// Expressions that are accepted as a default next to the standard ones.
     pub time_defaults: &'static [&'static str],
     pub add_column: &'static str,
@@ -51,6 +54,22 @@ pub struct DesignRules {
     /// Suggestions for the type of a column, the usual text type first.
     pub text_type: &'static str,
     pub types: &'static [&'static str],
+}
+
+/// An option of a table, with the example that the designer shows for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TableOption {
+    Comment,
+    Engine(&'static str),
+    Charset(&'static str),
+    Collation(&'static str),
+}
+
+impl DesignRules {
+    /// Whether a comment of a column is written, in its definition or on its own.
+    pub fn comments_columns(&self) -> bool {
+        self.inline_comments || self.table_options.contains(&TableOption::Comment)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -170,6 +189,11 @@ pub trait TableDesign: Send + Sync {
         String::new()
     }
 
+    /// What to know before leaving the options of a new table empty.
+    fn options_note(&self) -> Option<&'static str> {
+        None
+    }
+
     /// Changes the options of a table. A comment that is a statement of its own is not included.
     fn change_options(&self, _table: &str, _options: &TableOptions) -> Option<String> {
         None
@@ -196,6 +220,11 @@ pub trait TableDesign: Send + Sync {
         _schema: &TableSchema,
     ) -> Option<Result<String>> {
         None
+    }
+
+    /// Whether [`TableDesign::duplicate`] keeps the primary key, the indexes and the defaults.
+    fn copies_keys(&self) -> bool {
+        false
     }
 
     /// Copies a table, with its rows or without.

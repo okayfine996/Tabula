@@ -4,7 +4,7 @@ use dbtools::charts::{
 };
 
 use super::*;
-use crate::i18n::{by_locale, tf, tr};
+use crate::i18n::{tf, tr};
 
 pub(super) fn library(config: &ConnectionConfig) -> anyhow::Result<Library> {
     Library::scoped("dashboards.json", config)
@@ -95,6 +95,7 @@ impl Studio {
                 s.charts.board = Some(board);
                 s.charts.adding = false;
                 s.page = Page::Dashboard;
+                s.reveal_in_navigation();
             },
             cx,
         )
@@ -169,17 +170,20 @@ impl Studio {
                 },
             ))
             .child(
-                div().flex_1().child(
+                div().flex_1().min_w_0().child(
                     text_field(&c.page_name)
                         .disabled(busy)
                         .aria_label(tr("输入新页面名，留空加入左侧看板")),
                 ),
             )
-            .child(caption(if compact {
-                tr("本地保存分组与指标")
-            } else {
-                tr("填写名称新建页面，分组与指标将保存在本机")
-            }))
+            // A narrow pane leaves the room to the name.
+            .when(!self.narrow_pane(), |r| {
+                r.child(caption(if compact {
+                    tr("本地保存分组与指标")
+                } else {
+                    tr("填写名称新建页面，分组与指标将保存在本机")
+                }))
+            })
             .child(
                 action_btn("pin-commit", I::Save, tr("保存"))
                     .disabled(busy || c.board.is_none() || c.edited)
@@ -493,7 +497,7 @@ impl Studio {
                 .map_or_else(|| tr("查询快照").to_owned(), |o| o.label().to_owned()),
             g.used,
             if linked > 0 {
-                tf!(" · 已筛选 {linked} 项", " · {linked} filters applied")
+                tf!(" · 已筛选 {linked} 项", " · filters applied: {linked}")
             } else {
                 String::new()
             },
@@ -520,6 +524,7 @@ impl Studio {
             .child(caption(desc).truncate())
             .child(
                 row()
+                    .flex_grow(1.)
                     .justify_center()
                     .w_full()
                     .flex_shrink_0()
@@ -569,6 +574,7 @@ impl Studio {
         };
         self.charts.leave_dashboard();
         self.page = Page::Charts;
+        self.reveal_in_navigation();
         let c = &mut self.charts;
         c.picker = picker;
         c.query = None;
@@ -603,6 +609,7 @@ impl Studio {
     pub(in crate::ui::studio) fn dashboard_body(
         &self,
         compact: bool,
+        tight: bool,
         height: f32,
         cx: &Context<Self>,
     ) -> Div {
@@ -621,13 +628,29 @@ impl Studio {
             .map(|b| &b.data.pages)
             .filter(|p| !p.is_empty())
         else {
-            return root
-                .child(toolbar().child(add).child(div().flex_1()).child(reload))
-                .child(blank(
+            return root.child(
+                blank(
                     I::LayoutGrid,
                     tr("将常用图表放在一起"),
                     tr("在图表分析中选择数据源，点击「加入看板」保存到本机。"),
-                ));
+                )
+                .child(
+                    row()
+                        .gap_2()
+                        .child(
+                            action_btn("new-chart", I::Plus, tr("添加图表"))
+                                .disabled(busy)
+                                .on_click(
+                                    cx.listener(|s, _, w, cx| s.change_page(Page::Charts, w, cx)),
+                                ),
+                        )
+                        .child(
+                            tool("reload-board", I::FolderOpen, tr("重新载入本地看板"))
+                                .disabled(busy)
+                                .on_click(cx.listener(|s, _, _, cx| s.load_dashboard(cx))),
+                        ),
+                ),
+            );
         };
         let Some(page) = c.current_page() else {
             return root.child(reload);
@@ -644,17 +667,25 @@ impl Studio {
             }
         };
         let intervals = [0, 15, 30, 60, 120, 300];
-        // The English labels do not fit a narrow page, so two commands keep only their icon.
-        let tight = compact && !c.presenting && by_locale(false, true);
+        // Two commands keep only their icon when their labels do not fit.
+        let narrow = self.narrow_pane();
+        let tight = (tight || narrow) && (narrow || !c.presenting);
         let present = cx.listener(|s: &mut Studio, _: &ClickEvent, _, cx| {
             s.charts.presenting = !s.charts.presenting;
             s.charts.deleting = None;
             cx.notify()
         });
-        let head = toolbar()
+        // Beside a query the commands take a second line instead of leaving the pane.
+        let head = wrapping_toolbar()
             .child(choice(
                 "board-choice",
-                if compact { 134. } else { 175. },
+                if compact {
+                    134.
+                } else if tight {
+                    150.
+                } else {
+                    175.
+                },
                 page.name.clone(),
                 pages.iter().map(|p| p.name.clone()).collect(),
                 cx,
@@ -675,10 +706,12 @@ impl Studio {
             })
             .when(live > 0, |r| {
                 r.child(
-                    compact_tool("board-filter", I::ListFilter, tr("筛选"), tight)
-                        .disabled(busy)
-                        .when(c.editing_controls(), |b| b.text_color(accent()))
-                        .on_click(cx.listener(|s, _, w, cx| s.edit_filter(None, w, cx))),
+                    switched(
+                        compact_tool("board-filter", I::ListFilter, tr("筛选"), tight),
+                        c.editing_controls(),
+                    )
+                    .disabled(busy)
+                    .on_click(cx.listener(|s, _, w, cx| s.edit_filter(None, w, cx))),
                 )
                 .when(!c.presenting, |r| {
                     r.child(self.slicer_menu(page, compact, cx))
@@ -723,7 +756,12 @@ impl Studio {
                 r.child(reload).child(Output::Dashboard.menu(self, cx))
             })
             .child(if tight {
-                icon_btn("board-present", I::Play, tr("演示"))
+                let (icon, label) = if c.presenting {
+                    (I::Minimize2, tr("退出演示"))
+                } else {
+                    (I::Play, tr("演示"))
+                };
+                switched(icon_btn("board-present", icon, label), c.presenting)
                     .on_click(present)
                     .into_any_element()
             } else {
@@ -753,13 +791,14 @@ impl Studio {
             space -= 42.;
         }
         if !page.slicers.is_empty() {
-            space -= 14. + page.slicers.len() as f32 * 37.;
+            space -= 14. + page.slicers.len() as f32 * if narrow { 65. } else { 37. };
         }
         if !page.note.is_empty() && c.zoom.is_none() {
             space -= 30. + 23. * page.note.blocks.len() as f32;
         }
-        let plot_height =
-            (c.zoom.is_some() || compact || cards == 1).then_some(space.clamp(160., 382.));
+        // The page scrolls, so a chart keeps enough height for its value labels.
+        let plot_height = (c.zoom.is_some() || compact || cards == 1)
+            .then_some(space.clamp(plot::LEAST_HEIGHT, 382.));
         let mut content = column().p_3().gap_3().bg(panel());
         if !page.note.is_empty() && c.zoom.is_none() {
             content = content.child(note::render(&page.note));
@@ -778,12 +817,19 @@ impl Studio {
         } else {
             let cols = if compact || cards < 2 { 1 } else { 2 };
             for (n, group) in page.charts.chunks(cols).enumerate() {
-                let mut row = row().flex_shrink_0().w_full().gap_3();
+                let mut row = row().items_stretch().flex_shrink_0().w_full().gap_3();
                 for (j, g) in group.iter().enumerate() {
                     row = row.child(self.board_card(n * cols + j, g, cards, plot_height, cx));
                 }
                 if group.len() < cols {
-                    row = row.child(div().flex_1());
+                    // The padding and border of a card count toward its share of the row.
+                    row = row.child(
+                        div()
+                            .flex_1()
+                            .p_3()
+                            .border_1()
+                            .border_color(transparent_black()),
+                    );
                 }
                 content = content.child(row);
             }
@@ -797,17 +843,21 @@ impl Studio {
                         .h(px(38.))
                         .child(footer_note(tf!(
                             "{} 页 · 本页 {live} 幅实时图表 · {} 幅快照",
-                            "Pages: {} · live charts on this page: {live} · snapshots: {}",
+                            "Pages: {} · live charts: {live} · snapshots: {}",
                             pages.len(),
                             cards - live
                         )))
-                        .child(caption(if c.controls.preview.is_some() {
-                            tr("预览尚未保存")
-                        } else if c.interval > 0 {
-                            tr("自动刷新仅在本页生效")
-                        } else {
-                            tr("快照保留保存时的数据")
-                        })),
+                        .children(
+                            if c.controls.preview.is_some() {
+                                Some(tr("预览尚未保存"))
+                            } else if c.interval > 0 {
+                                Some(tr("自动刷新仅在本页生效"))
+                            } else {
+                                // The counts need the whole line of a narrow pane.
+                                (!narrow).then(|| tr("快照保留保存时的数据"))
+                            }
+                            .map(caption),
+                        ),
                 )
             })
     }

@@ -209,30 +209,38 @@ impl Studio {
                     ),
             );
         }
-        let mut left = column()
-            .w(px(if compact { 266. } else { 318. }))
-            .flex_shrink_0()
-            .h_full()
-            .border_r_1()
-            .border_color(line())
-            .child(table_header().child(cell(
-                0.,
-                tf!("执行顺序 · {n} 个阶段", "Execution order · stages: {n}"),
-            )));
+        let mut left =
+            self.list_pane(if compact { 266. } else { 318. })
+                .child(table_header().child(cell(
+                    0.,
+                    tf!("执行顺序 · {n} 个阶段", "Execution order · stages: {n}"),
+                )));
         left = left.child(if n == 0 {
-            blank(I::Layers, tr("管道为空"), tr("在右侧配置并添加第一个阶段"))
+            blank(
+                I::Layers,
+                tr("管道为空"),
+                if self.narrow_pane() {
+                    tr("在下方配置并添加第一个阶段")
+                } else {
+                    tr("在右侧配置并添加第一个阶段")
+                },
+            )
         } else {
             scroll_body(stages)
         });
         let right = column()
             .flex_1()
             .min_w_0()
-            .h_full()
+            .min_h_0()
             .child(
                 toolbar()
                     .child(choice(
                         "stage-type",
-                        if compact { 192. } else { 238. },
+                        match (self.half_width(), compact) {
+                            (true, _) => 150.,
+                            (_, true) => 192.,
+                            _ => 238.,
+                        },
                         format!("{} · {}", STAGES[m.stage].0, tr(STAGES[m.stage].1)),
                         STAGES
                             .iter()
@@ -256,7 +264,7 @@ impl Studio {
                         )
                     })
                     .child(
-                        tool(
+                        compact_tool(
                             "append-stage",
                             if m.edited.is_some() { I::Save } else { I::Plus },
                             if m.edited.is_some() {
@@ -264,6 +272,7 @@ impl Studio {
                             } else {
                                 tr("添加阶段")
                             },
+                            self.half_width(),
                         )
                         .on_click(cx.listener(|s, _, w, cx| {
                             s.error = s.mongo.commit_stage(w, cx).err().map(|e| error_text(&e));
@@ -284,12 +293,6 @@ impl Studio {
                 ),
             )
             .child(table_header().child(cell(0., tr("输入阶段参数 · 点击添加或更新后生效"))));
-        div()
-            .flex()
-            .flex_row()
-            .flex_1()
-            .min_h_0()
-            .child(left)
-            .child(right)
+        self.split_panes().child(left).child(right)
     }
 }

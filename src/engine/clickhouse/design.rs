@@ -10,7 +10,7 @@ use crate::{
     },
     engine::{
         ColumnTarget, DesignRules, DropIndex, ForeignKeyActions, ForeignKeyRules, TableDesign,
-        Wanted,
+        TableOption, Wanted,
     },
     i18n::tr,
 };
@@ -22,6 +22,8 @@ static RULES: DesignRules = DesignRules {
     identity: None,
     default_first: false,
     inline_comments: true,
+    new_table_options: &[TableOption::Engine("MergeTree ORDER BY id")],
+    table_options: &[],
     time_defaults: &[],
     add_column: "ADD COLUMN",
     drop_foreign_key: "DROP CONSTRAINT",
@@ -91,9 +93,40 @@ impl TableDesign for Design {
         let engine = options
             .engine
             .as_deref()
-            .filter(|name| !name.trim().is_empty())
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
             .unwrap_or("MergeTree");
-        format!(" ENGINE = {engine} ORDER BY tuple()")
+        let words = engine
+            .to_ascii_uppercase()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        // Only this family sorts its rows, and it refuses a table without a sorting key.
+        let unsorted = words.contains("MERGETREE")
+            && !words.contains("ORDER BY")
+            && !words.contains("PRIMARY KEY");
+        let key = if unsorted { " ORDER BY tuple()" } else { "" };
+        format!(" ENGINE = {engine}{key}")
+    }
+
+    fn options_note(&self) -> Option<&'static str> {
+        Some(tr("留空时使用没有排序键的 \
+                 MergeTree，数据多了查询会变慢，建好后也不易更改。\
+                 排序键可以写在引擎后面，例如 MergeTree ORDER BY id。"))
+    }
+
+    fn copies_keys(&self) -> bool {
+        true
+    }
+
+    /// `AS SELECT` would leave out the engine and the sorting key, and the server refuses that.
+    fn duplicate(&self, source: &str, target: &str, with_data: bool) -> String {
+        let create = format!("CREATE TABLE {target} AS {source};");
+        if with_data {
+            format!("{create}\nINSERT INTO {target} SELECT * FROM {source};")
+        } else {
+            create
+        }
     }
 
     fn conform(
@@ -102,5 +135,46 @@ impl TableDesign for Design {
         _wanted: &mut Wanted<'_>,
     ) -> Result<Option<String>> {
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_should_add_a_sorting_key_only_where_one_is_missing() {
+        for (engine, expected) in [
+            (None, " ENGINE = MergeTree ORDER BY tuple()"),
+            (Some("  "), " ENGINE = MergeTree ORDER BY tuple()"),
+            (
+                Some("SummingMergeTree"),
+                " ENGINE = SummingMergeTree ORDER BY tuple()",
+            ),
+            (
+                Some("MergeTree order  by id"),
+                " ENGINE = MergeTree order  by id",
+            ),
+            (
+                Some("ReplacingMergeTree PRIMARY KEY id"),
+                " ENGINE = ReplacingMergeTree PRIMARY KEY id",
+            ),
+            (Some("Memory"), " ENGINE = Memory"),
+        ] {
+            let options = TableOptions {
+                engine: engine.map(str::to_owned),
+                ..TableOptions::default()
+            };
+            assert_eq!(Design.table_clause(&options), expected);
+        }
+    }
+
+    #[test]
+    fn test_should_keep_the_engine_in_a_copy() {
+        assert_eq!(Design.duplicate("a", "b", false), "CREATE TABLE b AS a;");
+        assert_eq!(
+            Design.duplicate("a", "b", true),
+            "CREATE TABLE b AS a;\nINSERT INTO b SELECT * FROM a;"
+        );
     }
 }

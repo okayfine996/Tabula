@@ -31,7 +31,7 @@ impl Studio {
                 .child(div().flex_1())
                 .child(choice(
                     "mongo-and",
-                    130.,
+                    by_locale(130., 174.),
                     if q.any {
                         tr("满足任一条件")
                     } else {
@@ -75,11 +75,14 @@ impl Studio {
             );
         }
         let arg = value(&m.path, cx);
+        // Both inputs have to show what is typed, so in a narrow pane the value goes below.
+        let input_width = if self.narrow_pane() { 150. } else { 0. };
         conditions = conditions
             .child(
                 row()
                     .gap_2()
-                    .child(field(&m.path, tr("字段路径"), 0.))
+                    .when(self.narrow_pane(), |line| line.flex_wrap())
+                    .child(field(&m.path, tr("字段路径"), 0.).min_w(px(input_width)))
                     .child(choice(
                         "mongo-operator",
                         if compact { 101. } else { 118. },
@@ -104,7 +107,7 @@ impl Studio {
                         cx,
                         |s, i, _, _| s.mongo.text = i == 0,
                     ))
-                    .child(field(&m.arg, tr("比较值"), 0.))
+                    .child(field(&m.arg, tr("比较值"), 0.).min_w(px(input_width)))
                     .child(
                         tool("add-condition", I::Plus, tr("添加"))
                             .disabled(arg.trim().is_empty())

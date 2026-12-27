@@ -30,6 +30,30 @@ fn hint(action: FieldAction) -> &'static str {
     }
 }
 
+/// What the input shows when a change of a column starts.
+fn initial_value(action: FieldAction, column: &TableColumn) -> &str {
+    match action {
+        FieldAction::Rename => &column.name,
+        FieldAction::Type => &column.data_type,
+        FieldAction::Comment => column.comment.as_deref().unwrap_or_default(),
+        FieldAction::RequireValue
+        | FieldAction::AllowNull
+        | FieldAction::SetDefault
+        | FieldAction::DropDefault => "",
+    }
+}
+
+/// Whether the form holds a change of the column that has not been staged.
+fn differs(action: FieldAction, column: &TableColumn, value: &str) -> bool {
+    match action {
+        FieldAction::RequireValue | FieldAction::AllowNull | FieldAction::DropDefault => true,
+        FieldAction::Rename
+        | FieldAction::Type
+        | FieldAction::Comment
+        | FieldAction::SetDefault => value.trim() != initial_value(action, column).trim(),
+    }
+}
+
 impl Workspace {
     pub(super) fn can_edit_field(&self, kind: &DatabaseKind, col: &TableColumn) -> bool {
         !self.ddl_draft.drop_columns.contains(&col.name)
@@ -165,6 +189,19 @@ impl Workspace {
         .detach();
     }
 
+    /// Whether the column form holds something that is not in the draft.
+    pub(super) fn has_unadded_field(&self, cx: &App) -> bool {
+        let value = self.fields.ddl_column.read(cx).value();
+        let Some((name, action)) = &self.ddl_field_edit else {
+            return !value.trim().is_empty();
+        };
+        self.schema
+            .lock()
+            .iter()
+            .flat_map(|schema| &schema.columns)
+            .any(|column| &column.name == name && differs(*action, column, &value))
+    }
+
     pub(super) fn begin_field_edit(
         &mut self,
         name: &str,
@@ -194,15 +231,7 @@ impl Workspace {
         else {
             return;
         };
-        let value = match action {
-            FieldAction::Rename => col.name.clone(),
-            FieldAction::Type => col.data_type.clone(),
-            FieldAction::Comment => col.comment.clone().unwrap_or_default(),
-            FieldAction::RequireValue
-            | FieldAction::AllowNull
-            | FieldAction::SetDefault
-            | FieldAction::DropDefault => String::new(),
-        };
+        let value = initial_value(action, &col).to_owned();
         self.ddl_field_edit = Some((name.to_owned(), action));
         let field = &self.fields.ddl_column;
         field.update(cx, |field, cx| {
@@ -369,4 +398,27 @@ fn field_label(title: &'static str) -> Div {
         .font_medium()
         .text_color(subtext())
         .child(title)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FieldAction, TableColumn, differs};
+
+    #[test]
+    fn test_should_only_count_a_changed_field_form_as_unadded() {
+        let column = TableColumn {
+            name: "name".into(),
+            data_type: "TEXT".into(),
+            nullable: true,
+            default_value: None,
+            primary_key: false,
+            extra: String::new(),
+            comment: None,
+        };
+        assert!(!differs(FieldAction::Rename, &column, "name"));
+        assert!(differs(FieldAction::Rename, &column, "title"));
+        assert!(!differs(FieldAction::Type, &column, " TEXT "));
+        assert!(!differs(FieldAction::SetDefault, &column, ""));
+        assert!(differs(FieldAction::RequireValue, &column, ""));
+    }
 }

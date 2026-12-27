@@ -281,7 +281,7 @@ impl Studio {
                 .gap_2()
                 .child(choice(
                     "pump-content",
-                    132.,
+                    by_locale(132., 166.),
                     contents,
                     CONTENTS.iter().map(|(_, name)| tr(name).into()).collect(),
                     cx,

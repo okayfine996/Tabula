@@ -15,7 +15,7 @@ use crate::{
     },
     engine::{
         ColumnTarget, DesignRules, DropIndex, ForeignKeyActions, ForeignKeyRules, Identity, Stored,
-        TableDesign, Wanted,
+        TableDesign, TableOption, Wanted,
     },
 };
 
@@ -26,6 +26,8 @@ static RULES: DesignRules = DesignRules {
     identity: Some(Identity::BeforeConstraints("IDENTITY(1,1)")),
     default_first: false,
     inline_comments: false,
+    new_table_options: &[TableOption::Comment],
+    table_options: &[TableOption::Comment],
     time_defaults: &[],
     add_column: "ADD",
     drop_foreign_key: "DROP CONSTRAINT",

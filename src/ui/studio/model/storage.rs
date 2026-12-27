@@ -439,7 +439,7 @@ impl Studio {
             .child(separator())
             .child(choice(
                 "model-compare",
-                if compact { 130. } else { 185. },
+                if compact { by_locale(130., 160.) } else { 185. },
                 names[target].clone(),
                 names,
                 cx,

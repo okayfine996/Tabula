@@ -163,7 +163,7 @@ impl Workspace {
                 .flex_shrink_0()
                 .child(
                     div()
-                        .w(px(89.))
+                        .w(px(104.))
                         .text_size(px(13.))
                         .text_color(subtext())
                         .child(name),

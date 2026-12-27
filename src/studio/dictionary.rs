@@ -9,6 +9,7 @@ use super::{Source, check_cancel, html};
 use crate::{
     config::dictionary::{Part, Template},
     db::schema::{ForeignKeySchema, IndexSchema, TableColumn, TableSchema},
+    error_text::error_text,
     i18n::{tf, tr},
 };
 
@@ -31,7 +32,18 @@ pub struct Dictionary {
     pub extra_objects: Vec<(String, String)>,
 }
 
+/// What the database adds to a column, without the word MySQL uses for a default that is an
+/// expression. The default itself is shown.
+pub fn shown_extra(c: &TableColumn) -> String {
+    c.extra
+        .split_whitespace()
+        .filter(|word| !word.eq_ignore_ascii_case("DEFAULT_GENERATED"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 pub fn attributes(c: &TableColumn) -> String {
+    let extra = shown_extra(c);
     let mut tags = Vec::new();
     if c.primary_key {
         tags.push(tr("主键"));
@@ -39,10 +51,36 @@ pub fn attributes(c: &TableColumn) -> String {
     if !c.nullable {
         tags.push(tr("非空"));
     }
-    if !c.extra.trim().is_empty() {
-        tags.push(&c.extra);
+    if !extra.is_empty() {
+        tags.push(&extra);
     }
     tags.join(" · ")
+}
+
+/// The attributes and the default of a column.
+pub fn constraints(c: &TableColumn) -> String {
+    let default = c
+        .default_value
+        .as_ref()
+        .map(|value| tf!("默认 {value}", "Default {value}"));
+    [Some(attributes(c)), default]
+        .into_iter()
+        .flatten()
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+/// What a foreign key does on a change, or `None` where it does what every key does by default.
+pub fn key_rules(on_update: &str, on_delete: &str) -> Option<String> {
+    let rule = |action: &str| {
+        let action = action.trim().to_uppercase();
+        (!action.is_empty() && action != "NO ACTION").then_some(action)
+    };
+    let update = rule(on_update).map(|action| tf!("更新 {action}", "Update {action}"));
+    let delete = rule(on_delete).map(|action| tf!("删除 {action}", "Delete {action}"));
+    let rules = [update, delete].into_iter().flatten().collect::<Vec<_>>();
+    (!rules.is_empty()).then(|| rules.join(" · "))
 }
 
 pub fn related(schema: &TableSchema, name: &str) -> String {
@@ -129,7 +167,7 @@ impl Dictionary {
             let object = async {
                 let mut schema = db.schema(&name).await?;
                 if dictionary.views.contains(&name) {
-                    schema.ddl = db.driver.describe_view(&db.namespace, &name).await?;
+                    schema.ddl = db.view_definition(&name).await?;
                 }
                 Ok::<_, anyhow::Error>(schema)
             }
@@ -138,7 +176,7 @@ impl Dictionary {
                 Ok(schema) => dictionary.objects.push(schema),
                 Err(e) => {
                     dictionary.missing.push(name.clone());
-                    dictionary.failures.push((name, format!("{e:#}")));
+                    dictionary.failures.push((name, error_text(&e)));
                 }
             }
         }
@@ -401,6 +439,28 @@ impl Dictionary {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_should_describe_a_default_without_the_word_mysql_adds() {
+        let column = |extra: &str, default: Option<&str>| TableColumn {
+            name: "at".into(),
+            data_type: "timestamp".into(),
+            nullable: true,
+            default_value: default.map(Into::into),
+            primary_key: false,
+            extra: extra.into(),
+            comment: None,
+        };
+        let stamped = column(
+            "DEFAULT_GENERATED on update CURRENT_TIMESTAMP",
+            Some("CURRENT_TIMESTAMP"),
+        );
+        assert_eq!(shown_extra(&stamped), "on update CURRENT_TIMESTAMP");
+        assert!(constraints(&stamped).starts_with("on update CURRENT_TIMESTAMP · "));
+        assert!(constraints(&stamped).ends_with(" CURRENT_TIMESTAMP"));
+        assert_eq!(constraints(&column("DEFAULT_GENERATED", None)), "");
+    }
+
     #[tokio::test]
     async fn catalog_reports_include_views_indexes_and_relationships() -> Result<()> {
         let db = crate::studio::demo().await?;

@@ -4,7 +4,7 @@ use dbtools::{
 };
 
 use super::*;
-use crate::i18n::{list_separator, tf, tr};
+use crate::i18n::{count_text, list_separator, rows_text, tf, tr};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum View {
@@ -144,7 +144,7 @@ impl Studio {
     }
     fn bulk_rules(&self, compact: bool, cx: &Context<Self>) -> Div {
         let options = &self.bulk.rules;
-        let mut bar = toolbar();
+        let mut bar = wrapping_toolbar();
         for (i, (method, name)) in [
             (Method::Create, tr("新建表")),
             (Method::Append, tr("追加数据")),
@@ -173,17 +173,20 @@ impl Studio {
             );
         }
         let limits = [1000, 10000, 50000, 100000];
-        bar = bar
-            .child(div().flex_1())
-            .child(caption(tr("每表上限")))
-            .child(choice(
-                "bulk-limit",
-                120.,
-                tf!("{} 行", "{} rows", options.limit),
-                limits.iter().map(|n| tf!("{n} 行", "{n} rows")).collect(),
-                cx,
-                move |s, i, _, _| s.bulk.rules.limit = limits[i],
-            ));
+        bar = bar.child(div().flex_1()).child(
+            row()
+                .gap_2()
+                .flex_shrink_0()
+                .child(caption(tr("每表上限")))
+                .child(choice(
+                    "bulk-limit",
+                    128.,
+                    rows_text(options.limit),
+                    limits.iter().map(rows_text).collect(),
+                    cx,
+                    move |s, i, _, _| s.bulk.rules.limit = limits[i],
+                )),
+        );
         let count = options.tables.len();
         let title = options
             .tables
@@ -230,7 +233,7 @@ impl Studio {
                     ),
             );
         let mut rules = section().child(heading(I::GitMerge, tr("传输规则")));
-        let mut flags = row().gap_2();
+        let mut flags = row().flex_wrap().gap_2().ml_neg_2();
         let mut items = Vec::new();
         match options.method {
             Method::Create => items.push((0, tr("仅复制结构"), options.schema_only)),
@@ -247,33 +250,36 @@ impl Studio {
         }
         for (id, label, on) in items {
             flags = flags.child(
-                switch(("bulk-rule", id as usize), label, on)
-                    .when(id == 4 && on, |b| b.bg(faint_danger()).text_color(danger()))
-                    .on_click(cx.listener(move |s, _, _, cx| {
-                        if s.busy.is_some() {
-                            return;
-                        }
-                        let rules = &mut s.bulk.rules;
-                        match id {
-                            0 => rules.schema_only = !on,
-                            1 => rules.foreign_keys = !on,
-                            2 => {
-                                rules.insert = !on;
-                                if on {
-                                    rules.create_missing = false;
-                                }
-                            }
-                            3 => rules.update = !on,
-                            4 => rules.delete = !on,
-                            _ => {
-                                rules.create_missing = !on;
-                                if !on {
-                                    rules.insert = true;
-                                }
+                if id == 4 {
+                    danger_switch(("bulk-rule", id as usize), label, on)
+                } else {
+                    switch(("bulk-rule", id as usize), label, on)
+                }
+                .on_click(cx.listener(move |s, _, _, cx| {
+                    if s.busy.is_some() {
+                        return;
+                    }
+                    let rules = &mut s.bulk.rules;
+                    match id {
+                        0 => rules.schema_only = !on,
+                        1 => rules.foreign_keys = !on,
+                        2 => {
+                            rules.insert = !on;
+                            if on {
+                                rules.create_missing = false;
                             }
                         }
-                        cx.notify()
-                    })),
+                        3 => rules.update = !on,
+                        4 => rules.delete = !on,
+                        _ => {
+                            rules.create_missing = !on;
+                            if !on {
+                                rules.insert = true;
+                            }
+                        }
+                    }
+                    cx.notify()
+                })),
             )
         }
         if options.method != Method::Append {
@@ -282,7 +288,7 @@ impl Studio {
         if options.create_missing && options.method == Method::Sync {
             rules = rules.child(
                 row().child(
-                    switch(
+                    leading_switch(
                         "bulk-missing-links",
                         tr("新表复制所选外键"),
                         options.foreign_keys,
@@ -394,10 +400,16 @@ impl Studio {
         cx: &mut Context<Self>,
     ) -> Div {
         let page = self.bulk.view;
+        // Half a window has no room for every count. The summary above the table keeps the
+        // rows that do not change.
+        let brief = self.half_width();
+        let count_width = if brief { 56. } else { 64. };
         let counts = batch.counts();
         let sum = batch.summary();
         let confirming = self.bulk.confirmed;
         let busy = self.busy.is_some();
+        // What can go wrong stays in view while the data is written, and after a failure.
+        let succeeded = self.bulk.finished && !busy && self.error.is_none();
         let locked = batch.empty() || busy || batch.destination.read_only || self.bulk.finished;
         let mut heading_row = toolbar()
             .child(
@@ -461,20 +473,18 @@ impl Studio {
                     .child(self.sql_preview(&code.chars().take(65536).collect::<String>(), w, cx))
             }
             View::Tables => {
-                let mut note = tf!(
-                    "新表外键 {} · 相同 {} 行 · 保留 {} 行",
-                    "New table foreign keys {} · Same rows: {} · Kept rows: {}",
-                    counts.links,
-                    counts.unchanged,
-                    counts.retained
-                );
-                if !batch.warnings.is_empty() {
-                    note.push_str(&tf!(" · {} 条提示", " · Notices: {}", batch.warnings.len()))
+                let mut notes = Vec::new();
+                if counts.links > 0 {
+                    notes.push(tf!("新表外键 {}", "New foreign keys: {}", counts.links));
                 }
-                let mut summary = section()
-                    .child(heading(I::ListChecks, sum.clone()))
-                    .child(caption(note));
-                if commits_tables {
+                if !batch.warnings.is_empty() {
+                    notes.push(tf!("{} 条提示", "Notices: {}", batch.warnings.len()));
+                }
+                let mut summary = section().child(heading(I::ListChecks, sum.clone()));
+                if !notes.is_empty() {
+                    summary = summary.child(caption(notes.join(" · ")));
+                }
+                if commits_tables && !succeeded {
                     summary = summary.child(
                         caption(tr(
                             "此数据库会单独提交建表操作。若数据写入失败，新建的空表会保留。"
@@ -493,7 +503,11 @@ impl Studio {
                 }
                 for (i, plan) in batch.plans.iter().enumerate() {
                     let count = |n: usize| {
-                        cell(64., n.to_string()).text_color(if n > 0 { ink() } else { muted() })
+                        cell(count_width, count_text(n)).text_color(if n > 0 {
+                            ink()
+                        } else {
+                            muted()
+                        })
                     };
                     list =
                         list.child(
@@ -506,7 +520,7 @@ impl Studio {
                                 .child(cell(0., plan.table.name.clone()).font_medium())
                                 .child(
                                     cell(
-                                        64.,
+                                        count_width,
                                         if plan.create.is_some() {
                                             tr("新建")
                                         } else if plan.is_empty() {
@@ -523,8 +537,9 @@ impl Studio {
                                     count(plan.deletes)
                                         .when(plan.deletes > 0, |c| c.text_color(danger())),
                                 )
-                                .child(count(plan.unchanged))
-                                .child(count(plan.retained))
+                                .when(!brief, |r| {
+                                    r.child(count(plan.unchanged)).child(count(plan.retained))
+                                })
                                 .child(glyph(I::ChevronRight, 14.).text_color(muted()))
                                 .on_click(cx.listener(move |s, _, _, cx| {
                                     s.bulk.view = View::Changes(i);
@@ -536,15 +551,16 @@ impl Studio {
                 let mut head = table_header()
                     .child(cell(34., "#"))
                     .child(cell(0., tr("目标表")));
-                for label in [
+                let labels = [
                     tr("操作"),
                     tr("新增"),
                     tr("更新"),
                     tr("删除"),
                     tr("相同"),
                     tr("保留"),
-                ] {
-                    head = head.child(cell(64., label))
+                ];
+                for label in labels.into_iter().take(if brief { 4 } else { 6 }) {
+                    head = head.child(cell(count_width, label))
                 }
                 body = body
                     .child(summary)
@@ -554,6 +570,15 @@ impl Studio {
             View::Changes(index) => {
                 let plan = &batch.plans[index];
                 let width = if compact { 110. } else { 164. };
+                // New rows have no earlier value to show.
+                let compare = plan.updates > 0 || plan.deletes > 0;
+                let value = || {
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .overflow_hidden()
+                };
                 let mut list = column();
                 if let Some(sql) = plan.create.as_ref() {
                     list = list.child(
@@ -570,7 +595,7 @@ impl Studio {
                         table_header()
                             .child(cell(60., tr("操作")))
                             .child(cell(width, tr("主键 / 行")))
-                            .child(cell(0., tr("原值")))
+                            .when(compare, |r| r.child(cell(0., tr("原值"))))
                             .child(cell(0., tr("写入值"))),
                     );
                     for item in &plan.differences {
@@ -587,13 +612,10 @@ impl Studio {
                                     },
                                 ))
                                 .child(cell(width, item.key.clone()))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .text_color(muted())
-                                        .child(item.before.clone()),
-                                )
-                                .child(div().flex_1().child(item.after.clone())),
+                                .when(compare, |r| {
+                                    r.child(value().text_color(muted()).child(item.before.clone()))
+                                })
+                                .child(value().child(item.after.clone())),
                         );
                     }
                 } else if plan.create.is_none() {
@@ -611,7 +633,7 @@ impl Studio {
         if confirming {
             body = body.child(
                 column()
-                    .p_3()
+                    .p_4()
                     .gap_1()
                     .bg(faint_danger())
                     .child(div().font_semibold().text_color(danger()).child(tf!(
@@ -621,7 +643,7 @@ impl Studio {
                     )))
                     .child(caption(sum))
                     .when(commits_tables, |b| {
-                        b.child(caption(tr("MySQL 中建表语句无法随数据事务一起回滚。")))
+                        b.child(caption(tr("建表语句无法随数据事务一起回滚。")))
                     }),
             )
         }
@@ -658,21 +680,31 @@ impl Studio {
                             }
                         })),
                 )
-                .child(caption(note))
-                .child(div().flex_1());
+                .child(footer_note(note));
+        }
+        if self.bulk.finished && !busy {
+            let (icon, label) = if succeeded {
+                (I::Check, tr("完成"))
+            } else {
+                (I::X, tr("关闭"))
+            };
+            return body.child(foot.child(
+                tool("bulk-close", icon, label).on_click(cx.listener(|s, _, _, cx| s.close(cx))),
+            ));
         }
         body.child(
             foot.child(
                 action_btn(
                     "bulk-execute",
-                    I::Save,
+                    I::DatabaseZap,
                     if confirming {
                         tr("确认写入全部")
                     } else {
-                        tr("应用全部变更")
+                        tr("应用全部变更…")
                     },
                 )
                 .disabled(locked)
+                .when(confirming, |button| button.danger())
                 .on_click(cx.listener(|s, _, _, cx| s.commit_bulk(cx))),
             ),
         )

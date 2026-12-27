@@ -24,10 +24,8 @@ pub struct FixedWidths {
 impl FromStr for FixedWidths {
     type Err = anyhow::Error;
     fn from_str(text: &str) -> Result<Self> {
-        ensure!(
-            !text.is_empty() && text.len() <= MAX_SPEC,
-            tr("列宽需要 1 到 4096 字节")
-        );
+        ensure!(!text.is_empty(), tr("请填写每列的宽度，例如 4,8,12,*"));
+        ensure!(text.len() <= MAX_SPEC, tr("列宽的文本不能超过 4096 字节"));
         let mut widths = Vec::new();
         let mut total = 0usize;
         let mut tail = false;

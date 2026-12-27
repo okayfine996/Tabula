@@ -184,27 +184,46 @@ impl Studio {
     fn design_bar(&self, compact: bool, cx: &Context<Self>) -> Div {
         let d = &self.mongo.design;
         let view = d.catalog.as_ref().is_some_and(|c| c.view);
-        let mut bar = toolbar()
-            .gap_1()
-            .child(choice(
-                "design-collection",
-                if compact { 154. } else { 212. },
-                if d.name.is_empty() {
-                    tr("选择集合或视图").into()
-                } else {
-                    d.name.clone()
-                },
-                self.objects.clone(),
-                cx,
-                |s, i, _, cx| {
-                    if let Some(name) = s.objects.get(i).cloned() {
-                        s.select_definition(name, cx)
-                    }
-                },
-            ))
-            .child(separator());
+        let narrow = self.narrow_pane();
+        let reload = icon_btn("design-reload", I::RefreshCw, tr("放弃草稿，重新读取定义"))
+            .disabled(self.busy.is_some() || d.name.is_empty())
+            .on_click(
+                cx.listener(|s, _, _, cx| s.select_definition(s.mongo.design.name.clone(), cx)),
+            );
+        let bar = self.page_toolbar().gap_1().child(choice(
+            "design-collection",
+            if narrow {
+                // The name takes the first line and the tabs go below it.
+                340.
+            } else if compact {
+                154.
+            } else {
+                212.
+            },
+            if d.name.is_empty() {
+                tr("选择集合或视图").into()
+            } else {
+                d.name.clone()
+            },
+            self.objects.clone(),
+            cx,
+            |s, i, _, cx| {
+                if let Some(name) = s.objects.get(i).cloned() {
+                    s.select_definition(name, cx)
+                }
+            },
+        ));
+        let (mut bar, last) = if narrow {
+            (bar.child(reload), None)
+        } else {
+            (bar.child(separator()), Some(reload))
+        };
         for (tab, id, label) in [
-            (Tab::Index, "design-indexes", tr("索引")),
+            (
+                Tab::Index,
+                "design-indexes",
+                by_locale(tr("索引"), "Indexes"),
+            ),
             (Tab::Validator, "design-validator", tr("校验规则")),
             (Tab::View, "design-view", tr("视图")),
         ] {
@@ -228,13 +247,7 @@ impl Studio {
                     })),
             );
         }
-        bar.child(div().flex_1()).child(
-            icon_btn("design-reload", I::RefreshCw, tr("放弃草稿，重新读取定义"))
-                .disabled(self.busy.is_some() || d.name.is_empty())
-                .on_click(
-                    cx.listener(|s, _, _, cx| s.select_definition(s.mongo.design.name.clone(), cx)),
-                ),
-        )
+        bar.child(div().flex_1()).children(last)
     }
 
     pub(in crate::ui::studio) fn design_body(

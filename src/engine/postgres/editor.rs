@@ -3,6 +3,7 @@ use crate::engine::EditorRules;
 
 pub(super) static RULES: EditorRules = EditorRules {
     language: "sql-postgres",
+    quoted_names: true,
     highlights: &[
         "ILIKE",
         "JSONB",

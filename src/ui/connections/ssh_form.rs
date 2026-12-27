@@ -84,14 +84,33 @@ impl SshForm {
         });
     }
 
-    pub(super) fn append(&self, url: &mut url::Url, cx: &App) {
+    /// Adds the tunnel to the address of the connection.
+    ///
+    /// # Errors
+    ///
+    /// Fails when a field that the tunnel needs is empty, or the port is not a port.
+    pub(super) fn append(&self, url: &mut url::Url, cx: &App) -> anyhow::Result<()> {
         if !self.enabled {
-            return;
+            return Ok(());
+        }
+        let filled = |field: &Entity<InputState>| !value(field, cx).trim().is_empty();
+        for field in [&self.host, &self.user] {
+            require(filled(field), tr("请填写跳板机地址和 SSH 用户名"))
+                .blame(ConnectionPage::Ssh, field)?;
+        }
+        if self.auth == SshAuth::Key {
+            require(filled(&self.private_key), tr("请选择 SSH 私钥文件"))
+                .blame(ConnectionPage::Ssh, &self.private_key)?;
         }
         let mut pairs = url.query_pairs_mut();
         pairs.append_pair("sshhost", value(&self.host, cx).trim());
         let port = value(&self.port, cx);
         if !port.trim().is_empty() {
+            require(
+                port.trim().parse::<u16>().is_ok_and(|port| port > 0),
+                tr("端口应为 1 到 65535 之间的整数"),
+            )
+            .blame(ConnectionPage::Ssh, &self.port)?;
             pairs.append_pair("sshport", port.trim());
         }
         pairs.append_pair("sshuser", value(&self.user, cx).trim());
@@ -115,19 +134,33 @@ impl SshForm {
                 SshAuth::Agent => (),
             }
         }
+        Ok(())
     }
 
-    pub(super) fn fields(&self, editing: bool, cx: &mut Context<Workspace>) -> Div {
+    /// The failure of a password login without a password. An address holds the password itself,
+    /// so then no field of this page is to blame.
+    pub(in crate::ui) fn password_missing(&self, in_address: bool) -> anyhow::Error {
+        let message = tr("请填写 SSH 密码，跳板机或认证方式变更后需重新输入");
+        if in_address {
+            anyhow::anyhow!(message)
+        } else {
+            invalid_entry(message.to_owned(), ConnectionPage::Ssh, &self.secret)
+        }
+    }
+
+    pub(super) fn fields(
+        &self,
+        editing: bool,
+        invalid: Option<EntityId>,
+        cx: &mut Context<Workspace>,
+    ) -> Div {
         let enabled = self.enabled;
         let mut form = column().px_5().py_4().gap_3().child(
             row()
                 .gap_2()
                 .child(
-                    choice_chip("ssh-enabled", enabled)
-                        .border_1()
-                        .border_color(line())
-                        .child(glyph(if enabled { I::SquareCheck } else { I::Square }, 15.))
-                        .child(tr("启用 SSH 隧道"))
+                    check_chip("ssh-enabled", tr("启用 SSH 隧道"), enabled)
+                        .ml_neg_2()
                         .on_click(cx.listener(|s, _, w, cx| {
                             s.ssh_form.enabled = !s.ssh_form.enabled;
                             if !s.ssh_form.enabled {
@@ -174,8 +207,12 @@ impl SshForm {
             .child(
                 row()
                     .gap_3()
-                    .child(field(tr("跳板机地址"), &self.host))
-                    .child(div().w(px(100.)).child(field(tr("SSH 端口"), &self.port))),
+                    .child(checked_field(tr("跳板机地址"), &self.host, invalid))
+                    .child(div().w(px(100.)).child(checked_field(
+                        tr("SSH 端口"),
+                        &self.port,
+                        invalid,
+                    ))),
             )
             .child(
                 row().gap_1().children(
@@ -204,9 +241,9 @@ impl SshForm {
             .child(
                 row()
                     .gap_3()
-                    .child(field(tr("SSH 用户名"), &self.user))
+                    .child(checked_field(tr("SSH 用户名"), &self.user, invalid))
                     .when(auth != SshAuth::Agent, |row| {
-                        row.child(field(
+                        row.child(checked_field(
                             match (auth, editing) {
                                 (SshAuth::Password, true) => tr("SSH 密码（原主机可留空）"),
                                 (SshAuth::Password, false) => tr("SSH 密码"),
@@ -214,6 +251,7 @@ impl SshForm {
                                 _ => tr("私钥口令（可选）"),
                             },
                             &self.secret,
+                            invalid,
                         ))
                     }),
             );
@@ -222,6 +260,7 @@ impl SshForm {
                 tr("SSH 私钥文件"),
                 "ssh-key",
                 &self.private_key,
+                invalid,
                 cx,
             ));
         }
@@ -236,17 +275,22 @@ fn file_field(
     title: &'static str,
     id: &'static str,
     input: &Entity<InputState>,
+    invalid: Option<EntityId>,
     cx: &mut Context<Workspace>,
 ) -> Div {
     let target = input.clone();
-    row().items_end().gap_2().child(field(title, input)).child(
-        icon_btn(id, I::FolderOpen, tf!("选择{title}", "Select {title}"))
-            .h(px(32.))
-            .w(px(32.))
-            .on_click(cx.listener(move |s, _, w, cx| {
-                s.choose_connection_file(title, &target, false, w, cx);
-            })),
-    )
+    row()
+        .items_end()
+        .gap_2()
+        .child(checked_field(title, input, invalid))
+        .child(
+            icon_btn(id, I::FolderOpen, tf!("选择{title}", "Select {title}"))
+                .h(px(32.))
+                .w(px(32.))
+                .on_click(cx.listener(move |s, _, w, cx| {
+                    s.choose_connection_file(title, &target, false, w, cx);
+                })),
+        )
 }
 
 impl Workspace {
@@ -405,6 +449,7 @@ impl Workspace {
                             tr("CA 证书"),
                             "tls-ca",
                             &self.fields.connection_ssl_ca,
+                            None,
                             cx,
                         ))
                     })
@@ -416,6 +461,7 @@ impl Workspace {
                         },
                         "tls-cert",
                         &self.fields.connection_ssl_cert,
+                        None,
                         cx,
                     ))
                     .when(!mongo, |form| {
@@ -423,6 +469,7 @@ impl Workspace {
                             tr("客户端私钥"),
                             "tls-key",
                             &self.fields.connection_ssl_key,
+                            None,
                             cx,
                         ))
                     })

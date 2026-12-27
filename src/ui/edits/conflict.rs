@@ -519,8 +519,7 @@ impl Workspace {
                         "点击字段名查看详情。处理此行后会重置本页撤销记录，其他草稿不受影响。",
                     )))
                     .child(
-                        row()
-                            .gap_2()
+                        tool_row()
                             .child(
                                 tool("discard-this-draft", I::Undo2, tr("放弃本行修改")).on_click(
                                     cx.listener(|s, _, _, cx| s.resolve_grid_conflict(false, cx)),

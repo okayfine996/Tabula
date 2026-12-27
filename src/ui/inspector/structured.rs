@@ -1,10 +1,10 @@
 //! Structured read-only cell viewers for XML trees, safe HTML text extraction,
 //! and WKT / GeoJSON vector geometry rendered onto a GPUI canvas.
 use gpui_kit::{
-    Div, Hsla, ParentElement as _, PathBuilder, Rgba, Styled as _, base::StyledExt as _, canvas,
-    div, point, prelude::FluentBuilder as _, px, relative,
+    Div, HighlightStyle, Hsla, ParentElement as _, PathBuilder, Rgba, Styled as _, StyledText,
+    base::StyledExt as _, canvas, div, point, prelude::FluentBuilder as _, px, relative,
 };
-use roxmltree::Document;
+use roxmltree::{Document, Node};
 use serde_json::Value;
 
 use super::{accent, column, hairline, info, ink, line, mono_font, muted, paper, row};
@@ -12,13 +12,18 @@ use crate::i18n::{tf, tr};
 
 const MAX_XML_BYTES: usize = 256 * 1024;
 const MAX_XML_NODES: usize = 1000;
+const MAX_XML_ATTRIBUTES: usize = 16;
+const MAX_XML_TEXT: usize = 200;
+/// Deeper elements stay at this level, so that their text keeps room in a narrow panel.
+const MAX_XML_INDENT: usize = 9;
 const MAX_HTML_BLOCKS: usize = 500;
 const MAX_GEOM_VERTICES: usize = 20_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct XmlNodeLine {
     pub depth: usize,
-    pub tag: String,
+    /// The name of an element with its prefix. Text between elements has none.
+    pub tag: Option<String>,
     pub attrs: Vec<(String, String)>,
     pub text: Option<String>,
 }
@@ -33,6 +38,48 @@ pub(super) fn looks_like_xml(raw: &str) -> bool {
             && !trimmed.starts_with("<!--"))
 }
 
+/// The text without the space around it, cut to a length that a line can hold.
+fn shorten(text: &str) -> Option<String> {
+    let text = text.trim();
+    let mut short: String = text.chars().take(MAX_XML_TEXT).collect();
+    if short.len() < text.len() {
+        short.push('…');
+    }
+    (!short.is_empty()).then_some(short)
+}
+
+/// The name of an element as the document writes it, with its prefix.
+fn written_name(node: Node<'_, '_>) -> String {
+    node.document()
+        .input_text()
+        .get(node.range())
+        .and_then(|source| source.strip_prefix('<'))
+        .and_then(|source| {
+            source
+                .split(|c: char| c.is_whitespace() || matches!(c, '/' | '>'))
+                .next()
+        })
+        .unwrap_or(node.tag_name().name())
+        .to_owned()
+}
+
+/// The namespaces that an element adds to those of its parent, as attributes.
+fn declared_namespaces<'a>(node: Node<'a, 'a>) -> impl Iterator<Item = (String, String)> + 'a {
+    node.namespaces()
+        .filter(move |space| {
+            space.name() != Some("xml")
+                && !node
+                    .parent_element()
+                    .is_some_and(|parent| parent.namespaces().any(|known| known == *space))
+        })
+        .map(|space| {
+            let name = space
+                .name()
+                .map_or_else(|| "xmlns".to_owned(), |name| format!("xmlns:{name}"));
+            (name, space.uri().to_owned())
+        })
+}
+
 /// Parse bounded XML into indented display lines.
 pub(super) fn parse_xml_tree(raw: &str) -> Option<(Vec<XmlNodeLine>, bool)> {
     if raw.len() > MAX_XML_BYTES {
@@ -41,37 +88,44 @@ pub(super) fn parse_xml_tree(raw: &str) -> Option<(Vec<XmlNodeLine>, bool)> {
     let doc = Document::parse(raw).ok()?;
     let mut out = Vec::new();
     let mut truncated = false;
-    fn walk(
-        node: roxmltree::Node<'_, '_>,
-        depth: usize,
-        out: &mut Vec<XmlNodeLine>,
-        truncated: &mut bool,
-    ) {
-        if !node.is_element() {
+    fn walk(node: Node<'_, '_>, depth: usize, out: &mut Vec<XmlNodeLine>, truncated: &mut bool) {
+        let loose_text = node.is_text() && depth > 0;
+        if !node.is_element() && !loose_text {
+            return;
+        }
+        let text = shorten(node.text().unwrap_or(""));
+        if loose_text && text.is_none() {
             return;
         }
         if out.len() >= MAX_XML_NODES {
             *truncated = true;
             return;
         }
-        let attrs = node
-            .attributes()
-            .take(16)
-            .map(|a| (a.name().to_owned(), a.value().to_owned()))
-            .collect();
+        if loose_text {
+            out.push(XmlNodeLine {
+                depth,
+                tag: None,
+                attrs: Vec::new(),
+                text,
+            });
+            return;
+        }
         let has_element_child = node.children().any(|c| c.is_element());
-        let text = if has_element_child {
-            None
-        } else {
-            let t = node.text().unwrap_or("").trim();
-            (!t.is_empty()).then(|| t.chars().take(200).collect())
-        };
         out.push(XmlNodeLine {
             depth,
-            tag: node.tag_name().name().to_owned(),
-            attrs,
-            text,
+            tag: Some(written_name(node)),
+            attrs: declared_namespaces(node)
+                .chain(node.attributes().map(|a| {
+                    let name = node.document().input_text().get(a.range_qname());
+                    (name.unwrap_or(a.name()).to_owned(), a.value().to_owned())
+                }))
+                .take(MAX_XML_ATTRIBUTES)
+                .collect(),
+            text: if has_element_child { None } else { text },
         });
+        if !has_element_child {
+            return;
+        }
         for child in node.children() {
             walk(child, depth + 1, out, truncated);
         }
@@ -80,31 +134,85 @@ pub(super) fn parse_xml_tree(raw: &str) -> Option<(Vec<XmlNodeLine>, bool)> {
     Some((out, truncated))
 }
 
-/// Render parsed XML lines with syntax-colored tags and attributes.
-pub(super) fn render_xml_tree(lines: &[XmlNodeLine], truncated: bool) -> Div {
-    let mut body = column().w_full().gap(px(2.)).font_family(mono_font());
-    for entry in lines {
-        let mut line_div = row()
-            .pl(px(entry.depth as f32 * 14.0))
-            .gap(px(4.))
-            .text_size(px(12.))
-            .line_height(relative(1.5))
-            .flex_wrap()
-            .child(div().text_color(info()).child(format!("<{}", entry.tag)));
-        for (k, v) in &entry.attrs {
-            line_div = line_div
-                .child(div().text_color(muted()).child(format!("{k}=")))
-                .child(div().text_color(accent()).child(format!("\"{v}\"")));
+/// The parts of a line of XML that have a color of their own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum XmlPart {
+    Tag,
+    Name,
+    Value,
+    Text,
+}
+
+/// Writes the elements as indented lines of XML, with an end tag after the last child.
+fn xml_lines(nodes: &[XmlNodeLine]) -> Vec<(usize, Vec<(XmlPart, String)>)> {
+    let mut lines = Vec::with_capacity(nodes.len() * 2);
+    let mut open: Vec<(usize, &str)> = Vec::new();
+    for (index, node) in nodes.iter().enumerate() {
+        while let Some(parent) = open.pop_if(|(depth, _)| *depth >= node.depth) {
+            lines.push((parent.0, vec![end_tag(parent.1)]));
         }
-        if let Some(text) = &entry.text {
-            line_div = line_div
-                .child(div().text_color(info()).child(">"))
-                .child(div().text_color(ink()).child(text.clone()))
-                .child(div().text_color(info()).child(format!("</{}>", entry.tag)));
+        let Some(tag) = node.tag.as_deref() else {
+            let text = node.text.clone().unwrap_or_default();
+            lines.push((node.depth, vec![(XmlPart::Text, text)]));
+            continue;
+        };
+        let mut parts = vec![(XmlPart::Tag, format!("<{tag}"))];
+        for (name, value) in &node.attrs {
+            parts.push((XmlPart::Name, format!(" {name}=")));
+            parts.push((XmlPart::Value, format!("\"{value}\"")));
+        }
+        if let Some(text) = &node.text {
+            parts.push((XmlPart::Tag, ">".into()));
+            parts.push((XmlPart::Text, text.clone()));
+            parts.push(end_tag(tag));
+        } else if nodes
+            .get(index + 1)
+            .is_some_and(|next| next.depth > node.depth)
+        {
+            parts.push((XmlPart::Tag, ">".into()));
+            open.push((node.depth, tag));
         } else {
-            line_div = line_div.child(div().text_color(info()).child(">"));
+            parts.push((XmlPart::Tag, "/>".into()));
         }
-        body = body.child(line_div);
+        lines.push((node.depth, parts));
+    }
+    while let Some((depth, tag)) = open.pop() {
+        lines.push((depth, vec![end_tag(tag)]));
+    }
+    lines
+}
+
+fn end_tag(tag: &str) -> (XmlPart, String) {
+    (XmlPart::Tag, format!("</{tag}>"))
+}
+
+/// Render parsed XML lines with syntax-colored tags and attributes.
+pub(super) fn render_xml_tree(nodes: &[XmlNodeLine], truncated: bool) -> Div {
+    let mut body = column().w_full().font_family(mono_font());
+    for (depth, parts) in xml_lines(nodes) {
+        let mut text = String::new();
+        let mut colors = Vec::with_capacity(parts.len());
+        for (part, piece) in parts {
+            let start = text.len();
+            text.push_str(&piece);
+            let color: Hsla = match part {
+                XmlPart::Tag => info().into(),
+                XmlPart::Name => muted().into(),
+                XmlPart::Value => accent().into(),
+                XmlPart::Text => ink().into(),
+            };
+            colors.push((start..text.len(), HighlightStyle::color(color)));
+        }
+        body = body.child(
+            div()
+                .w_full()
+                .min_w_0()
+                .whitespace_normal()
+                .pl(px(depth.min(MAX_XML_INDENT) as f32 * 14.))
+                .text_size(px(12.))
+                .line_height(relative(1.6))
+                .child(StyledText::new(text).with_highlights(colors)),
+        );
     }
     body.when(truncated, |b| {
         b.child(
@@ -120,6 +228,25 @@ pub(super) fn render_xml_tree(lines: &[XmlNodeLine], truncated: bool) -> Div {
 pub(super) enum HtmlBlock {
     Heading(String),
     Paragraph(String),
+    Item(String),
+}
+
+/// Where the text of a page being read belongs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HtmlPlace {
+    Heading,
+    Paragraph,
+    Item,
+}
+
+impl HtmlPlace {
+    fn block(self, text: String) -> HtmlBlock {
+        match self {
+            Self::Heading => HtmlBlock::Heading(text),
+            Self::Paragraph => HtmlBlock::Paragraph(text),
+            Self::Item => HtmlBlock::Item(text),
+        }
+    }
 }
 
 /// Detect common HTML documents or fragments.
@@ -174,7 +301,7 @@ pub(super) fn extract_html_preview(raw: &str) -> Vec<HtmlBlock> {
     let mut current = String::new();
     let mut in_tag = false;
     let mut tag_buf = String::new();
-    let mut is_heading = false;
+    let mut place = HtmlPlace::Paragraph;
     for ch in cleaned.chars() {
         if blocks.len() >= MAX_HTML_BLOCKS {
             break;
@@ -218,16 +345,19 @@ pub(super) fn extract_html_preview(raw: &str) -> Vec<HtmlBlock> {
                 );
                 if flush {
                     let text = decode_basic_entities(current.trim());
-                    if !text.is_empty() {
-                        blocks.push(if is_heading {
-                            HtmlBlock::Heading(text)
-                        } else {
-                            HtmlBlock::Paragraph(text)
-                        });
+                    let empty = text.is_empty();
+                    if !empty {
+                        blocks.push(place.block(text));
                     }
                     current.clear();
+                    place = match tag.as_str() {
+                        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => HtmlPlace::Heading,
+                        "li" => HtmlPlace::Item,
+                        // A paragraph that opens an item is the text of the item.
+                        "p" | "div" if empty && place == HtmlPlace::Item => HtmlPlace::Item,
+                        _ => HtmlPlace::Paragraph,
+                    };
                 }
-                is_heading = matches!(tag.as_str(), "h1" | "h2" | "h3" | "h4" | "h5" | "h6");
             } else {
                 tag_buf.push(ch);
             }
@@ -243,11 +373,7 @@ pub(super) fn extract_html_preview(raw: &str) -> Vec<HtmlBlock> {
     }
     let tail = decode_basic_entities(current.trim());
     if !tail.is_empty() && blocks.len() < MAX_HTML_BLOCKS {
-        blocks.push(if is_heading {
-            HtmlBlock::Heading(tail)
-        } else {
-            HtmlBlock::Paragraph(tail)
-        });
+        blocks.push(place.block(tail));
     }
     blocks
 }
@@ -290,6 +416,19 @@ pub(super) fn render_html_preview(blocks: &[HtmlBlock]) -> Div {
                         .line_height(relative(1.5))
                         .text_color(ink())
                         .child(text.clone()),
+                );
+            }
+            HtmlBlock::Item(text) => {
+                body = body.child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .pl_1()
+                        .text_size(px(12.))
+                        .line_height(relative(1.5))
+                        .text_color(ink())
+                        .child(div().flex_shrink_0().text_color(muted()).child("•"))
+                        .child(div().flex_1().min_w_0().child(text.clone())),
                 );
             }
         }
@@ -574,7 +713,9 @@ pub(super) fn render_geometry_preview(scene: GeometryScene) -> Div {
         .gap_2()
         .child(
             row()
+                .flex_wrap()
                 .justify_between()
+                .gap_x_3()
                 .text_xs()
                 .text_color(muted())
                 .child(tf!("{label} · {count} 顶点", "{label} · {count} vertices"))
@@ -716,8 +857,64 @@ pub(super) fn render_geometry_preview(scene: GeometryScene) -> Div {
 mod tests {
     use super::{
         HtmlBlock, extract_html_preview, looks_like_html, looks_like_xml, parse_geometry,
-        parse_xml_tree,
+        parse_xml_tree, xml_lines,
     };
+
+    fn written(raw: &str) -> Vec<String> {
+        let (nodes, _) = parse_xml_tree(raw).unwrap_or_default();
+        xml_lines(&nodes)
+            .into_iter()
+            .map(|(depth, parts)| {
+                let text = parts.into_iter().map(|(_, text)| text).collect::<String>();
+                format!("{}{text}", " ".repeat(depth))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_should_write_xml_lines_with_end_tags() {
+        assert_eq!(
+            written(r#"<a id="7"><b><c>x</c></b><d/></a>"#),
+            [
+                r#"<a id="7">"#,
+                " <b>",
+                "  <c>x</c>",
+                " </b>",
+                " <d/>",
+                "</a>"
+            ]
+        );
+    }
+
+    #[test]
+    fn test_should_keep_xml_prefixes_and_text_between_elements() {
+        assert_eq!(
+            written(r#"<s:a xmlns:s="urn:s" s:id="7">Hi <b>big</b> world<s:c/></s:a>"#),
+            [
+                r#"<s:a xmlns:s="urn:s" s:id="7">"#,
+                " Hi",
+                " <b>big</b>",
+                " world",
+                " <s:c/>",
+                "</s:a>"
+            ]
+        );
+    }
+
+    #[test]
+    fn test_should_keep_list_items_and_headings_with_inline_tags() {
+        assert_eq!(
+            extract_html_preview(
+                "<h1>All <b>new</b></h1><ul><li>One</li><li><p>Two</p></li></ul><p>End</p>"
+            ),
+            [
+                HtmlBlock::Heading("All new".into()),
+                HtmlBlock::Item("One".into()),
+                HtmlBlock::Item("Two".into()),
+                HtmlBlock::Paragraph("End".into()),
+            ]
+        );
+    }
 
     #[test]
     fn test_should_parse_xml_tree_and_reject_malformed_xml() {
@@ -728,8 +925,8 @@ mod tests {
         let (nodes, truncated) = parsed.unwrap_or_default();
         assert!(!truncated);
         assert_eq!(nodes.len(), 2);
-        assert_eq!(nodes[0].tag, "order");
-        assert_eq!(nodes[1].tag, "item");
+        assert_eq!(nodes[0].tag.as_deref(), Some("order"));
+        assert_eq!(nodes[1].tag.as_deref(), Some("item"));
         assert_eq!(nodes[1].text.as_deref(), Some("Book"));
 
         assert!(parse_xml_tree("<order><unclosed>").is_none());

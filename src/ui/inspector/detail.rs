@@ -12,7 +12,7 @@ use super::{
 };
 use crate::{
     db::schema::TableColumn,
-    i18n::{tf, tr},
+    i18n::{count_text, tf, tr},
 };
 
 mod view;
@@ -40,6 +40,8 @@ pub(in crate::ui) struct CellDetail {
     binary: bool,
     mode: Mode,
     page: usize,
+    /// How many rows the text of the page takes in the compact dialog.
+    rows: usize,
     image: Option<Picture>,
     loading: bool,
     zoom: Option<f32>,
@@ -104,7 +106,11 @@ impl Workspace {
         } else if matches!(value, DbValue::Null) {
             "NULL".to_owned()
         } else {
-            format!("{}  ·  {} B", results::value_kind(value), page(value, 0).1)
+            format!(
+                "{}  ·  {} B",
+                results::value_kind(value),
+                count_text(page(value, 0).1)
+            )
         };
         let owner = cx.weak_entity();
         let runtime = self.runtime.clone();
@@ -162,6 +168,7 @@ impl Workspace {
                 implicit,
                 binary,
                 page: first,
+                rows: 0,
                 mode: Mode::Value,
                 pan: ScrollHandle::new(),
                 loading,
@@ -267,6 +274,7 @@ impl CellDetail {
         });
         self.page_number
             .update(cx, |i, cx| i.set_value((self.page + 1).to_string(), w, cx));
+        self.rows = view::text_rows(&text);
         self.input.update(cx, |i, cx| {
             i.set_value(text, w, cx);
             if let Some(span) = selected {

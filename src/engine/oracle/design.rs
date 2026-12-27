@@ -13,7 +13,7 @@ use crate::{
     },
     engine::{
         ColumnTarget, DesignRules, DropIndex, ForeignKeyActions, ForeignKeyRules, Identity, Stored,
-        TableDesign, Wanted,
+        TableDesign, TableOption, Wanted,
     },
 };
 
@@ -26,6 +26,8 @@ static RULES: DesignRules = DesignRules {
     )),
     default_first: true,
     inline_comments: false,
+    new_table_options: &[TableOption::Comment],
+    table_options: &[TableOption::Comment],
     time_defaults: &["SYSDATE", "SYSTIMESTAMP"],
     add_column: "ADD",
     drop_foreign_key: "DROP CONSTRAINT",

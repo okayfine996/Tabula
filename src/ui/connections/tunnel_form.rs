@@ -1,7 +1,7 @@
 //! HTTP tunnel, outbound proxy, and advanced tuning fields for the connection dialog.
 use std::num::NonZeroU16;
 
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use secrecy::SecretString;
 
 use super::*;
@@ -41,6 +41,20 @@ pub(in crate::ui) struct TunnelForm {
     keepalive: Entity<InputState>,
     charset: Entity<InputState>,
     init_sql: Entity<InputState>,
+}
+
+/// A switch with what it does on the right.
+fn option_row(note: &'static str, control: impl IntoElement) -> Div {
+    row().gap_3().child(control).child(
+        div()
+            .flex_1()
+            .min_w_0()
+            .truncate()
+            .text_right()
+            .text_size(px(12.))
+            .text_color(muted())
+            .child(note),
+    )
 }
 
 impl TunnelForm {
@@ -85,7 +99,15 @@ impl TunnelForm {
                 http.and_then(|h| h.username.as_deref()),
                 false,
             ),
-            http_secret: input(tr("留空保持现有密钥"), None, true),
+            http_secret: input(
+                if http.is_some() {
+                    tr("留空保持现有密钥")
+                } else {
+                    ""
+                },
+                None,
+                true,
+            ),
             http_ca: input(
                 tr("可选 CA 证书 PEM 路径"),
                 http.and_then(|h| h.ca_cert.as_deref()),
@@ -102,7 +124,15 @@ impl TunnelForm {
                 proxy.and_then(|p| p.username.as_deref()),
                 false,
             ),
-            proxy_password: input(tr("留空保持现有密码"), None, true),
+            proxy_password: input(
+                if proxy.is_some() {
+                    tr("留空保持现有密码")
+                } else {
+                    tr("可选")
+                },
+                None,
+                true,
+            ),
 
             color: input("#RRGGBB", config.and_then(|c| c.color.as_deref()), false),
             connect_timeout: input(tr("默认"), conn_t.as_deref(), false),
@@ -139,15 +169,28 @@ impl TunnelForm {
         };
         let mut tunnel_secret = None;
         if self.http_enabled && config.kind.info().is_networked() {
-            let url = trimmed(&self.http_url).context(tr("请填写 HTTP 隧道地址"))?;
+            let page = ConnectionPage::Tunnel;
+            let url = trimmed(&self.http_url)
+                .context(tr("请填写 HTTP 隧道地址"))
+                .blame(page, &self.http_url)?;
+            let user = trimmed(&self.http_user);
+            let needs_user = self.http_auth == TunnelAuth::Basic
+                && user.as_ref().is_none_or(|user| user.contains(':'));
             let cfg = HttpTunnelConfig::builder()
                 .url(url)
                 .auth(self.http_auth)
-                .username(trimmed(&self.http_user))
+                .username(user)
                 .ca_cert(trimmed(&self.http_ca))
                 .insecure_skip_verify(self.http_insecure)
                 .build();
-            cfg.check()?;
+            cfg.check().blame(
+                page,
+                if needs_user {
+                    &self.http_user
+                } else {
+                    &self.http_url
+                },
+            )?;
             config.http_tunnel = Some(cfg);
             tunnel_secret = trimmed(&self.http_secret).map(SecretString::from);
         } else {
@@ -156,17 +199,34 @@ impl TunnelForm {
 
         let mut proxy_password = None;
         if self.proxy_enabled && config.kind.info().is_networked() {
-            let host = trimmed(&self.proxy_host).context(tr("请填写代理主机地址"))?;
-            let port_raw = trimmed(&self.proxy_port).context(tr("请填写代理端口"))?;
-            let port: u16 = port_raw.parse().context(tr("代理端口须为 1 到 65535"))?;
-            let port = NonZeroU16::new(port).context(tr("代理端口不能为 0"))?;
+            let page = ConnectionPage::Tunnel;
+            let host = trimmed(&self.proxy_host)
+                .context(tr("请填写代理主机地址"))
+                .blame(page, &self.proxy_host)?;
+            let port = trimmed(&self.proxy_port)
+                .context(tr("请填写代理端口"))
+                .and_then(|port| {
+                    port.parse::<NonZeroU16>()
+                        .context(tr("代理端口须为 1 到 65535"))
+                })
+                .blame(page, &self.proxy_port)?;
+            let user = trimmed(&self.proxy_user);
+            let bad_user = self.proxy_kind == ProxyKind::Http
+                && user.as_ref().is_some_and(|user| user.contains(':'));
             let cfg = ProxyConfig::builder()
                 .kind(self.proxy_kind)
                 .host(host)
                 .port(port)
-                .username(trimmed(&self.proxy_user))
+                .username(user)
                 .build();
-            cfg.check()?;
+            cfg.check().blame(
+                page,
+                if bad_user {
+                    &self.proxy_user
+                } else {
+                    &self.proxy_host
+                },
+            )?;
             config.proxy = Some(cfg);
             proxy_password = trimmed(&self.proxy_password).map(SecretString::from);
         } else {
@@ -174,10 +234,11 @@ impl TunnelForm {
         }
 
         if let Some(color) = trimmed(&self.color) {
-            ensure!(
+            require(
                 parse_hex_color(&color).is_some(),
-                tr("自定义颜色须为 #RRGGBB 十六进制格式")
-            );
+                tr("自定义颜色须为 #RRGGBB 十六进制格式"),
+            )
+            .blame(ConnectionPage::Advanced, &self.color)?;
             config.color = Some(color.to_ascii_uppercase());
         } else {
             config.color = None;
@@ -202,7 +263,11 @@ impl TunnelForm {
         parse_hex_color(&value(&self.color, cx)).is_some()
     }
 
-    pub(super) fn tunnel_fields(&self, cx: &mut Context<Workspace>) -> Div {
+    pub(super) fn tunnel_fields(
+        &self,
+        invalid: Option<EntityId>,
+        cx: &mut Context<Workspace>,
+    ) -> Div {
         let http_on = self.http_enabled;
         let proxy_on = self.proxy_enabled;
         let auth = self.http_auth;
@@ -213,22 +278,17 @@ impl TunnelForm {
             .px_5()
             .py_4()
             .gap_3()
-            .child(
-                row().gap_2().child(
-                    choice_chip("http-tunnel-toggle", http_on)
-                        .h(px(30.))
-                        .border_1()
-                        .border_color(line())
-                        .child(glyph(if http_on { I::SquareCheck } else { I::Square }, 15.))
-                        .child(tr("启用 HTTP/HTTPS 隧道"))
-                        .on_click(cx.listener(|s, _, _, cx| {
-                            s.tunnel_form.http_enabled = !s.tunnel_form.http_enabled;
-                            s.connection_settings_changed(cx);
-                        })),
+            .child(option_row(
+                tr("经隧道服务转发数据库流量"),
+                check_chip("http-tunnel-toggle", tr("启用 HTTP/HTTPS 隧道"), http_on).on_click(
+                    cx.listener(|s, _, _, cx| {
+                        s.tunnel_form.http_enabled = !s.tunnel_form.http_enabled;
+                        s.connection_settings_changed(cx);
+                    }),
                 ),
-            )
+            ))
             .when(http_on, |col| {
-                col.child(row().child(field(tr("隧道地址"), &self.http_url)))
+                col.child(row().child(checked_field(tr("隧道地址"), &self.http_url, invalid)))
                     .child(
                         row().gap_2().children(
                             [
@@ -255,7 +315,7 @@ impl TunnelForm {
                         c.child(
                             row()
                                 .gap_3()
-                                .child(field(tr("用户名"), &self.http_user))
+                                .child(checked_field(tr("用户名"), &self.http_user, invalid))
                                 .child(field(tr("密码"), &self.http_secret)),
                         )
                     })
@@ -268,16 +328,8 @@ impl TunnelForm {
                             .gap_3()
                             .child(field(tr("CA 证书（可选）"), &self.http_ca))
                             .child(
-                                choice_chip("http-tunnel-insecure", insecure)
+                                danger_chip("http-tunnel-insecure", tr("跳过证书校验"), insecure)
                                     .h(px(32.))
-                                    .border_1()
-                                    .border_color(line())
-                                    .when(insecure, |b| b.text_color(warning()))
-                                    .child(glyph(
-                                        if insecure { I::SquareCheck } else { I::Square },
-                                        15.,
-                                    ))
-                                    .child(tr("跳过证书校验"))
                                     .on_click(cx.listener(|s, _, _, cx| {
                                         s.tunnel_form.http_insecure = !s.tunnel_form.http_insecure;
                                         s.connection_settings_changed(cx);
@@ -286,23 +338,18 @@ impl TunnelForm {
                     )
             })
             .child(rule())
-            .child(
-                row().gap_2().child(
-                    choice_chip("proxy-toggle", proxy_on)
-                        .h(px(30.))
-                        .border_1()
-                        .border_color(line())
-                        .child(glyph(
-                            if proxy_on { I::SquareCheck } else { I::Square },
-                            15.,
-                        ))
-                        .child(tr("启用出站代理（SOCKS5 / HTTP）"))
-                        .on_click(cx.listener(|s, _, _, cx| {
-                            s.tunnel_form.proxy_enabled = !s.tunnel_form.proxy_enabled;
-                            s.connection_settings_changed(cx);
-                        })),
-                ),
-            )
+            .child(option_row(
+                tr("先连到代理，再访问数据库"),
+                check_chip(
+                    "proxy-toggle",
+                    tr("启用出站代理（SOCKS5 / HTTP）"),
+                    proxy_on,
+                )
+                .on_click(cx.listener(|s, _, _, cx| {
+                    s.tunnel_form.proxy_enabled = !s.tunnel_form.proxy_enabled;
+                    s.connection_settings_changed(cx);
+                })),
+            ))
             .when(proxy_on, |col| {
                 col.child(
                     row().gap_2().children(
@@ -325,19 +372,32 @@ impl TunnelForm {
                 .child(
                     row()
                         .gap_3()
-                        .child(field(tr("代理主机"), &self.proxy_host))
-                        .child(div().w(px(110.)).child(field(tr("端口"), &self.proxy_port))),
+                        .child(checked_field(tr("代理主机"), &self.proxy_host, invalid))
+                        .child(div().w(px(110.)).child(checked_field(
+                            tr("端口"),
+                            &self.proxy_port,
+                            invalid,
+                        ))),
                 )
                 .child(
                     row()
                         .gap_3()
-                        .child(field(tr("用户名（可选）"), &self.proxy_user))
+                        .child(checked_field(
+                            tr("用户名（可选）"),
+                            &self.proxy_user,
+                            invalid,
+                        ))
                         .child(field(tr("密码（可选）"), &self.proxy_password)),
                 )
             })
     }
 
-    pub(super) fn advanced_fields(&self, kind: &DatabaseKind, cx: &mut Context<Workspace>) -> Div {
+    pub(super) fn advanced_fields(
+        &self,
+        kind: &DatabaseKind,
+        invalid: Option<EntityId>,
+        cx: &mut Context<Workspace>,
+    ) -> Div {
         let current_color = value(&self.color, cx);
         column()
             .px_5()
@@ -374,7 +434,10 @@ impl TunnelForm {
                                         cx.notify();
                                     }))
                             }))
-                            .child(div().w(px(150.)).child(text_field(&self.color)))
+                            .child(div().w(px(150.)).child(rejected(
+                                text_field(&self.color),
+                                invalid == Some(self.color.entity_id()),
+                            )))
                             .child(tool("clear-conn-color", I::X, tr("清除")).on_click(
                                 cx.listener(|s, _, w, cx| {
                                     s.tunnel_form.color.update(cx, |input, cx| {
@@ -388,9 +451,21 @@ impl TunnelForm {
             .child(
                 row()
                     .gap_3()
-                    .child(field(tr("连接超时（秒）"), &self.connect_timeout))
-                    .child(field(tr("查询超时（秒）"), &self.query_timeout))
-                    .child(field(tr("保活间隔（秒）"), &self.keepalive)),
+                    .child(checked_field(
+                        tr("连接超时（秒）"),
+                        &self.connect_timeout,
+                        invalid,
+                    ))
+                    .child(checked_field(
+                        tr("查询超时（秒）"),
+                        &self.query_timeout,
+                        invalid,
+                    ))
+                    .child(checked_field(
+                        tr("保活间隔（秒）"),
+                        &self.keepalive,
+                        invalid,
+                    )),
             )
             .when(kind.info().has(ConnectionOption::Charset), |c| {
                 c.child(row().child(field(tr("字符集覆盖（可选）"), &self.charset)))
@@ -421,15 +496,15 @@ fn parse_opt_u16(
     if trimmed.is_empty() {
         return Ok(None);
     }
-    let val: u16 = trimmed
-        .parse()
-        .with_context(|| tf!("{label}须为整数", "{label} must be an integer"))?;
-    ensure!(
-        (min..=max).contains(&val),
-        tf!(
-            "{label}须在 {min} 到 {max} 之间",
-            "{label} must be from {min} to {max}"
-        )
-    );
-    Ok(Some(val))
+    let number: Option<u16> = trimmed.parse().ok();
+    number
+        .filter(|number| (min..=max).contains(number))
+        .with_context(|| {
+            tf!(
+                "{label}须为 {min} 到 {max} 之间的整数",
+                "{label} must be a whole number from {min} to {max}"
+            )
+        })
+        .map(Some)
+        .blame(ConnectionPage::Advanced, field)
 }
