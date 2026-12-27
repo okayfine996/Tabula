@@ -1269,7 +1269,7 @@ impl Workspace {
         }
         // The columns of a key only say how its value is shown.
         if model != Some(DataModel::KeyValue) {
-            facts.push(tf!("{} 列", "Columns: {}", schema.columns.len()));
+            facts.push(tf!("{} 字段", "Columns: {}", schema.columns.len()));
             if !is_view {
                 facts.push(tf!("{} 索引", "Indexes: {}", schema.indexes.len()));
             }
