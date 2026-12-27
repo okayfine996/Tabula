@@ -331,6 +331,7 @@ impl Workspace {
             return;
         };
         let kind = self
+            .session
             .active
             .as_ref()
             .map(|a| a.config.kind.clone())
@@ -367,7 +368,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(active) = self.active.clone() else {
+        let Some(active) = self.session.active.clone() else {
             return;
         };
         let req = crate::db::PageQueryRequest {
@@ -390,9 +391,9 @@ impl Workspace {
     }
 
     pub(super) fn add_visual_condition(&mut self, cx: &mut Context<Self>) {
-        if self.is_running
+        if self.session.is_running
             || self.is_importing
-            || self.export_cancel.is_some()
+            || self.session.export_cancel.is_some()
             || self.has_grid_drafts()
         {
             *self.notice.lock() = tr("筛选前请完成当前操作并处理表格修改").into();
@@ -421,6 +422,7 @@ impl Workspace {
         };
         let operator = grid::OPERATORS[self.condition_operator % grid::OPERATORS.len()];
         let kind = self
+            .session
             .active
             .as_ref()
             .map(|active| active.config.kind.clone())
@@ -439,7 +441,7 @@ impl Workspace {
     }
 
     pub(super) fn apply_filter(&mut self, cx: &mut Context<Self>) {
-        if self.is_running || self.is_importing || self.export_cancel.is_some() {
+        if self.session.is_running || self.is_importing || self.session.export_cancel.is_some() {
             *self.notice.lock() = tr("请等待当前操作完成").into();
             cx.notify();
             return;
@@ -450,7 +452,7 @@ impl Workspace {
             return;
         }
         let (Some(active), Some(table), filter) = (
-            self.active.clone(),
+            self.session.active.clone(),
             self.selected_table.lock().clone(),
             self.fields.filter.read(cx).value().to_string(),
         ) else {
@@ -505,7 +507,7 @@ impl Workspace {
             .clone()
             .filter(|schema| schema.name == table);
         let stable_order = kind.commands().is_none();
-        let completion_provider = self.completion_provider.clone();
+        let completion_provider = self.session.completion_provider.clone();
         let state = self.state.clone();
         let runtime = self.runtime.clone();
         let request_revision = self
@@ -748,7 +750,8 @@ impl Workspace {
     /// Shows what a tool wrote to the open table. Unsaved edits stay, so the grid then keeps its
     /// rows until the next refresh.
     pub(super) fn reload_page(&mut self, cx: &mut Context<Self>) {
-        let busy = self.is_running || self.is_importing || self.export_cancel.is_some();
+        let busy =
+            self.session.is_running || self.is_importing || self.session.export_cancel.is_some();
         if !busy && !self.has_grid_drafts() && self.editing_cell.is_none() {
             self.apply_filter(cx);
         }
@@ -760,7 +763,7 @@ impl Workspace {
             cx.notify();
             return;
         }
-        if self.is_running || self.is_importing || self.export_cancel.is_some() {
+        if self.session.is_running || self.is_importing || self.session.export_cancel.is_some() {
             *self.notice.lock() = tr("请等待当前操作完成后再翻页").into();
             cx.notify();
             return;

@@ -125,7 +125,8 @@ impl Studio {
                 nav.child(
                     column()
                         .flex_shrink_0()
-                        .p_3()
+                        .px_4()
+                        .py_3()
                         .gap_1()
                         .border_t_1()
                         .border_color(line())

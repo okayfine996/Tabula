@@ -51,6 +51,30 @@ impl Studio {
             .is_some_and(|r| r.stream.is_some() && r.finished)
     }
 
+    /// Withdraws the last confirmation, then returns to the settings, one step for each Escape.
+    pub(super) fn dismiss_review(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.busy.is_none()
+            && let Some(review) = self.review.as_mut().filter(|review| review.confirm)
+        {
+            review.confirm = false;
+            cx.notify();
+            return true;
+        }
+        self.back_from_review(w, cx)
+    }
+
+    /// Returns to the settings that made the plan.
+    fn back_from_review(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.busy.is_some() || self.review.take().is_none() {
+            return false;
+        }
+        self.message = None;
+        self.error = None;
+        w.focus(&self.focus, cx);
+        cx.notify();
+        true
+    }
+
     fn confirm_plan(&mut self, cx: &mut Context<Self>) {
         if self.busy.is_some() {
             return;
@@ -78,7 +102,7 @@ impl Studio {
             |p| {
                 tf!(
                     "已分 {} 批写入 {} 行",
-                    "{} batches with {} rows written",
+                    "Batches written: {} · Rows: {}",
                     p.batches(),
                     p.rows
                 )
@@ -161,19 +185,18 @@ impl Studio {
         self.dictionary.report = None;
         self.profile.report = None;
         let _ = self.owner.update(cx, |ws, cx| {
-            if ws
-                .active
-                .as_ref()
-                .is_some_and(|a| Arc::ptr_eq(&a.driver, &self.active.driver))
-            {
+            ws.in_session(&self.active.driver, |ws| {
                 ws.reload_catalog(false, cx);
-                if ws.grid_query && ws.selected_table.lock().as_deref() == Some(name) {
+                if ws.tab_is_on_session()
+                    && ws.grid_query
+                    && ws.selected_table.lock().as_deref() == Some(name)
+                {
                     ws.grid_total_rows = None;
                     ws.reload_page(cx);
                 }
                 *ws.notice.lock() = notice;
                 cx.notify()
-            }
+            });
         });
     }
 
@@ -186,11 +209,8 @@ impl Studio {
                 .child(
                     tool("back-plan", I::ArrowLeft, tr("返回设置"))
                         .disabled(self.busy.is_some())
-                        .on_click(cx.listener(|s, _, _, cx| {
-                            s.review = None;
-                            s.message = None;
-                            s.error = None;
-                            cx.notify();
+                        .on_click(cx.listener(|s, _, w, cx| {
+                            s.back_from_review(w, cx);
                         })),
                 )
                 .child(separator())
@@ -214,7 +234,7 @@ impl Studio {
                     I::ListChecks,
                     tf!(
                         "共 {} 行 · 每批 {} 行 · {} 批",
-                        "{} rows · {} rows per batch · {} batches",
+                        "Rows: {} · {} rows per batch · Batches: {}",
                         stream.rows,
                         stream.batch(),
                         stream.batches()
@@ -390,7 +410,13 @@ impl Studio {
                 })
                 .when(
                     !r.sql && !r.confirm && plan.statements.len() > plan.differences.len(),
-                    |b| b.child(caption(tr("差异预览最多显示 200 行，长字段仅显示摘要。"))),
+                    |b| {
+                        b.child(
+                            caption(tr("差异预览最多显示 200 行，长字段仅显示摘要。"))
+                                .min_w_0()
+                                .truncate(),
+                        )
+                    },
                 )
                 .child(div().flex_1())
                 .when(r.confirm, |b| {

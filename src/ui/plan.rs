@@ -1,7 +1,5 @@
 //! An execution plan lives with the originating SQL tab. Folding a node on
 //! an unfocused split must not change the other tab.
-use results::result_switch;
-
 use super::*;
 use crate::{
     db::explain::outline::{Node, Operation, Plan},
@@ -158,6 +156,7 @@ impl Workspace {
         &self,
         tab: &QueryTab,
         width: f32,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
         let shared = &tab.execution_plan;
@@ -176,70 +175,60 @@ impl Workspace {
         let has_baseline = view.baseline.is_some();
         let diff = view.baseline.as_ref().map(|b| report.diff(b));
         let has_branches = report.nodes.iter().enumerate().any(|(i, n)| i < n.last);
-        let bar = row()
+        let mode_ix = match view.mode {
+            PlanMode::Tree => 0,
+            PlanMode::Graph => 1,
+            PlanMode::Text => 2,
+        };
+        let bar = tab_strip_row()
             .w_full()
-            .h(px(41.))
-            .px_2()
+            .px_3()
             .gap_1()
-            .flex_shrink_0()
-            .border_b_1()
-            .border_color(line())
             .child(
-                result_switch(
-                    "plan-tree",
-                    view.mode == PlanMode::Tree,
-                    I::Workflow,
-                    if compact {
-                        tr("计划").to_string()
-                    } else {
-                        tf!("执行计划  {}", "Explain plan  {}", report.nodes.len())
-                    },
-                )
-                .on_click(cx.listener(move |_, _, _, cx| {
-                    if let Some(v) = tree.lock().as_mut() {
-                        v.mode = PlanMode::Tree;
-                    }
-                    cx.notify()
-                })),
-            )
-            .child(
-                result_switch(
-                    "plan-graph",
-                    view.mode == PlanMode::Graph,
-                    I::GitFork,
-                    tr("流程图"),
-                )
-                .on_click(cx.listener(move |_, _, _, cx| {
-                    if let Some(v) = graph.lock().as_mut() {
-                        v.mode = PlanMode::Graph;
-                    }
-                    cx.notify()
-                })),
-            )
-            .child(
-                result_switch(
-                    "plan-details",
-                    view.mode == PlanMode::Text,
-                    I::Braces,
-                    tr("文本"),
-                )
-                .on_click(cx.listener(move |_, _, _, cx| {
-                    if let Some(v) = text.lock().as_mut() {
-                        v.mode = PlanMode::Text;
-                    }
-                    cx.notify()
-                })),
+                tab_strip("plan-mode-tabs")
+                    .bg(paper())
+                    .selected_index(mode_ix)
+                    .on_click(cx.listener(move |_, ix: &usize, _, cx| {
+                        let target = match ix {
+                            1 => &graph,
+                            2 => &text,
+                            _ => &tree,
+                        };
+                        let mode = match ix {
+                            1 => PlanMode::Graph,
+                            2 => PlanMode::Text,
+                            _ => PlanMode::Tree,
+                        };
+                        if let Some(v) = target.lock().as_mut() {
+                            v.mode = mode;
+                        }
+                        cx.notify();
+                    }))
+                    .child(
+                        Tab::new()
+                            .prefix(glyph(I::Workflow, 14.))
+                            .label(if compact {
+                                tr("计划").to_string()
+                            } else {
+                                tf!("执行计划  {}", "Explain plan  {}", report.nodes.len())
+                            }),
+                    )
+                    .child(
+                        Tab::new()
+                            .prefix(glyph(I::GitFork, 14.))
+                            .label(tr("流程图")),
+                    )
+                    .child(Tab::new().prefix(glyph(I::Braces, 14.)).label(tr("文本"))),
             )
             .when(
                 view.mode == PlanMode::Tree && report.scans > 0 && width > 390.,
                 |b| {
                     b.child(
-                        chip("plan-scans")
+                        choice_chip("plan-scans", view.scans)
                             .gap_1()
                             .text_color(warning())
-                            .when(view.scans, |c| c.bg(selected()))
                             .child(glyph(I::TriangleAlert, 14.))
-                            .child(tf!("{} 处扫描", "{} scans", report.scans))
+                            .child(tf!("{} 处扫描", "Scans: {}", report.scans))
                             .on_click(cx.listener(move |_, _, _, cx| {
                                 if let Some(v) = scans.lock().as_mut() {
                                     v.scans = !v.scans;
@@ -274,9 +263,8 @@ impl Workspace {
             .child(div().flex_1())
             .when(width > 500., |b| {
                 b.child(
-                    chip("plan-baseline")
+                    choice_chip("plan-baseline", has_baseline)
                         .gap_1()
-                        .when(has_baseline, |c| c.bg(selected()).text_color(accent()))
                         .child(if has_baseline {
                             tr("清除基线")
                         } else {
@@ -397,6 +385,7 @@ impl Workspace {
                     col = col.child(
                         column()
                             .id(("plan-graph-node", i))
+                            .map(pressable)
                             .w_full()
                             .p_2()
                             .gap_1()
@@ -560,6 +549,7 @@ impl Workspace {
             rows = rows.child(
                 row()
                     .id(("plan-step", i))
+                    .map(pressable)
                     .w_full()
                     .px_3()
                     .gap_2()

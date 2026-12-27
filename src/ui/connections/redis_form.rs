@@ -77,10 +77,7 @@ impl RedisForm {
         );
         for (index, name) in [tr("单机"), "Cluster", "Sentinel"].into_iter().enumerate() {
             modes = modes.child(
-                chip(("redis-mode", index))
-                    .when(self.mode == index, |b| {
-                        b.bg(selected()).text_color(accent()).font_medium()
-                    })
+                choice_chip(("redis-mode", index), self.mode == index)
                     .child(name)
                     .on_click(cx.listener(move |s, _, w, cx| {
                         let Some(form) = s.redis_form.as_mut() else {

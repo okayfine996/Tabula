@@ -387,7 +387,7 @@ impl Workspace {
         if self.has_overlay() {
             return;
         }
-        let Some(active) = self.active.clone() else {
+        let Some(active) = self.session.active.clone() else {
             self.open_palette(true, w, cx);
             return;
         };
@@ -399,8 +399,8 @@ impl Workspace {
             cx.notify();
             return;
         }
-        let objects = self.objects.lock().clone();
-        let views = self.object_views.lock().clone();
+        let objects = self.session.objects.lock().clone();
+        let views = self.session.object_views.lock().clone();
         let current = self
             .results
             .lock()
@@ -480,7 +480,7 @@ impl Workspace {
                 ),
                 groups: groups::Groups::new(w, cx),
                 assistant: assistant::Assistant::new(
-                    self.assistant.clone(),
+                    self.session.assistant.clone(),
                     self.settings_snapshot.clone(),
                     self.query_tabs
                         .get(self.active_tab_index)
@@ -542,18 +542,17 @@ impl Studio {
         self.dictionary.report = None;
         self.profile.report = None;
         let _ = self.owner.update(cx, |ws, cx| {
-            if ws
-                .active
-                .as_ref()
-                .is_some_and(|a| Arc::ptr_eq(&a.driver, &self.active.driver))
-            {
+            ws.in_session(&self.active.driver, |ws| {
                 ws.reload_catalog(false, cx);
-                if ws.grid_query && ws.selected_table.lock().as_deref() == Some(name) {
+                if ws.tab_is_on_session()
+                    && ws.grid_query
+                    && ws.selected_table.lock().as_deref() == Some(name)
+                {
                     ws.grid_total_rows = None;
                     ws.reload_page(cx);
                 }
                 cx.notify();
-            }
+            });
         });
     }
     fn change_page(&mut self, page: Page, w: &mut Window, cx: &mut Context<Self>) {
@@ -696,9 +695,11 @@ impl Studio {
     }
     pub(super) fn dismiss_detail(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
         self.busy.is_none()
-            && (self.dismiss_model_inspector(w, cx)
+            && (self.dismiss_review(w, cx)
+                || self.dismiss_model_inspector(w, cx)
                 || self.dismiss_chart_editor(w, cx)
                 || (self.page == Page::Access && self.dismiss_account(w, cx))
+                || (self.page == Page::Debugger && self.dismiss_debug_step(w, cx))
                 || (self.page == Page::Redis && self.dismiss_redis_detail(w, cx))
                 || (self.page == Page::GridFs && self.cancel_file_change(w, cx))
                 || (self.page == Page::Documents && self.cancel_field(w, cx))
@@ -750,7 +751,7 @@ fn heading(icon: I, title: impl Into<SharedString>) -> Div {
         .font_semibold()
         .text_color(ink())
         .child(glyph(icon, 15.).text_color(accent()))
-        .child(title.into())
+        .child(div().min_w_0().child(title.into()))
 }
 fn choice(
     id: impl Into<ElementId>,
@@ -825,22 +826,38 @@ fn footer() -> Div {
         .border_color(line())
         .flex_shrink_0()
 }
+/// A toolbar whose controls continue on a second line when the page is narrow.
+fn wrapping_toolbar() -> Div {
+    toolbar().h_auto().min_h(px(52.)).py_2().flex_wrap()
+}
+/// The text of a footer. It fills the row and gives way before the commands beside it do.
+fn footer_note(text: impl Into<SharedString>) -> Div {
+    caption(text).flex_1().min_w_0().truncate()
+}
 fn section() -> Div {
     column().p_4().gap_2().border_b_1().border_color(hairline())
 }
 fn blank(icon: I, title: &str, description: &str) -> Div {
+    let is_loading = matches!(icon, I::Loader);
     column()
         .flex_1()
         .min_h_0()
         .overflow_hidden()
         .items_center()
         .justify_center()
+        .px_4()
         .gap_2()
         .text_size(px(14.))
         .text_color(ink())
-        .child(glyph(icon, 26.).text_color(muted()))
+        .map(|col| {
+            if is_loading {
+                col.child(motion::spinner(26., accent()))
+            } else {
+                col.child(glyph(icon, 26.).text_color(muted()))
+            }
+        })
         .child(title.to_owned())
-        .child(caption(description.to_owned()))
+        .child(caption(description.to_owned()).text_center())
 }
 
 impl Render for Studio {
@@ -892,7 +909,12 @@ impl Render for Studio {
                 Page::Query => self.builder_body(compact, cx),
             }
         };
-        let body = self.fit_page(body);
+        let body = motion::enter_surface(
+            ("studio-page", self.page as usize),
+            self.fit_page(body),
+            w,
+            cx,
+        );
         let top = row()
             .when(!narrow, |r| r.px_4())
             .when(narrow, |r| r.px_1())
@@ -922,7 +944,7 @@ impl Render for Studio {
             })
             .when_some(self.busy.as_ref(), |bar, (msg, token)| {
                 let cancel = token.clone();
-                bar.child(glyph(I::Loader, 15.).text_color(accent()))
+                bar.child(motion::spinner(15., accent()))
                     .when(!narrow, |r| r.child(caption(msg.clone()).truncate()))
                     .when(!self.writing, |bar| {
                         bar.child(
@@ -952,7 +974,7 @@ impl Render for Studio {
             .overflow_hidden()
             .child(top)
             .when_some(self.message.as_ref(), |body, text| {
-                body.child(
+                let banner =
                     row()
                         .px_4()
                         .h(px(32.))
@@ -967,8 +989,16 @@ impl Render for Studio {
                                 s.message = None;
                                 cx.notify()
                             }),
-                        )),
-                )
+                        ));
+                body.child(motion::enter_fade_slide(
+                    SharedString::from(format!("studio-msg-{text}")),
+                    banner,
+                    px(0.),
+                    px(-8.),
+                    0.0,
+                    std::time::Duration::from_millis(180),
+                    cx,
+                ))
             })
             .when_some(self.error.as_ref(), |body, error| {
                 body.child(
@@ -1164,8 +1194,7 @@ impl Studio {
         let save = open.clone();
         let copy = open.clone();
         footer()
-            .child(caption(tr("在查询编辑器中核对后执行")).truncate())
-            .child(div().flex_1())
+            .child(footer_note(tr("在查询编辑器中核对后执行")))
             .child(
                 icon_btn(
                     "copy-tool-sql",

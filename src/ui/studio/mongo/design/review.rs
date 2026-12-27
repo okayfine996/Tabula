@@ -243,15 +243,11 @@ impl Studio {
                     .child(self.sql_preview(&plan.command, w, cx))
                     .child(
                         footer()
-                            .child(
-                                caption(if readonly {
-                                    tr("只读连接")
-                                } else {
-                                    tr("提交前将重新核对当前定义")
-                                })
-                                .truncate(),
-                            )
-                            .child(div().flex_1())
+                            .child(footer_note(if readonly {
+                                tr("只读连接")
+                            } else {
+                                tr("提交前将重新核对当前定义")
+                            }))
                             .child(
                                 action_btn(
                                     "design-apply",

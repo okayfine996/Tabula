@@ -6,7 +6,8 @@ use crate::{i18n::tr, studio::collections::ObjectLink};
 #[derive(Default)]
 pub(super) struct Links {
     incoming: Option<ObjectLink>,
-    opening: Option<(ObjectLink, u64)>,
+    /// A link to open once this connection is in front.
+    opening: Option<(ObjectLink, String)>,
 }
 
 impl Workspace {
@@ -27,10 +28,12 @@ impl Workspace {
         .detach();
     }
     pub(super) fn link_profile(&self, link: &ObjectLink) -> Option<&ConnectionConfig> {
-        if let Some(a) = &self.active
-            && link.matches(&a.config)
+        if let Some(active) = self
+            .open_sessions()
+            .filter_map(|session| session.active.as_ref())
+            .find(|active| link.matches(&active.config))
         {
-            return Some(&a.config);
+            return Some(&active.config);
         }
         self.configs.iter().find(|cfg| {
             link.matches(cfg)
@@ -45,16 +48,14 @@ impl Workspace {
 
     pub(super) fn open_link(&mut self, link: &ObjectLink, w: &mut Window, cx: &mut Context<Self>) {
         if self
+            .session
             .active
             .as_ref()
             .is_some_and(|a| link.matches(&a.config))
         {
-            if self.object_catalog_loading {
-                self.links.opening = Some((
-                    link.clone(),
-                    self.connection_revision.load(Ordering::Relaxed),
-                ));
-            } else if self.objects.lock().contains(&link.name) {
+            if self.session.object_catalog_loading {
+                self.links.opening = self.session.id().map(|id| (link.clone(), id.to_owned()));
+            } else if self.session.objects.lock().contains(&link.name) {
                 self.open_sidebar_table(&link.name, w, cx);
             } else {
                 *self.notice.lock() = tr("当前数据库中未找到链接指向的对象，请刷新目录").into();
@@ -65,12 +66,18 @@ impl Workspace {
                 cx.notify();
                 return;
             }
-            let revision = self.connection_revision.load(Ordering::Relaxed);
-            self.connect_config(config, cx);
-            if self.connection_revision.load(Ordering::Relaxed) != revision
-                || self.login_request.is_some()
-            {
-                self.links.opening = Some((link.clone(), revision + 1));
+            let id = config.id.clone();
+            let open = self
+                .session_for(&id)
+                .and_then(|session| session.active.as_ref())
+                .is_some_and(|active| link.matches(&active.config));
+            if open && self.switch_blocker().is_none() {
+                self.wanted_connection = Some(id.clone());
+            } else {
+                self.connect_config(config, cx);
+            }
+            if self.wanted_connection.as_ref() == Some(&id) || self.login_request.is_some() {
+                self.links.opening = Some((link.clone(), id));
             }
         } else {
             *self.notice.lock() = tr("没有匹配此链接的连接和数据库").into();
@@ -92,13 +99,16 @@ impl Workspace {
             }
             return;
         }
-        if self.object_catalog_loading || self.is_running {
+        if self.session.object_catalog_loading
+            || self.session.is_running
+            || self.wanted_connection.is_some()
+        {
             return;
         }
-        if let Some((link, expected)) = &self.links.opening {
-            if self.connection_revision.load(Ordering::Relaxed) != *expected {
+        if let Some((link, id)) = &self.links.opening {
+            if self.session.id() != Some(id.as_str()) {
                 self.links.opening = None;
-            } else if let Some(active) = &self.active {
+            } else if let Some(active) = &self.session.active {
                 let matches = link.matches(&active.config);
                 let link = link.clone();
                 self.links.opening = None;

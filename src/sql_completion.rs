@@ -705,7 +705,7 @@ impl SqlCompletionProvider {
                 ),
             };
             let fields = schema
-                .map(|s| tf!("{} 个字段 · ", "{} columns · ", s.len()))
+                .map(|s| tf!("{} 个字段 · ", "Columns: {} · ", s.len()))
                 .unwrap_or_default();
             tf!(
                 "{title} · {fields}出现 {} 次",

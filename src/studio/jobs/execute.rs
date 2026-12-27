@@ -93,7 +93,7 @@ async fn backup(db: &Source, folder: &Path, cancel: &CancellationToken) -> Resul
             let data = redis::archive::backup(db, "*", &folder.join("keys.tredis"), cancel).await?;
             Ok(tf!(
                 "{} 个键 · 跳过 {}",
-                "{} keys · {} skipped",
+                "Keys: {} · {} skipped",
                 data.keys,
                 data.skipped
             ))
@@ -111,7 +111,7 @@ async fn backup(db: &Source, folder: &Path, cancel: &CancellationToken) -> Resul
             .await?;
             Ok(tf!(
                 "{} 个集合 · {} 份文档 · {} 条提示",
-                "{} collections · {} documents · {} notices",
+                "Collections: {} · Documents: {} · Notices: {}",
                 info.collections.len(),
                 info.documents,
                 info.notes.len()
@@ -136,7 +136,7 @@ async fn backup(db: &Source, folder: &Path, cancel: &CancellationToken) -> Resul
             .await?;
             Ok(tf!(
                 "SQL 脚本 · {tables} 个对象 · {rows} 行",
-                "SQL script · {tables} objects · {rows} rows"
+                "SQL script · Objects: {tables} · Rows: {rows}"
             ))
         }
     }
@@ -216,7 +216,7 @@ pub(super) async fn run(
         Action::Backup => backup(&db, folder, cancel).await,
         Action::Export { table, format } => {
             let count = stream_table(&db, table, *format, folder, cancel).await?;
-            Ok(tf!("{count} 行 · {}", "{count} rows · {}", format.label()))
+            Ok(tf!("{count} 行 · {}", "Rows: {count} · {}", format.label()))
         }
         Action::Query { sql, format } => {
             let data = tokio::select! {
@@ -239,7 +239,7 @@ pub(super) async fn run(
             ensure!(files > 0, tr("查询没有可导出的结果集"));
             Ok(tf!(
                 "{files} 份结果 · {rows} 行",
-                "{files} results · {rows} rows"
+                "Results: {files} · Rows: {rows}"
             ))
         }
         Action::Dictionary => {
@@ -264,7 +264,7 @@ pub(super) async fn run(
         Action::Metrics => {
             let report = monitor::read(&db, monitor::Topic::Summary).await?;
             publish(folder.join("metrics.csv"), report.csv()?).await?;
-            Ok(tf!("{} 行", "{} rows", report.rows.len()))
+            Ok(tf!("{} 行", "Rows: {}", report.rows.len()))
         }
         Action::Model => {
             let doc = model::Document::reverse(&db, source.label.clone(), cancel).await?;
@@ -290,7 +290,7 @@ pub(super) async fn run(
             }
             Ok(tf!(
                 "{} 页 · 刷新 {updated} 幅图表",
-                "{} pages · {updated} charts refreshed",
+                "Pages: {} · Charts refreshed: {updated}",
                 board.pages.len()
             ))
         }
@@ -364,7 +364,7 @@ pub(super) async fn run(
                 cancel,
             )
             .await?;
-            Ok(tf!("{} 份文档", "{} documents", info.documents))
+            Ok(tf!("{} 份文档", "Documents: {}", info.documents))
         }
         Action::MongoImport { collection, path } => {
             let file = path.clone();
@@ -377,11 +377,11 @@ pub(super) async fn run(
             let report = checked
                 .restore(&db, collection, false, false, provider.readonly(source)?)
                 .await?;
-            Ok(tf!("{} 份文档", "{} documents", report.documents))
+            Ok(tf!("{} 份文档", "Documents: {}", report.documents))
         }
         Action::Script { sql } => {
             let sets = command(&db, sql, cancel).await?;
-            Ok(tf!("已执行 · {} 份结果", "Done · {} results", sets.len()))
+            Ok(tf!("已执行 · {} 份结果", "Done · Results: {}", sets.len()))
         }
         Action::SqlFile { path, destructive } => {
             ensure!(path.is_file(), tr("SQL 文件不存在"));
@@ -396,7 +396,7 @@ pub(super) async fn run(
             )
             .await;
             settle(&db).await?;
-            Ok(tf!("{} 条语句", "{} statements", count?))
+            Ok(tf!("{} 条语句", "Statements: {}", count?))
         }
         Action::Structure { target, alter } => {
             let target_db = if source.id == target.id {
@@ -431,7 +431,7 @@ pub(super) async fn run(
             }
             Ok(tf!(
                 "{} · {rows} 行结果",
-                "{} · {rows} result rows",
+                "{} · Result rows: {rows}",
                 task.title()
             ))
         }
@@ -493,7 +493,7 @@ async fn structure(
     let tables = plan.apply(&picked).await?;
     Ok(tf!(
         "{} 项变更 · {} 张表",
-        "{} changes · {} tables",
+        "Changes: {} · Tables: {}",
         plan.steps.len(),
         tables.len()
     ))

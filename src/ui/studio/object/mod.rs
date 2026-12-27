@@ -266,12 +266,11 @@ impl Studio {
         for &(i, obj) in hits.iter().skip(offset).take(PER_PAGE) {
             let current = o.selected == Some(i) && o.action != Operation::Create;
             list = list.child(
-                chip(("object-choice", i))
+                choice_chip(("object-choice", i), current)
                     .gap_2()
                     .w_full()
                     .h(px(32.))
                     .flex_shrink_0()
-                    .when(current, |b| b.bg(selected()).text_color(accent()))
                     .child(glyph(icon(obj.kind), 15.))
                     .child(div().truncate().flex_1().child(obj.display()))
                     .on_click(cx.listener(move |s, _, _, cx| s.select_object(i, cx))),
@@ -296,8 +295,7 @@ impl Studio {
             .bg(panel())
             .child(
                 div().p_2().child(
-                    Input::new(&o.filter)
-                        .small()
+                    text_field(&o.filter)
                         .aria_label(tr("筛选对象"))
                         .cleanable(true),
                 ),
@@ -310,7 +308,7 @@ impl Studio {
                     .flex_shrink_0()
                     .border_t_1()
                     .border_color(line())
-                    .child(caption(tf!("{count} 项", "{count} items")))
+                    .child(caption(tf!("{count} 项", "Items: {count}")))
                     .child(div().flex_1())
                     .when(count > PER_PAGE, |r| {
                         r.child(
@@ -339,7 +337,7 @@ impl Studio {
         let mut input = row().gap_2().child(
             div()
                 .flex_1()
-                .child(Input::new(&o.name).small().aria_label(tr("新对象名称"))),
+                .child(text_field(&o.name).aria_label(tr("新对象名称"))),
         );
         if draft.needs_table() {
             let tables = self
@@ -442,15 +440,13 @@ impl Studio {
                         .child(
                             div()
                                 .w(px(96.))
-                                .child(Input::new(&o.seq_start).small().aria_label(tr("序列起点"))),
+                                .child(text_field(&o.seq_start).aria_label(tr("序列起点"))),
                         )
                         .child(caption(tr("步长")))
                         .child(
-                            div().w(px(96.)).child(
-                                Input::new(&o.seq_increment)
-                                    .small()
-                                    .aria_label(tr("序列步长")),
-                            ),
+                            div()
+                                .w(px(96.))
+                                .child(text_field(&o.seq_increment).aria_label(tr("序列步长"))),
                         )
                         .child(switch("seq-cycle", tr("循环"), draft.seq_cycle).on_click(
                             cx.listener(|s, _, _, cx| {
@@ -466,11 +462,9 @@ impl Studio {
                     .gap_2()
                     .child(caption(tr("调度表达式")))
                     .child(
-                        div().flex_1().child(
-                            Input::new(&o.event_schedule)
-                                .small()
-                                .aria_label(tr("事件调度表达式")),
-                        ),
+                        div()
+                            .flex_1()
+                            .child(text_field(&o.event_schedule).aria_label(tr("事件调度表达式"))),
                     )
                     .child(
                         switch("event-enabled", tr("创建后启用"), draft.event_enabled).on_click(
@@ -483,9 +477,9 @@ impl Studio {
             );
         }
         if let Some(hint) = draft.body_hint(self.kind()) {
-            controls = controls
-                .child(caption(hint))
-                .child(Textarea::new(&o.body).small().h(px(69.)).aria_label(hint));
+            controls = controls.child(caption(hint)).child(prose_area(
+                Textarea::new(&o.body).small().h(px(69.)).aria_label(hint),
+            ));
         }
         controls
     }
@@ -656,18 +650,16 @@ impl Studio {
                     row().p_3().gap_2().child(caption(tr("新名称"))).child(
                         div()
                             .flex_1()
-                            .child(Input::new(&o.name).small().aria_label(tr("新名称"))),
+                            .child(text_field(&o.name).aria_label(tr("新名称"))),
                     ),
                 )
             }
             Operation::Execute => {
                 content = content.child(
                     row().p_3().gap_2().child(caption(tr("参数"))).child(
-                        div().flex_1().child(
-                            Input::new(&o.exec_args)
-                                .small()
-                                .aria_label(tr("例程执行参数")),
-                        ),
+                        div()
+                            .flex_1()
+                            .child(text_field(&o.exec_args).aria_label(tr("例程执行参数"))),
                     ),
                 )
             }

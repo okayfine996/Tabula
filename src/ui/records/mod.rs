@@ -33,9 +33,9 @@ pub(super) struct Records {
 impl Workspace {
     pub(super) fn show_records(&mut self, search: bool, w: &mut Window, cx: &mut Context<Self>) {
         if self.has_overlay()
-            || self.is_running
+            || self.session.is_running
             || self.is_importing
-            || self.export_cancel.is_some()
+            || self.session.export_cancel.is_some()
             || self.editing_cell.is_some()
         {
             *self.notice.lock() = tr("请先完成当前操作").into();
@@ -55,7 +55,7 @@ impl Workspace {
             return;
         }
         let names = Arc::new(set.columns.iter().map(|c| c.name.clone()).collect());
-        let source = self.active.as_ref().map(|a| Source {
+        let source = self.session.active.as_ref().map(|a| Source {
             driver: a.driver.clone(),
             kind: a.config.kind.clone(),
             namespace: a.config.catalog_namespace().to_owned(),
@@ -277,9 +277,9 @@ impl Records {
                         .lock()
                         .get(s.selected_result)
                         .is_none_or(|r| !Arc::ptr_eq(&r.rows, &self.page.set.rows))
-                    || s.is_running
+                    || s.session.is_running
                     || s.is_importing
-                    || s.export_cancel.is_some()
+                    || s.session.export_cancel.is_some()
                     || next.is_some() && (!s.grid_query || s.grid_is_read_only())
                 {
                     return false;
@@ -293,7 +293,7 @@ impl Records {
                     s.grid_sql_preview = None;
                     *s.notice.lock() = tf!(
                         "已暂存 {} 个字段 · 尚未提交",
-                        "{} fields staged · not committed yet",
+                        "Fields staged: {} · not committed yet",
                         self.changes.len()
                     );
                 }

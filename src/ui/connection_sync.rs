@@ -25,7 +25,7 @@ impl Workspace {
             *notice.lock() = match result {
                 Ok(()) => tf!(
                     "已导出 {count} 个连接 · {display_path}",
-                    "Exported {count} connections · {display_path}"
+                    "Connections exported: {count} · {display_path}"
                 ),
                 Err(error) => tf!(
                     "导出连接失败 · {error}",
@@ -68,7 +68,7 @@ impl Workspace {
             *notice.lock() = match result {
                 Ok(()) => tf!(
                     "已加密导出 {count} 个连接 · {display_path}",
-                    "Exported {count} connections encrypted · {display_path}"
+                    "Connections exported with encryption: {count} · {display_path}"
                 ),
                 Err(error) => tf!(
                     "加密导出连接失败 · {error}",
@@ -243,7 +243,7 @@ impl Workspace {
                     );
                     *workspace.notice.lock() = tf!(
                         "已加载 {config_count} 个同步连接和 {count} 条凭据",
-                        "Loaded {config_count} synced connections and {count} credentials"
+                        "Loaded from sync · Connections: {config_count} · Credentials: {count}"
                     );
                     cx.notify();
                 });
@@ -297,7 +297,8 @@ impl Workspace {
                             );
                             *workspace.notice.lock() = tf!(
                                 "已合并 {config_count} 个同步连接和 {count} 条凭据",
-                                "Merged {config_count} synced connections and {count} credentials"
+                                "Merged from sync · Connections: {config_count} · Credentials: \
+                                 {count}"
                             );
                             cx.notify();
                         });
@@ -386,7 +387,7 @@ impl Workspace {
                         workspace.configs = updated;
                         *notice.lock() = tf!(
                             "已导入 {imported_count} 个连接，不含密码",
-                            "Imported {imported_count} connections without passwords"
+                            "Connections imported without passwords: {imported_count}"
                         );
                         cx.notify();
                     });
@@ -504,7 +505,7 @@ impl Workspace {
                         } else {
                             tf!(
                                 "已从 Navicat 导入 {imported_count} 个连接",
-                                "Imported {imported_count} connections from Navicat"
+                                "Connections imported from Navicat: {imported_count}"
                             )
                         };
                         cx.notify();

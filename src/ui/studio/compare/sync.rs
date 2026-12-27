@@ -51,7 +51,7 @@ impl Studio {
                         }
                         s.message = Some(tf!(
                             "已同步并复核 {count} 项变更 · 涉及 {} 张表",
-                            "Synced and rechecked {count} changes · {} tables",
+                            "Synced and rechecked · changes: {count} · tables: {}",
                             tables.len()
                         ));
                     }
@@ -172,7 +172,7 @@ impl Studio {
                             action_btn(
                                 "apply-structure",
                                 I::Check,
-                                tf!("同步 {count} 项", "Sync {count} items"),
+                                tf!("同步 {count} 项", "Sync ({count})"),
                             )
                             .disabled(dest.read_only || busy || !self.compare.confirmed)
                             .on_click(cx.listener(|s, _, _, cx| s.apply_structure(cx))),
@@ -187,6 +187,7 @@ impl Studio {
             entries = entries.child(
                 row()
                     .id(("structure-pick", i))
+                    .map(pressable)
                     .w_full()
                     .flex_shrink_0()
                     .gap_2()
@@ -269,7 +270,7 @@ impl Studio {
         )
         .child(
             footer()
-                .child(caption(tr("保留目标现有数据和对象")).flex_1().truncate())
+                .child(footer_note(tr("保留目标现有数据和对象")))
                 .child(
                     action_btn("preview-structure", I::FileCode, tr("预览所选 SQL"))
                         .disabled(count == 0)

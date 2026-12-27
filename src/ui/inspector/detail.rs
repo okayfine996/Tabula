@@ -69,7 +69,10 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.has_overlay() || self.editing_cell.is_some() || self.is_running || self.is_importing
+        if self.has_overlay()
+            || self.editing_cell.is_some()
+            || self.session.is_running
+            || self.is_importing
         {
             return;
         }
@@ -375,7 +378,7 @@ impl CellDetail {
             .owner
             .update(cx, |s, cx| {
                 if s.selection_revision != self.revision
-                    || s.is_running
+                    || s.session.is_running
                     || s.is_importing
                     || s.selected_cell
                         .as_ref()

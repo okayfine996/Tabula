@@ -3,7 +3,7 @@ use std::{collections::VecDeque, time::Duration};
 use r::{Event, Message};
 
 use super::*;
-use crate::i18n::{tf, tr};
+use crate::i18n::{by_locale, tf, tr};
 
 pub(super) struct Channels {
     channel: Entity<InputState>,
@@ -208,10 +208,12 @@ impl Studio {
             bar = bar
                 .child(field(&c.channel, tr("订阅频道或模式"), 0.))
                 .child(
-                    switch("glob", tr("模式"), c.glob).on_click(cx.listener(|s, _, _, cx| {
-                        s.redis.channel.glob = !s.redis.channel.glob;
-                        cx.notify()
-                    })),
+                    switch("glob", by_locale(tr("模式"), "Pattern"), c.glob).on_click(cx.listener(
+                        |s, _, _, cx| {
+                            s.redis.channel.glob = !s.redis.channel.glob;
+                            cx.notify()
+                        },
+                    )),
                 )
                 .child(
                     action_btn("do-subscribe", I::Play, tr("订阅"))

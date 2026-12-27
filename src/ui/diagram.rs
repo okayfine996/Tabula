@@ -216,7 +216,7 @@ impl Workspace {
                 for table in &tables {
                     let name = table.clone();
                     menu = menu.item(
-                        item(&owner, name.clone(), I::Table2, move |s, _, cx| {
+                        option_item(&owner, name.clone(), move |s, _, cx| {
                             s.diagram_focus = Some(name.clone());
                             cx.notify();
                         })
@@ -240,7 +240,7 @@ impl Workspace {
             .when(width > 650., |r| {
                 r.child(separator()).child(tf!(
                     "共 {} 张表 · 当前 {} 条外键关系",
-                    "{} tables · {} foreign keys shown",
+                    "Tables: {} · Foreign keys shown: {}",
                     diagram.tables.len(),
                     map.edges.len()
                 ))
@@ -294,6 +294,7 @@ impl Workspace {
                             .child(
                                 div()
                                     .id(("graph-node", i))
+                                    .map(pressable)
                                     .pl_1()
                                     .flex_1()
                                     .truncate()

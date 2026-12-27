@@ -223,7 +223,7 @@ impl Studio {
             ));
             return root.child(
                 footer()
-                    .child(caption(tr("重构只修改编辑器文本")).flex_1())
+                    .child(footer_note(tr("重构只修改编辑器文本")))
                     .when(self.active.config.is_demo, |r| {
                         r.child(
                             tool("refactor-sample", I::FileCode, tr("打开示例查询"))
@@ -258,11 +258,8 @@ impl Studio {
         .enumerate()
         {
             bar = bar.child(
-                chip(("refactor-mode", i))
+                choice_chip(("refactor-mode", i), self.refactor.mode == mode)
                     .child(label)
-                    .when(self.refactor.mode == mode, |c| {
-                        c.bg(selected()).text_color(accent())
-                    })
                     .on_click(cx.listener(move |s, _, _, cx| {
                         s.refactor.original = false;
                         s.refactor.mode = mode;
@@ -308,11 +305,10 @@ impl Studio {
                     ))
                     .child(glyph(I::ArrowRight, 15.).text_color(muted()))
                     .child(
-                        div().min_w_0().flex_1().child(
-                            Input::new(&self.refactor.field)
-                                .small()
-                                .aria_label(tr("新表别名")),
-                        ),
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .child(text_field(&self.refactor.field).aria_label(tr("新表别名"))),
                     )
                     .child(caption(tf!(
                         "1 处声明 · {} 处引用",
@@ -325,11 +321,10 @@ impl Studio {
                 toolbar()
                     .child(caption(tr("CTE 名称")))
                     .child(
-                        div().min_w_0().flex_1().child(
-                            Input::new(&self.refactor.field)
-                                .small()
-                                .aria_label(tr("CTE 名称")),
-                        ),
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .child(text_field(&self.refactor.field).aria_label(tr("CTE 名称"))),
                     )
                     .child(caption(tr("将当前查询封装为 WITH 子句"))),
             );
@@ -338,7 +333,7 @@ impl Studio {
                 0.,
                 tf!(
                     "{} 张表 · 自动跳过多表重名字段",
-                    "{} tables · columns that exist in several tables are skipped",
+                    "Tables: {} · columns that exist in several tables are skipped",
                     q.tables.len()
                 ),
             )));
@@ -347,7 +342,7 @@ impl Studio {
                 0.,
                 tf!(
                     "{} 张表 · {} 处通配符 · 保留函数和表达式",
-                    "{} tables · {} wildcards · functions and expressions are kept",
+                    "Tables: {} · wildcards: {} · functions and expressions are kept",
                     q.tables.len(),
                     q.wildcard_count()
                 ),
@@ -371,15 +366,11 @@ impl Studio {
         let preview = self.sql_preview(&code, w, cx);
         root.child(preview).child(
             footer()
-                .child(
-                    caption(if before {
-                        tr("正在查看原文")
-                    } else {
-                        tr("只修改编辑器文本，不执行查询")
-                    })
-                    .flex_1()
-                    .truncate(),
-                )
+                .child(footer_note(if before {
+                    tr("正在查看原文")
+                } else {
+                    tr("只修改编辑器文本，不执行查询")
+                }))
                 .child(
                     tool("refactor-copy", I::FileCode, tr("在新查询中打开"))
                         .disabled(!enabled)

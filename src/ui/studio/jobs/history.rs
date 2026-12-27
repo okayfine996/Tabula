@@ -63,7 +63,7 @@ impl Studio {
                                     cell(0., format!("{}. {}", event.step, event.title))
                                         .font_medium(),
                                 )
-                                .child(caption(format!("{} ms", event.elapsed_ms))),
+                                .child(caption(duration_label(event.elapsed_ms))),
                         )
                         .child(
                             caption(event.note.clone()).when(!event.ok, |v| v.text_color(danger())),

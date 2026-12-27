@@ -1,13 +1,13 @@
 use data::Picker;
 use dbtools::{
     Sample,
-    charts::{Bucket, Graph, Kind, Metric, Order, Origin, Spec, board::Board},
+    charts::{Bucket, Graph, Kind, Metric, Order, Origin, Spec, board::Board, scene::MATRIX_ROWS},
     library::{Library, Snapshot},
 };
 use gpui_kit::component::checkbox::Checkbox;
 
 use super::*;
-use crate::i18n::tr;
+use crate::i18n::{by_locale, tr};
 mod board;
 mod controls;
 use controls::Controls;
@@ -187,7 +187,7 @@ impl Studio {
         let busy = self.busy.is_some();
         let controls = c
             .picker
-            .controls(self, compact, false, cx, |s, pick, cx| {
+            .controls(self, compact, compact, cx, |s, pick, cx| {
                 s.charts.picker = pick;
                 s.load_chart(cx)
             })
@@ -222,15 +222,14 @@ impl Studio {
             };
         }
         let Some(g) = &c.graph else {
-            return root.child(blank(
-                I::ChartColumn,
-                if busy {
-                    tr("正在绘制图表")
-                } else {
-                    tr("等待可用数据")
-                },
-                tr("请选择数据源、分组字段和统计方式。"),
-            ));
+            let (title, hint) = if busy {
+                (tr("正在绘制图表"), tr("请选择数据源、分组字段和统计方式。"))
+            } else if self.error.is_some() {
+                (tr("无法绘制图表"), tr("请按上方提示调整字段或图表类型。"))
+            } else {
+                (tr("等待可用数据"), tr("请选择数据源、分组字段和统计方式。"))
+            };
+            return root.child(blank(I::ChartColumn, title, hint));
         };
         let mut body = column().pb_2();
         if !c.data_only && !matches!(g.spec.kind, Kind::Table | Kind::Pivot) {
@@ -242,7 +241,16 @@ impl Studio {
             } else {
                 0.
             };
-            let plot_height = (height - 308. - extra).clamp(170., 378.);
+            // English pickers continue on a second line of both rows when the page is narrow.
+            let wrapped = if compact { by_locale(0., 76.) } else { 0. };
+            let plot_height = (height - 308. - extra - wrapped).clamp(170. - extra, 378.);
+            // A heatmap prints a value in every row, so its rows stay taller than the text. The
+            // page scrolls instead.
+            let plot_height = if g.spec.kind == Kind::Matrix {
+                plot_height.max(g.points.len().min(MATRIX_ROWS) as f32 * 19.5)
+            } else {
+                plot_height
+            };
             body = body.child(
                 column()
                     .p_4()
@@ -252,14 +260,20 @@ impl Studio {
                         row()
                             .w_full()
                             .gap_2()
-                            .child(heading(I::ChartColumn, g.title.clone()).truncate())
+                            .child(
+                                heading(I::ChartColumn, g.title.clone())
+                                    .flex_shrink_0()
+                                    .max_w(relative(0.6))
+                                    .truncate(),
+                            )
                             .child(div().flex_1())
                             .child(caption(g.annotation()).truncate()),
                     )
                     .child(
-                        div()
+                        row()
                             .w_full()
                             .max_w(rems(54.))
+                            .justify_center()
                             .child(plot::plot(g, Some(plot_height))),
                     ),
             );

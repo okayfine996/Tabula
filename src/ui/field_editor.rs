@@ -111,7 +111,7 @@ impl Workspace {
             .lock()
             .clone()
             .filter(|s| s.name == table.as_str());
-        let (Some(active), Some(schema)) = (&self.active, schema) else {
+        let (Some(active), Some(schema)) = (&self.session.active, schema) else {
             return;
         };
         let kind = active.config.kind.clone();
@@ -172,7 +172,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(conn) = &self.active else {
+        let Some(conn) = &self.session.active else {
             return;
         };
         let Some(col) = self
@@ -266,7 +266,7 @@ impl Workspace {
                 for field in &names {
                     let name = field.clone();
                     menu = menu.item(
-                        item(&owner, field.clone(), I::Columns2, move |s, w, cx| {
+                        option_item(&owner, field.clone(), move |s, w, cx| {
                             s.begin_field_edit(&name, None, w, cx)
                         })
                         .checked(field == &current),
@@ -290,7 +290,7 @@ impl Workspace {
                 for change in actions.iter().copied() {
                     let name = source.clone();
                     menu = menu.item(
-                        item(&owner, label(change), I::Pencil, move |s, w, cx| {
+                        option_item(&owner, label(change), move |s, w, cx| {
                             s.begin_field_edit(&name, Some(change), w, cx)
                         })
                         .checked(change == action),

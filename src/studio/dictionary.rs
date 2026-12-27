@@ -180,7 +180,7 @@ impl Dictionary {
             .sum::<usize>();
         tf!(
             "{} 张表 · {views} 个视图 · {columns} 个字段 · {links} 个外键",
-            "{} tables · {views} views · {columns} columns · {links} foreign keys",
+            "Tables: {} · Views: {views} · Columns: {columns} · Foreign keys: {links}",
             self.objects.len() - views
         )
     }

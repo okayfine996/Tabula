@@ -217,7 +217,7 @@ impl Sample {
         let prefix = if self.partial() { tr("前 ") } else { "" };
         tf!(
             "{} · {prefix}{} 行 · {} 列",
-            "{} · {prefix}{} rows · {} columns",
+            "{} · Rows: {prefix}{} · Columns: {}",
             self.label,
             self.len,
             self.set.columns.len()

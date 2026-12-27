@@ -2,6 +2,13 @@
 use super::*;
 use crate::i18n::{tf, tr};
 
+/// A closed query that can be opened again.
+pub(super) struct ClosedQuery {
+    sql: String,
+    path: Option<std::path::PathBuf>,
+    connection: Option<String>,
+}
+
 impl Workspace {
     pub(super) fn activate_query_tab(&mut self, index: usize) {
         if index >= self.query_tabs.len() {
@@ -71,7 +78,10 @@ impl Workspace {
             cx.observe(&source, |_, _, cx| cx.notify()).detach();
             SqlEditorDockPanel {
                 panel_size: None,
+                alone_in_group: false,
+                _group_changes: None,
                 script_path: None,
+                connection: None,
                 title,
                 grid_context,
                 structure_context,
@@ -100,7 +110,7 @@ impl Workspace {
         }
     }
 
-    fn capture_active_grid_session(&mut self, cx: &Context<Self>) {
+    pub(super) fn capture_active_grid_session(&mut self, cx: &Context<Self>) {
         if self
             .query_tabs
             .get(self.active_tab_index)
@@ -123,6 +133,7 @@ impl Workspace {
             return;
         };
         if self
+            .session
             .active
             .as_ref()
             .is_none_or(|a| !context.source.matches(&a.config))
@@ -172,15 +183,26 @@ impl Workspace {
             .input
             .as_ref()
             .is_some_and(|input| input.entity_id() == tab.state.entity_id());
+        let connection = tab.connection().map(str::to_owned);
+        let changes_connection = connection
+            .as_deref()
+            .is_some_and(|id| self.session.id() != Some(id));
         let already_active = same_editor_active
+            && !(changes_connection
+                && (self.session.active.is_some()
+                    || connection
+                        .as_deref()
+                        .is_some_and(|id| self.session_for(id).is_some())))
             && grid_context.as_ref().is_none_or(|context| {
-                self.active
+                self.session
+                    .active
                     .as_ref()
                     .is_some_and(|active| context.source.matches(&active.config))
                     && self.selected_table.lock().as_deref() == Some(context.table.as_str())
             })
             && structure_context.as_ref().is_none_or(|context| {
-                self.active
+                self.session
+                    .active
                     .as_ref()
                     .is_some_and(|active| context.source.matches(&active.config))
                     && self.selected_table.lock().as_deref() == Some(context.table.as_str())
@@ -189,17 +211,25 @@ impl Workspace {
             return;
         }
 
-        if self.editing_cell.is_some()
+        let leaves_drafts = self.editing_cell.is_some()
             || (self.has_grid_drafts()
                 && tab.object().is_some_and(|(source, table)| {
                     self.selected_table.lock().as_deref() != Some(table)
                         || self
+                            .session
                             .active
                             .as_ref()
                             .is_none_or(|a| !source.matches(&a.config))
-                }))
-        {
-            *self.notice.lock() = tr("请先处理当前表格的修改，再切换到其他表").into();
+                }));
+        let blocker = if leaves_drafts {
+            Some(tr("请先处理当前表格的修改，再切换到其他表"))
+        } else if changes_connection {
+            self.switch_blocker()
+        } else {
+            None
+        };
+        if let Some(reason) = blocker {
+            *self.notice.lock() = reason.into();
             if let (Some(area), Some(current)) = (
                 self.dock_area.clone(),
                 self.query_tabs.get(self.active_tab_index),
@@ -215,6 +245,22 @@ impl Workspace {
 
         self.capture_active_grid_session(cx);
         self.capture_active_structure_tab();
+        match &connection {
+            Some(id) => self.switch_connection(id),
+            // An unbound query joins the connection in front, except for the sample query, which
+            // only runs on the sample store.
+            None => {
+                if let Some(active) = &self.session.active
+                    && (active.config.is_demo
+                        || !crate::db::demo::is_starter_sql(
+                            &self.query_tabs[index].state.read(cx).value(),
+                        ))
+                {
+                    let id = active.config.id.clone();
+                    self.bind_tab(index, &id, cx);
+                }
+            }
+        }
         self.activate_query_tab(index);
         self.selected_result = selected_result;
         if let Some(tab) = self.query_tabs.get_mut(index) {
@@ -247,6 +293,7 @@ impl Workspace {
             self.grid_query = false;
             if let Some(context) = structure_context {
                 let connection_matches = self
+                    .session
                     .active
                     .as_ref()
                     .is_some_and(|active| context.source.matches(&active.config));
@@ -275,6 +322,7 @@ impl Workspace {
         };
 
         let connection_matches = self
+            .session
             .active
             .as_ref()
             .is_some_and(|active| context.source.matches(&active.config));
@@ -326,9 +374,11 @@ impl Workspace {
         &self,
         context: &GridTabContext,
         viewport_width: f32,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let connection_matches = self
+            .session
             .active
             .as_ref()
             .is_some_and(|active| context.source.matches(&active.config));
@@ -337,7 +387,7 @@ impl Workspace {
         if !connection_matches || !selected_table_matches {
             return self.reconnect_object(&context.source, &context.table, cx);
         }
-        self.render_data_grid_dock(viewport_width, cx)
+        self.render_data_grid_dock(viewport_width, window, cx)
     }
 
     pub(super) fn render_structure_tab(
@@ -348,6 +398,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Div {
         let connection_matches = self
+            .session
             .active
             .as_ref()
             .is_some_and(|active| context.source.matches(&active.config));
@@ -365,7 +416,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.is_running || self.is_importing || self.export_cancel.is_some() {
+        if self.session.is_running || self.is_importing || self.session.export_cancel.is_some() {
             *self.notice.lock() = tr("请等待当前操作完成").into();
             cx.notify();
             return;
@@ -377,6 +428,7 @@ impl Workspace {
         }
         let table = table.to_owned();
         let kind = self
+            .session
             .active
             .as_ref()
             .map(|active| active.config.kind.clone())
@@ -402,12 +454,12 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(active) = &self.active else {
+        let Some(active) = &self.session.active else {
             *self.notice.lock() = tr("查看表数据前请先连接数据库").into();
             cx.notify();
             return;
         };
-        let is_view = self.object_views.lock().contains(table);
+        let is_view = self.session.object_views.lock().contains(table);
         let kind = active.config.kind.clone();
         let context = self.new_grid_tab_context(&active.config, table.to_owned(), is_view);
         if let Some(index) = self.query_tabs.iter().position(|tab| {
@@ -429,7 +481,7 @@ impl Workspace {
             self.input = None;
         }
 
-        let provider = self.completion_provider.clone();
+        let provider = self.session.completion_provider.clone();
         let language = crate::sql_highlighting::language_for(&kind).to_owned();
         let state = cx.new(|cx| {
             let mut state = EditorState::new(window, cx)
@@ -455,6 +507,7 @@ impl Workspace {
             edit_history: Default::default(),
             title,
             is_welcome: false,
+            connection: None,
             grid_context: Some(context.clone()),
             structure_context: None,
             state,
@@ -482,12 +535,17 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.is_running || self.is_importing || self.export_cancel.is_some() {
+        if self.session.is_running || self.is_importing || self.session.export_cancel.is_some() {
             *self.notice.lock() = tr("请等待当前操作完成").into();
             cx.notify();
             return;
         }
-        let Some(source) = self.active.as_ref().map(|a| TabSource::new(&a.config)) else {
+        let Some(source) = self
+            .session
+            .active
+            .as_ref()
+            .map(|a| TabSource::new(&a.config))
+        else {
             *self.notice.lock() = tr("查看表结构前请先连接数据库").into();
             cx.notify();
             return;
@@ -520,8 +578,9 @@ impl Workspace {
             self.active_tab_index = self.active_tab_index.min(self.query_tabs.len());
             self.input = None;
         }
-        let provider = self.completion_provider.clone();
+        let provider = self.session.completion_provider.clone();
         let kind = self
+            .session
             .active
             .as_ref()
             .map(|active| active.config.kind.clone())
@@ -548,6 +607,7 @@ impl Workspace {
             edit_history: Default::default(),
             title,
             is_welcome: false,
+            connection: None,
             grid_context: None,
             structure_context: Some(context),
             state,
@@ -576,6 +636,7 @@ impl Workspace {
         }
         self.capture_active_grid_session(cx);
         self.capture_active_structure_tab();
+        let connection = self.shown_connection().map(|config| config.id.clone());
         if let Some(index) = self.query_tabs.iter().position(|tab| tab.is_welcome) {
             if let (Some(tab), Some(dock_area)) =
                 (self.query_tabs.get(index), self.dock_area.as_ref())
@@ -587,13 +648,8 @@ impl Workspace {
             self.input = None;
         }
         self.next_tab_number += 1;
-        let provider = self.completion_provider.clone();
-        let language = self
-            .active
-            .as_ref()
-            .map(|active| crate::sql_highlighting::language_for(&active.config.kind))
-            .unwrap_or("sql")
-            .to_owned();
+        let provider = self.session.completion_provider.clone();
+        let language = self.session.language();
         let state = cx.new(|cx| {
             let mut state = EditorState::new(window, cx)
                 .language(language)
@@ -604,6 +660,7 @@ impl Workspace {
         });
         let title = format!("Query {}", self.next_tab_number);
         let panel = self.create_query_panel(title.clone(), state.clone(), None, None, cx);
+        panel.update(cx, |panel, _| panel.connection.clone_from(&connection));
         let results = Arc::new(Mutex::new(Vec::new()));
         let output = Arc::new(Mutex::new(String::new()));
         let execution_plan = Arc::new(Mutex::new(None));
@@ -612,6 +669,7 @@ impl Workspace {
             edit_history: Default::default(),
             title,
             is_welcome: false,
+            connection: connection.clone(),
             grid_context: None,
             structure_context: None,
             state: state.clone(),
@@ -646,19 +704,26 @@ impl Workspace {
         if self.editing_cell.is_some() {
             return;
         }
-        let Some((sql, path)) = self.closed_queries.pop() else {
+        let Some(closed) = self.closed_queries.pop() else {
             *self.notice.lock() = tr("没有可以重新打开的查询").into();
             cx.notify();
             return;
         };
-        self.open_sql_copy(&sql, w, cx);
+        self.open_sql_copy(&closed.sql, w, cx);
+        if let Some(id) = closed.connection
+            && self.configs.iter().any(|config| config.id == id)
+            && self.switch_blocker().is_none()
+        {
+            self.bind_tab(self.active_tab_index, &id, cx);
+            self.bring_to_front(&id);
+        }
         if let Some(tab) = self
             .query_tabs
             .get(self.active_tab_index)
             .filter(|t| t.is_sql())
         {
             tab.panel.update(cx, |p, cx| {
-                p.script_path = path;
+                p.script_path = closed.path;
                 cx.notify();
             });
         }
@@ -683,6 +748,7 @@ impl Workspace {
                 .is_some_and(|(source, table)| {
                     self.selected_table.lock().as_deref() == Some(table)
                         && self
+                            .session
                             .active
                             .as_ref()
                             .is_some_and(|a| source.matches(&a.config))
@@ -692,19 +758,23 @@ impl Workspace {
             cx.notify();
             return;
         }
-        if self.is_running
-            && self
-                .query_tabs
-                .get(index)
-                .is_some_and(|t| self.running_editor == Some(t.state.entity_id()))
+        if let Some(editor) = self.query_tabs.get(index).map(|t| t.state.entity_id())
+            && let Some(cancel) = self
+                .open_sessions()
+                .find(|session| session.running_editor == Some(editor))
+                .and_then(|session| session.query_cancel.as_ref())
         {
-            self.cancel_query();
+            cancel.cancel();
+            *self.notice.lock() = tr("正在取消查询…").into();
         }
         if let Some(tab) = self.query_tabs.get(index).filter(|t| t.is_sql()) {
             let sql = tab.state.read(cx).value().to_string();
             if !sql.trim().is_empty() {
-                self.closed_queries
-                    .push((sql, tab.panel.read(cx).script_path.clone()));
+                self.closed_queries.push(ClosedQuery {
+                    sql,
+                    path: tab.panel.read(cx).script_path.clone(),
+                    connection: tab.connection.clone(),
+                });
                 if self.closed_queries.len() > 10 {
                     self.closed_queries.remove(0);
                 }
@@ -741,6 +811,7 @@ impl Workspace {
             if let Some(tab) = self.query_tabs.get_mut(index) {
                 tab.title = "Welcome".into();
                 tab.is_welcome = true;
+                tab.connection = None;
                 tab.edit_history.clear();
                 tab.grid_context = None;
                 tab.structure_context = None;

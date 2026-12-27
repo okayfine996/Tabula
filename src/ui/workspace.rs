@@ -4,6 +4,7 @@ use super::*;
 use crate::{
     db::demo::{is_starter_sql, starter_sql},
     i18n::tf,
+    shortcuts::WORKSPACE_CONTEXT,
 };
 
 impl Render for Workspace {
@@ -18,7 +19,7 @@ impl Render for Workspace {
             }
         }
         if self.input.is_none() {
-            let provider = self.completion_provider.clone();
+            let provider = self.session.completion_provider.clone();
             let saved_objects = self
                 .dock_layout_state
                 .as_ref()
@@ -51,10 +52,16 @@ impl Render for Workspace {
             if welcome {
                 drafts.push(String::new());
             }
+            let connections = self
+                .dock_layout_state
+                .as_ref()
+                .map(saved_tab_connections)
+                .unwrap_or_default();
             let numbers = restored_query_numbers(self.dock_layout_state.as_ref(), drafts.len());
             self.query_tabs.clear();
             for (index, draft) in drafts.into_iter().enumerate() {
                 let provider = provider.clone();
+                let sample = is_starter_sql(&draft);
                 let state = cx.new(|cx| {
                     let mut state = EditorState::new(window, cx)
                         .searchable(true)
@@ -80,7 +87,19 @@ impl Render for Workspace {
                 } else {
                     format!("Query {}", numbers[index])
                 };
+                let connection = self
+                    .configs
+                    .iter()
+                    .find(|config| {
+                        if sample {
+                            config.is_demo
+                        } else {
+                            !is_welcome && connections.get(&title) == Some(&config.id)
+                        }
+                    })
+                    .map(|config| config.id.clone());
                 let panel = self.create_query_panel(title.clone(), state.clone(), None, None, cx);
+                panel.update(cx, |panel, _| panel.connection.clone_from(&connection));
                 let results = Arc::new(Mutex::new(Vec::new()));
                 let output = Arc::new(Mutex::new(String::new()));
                 let execution_plan = Arc::new(Mutex::new(None));
@@ -89,6 +108,7 @@ impl Render for Workspace {
                     edit_history: Default::default(),
                     title,
                     is_welcome,
+                    connection,
                     grid_context: None,
                     structure_context: None,
                     state,
@@ -110,15 +130,9 @@ impl Render for Workspace {
                     continue;
                 }
                 let provider = provider.clone();
-                let language = self
-                    .active
-                    .as_ref()
-                    .map(|active| crate::sql_highlighting::language_for(&active.config.kind))
-                    .unwrap_or("sql")
-                    .to_owned();
                 let state = cx.new(|cx| {
                     let mut state = EditorState::new(window, cx)
-                        .language(language)
+                        .language("sql")
                         .searchable(true)
                         .default_value("");
                     provider.attach(&mut state);
@@ -136,6 +150,7 @@ impl Render for Workspace {
                     edit_history: Default::default(),
                     title,
                     is_welcome: false,
+                    connection: None,
                     grid_context,
                     structure_context,
                     state,
@@ -249,6 +264,7 @@ impl Render for Workspace {
             let (dock_area, skin) = DockSkin::dock_area("tabula-workspace", Some(2), window, cx);
             skin.set_toggle_button_visible(false, cx);
             skin.set_collapsed_tab_bar_visible(false, cx);
+            skin.set_tab_variant(TabVariant::Underline, cx);
             let sql_panels = self
                 .query_tabs
                 .iter()
@@ -518,50 +534,7 @@ impl Render for Workspace {
                 ));
             }
         }
-        // Keep the demo query available but never put it in front of a live
-        // database on connect. Untouched queries and user drafts stay open.
-        if self.resume_object
-            && self.active.as_ref().is_some_and(|a| !a.config.is_demo)
-            && self
-                .query_tabs
-                .get(self.active_tab_index)
-                .is_some_and(|tab| tab.is_sql() && is_starter_sql(&tab.state.read(cx).value()))
-        {
-            if let Some(index) = self
-                .query_tabs
-                .iter()
-                .rposition(|t| t.is_sql() && t.state.read(cx).value().trim().is_empty())
-            {
-                self.select_tab(index, window, cx)
-            } else {
-                self.new_query_tab(window, cx)
-            }
-        }
-        if std::mem::take(&mut self.resume_object)
-            && let Some(active) = &self.active
-            && let Some((source, _)) = self
-                .query_tabs
-                .get(self.active_tab_index)
-                .and_then(QueryTab::object)
-        {
-            let index = if source.matches(&active.config) {
-                Some(self.active_tab_index)
-            } else {
-                self.query_tabs.iter().rposition(|tab| {
-                    tab.object()
-                        .is_some_and(|(src, _)| src.matches(&active.config))
-                })
-            };
-            let reusable = self
-                .query_tabs
-                .iter()
-                .rposition(|t| t.is_sql() && t.state.read(cx).value().trim().is_empty());
-            if let Some(index) = index.or(reusable) {
-                self.select_tab(index, window, cx);
-            } else {
-                self.new_query_tab(window, cx);
-            }
-        }
+        self.show_wanted_connection(window, cx);
         self.deliver_links(window, cx);
         if self.draft_subscription.is_none()
             && let Some(input) = self.input.clone()
@@ -662,6 +635,7 @@ impl Render for Workspace {
         let mut root = self
             .desktop(window, cx)
             .track_focus(&focus)
+            .key_context(WORKSPACE_CONTEXT)
             .capture_key_down(cx.listener(Self::overlay_key));
         #[cfg(target_os = "macos")]
         {
@@ -761,8 +735,8 @@ impl Render for Workspace {
         root = root.on_action(cx.listener(|this, _: &StopQuery, window, cx| {
             if this.has_overlay() {
                 this.dismiss_overlay(window, cx);
-            } else if this.query_cancel.is_none()
-                && this.export_cancel.is_none()
+            } else if this.session.query_cancel.is_none()
+                && this.session.export_cancel.is_none()
                 && this.restore_cancel.is_none()
                 && this
                     .fields

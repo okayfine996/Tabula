@@ -1,6 +1,6 @@
 //! Categorical series in scene coordinates. Never connect across a missing
 //! measurement. Stacked columns have separate positive and negative baselines.
-use super::{Datum, Graph, Hit, Ink, Kind, Scale, Scene, WIDTH, extent, short, tick};
+use super::{Datum, Graph, Hit, Ink, Kind, MATRIX_ROWS, Scale, Scene, WIDTH, extent, short, tick};
 use crate::i18n::{tf, tr};
 
 const LEFT: f32 = 72.;
@@ -133,7 +133,7 @@ impl Scene {
 
     pub(super) fn matrix(&mut self, graph: &Graph) {
         let pivot = graph.spec.kind == Kind::Pivot;
-        let rows = graph.points.len().min(if pivot { 10 } else { 12 });
+        let rows = graph.points.len().min(if pivot { 10 } else { MATRIX_ROWS });
         let columns = graph.series.len() + usize::from(pivot);
         let width = (RIGHT - 114.) / columns.max(1) as f32;
         let height = (246. / (rows + usize::from(pivot)).max(1) as f32).min(71.);

@@ -1,7 +1,7 @@
 use gpui_kit::component::input as input_action;
 
 use super::{pinned::pinned, preferences::colors::Family, *};
-use crate::i18n::{tf, tr};
+use crate::i18n::{by_locale, tf, tr};
 
 const GUTTER: f32 = 46.;
 
@@ -89,6 +89,9 @@ fn reveal_column(start: f32, width: f32, offset: f32, visible: f32) -> f32 {
     }
 }
 
+/// The width a status dot and its gap take in front of the text.
+const STATUS_DOT_ROOM: f32 = 14.;
+
 // Sampling bounds the work done on re-layout, including for large BLOBs and text fields.
 // Reserve a little more space for wide glyphs, and preserve explicit widths on resize.
 fn label_width(value: &str) -> f32 {
@@ -127,7 +130,13 @@ fn column_widths(
                 .iter()
                 .take(24)
                 .filter_map(|row| row.get(index))
-                .map(display_width)
+                .map(|value| {
+                    let dot = match value {
+                        DbValue::Text(text) if status_color(text).is_some() => STATUS_DOT_ROOM,
+                        _ => 0.,
+                    };
+                    display_width(value) + dot
+                })
                 .fold(0f32, f32::max);
             (label_width(&col.name) + 47.)
                 .max(data + 29.)
@@ -161,6 +170,8 @@ fn header_icon(result: &QueryResultSet, index: usize) -> I {
         Some(DbValue::Json(_)) => I::Braces,
         Some(DbValue::DateTime(_)) => I::CalendarDays,
         Some(DbValue::Bytes(_)) => I::Binary,
+        // Nothing to tell the type from.
+        None => I::Columns2,
         Some(DbValue::Text(v))
             if v.as_bytes().get(4) == Some(&b'-')
                 && v.as_bytes().get(7) == Some(&b'-')
@@ -175,13 +186,13 @@ fn header_icon(result: &QueryResultSet, index: usize) -> I {
 pub(super) fn value_kind(value: &DbValue) -> &'static str {
     match value {
         DbValue::Null => "NULL",
-        DbValue::Bool(_) => "Boolean",
-        DbValue::Int(_) => "Integer",
-        DbValue::Float(_) => "Float",
-        DbValue::Text(_) => "Text",
+        DbValue::Bool(_) => tr("布尔"),
+        DbValue::Int(_) => tr("整数"),
+        DbValue::Float(_) => tr("浮点数"),
+        DbValue::Text(_) => tr("文本"),
         DbValue::Json(_) => "JSON",
-        DbValue::Bytes(_) => "Binary",
-        DbValue::DateTime(_) => "Date/time",
+        DbValue::Bytes(_) => tr("二进制"),
+        DbValue::DateTime(_) => tr("日期时间"),
     }
 }
 
@@ -202,9 +213,16 @@ pub(super) fn result_switch(
     active: bool,
     icon: I,
     title: impl Into<SharedString>,
+    window: &mut Window,
+    cx: &mut App,
 ) -> Stateful<Div> {
+    let id: ElementId = id.into();
+    let t = motion::progress_bool((id.clone(), "active"), active, window, cx);
     row()
         .id(id)
+        .map(reachable)
+        .role(Role::Tab)
+        .aria_selected(active)
         .h_full()
         .flex_shrink_0()
         .gap(px(6.))
@@ -213,8 +231,8 @@ pub(super) fn result_switch(
         .font_medium()
         .cursor_pointer()
         .border_b_2()
-        .border_color(if active { accent() } else { paper() })
-        .text_color(if active { accent() } else { muted() })
+        .border_color(Hsla::from(accent()).opacity(t))
+        .text_color(motion::mix_rgba(muted(), accent(), t))
         .hover(|s| s.text_color(ink()).bg(panel()))
         .child(glyph(icon, 15.))
         .child(title.into())
@@ -238,9 +256,10 @@ impl Workspace {
         label: String,
         count: u64,
         active: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        result_switch(("result", index), active, I::Table2, label)
+        result_switch(("result", index), active, I::Table2, label, window, cx)
             .child(
                 div()
                     .rounded(px(4.))
@@ -277,6 +296,7 @@ impl Workspace {
             return;
         };
         let kind = self
+            .session
             .active
             .as_ref()
             .map(|a| a.config.kind.clone())
@@ -296,6 +316,7 @@ impl Workspace {
                 .clone()
                 .unwrap_or_else(|| "exported_data".into());
             let namespace = self
+                .session
                 .active
                 .as_ref()
                 .and_then(|a| a.config.schema.as_deref())
@@ -317,7 +338,7 @@ impl Workspace {
                 cx.write_to_clipboard(text.into());
                 tf!(
                     "已复制 {} 个单元格",
-                    "{} cells copied",
+                    "Cells copied: {}",
                     rows.len() * columns.len()
                 )
             }
@@ -351,7 +372,7 @@ impl Workspace {
         let copy_owner = owner.clone();
         let focused = self.input.as_ref() == Some(&tab.state);
         let has_selection = focused && self.selected_grid_range.is_some();
-        let busy = self.export_cancel.is_some();
+        let busy = self.session.export_cancel.is_some();
         let selected = tab
             .results
             .lock()
@@ -390,12 +411,9 @@ impl Workspace {
                         let name = col.name.clone();
                         let visible = !hidden.contains(&name);
                         m = m.item(
-                            item(
-                                &columns_owner,
-                                name.clone(),
-                                I::Columns2,
-                                move |s, _, cx| s.toggle_column(&name, cx),
-                            )
+                            option_item(&columns_owner, name.clone(), move |s, _, cx| {
+                                s.toggle_column(&name, cx)
+                            })
                             .checked(visible),
                         );
                     }
@@ -533,9 +551,9 @@ impl Workspace {
 
     fn sort_grid(&mut self, column: &str, multiple: bool, cx: &mut Context<Self>) {
         if !self.grid_query
-            || self.is_running
+            || self.session.is_running
             || self.is_importing
-            || self.export_cancel.is_some()
+            || self.session.export_cancel.is_some()
             || self.has_grid_drafts()
             || self.editing_cell.is_some()
         {
@@ -591,6 +609,7 @@ impl Workspace {
                 .lock()
                 .as_ref()
                 .and_then(|s| s.columns.iter().find(|c| c.name == name))
+                .filter(|c| !c.data_type.trim().is_empty())
                 .map(|c| structure::field_icon(&c.data_type))
                 .unwrap_or_else(|| header_icon(selected, index))
         } else {
@@ -645,10 +664,10 @@ impl Workspace {
             .border_color(line())
             .bg(panel())
             .text_color(subtext())
-            .font_semibold()
             .text_size(px(12.))
             .child(glyph(icon, 13.).text_color(if frozen { accent() } else { soft_icon() }))
-            .child(div().flex_1().truncate().child(name))
+            // Not on the row, or the menu below would inherit it.
+            .child(div().flex_1().truncate().font_semibold().child(name))
             .when_some(sort, |h, (i, (_, desc))| {
                 h.child(
                     glyph(if *desc { I::ArrowDown } else { I::ArrowUp }, 13.).text_color(accent()),
@@ -689,9 +708,12 @@ impl Workspace {
                         cx.notify();
                     },
                 ))
-                .item(item(&owner, tr("隐藏列"), I::EyeOff, move |s, _, cx| {
-                    s.toggle_column(&hide, cx)
-                }))
+                .item(item(
+                    &owner,
+                    by_locale(tr("隐藏列"), "Hide column"),
+                    I::EyeOff,
+                    move |s, _, cx| s.toggle_column(&hide, cx),
+                ))
                 .item(item(
                     &owner,
                     tr("自动调整列宽"),
@@ -715,6 +737,7 @@ impl Workspace {
         let copy = text.clone();
         let failure = (color == danger()
             && self
+                .session
                 .active
                 .as_ref()
                 .is_some_and(|a| studio::Page::Assistant.supported(&a.config.kind)))
@@ -729,9 +752,9 @@ impl Workspace {
                         .gap_2()
                         .text_color(color)
                         .text_size(px(13.))
-                        .font_semibold()
                         .child(glyph(icon, 16.))
-                        .child(title.to_owned())
+                        // Not on the row, or the buttons would inherit it.
+                        .child(div().font_semibold().child(title.to_owned()))
                         .child(div().flex_1())
                         .when_some(failure, |r, failure| {
                             r.child(
@@ -759,13 +782,15 @@ impl Workspace {
                             ))
                         }),
                 )
-                .child(
-                    div()
-                        .text_size(px(13.))
-                        .font_family(mono_font())
-                        .text_color(subtext())
-                        .child(text),
-                ),
+                .when(!text.is_empty(), |body| {
+                    body.child(
+                        div()
+                            .text_size(px(13.))
+                            .font_family(mono_font())
+                            .text_color(subtext())
+                            .child(text),
+                    )
+                }),
         )
     }
 
@@ -773,12 +798,13 @@ impl Workspace {
         &self,
         tab: &QueryTab,
         viewport_width: f32,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let grid = tab.grid_context.is_some();
         let focused = self.input.as_ref() == Some(&tab.state);
-        let running = self.running_editor == Some(tab.state.entity_id());
-        if !grid && let Some(detail) = self.render_plan(tab, viewport_width, cx) {
+        let running = self.session.running_editor == Some(tab.state.entity_id());
+        if !grid && let Some(detail) = self.render_plan(tab, viewport_width, window, cx) {
             return detail;
         }
         let output = tab.output.lock().clone();
@@ -796,40 +822,55 @@ impl Workspace {
                 } else {
                     tab.presentation.messages
                 });
-        let mut top = row()
-            .h(px(40.))
-            .px_2()
-            .gap_1()
-            .flex_shrink_0()
-            .border_b_1()
-            .border_color(line())
-            .overflow_hidden();
+        let mut top = tab_strip_row().px_3().gap_1();
         if !grid {
             let strip = if let Some(batch) = batch {
-                batch.switches(selected_index, message, viewport_width - 85., cx)
+                batch.switches(selected_index, message, viewport_width - 85., window, cx)
             } else {
-                let result = if let Some(r) = results.first().filter(|_| live > 0) {
-                    Self::result_tab(
-                        0,
-                        tr("结果").into(),
-                        r.reported_rows(),
-                        !message && !pinned,
-                        cx,
-                    )
-                } else {
-                    result_switch("empty", !message, I::Table2, tr("结果"))
-                        .on_click(cx.listener(|s, _, _, cx| s.select_result(0, cx)))
-                };
-                row()
-                    .h_full()
-                    .flex_1()
-                    .gap_1()
-                    .overflow_hidden()
-                    .when(!empty || !pinned, |r| r.child(result))
+                let show_result_tab = !empty || !pinned;
+                let has_live_result = results
+                    .first()
+                    .filter(|r| live > 0 && !r.columns.is_empty())
+                    .map(|r| r.rows.len());
+                let msg_ix = usize::from(show_result_tab);
+                let active_ix = if message { msg_ix } else { 0 };
+                let tab_bar = tab_strip(("sql-result-tabs", tab.state.entity_id()))
+                    .bg(paper())
+                    .selected_index(active_ix)
+                    .on_click(cx.listener(move |s, ix: &usize, _, cx| {
+                        if show_result_tab && *ix == 0 {
+                            s.select_result(0, cx);
+                        } else {
+                            s.open_messages(cx);
+                        }
+                    }))
+                    .when(show_result_tab, |bar| {
+                        let result_tab = Tab::new()
+                            .prefix(glyph(I::Table2, 14.))
+                            .label(tr("结果"))
+                            .when_some(has_live_result, |t, count| {
+                                t.suffix(
+                                    div()
+                                        .ml_1()
+                                        .rounded(px(4.))
+                                        .px(px(5.))
+                                        .bg(if !message && !pinned {
+                                            selected()
+                                        } else {
+                                            panel()
+                                        })
+                                        .text_size(px(11.))
+                                        .child(count.to_string()),
+                                )
+                            });
+                        bar.child(result_tab)
+                    })
                     .child(
-                        result_switch("messages", message, I::SquareTerminal, tr("消息"))
-                            .on_click(cx.listener(|s, _, _, cx| s.open_messages(cx))),
-                    )
+                        Tab::new()
+                            .prefix(glyph(I::SquareTerminal, 14.))
+                            .label(tr("消息")),
+                    );
+                row().h_full().flex_1().overflow_hidden().child(tab_bar)
             };
             top = top.child(strip);
             if !empty
@@ -864,29 +905,45 @@ impl Workspace {
             }
             body = body.child(top);
         }
+        let tab_mode_id = ElementId::NamedChild(
+            ElementId::from(("result-mode", tab.state.entity_id())).into(),
+            if message { "msg" } else { "grid" }.into(),
+        );
         if message {
-            if let Some(batch) = batch {
-                return body.child(batch.render(cx));
-            }
-            let cancelled = output.starts_with(tr("已取消查询"));
-            let (icon, color, title) = if empty && !output.is_empty() && !cancelled {
-                (I::CircleAlert, danger(), tr("查询失败"))
-            } else if empty {
-                (I::SquareTerminal, muted(), tr("执行消息"))
+            let content = if let Some(batch) = batch {
+                batch.render(cx)
             } else {
-                (I::CircleCheck, good(), tr("执行完成"))
-            };
-            return body.child(self.result_message(
-                icon,
-                color,
-                title,
-                if output.is_empty() {
-                    tr("尚未执行查询").into()
+                let cancelled = output == tr("已取消查询");
+                let (icon, color, title) = if cancelled {
+                    (I::Ban, muted(), tr("已取消查询"))
+                } else if empty && !output.is_empty() {
+                    (I::CircleAlert, danger(), tr("查询失败"))
+                } else if empty {
+                    (I::SquareTerminal, muted(), tr("执行消息"))
                 } else {
-                    output
-                },
-                cx,
-            ));
+                    (I::CircleCheck, good(), tr("执行完成"))
+                };
+                self.result_message(
+                    icon,
+                    color,
+                    title,
+                    if output.is_empty() {
+                        tr("尚未执行查询").into()
+                    } else if cancelled {
+                        String::new()
+                    } else {
+                        output
+                    },
+                    cx,
+                )
+            };
+            return body.child(
+                column()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .child(motion::enter_surface(tab_mode_id, content, window, cx)),
+            );
         }
         let Some(result) = current else {
             if grid && !output.is_empty() {
@@ -898,9 +955,10 @@ impl Workspace {
                     cx,
                 ));
             }
-            let (icon, title, description) = if grid || running {
+            let loading = grid || running;
+            let (icon, title, description) = if loading {
                 (I::Loader, tr("正在读取数据…"), String::new())
-            } else if self.active.is_none() {
+            } else if self.session.active.is_none() {
                 (
                     I::Unplug,
                     tr("尚未连接数据库"),
@@ -923,7 +981,13 @@ impl Workspace {
                     .justify_center()
                     .items_center()
                     .gap_2()
-                    .child(glyph(icon, 24.).text_color(soft_icon()))
+                    .map(|col| {
+                        if loading {
+                            col.child(motion::spinner(24., accent()))
+                        } else {
+                            col.child(glyph(icon, 24.).text_color(soft_icon()))
+                        }
+                    })
                     .child(
                         div()
                             .text_sm()
@@ -941,11 +1005,22 @@ impl Workspace {
                 I::CircleCheck,
                 good(),
                 tr("执行成功"),
-                tf!("影响了 {} 行", "{} rows affected", result.affected_rows),
+                tf!("影响了 {} 行", "Rows affected: {}", result.affected_rows),
                 cx,
             ));
         }
-        body.child(self.result_grid(tab, &result, selected_index, viewport_width, cx))
+        let grid_el = self.result_grid(tab, &result, selected_index, viewport_width, cx);
+        if grid {
+            body.child(grid_el)
+        } else {
+            body.child(
+                column()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .child(motion::enter_surface(tab_mode_id, grid_el, window, cx)),
+            )
+        }
     }
 
     fn result_grid(
@@ -1083,7 +1158,7 @@ impl Workspace {
         };
         let mut hints = HashMap::new();
         if !staged_row_inserts.is_empty()
-            && let Some(active) = &self.active
+            && let Some(active) = &self.session.active
             && let Some(schema) = self.schema.lock().as_ref()
         {
             for (i, name) in result.columns.iter().enumerate() {
@@ -1560,7 +1635,7 @@ impl Workspace {
                     let schema_guard = s.schema.lock();
                     let schema = schema_guard.as_ref()?;
                     let result = s.results.lock().get(s.selected_result)?.clone();
-                    let kind = s.active.as_ref()?.config.kind.clone();
+                    let kind = s.session.active.as_ref()?.config.kind.clone();
                     table_query::foreign_key_jump_target(
                         schema,
                         &result.columns,
@@ -1751,7 +1826,7 @@ impl Workspace {
         if self.hidden_columns.contains(field) {
             return;
         }
-        if self.active.as_ref().is_some_and(|a| {
+        if self.session.active.as_ref().is_some_and(|a| {
             self.schema
                 .lock()
                 .as_ref()
@@ -1826,7 +1901,7 @@ impl Workspace {
             return;
         };
         let mut order = column_order(&result.columns, &self.hidden_columns, &self.frozen_columns);
-        if let Some(active) = self.active.as_ref()
+        if let Some(active) = self.session.active.as_ref()
             && let Some(schema) = self.schema.lock().as_ref()
         {
             order.retain(|&i| {

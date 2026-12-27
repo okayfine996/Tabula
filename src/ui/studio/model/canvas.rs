@@ -208,7 +208,7 @@ impl Studio {
         } else {
             tf!(
                 "{} 张表 · {} 个关系 · {} 条注释",
-                "{} tables · {} relationships · {} notes",
+                "Tables: {} · Relationships: {} · Notes: {}",
                 layout.nodes.len(),
                 layout.edges.len(),
                 layout.notes.len()
@@ -360,7 +360,7 @@ impl Studio {
         let mut header = toolbar()
             .gap_1()
             .px_2()
-            .child(self.model_table_choice(if compact { 134. } else { 168. }, cx))
+            .child(self.model_table_choice(if compact { 126. } else { 168. }, cx))
             .child(choice(
                 "diagram-level",
                 92.,
@@ -379,7 +379,7 @@ impl Studio {
             ))
             .child(choice(
                 "diagram-notation",
-                if compact { 96. } else { 114. },
+                114.,
                 m.doc.notation.label(),
                 names(&Notation::ALL, Notation::label),
                 cx,

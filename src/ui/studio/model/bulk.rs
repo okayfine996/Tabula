@@ -164,7 +164,7 @@ impl Studio {
             self.model.select(self.model.current);
             self.message = Some(tf!(
                 "已修改 {changed} 个字段，可撤销",
-                "{changed} columns changed. You can undo this"
+                "Columns changed: {changed}. You can undo this"
             ));
         }
     }

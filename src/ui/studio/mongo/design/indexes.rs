@@ -83,15 +83,11 @@ impl Studio {
             .child(editor_body(&form.options, tr("高级索引选项"), blocked))
             .child(
                 footer()
-                    .child(
-                        caption(if value(&form.ttl, cx).is_empty() {
-                            tr("按键顺序建立索引")
-                        } else {
-                            tr("TTL 会自动删除过期文档")
-                        })
-                        .truncate(),
-                    )
-                    .child(div().flex_1())
+                    .child(footer_note(if value(&form.ttl, cx).is_empty() {
+                        tr("按键顺序建立索引")
+                    } else {
+                        tr("TTL 会自动删除过期文档")
+                    }))
                     .child(
                         tool("index-discard", I::X, tr("取消"))
                             .disabled(self.busy.is_some())
@@ -158,7 +154,7 @@ impl Studio {
                     .px_2()
                     .child(cell(
                         0.,
-                        tf!("{} 个索引", "{} indexes", catalog.indexes.len()),
+                        tf!("{} 个索引", "Indexes: {}", catalog.indexes.len()),
                     ))
                     .child(
                         icon_btn("index-new", I::Plus, tr("新建索引…"))

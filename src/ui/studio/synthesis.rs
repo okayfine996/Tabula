@@ -152,9 +152,8 @@ impl Studio {
         for (i, label) in [tr("生成测试数据"), tr("数据脱敏")].into_iter().enumerate() {
             let mask = i == 1;
             bar = bar.child(
-                chip(("generate-mode", i))
+                choice_chip(("generate-mode", i), mask == t.mask)
                     .child(label)
-                    .when(mask == t.mask, |b| b.text_color(accent()).bg(selected()))
                     .on_click(cx.listener(move |s, _, _, cx| {
                         if s.busy.is_none() && s.synthesis.mask != mask {
                             s.synthesis.mask = mask;
@@ -201,9 +200,11 @@ impl Studio {
                                     })),
                             )
                             .when(!t.overwrite, |r| {
-                                r.child(caption(tr("新表"))).child(div().w(px(206.)).child(
-                                    Input::new(&t.name).small().aria_label(tr("脱敏副本表名")),
-                                ))
+                                r.child(caption(tr("新表"))).child(
+                                    div()
+                                        .w(px(206.))
+                                        .child(text_field(&t.name).aria_label(tr("脱敏副本表名"))),
+                                )
                             })
                             .when(t.overwrite, |r| {
                                 r.child(
@@ -222,13 +223,13 @@ impl Studio {
                     .child(
                         div()
                             .w(px(108.))
-                            .child(Input::new(&t.count).small().aria_label(tr("行数"))),
+                            .child(text_field(&t.count).aria_label(tr("行数"))),
                     )
                     .child(caption(tr("随机种子")))
                     .child(
                         div()
                             .w(px(108.))
-                            .child(Input::new(&t.seed).small().aria_label(tr("随机种子"))),
+                            .child(text_field(&t.seed).aria_label(tr("随机种子"))),
                     )
                     .child(caption(tr("最多 10,000 行"))),
             );
@@ -306,15 +307,11 @@ impl Studio {
                     },
                 ));
                 if !current.hint().is_empty() {
-                    r = r.child(
-                        div()
-                            .flex_1()
-                            .child(Input::new(input).small().aria_label(tf!(
-                                "{} 规则参数",
-                                "{} rule parameters",
-                                col.name
-                            ))),
-                    );
+                    r = r.child(div().flex_1().child(text_field(input).aria_label(tf!(
+                        "{} 规则参数",
+                        "{} rule parameters",
+                        col.name
+                    ))));
                 } else {
                     r = r.child(caption(note).flex_1().truncate());
                 }
@@ -330,15 +327,11 @@ impl Studio {
         .child(scroll_body(list))
         .child(
             footer()
-                .child(
-                    caption(if t.mask {
-                        tr("单表上限 50,000 行 · 预览后可导出副本数据")
-                    } else {
-                        tr("先预览生成值，再选择导出或写入。")
-                    })
-                    .flex_1()
-                    .truncate(),
-                )
+                .child(footer_note(if t.mask {
+                    tr("单表上限 50,000 行 · 预览后可导出副本数据")
+                } else {
+                    tr("先预览生成值，再选择导出或写入。")
+                }))
                 .child(
                     tool("job-synthesis", I::Clock, tr("加入批处理"))
                         .disabled(self.busy.is_some() || (t.mask && t.overwrite))

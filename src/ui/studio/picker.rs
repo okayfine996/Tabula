@@ -105,7 +105,9 @@ impl Studio {
                 body.child(
                     table_row()
                         .id(("pick-item", i))
-                        .when(enabled, |r| r.cursor_pointer().hover(|r| r.bg(hover())))
+                        .when(enabled, |r| {
+                            r.map(pressable).cursor_pointer().hover(|r| r.bg(hover()))
+                        })
                         .when(!enabled, |r| r.opacity(0.5))
                         .child(
                             glyph(if on { I::SquareCheck } else { I::Square }, 15.)
@@ -125,7 +127,7 @@ impl Studio {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .child(Input::new(&p.filter).small().aria_label(tr("按名称筛选"))),
+                    .child(text_field(&p.filter).aria_label(tr("按名称筛选"))),
             )
             .child(
                 switch("pick-only", tr("只看已选"), p.only_selected).on_click(cx.listener(
