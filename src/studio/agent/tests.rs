@@ -2,6 +2,7 @@ mod commands;
 mod external;
 mod files;
 mod plugins;
+mod questions;
 #[cfg(unix)]
 mod scripted;
 mod show;

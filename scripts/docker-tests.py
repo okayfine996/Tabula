@@ -899,6 +899,9 @@ def suite(binary, engine):
         filters.append("live_connects_through_a_proxy")
     filters.append(f"{engine}_driver_live_")
     filters.append("live_job_steps_and_artifacts")
+    if engine in ("postgres", "mysql"):
+        # The last one, because it clears the database and leaves its own tables.
+        filters.append("live_agent_questions_have_these_answers")
     with instance(image) as uri:
         return run_checks(binary, engine, uri, filters,
                           extra_env={"TABULA_TEST_ACCOUNT_FIXTURE": engine,

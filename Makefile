@@ -31,6 +31,9 @@ test-docker:
 test-agents:
 	@python3 scripts/agent-tests.py
 
+check-ai-questions:
+	@python3 scripts/ai-questions.py check
+
 test-docker-redis:
 	@python3 scripts/docker-tests.py redis redis-json --topologies
 
@@ -112,4 +115,4 @@ release: check-version
 update-submodule:
 	@git submodule update --init --recursive --remote
 
-.PHONY: build build-cranelift check fmt lint test test-agents test-docker test-docker-redis test-docker-secure audit ci doc-backend check-agent-sync check-workflows licenses check-version package changelog site release update-submodule
+.PHONY: build build-cranelift check fmt lint test test-agents check-ai-questions test-docker test-docker-redis test-docker-secure audit ci doc-backend check-agent-sync check-workflows licenses check-version package changelog site release update-submodule
