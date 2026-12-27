@@ -63,10 +63,16 @@ impl Studio {
         let title = index
             .and_then(|i| names.get(i).cloned())
             .unwrap_or_else(|| tr("未保存的任务").into());
-        let bar = toolbar()
+        let bar = wrapping_toolbar()
             .child(choice(
                 "job-select",
-                if compact { 186. } else { 248. },
+                if self.half_width() {
+                    150.
+                } else if compact {
+                    186.
+                } else {
+                    248.
+                },
                 title,
                 names,
                 cx,
@@ -128,7 +134,7 @@ impl Studio {
                 )),
             )
             .child(
-                tool("job-save", I::Save, tr("保存"))
+                compact_tool("job-save", I::Save, tr("保存"), self.half_width())
                     .disabled(blocked || job.steps.is_empty() || history)
                     .on_click(cx.listener(|s, _, w, cx| s.save_job(false, None, w, cx))),
             );
@@ -206,14 +212,13 @@ impl Studio {
             row()
                 .gap_2()
                 .child(
-                    switch("job-continue", tr("失败后继续其他步骤"), job.keep_going).on_click(
-                        cx.listener(move |s, _, _, cx| {
+                    leading_switch("job-continue", tr("失败后继续其他步骤"), job.keep_going)
+                        .on_click(cx.listener(move |s, _, _, cx| {
                             if !blocked && let Some(j) = &mut s.jobs.current {
                                 j.keep_going = !j.keep_going;
                                 cx.notify()
                             }
-                        }),
-                    ),
+                        })),
                 )
                 .child(div().flex_1())
                 .when(has_cron, |r| {
@@ -260,20 +265,43 @@ impl Studio {
                 ),
         );
         panel = panel.child(settings.child(self.job_notify_row(job, blocked, cx)));
+        let (action_width, source_width) = if self.half_width() {
+            (110., 100.)
+        } else if compact {
+            (122., 138.)
+        } else {
+            (122., 190.)
+        };
         let header = table_header()
             .child(cell(33., "#"))
-            .child(cell(122., tr("操作")))
-            .child(cell(if compact { 138. } else { 190. }, tr("连接")))
+            .child(cell(action_width, tr("操作")))
+            .child(cell(source_width, tr("连接")))
             .child(cell(0., tr("内容")))
             .child(cell(124., tr("顺序与编辑")));
-        panel = panel.child(header);
-        if job.steps.is_empty() {
-            panel = panel.child(blank(
-                I::ListChecks,
-                tr("添加第一个步骤"),
-                tr("可按顺序备份数据库、传输表、导出查询或生成报表。"),
-            ));
+        // Without steps the button stands under the hint, and the footer has none.
+        let add_step = if job.steps.is_empty() {
+            action_btn("job-add-step", I::Plus, tr("添加步骤"))
         } else {
+            tool("job-add-step", I::Plus, tr("添加步骤"))
+        }
+        .disabled(blocked || job.steps.len() >= 64)
+        .on_click(cx.listener(|s, _, w, cx| s.edit_job_step(None, w, cx)));
+        let (first_step, next_step) = if job.steps.is_empty() {
+            (Some(add_step), None)
+        } else {
+            (None, Some(add_step))
+        };
+        if let Some(first_step) = first_step {
+            panel = panel.child(
+                blank(
+                    I::ListChecks,
+                    tr("添加第一个步骤"),
+                    tr("可按顺序备份数据库、传输表、导出查询或生成报表。"),
+                )
+                .child(first_step),
+            );
+        } else {
+            panel = panel.child(header);
             let mut list = column();
             for (i, step) in job.steps.iter().enumerate() {
                 let mut actions = row().gap_1().w(px(124.)).flex_shrink_0();
@@ -314,14 +342,11 @@ impl Studio {
                     table_row()
                         .child(cell(33., (i + 1).to_string()).text_color(muted()))
                         .child(
-                            cell(122., step.action.title())
+                            cell(action_width, step.action.title())
                                 .font_medium()
                                 .when(step.action.writes(), |c| c.text_color(warning())),
                         )
-                        .child(
-                            cell(if compact { 138. } else { 190. }, step.source.label.clone())
-                                .text_color(subtext()),
-                        )
+                        .child(cell(source_width, step.source.label.clone()).text_color(subtext()))
                         .child(cell(0., step.action.description()).text_color(muted()))
                         .child(actions),
                 );
@@ -330,11 +355,7 @@ impl Studio {
         }
         panel.child(
             footer()
-                .child(
-                    tool("job-add-step", I::Plus, tr("添加步骤"))
-                        .disabled(blocked || job.steps.len() >= 64)
-                        .on_click(cx.listener(|s, _, w, cx| s.edit_job_step(None, w, cx))),
-                )
+                .children(next_step)
                 .child(footer_note(tf!("共 {} 步", "Steps: {}", job.steps.len())))
                 .when(status.active, |r| r.child(self.stop_button(&job.id, cx)))
                 .when(!status.active, |r| {
@@ -455,7 +476,7 @@ impl Studio {
                 p.child(
                     section().child(
                         row().child(
-                            switch(
+                            leading_switch(
                                 "job-consent",
                                 tr("我已核对目标，允许执行上述数据库写入"),
                                 self.jobs.acknowledged,

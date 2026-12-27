@@ -4,7 +4,7 @@ pub mod insight;
 pub mod names;
 pub mod parse;
 pub mod refactor;
-use std::ops::Range;
+use std::{collections::BTreeSet, ops::Range};
 
 use anyhow::{Context, Result, ensure};
 use sqlparser::{
@@ -86,16 +86,41 @@ pub enum SqlStyle {
     Comment,
 }
 
+/// The names that the `DECLARE` sections introduce. Many of them, such as `result`, are also
+/// keywords somewhere in SQL.
+fn plpgsql_variables(items: &[Lexeme]) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    let mut declares = false;
+    let mut starts = false;
+    for item in items.iter().filter(|item| !item.trivia()) {
+        match &item.token {
+            Token::Word(word) if word.value.eq_ignore_ascii_case("DECLARE") => {
+                (declares, starts) = (true, true);
+            }
+            Token::Word(word) if word.value.eq_ignore_ascii_case("BEGIN") => declares = false,
+            Token::Word(word) if declares && starts => {
+                names.insert(word.value.to_ascii_lowercase());
+                starts = false;
+            }
+            Token::SemiColon => starts = true,
+            _ => {}
+        }
+    }
+    names
+}
+
 /// Syntax colors for line-based read-only views. Preserve original byte
 /// ranges across dollar-quoted strings and multiline comments.
 pub fn plpgsql_styles(sql: &str) -> Vec<(Range<usize>, SqlStyle)> {
-    scan(sql, &Db::Postgres)
-        .unwrap_or_default()
+    let items = scan(sql, &Db::Postgres).unwrap_or_default();
+    let variables = plpgsql_variables(&items);
+    items
         .into_iter()
         .filter_map(|item| {
             let style = match item.token {
                 Token::Word(word)
                     if word.quote_style.is_none()
+                        && !variables.contains(&word.value.to_ascii_lowercase())
                         && (word.keyword != Keyword::NoKeyword
                             || matches!(
                                 word.value.to_ascii_uppercase().as_str(),
@@ -201,6 +226,23 @@ fn meaningful_comment(raw: &str) -> bool {
         || text
             .get(..4)
             .is_some_and(|v| v.eq_ignore_ascii_case(b"/*M!") || v.eq_ignore_ascii_case(b"/*T!"))
+}
+
+/// A statement without the comments before it, for a place that shows only its start. Hints stay,
+/// and so does a text that has nothing else.
+pub fn without_leading_comments(sql: &str) -> &str {
+    let mut rest = sql.trim();
+    while !meaningful_comment(rest) {
+        let after = if rest.starts_with("--") {
+            rest.split_once('\n')
+        } else if rest.starts_with("/*") {
+            rest.split_once("*/")
+        } else {
+            break;
+        };
+        rest = after.map_or("", |(_, after)| after.trim_start());
+    }
+    if rest.is_empty() { sql.trim() } else { rest }
 }
 
 fn signature<'a>(items: &[Lexeme], source: &'a str) -> Vec<&'a str> {

@@ -286,7 +286,7 @@ impl Workspace {
                             QueryOutcome::Failed,
                         )
                         .await;
-                    *output.lock() = error_text(&e);
+                    *output.lock() = error_report(&e);
                     *notice.lock() = tr("查询失败").into();
                     failure = Some(e);
                 }
@@ -365,22 +365,19 @@ impl Workspace {
                             s.reload_catalog(false, cx);
                         }
                         if ends_transaction && s.tab_is_on_session() && !s.has_grid_drafts() {
-                            if s.is_grid_tab() {
-                                s.apply_filter(cx);
-                            } else if s
-                                .query_tabs
-                                .get(s.active_tab_index)
-                                .is_some_and(|t| t.structure_context.is_some())
-                            {
-                                s.load_structure(cx);
-                            }
+                            let outcome = s.notice.lock().clone();
+                            s.refresh_after(outcome, cx);
                         }
                     }
                     if let QueryIntent::Table { name, change } = intent {
                         if query_succeeded {
                             s.completed_table_change = Some((name, change));
                         } else {
-                            *s.notice.lock() = format!("{} · {}", name, output.lock());
+                            *s.notice.lock() = tf!(
+                                "{name} · 执行失败 · {}",
+                                "{name} · run failed · {}",
+                                output.lock()
+                            );
                             if ddl_commit && s.import_proposal.is_none() {
                                 s.overlay_feedback = Some(output.lock().clone());
                                 if change == TableChange::Alter

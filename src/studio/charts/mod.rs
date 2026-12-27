@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 use super::{Sample, decimal, number, short_value};
 use crate::{
     db::value::DbValue,
-    i18n::{tf, tr},
+    i18n::{count_text, tf, tr},
 };
 
 pub mod board;
@@ -501,7 +501,11 @@ impl Kind {
                     .label
                     .parse::<f64>()
                     .is_ok_and(|x| x.is_finite() && x.abs() <= 1e30)),
-                tr("散点图需要数值型分组字段")
+                tf!(
+                    "{}需要数值型分组字段",
+                    "{} needs a numeric group column",
+                    self.label()
+                )
             ),
             _ => {}
         }
@@ -559,11 +563,11 @@ impl Graph {
     pub fn annotation(&self) -> String {
         tf!(
             "{} · {} 行参与 · 显示 {} / {} 组",
-            "{} · Rows used: {} · {} / {} groups shown",
+            "{} · Rows used: {} · Groups: {} / {}",
             self.source,
-            self.used,
-            self.points.len(),
-            self.total_groups
+            count_text(self.used),
+            count_text(self.points.len()),
+            count_text(self.total_groups)
         )
     }
 }

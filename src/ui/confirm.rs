@@ -3,7 +3,10 @@
 use transactions::TransactionAction;
 
 use super::*;
-use crate::i18n::{tf, tr};
+use crate::{
+    db::sql_splitter::top_level_words,
+    i18n::{tf, tr},
+};
 
 /// What the dialog shows. The title names the object and the button names the action.
 struct Question {
@@ -23,18 +26,47 @@ enum Code {
     File(String),
 }
 
+/// What a statement that needs confirmation can do. It names the effect only when the words leave
+/// no doubt: one plain DELETE or UPDATE with nothing that limits the rows, or one that only
+/// renames an object.
+fn risk(sql: &str) -> &'static str {
+    let unclear = tr("可能永久修改或删除数据，请核对语句和目标数据库。");
+    if sql.trim().trim_end_matches(';').contains(';') {
+        return unclear;
+    }
+    let words = top_level_words(sql);
+    // A comma can add another change to the same statement.
+    let renames = match words.first().map(String::as_str) {
+        Some("ALTER") => words.windows(2).any(|pair| pair == ["RENAME", "TO"]),
+        Some("RENAME") => true,
+        _ => false,
+    };
+    if renames && !sql.contains(',') {
+        return tr("将修改对象名称。仍使用旧名称的查询和程序会失效。");
+    }
+    let has = |limits: &[&str]| words.iter().any(|word| limits.contains(&word.as_str()));
+    if has(&["WHERE", "LIMIT", "TOP", "JOIN", "USING", "FETCH"]) {
+        return unclear;
+    }
+    match words.first().map(String::as_str) {
+        Some("DELETE") => tr("语句没有 WHERE 条件，将删除表中的全部数据。"),
+        Some("UPDATE") if !has(&["FROM"]) => tr("语句没有 WHERE 条件，将修改表中的全部行。"),
+        _ => unclear,
+    }
+}
+
 impl Question {
     fn table(name: &str, change: &TableChange) -> Option<Self> {
         let (title, action, effect) = match change {
             TableChange::Drop => (
                 tf!("删除表“{name}”？", "Drop table “{name}”?"),
                 tr("删除表"),
-                tr("将删除表结构和其中的全部数据。"),
+                tr("将删除表结构和其中的全部数据，此操作无法撤销。"),
             ),
             TableChange::Truncate => (
                 tf!("清空表“{name}”？", "Truncate table “{name}”?"),
                 tr("清空表"),
-                tr("将删除表中的全部数据，保留表结构。"),
+                tr("将删除表中的全部数据，保留表结构，此操作无法撤销。"),
             ),
             TableChange::Create | TableChange::Alter => return None,
         };
@@ -72,7 +104,7 @@ impl Question {
             ..named.unwrap_or_else(|| Self {
                 title: tr("确认高风险操作").into(),
                 action: tr("确认执行"),
-                effect: None,
+                effect: Some(risk(sql)),
                 code: None,
                 destructive: true,
                 icon: I::TriangleAlert,
@@ -148,7 +180,7 @@ impl Workspace {
             (None, Some(active)) => Some(format!(
                 "{} · {}",
                 active.config.name,
-                database_name(&active.config)
+                database_title(&active.config)
             )),
             _ => None,
         };
@@ -222,5 +254,38 @@ impl Workspace {
                             .on_click(cx.listener(|s, _, _, cx| s.accept_question(cx))),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::risk;
+
+    #[test]
+    fn test_should_name_the_effect_only_for_a_plain_statement_without_a_limit() {
+        let unclear = risk("DROP TABLE orders");
+        for sql in [
+            "delete from orders",
+            "DELETE FROM orders;",
+            "update t set a = 1",
+        ] {
+            assert_ne!(risk(sql), unclear, "{sql}");
+        }
+        assert_ne!(risk("delete from t"), risk("update t set a = 1"));
+        let rename = risk("ALTER TABLE main.\"a\" RENAME TO \"b\"");
+        assert_ne!(rename, unclear);
+        assert_eq!(rename, risk("RENAME TABLE a TO b;"));
+        for sql in [
+            "delete from orders where id = 1",
+            "delete from orders limit 5",
+            "alter table a rename to b, drop column c",
+            "alter table a drop column c",
+            "delete top (5) from orders",
+            "delete from a; delete from b where id = 1",
+            "update t set a = s.a from s",
+            "with x as (select 1) delete from orders",
+        ] {
+            assert_eq!(risk(sql), unclear, "{sql}");
+        }
     }
 }

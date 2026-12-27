@@ -27,6 +27,8 @@ static RULES: DesignRules = DesignRules {
     identity: None,
     default_first: false,
     inline_comments: false,
+    new_table_options: &[],
+    table_options: &[],
     time_defaults: &[],
     add_column: "ADD COLUMN",
     drop_foreign_key: "DROP CONSTRAINT",

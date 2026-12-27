@@ -97,11 +97,12 @@ impl Studio {
         } else {
             tool("login-create", I::Plus, tr("新建用户…"))
         };
-        let matrix = if compact {
-            tool("open-permission-matrix", I::Table, tr("权限矩阵"))
-        } else {
-            tool("open-permission-matrix", I::TableProperties, tr("权限矩阵"))
-        };
+        let matrix = compact_tool(
+            "open-permission-matrix",
+            I::TableProperties,
+            tr("权限矩阵"),
+            self.half_width(),
+        );
         bar.child(
             matrix
                 .disabled(busy || person.is_none())

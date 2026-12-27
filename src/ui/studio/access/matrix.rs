@@ -224,7 +224,8 @@ impl Studio {
         } else if change.right.is_none() || change.alternate {
             tr("移除转授")
         } else {
-            tr("撤销")
+            // `tr` reads this word as the undo command.
+            by_locale("撤销", "Revoke")
         };
         let busy = self.busy.is_some();
         let head = toolbar()
@@ -237,11 +238,16 @@ impl Studio {
             .child(caption(format!("{user}   ·   {}", change.object.name)).truncate());
         let foot = footer()
             .child(
-                tool("matrix-cancel", I::ArrowLeft, tr("返回矩阵"))
-                    .disabled(busy)
-                    .on_click(cx.listener(|s, _, w, cx| {
-                        s.back_from_matrix(w, cx);
-                    })),
+                compact_tool(
+                    "matrix-cancel",
+                    I::ArrowLeft,
+                    tr("返回矩阵"),
+                    self.narrow_pane(),
+                )
+                .disabled(busy)
+                .on_click(cx.listener(|s, _, w, cx| {
+                    s.back_from_matrix(w, cx);
+                })),
             )
             .child(div().flex_1())
             .child(caption(tf!(
@@ -305,7 +311,9 @@ impl Studio {
         } else {
             tr("返回账户目录")
         };
-        toolbar()
+        // The filter goes below the account if they do not fit on one line.
+        let filter_width = if self.narrow_pane() { 200. } else { 0. };
+        self.page_toolbar()
             .child(
                 icon_btn("matrix-close", I::ArrowLeft, back)
                     .disabled(busy)
@@ -320,7 +328,13 @@ impl Studio {
             )
             .child(choice(
                 "matrix-scope",
-                if compact { 119. } else { 149. },
+                if self.narrow_pane() {
+                    150.
+                } else if self.half_width() {
+                    119.
+                } else {
+                    by_locale(136., 160.)
+                },
                 matrix.data.scope.label(),
                 choices.iter().map(|s| s.label().into()).collect(),
                 cx,
@@ -330,18 +344,23 @@ impl Studio {
                     }
                 },
             ))
-            .child(field(&matrix.filter, tr("筛选对象"), 0.))
+            .child(field(&matrix.filter, tr("筛选对象"), 0.).min_w(px(filter_width)))
             .child(
-                tool("matrix-granted", I::ShieldCheck, tr("仅已授权"))
-                    .selected(matrix.granted_only)
-                    .toggled(matrix.granted_only)
-                    .on_click(cx.listener(|s, _, _, cx| {
-                        if let Some(m) = &mut s.access.matrix {
-                            m.granted_only = !m.granted_only;
-                            m.offset = 0;
-                            cx.notify();
-                        }
-                    })),
+                compact_tool(
+                    "matrix-granted",
+                    I::ShieldCheck,
+                    tr("仅已授权"),
+                    self.half_width(),
+                )
+                .selected(matrix.granted_only)
+                .toggled(matrix.granted_only)
+                .on_click(cx.listener(|s, _, _, cx| {
+                    if let Some(m) = &mut s.access.matrix {
+                        m.granted_only = !m.granted_only;
+                        m.offset = 0;
+                        cx.notify();
+                    }
+                })),
             )
             .child(
                 icon_btn("matrix-refresh", I::RefreshCw, tr("刷新授权矩阵"))
@@ -404,7 +423,7 @@ impl Studio {
                         "{name} · remove shared grant option…"
                     ),
                 )
-                .text_color(accent())
+                .when(!self.matrix_locked(), |b| b.text_color(accent()))
                 .disabled(self.matrix_locked())
                 .on_click(cx.listener(move |s, _, w, cx| s.propose_right(index, None, w, cx))),
             );
@@ -463,7 +482,11 @@ impl Studio {
             .accounts()
             .and_then(|accounts| accounts.rules().database_note);
         let all = scope.rights(self.kind());
-        let per_page = if all.len() > 12 {
+        let per_page = if self.narrow_pane() {
+            2
+        } else if self.half_width() {
+            3
+        } else if all.len() > 12 {
             if compact { 3 } else { 5 }
         } else if compact {
             4
@@ -548,8 +571,12 @@ impl Studio {
                         .on_click(cx.listener(move |s, _, _, cx| s.matrix_page(start, last, cx))),
                 )
             });
+        let narrow = self.narrow_pane();
+        // In a narrow pane the note goes below the symbols.
+        let note_width = if narrow { 300. } else { 0. };
         let mut legend = row()
             .flex_shrink_0()
+            .when(narrow, |legend| legend.flex_wrap())
             .gap_2()
             .px_4()
             .py_2()
@@ -557,7 +584,7 @@ impl Studio {
             .child(caption(tr("已授权")))
             .child(glyph(I::ShieldCheck, 14.).text_color(accent()))
             .child(caption(tr("可转授")))
-            .child(separator())
+            .when(!narrow, |legend| legend.child(separator()))
             .child(
                 caption(match scope {
                     Scope::Columns(_) => tr("仅显示直接列授权，表权限可能包含整列。"),
@@ -568,7 +595,8 @@ impl Studio {
                     Scope::Tables => tr("仅显示直接表授权。点击列图标查看列权限。"),
                     _ => tr("仅显示直接授权，不计算继承、默认及所有者权限。"),
                 })
-                .truncate(),
+                .flex_1()
+                .min_w(px(note_width)),
             );
         if self.active.config.read_only || matrix.data.view_only {
             legend = legend.child(caption(tr("只读")).text_color(warning()));

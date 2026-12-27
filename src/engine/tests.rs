@@ -1,9 +1,9 @@
-use std::{collections::BTreeSet, fs::File, io::Read as _, path::Path};
+use std::{collections::BTreeSet, fs::File, io::Read as _, mem::discriminant, path::Path};
 
 use regex::Regex;
 
 use super::*;
-use crate::db::{PageQueryRequest, sql_splitter as splitter, string_literal};
+use crate::db::{PageQueryRequest, ddl::TableOptions, sql_splitter as splitter, string_literal};
 
 #[test]
 fn test_should_register_every_engine_once_with_distinct_schemes() {
@@ -44,6 +44,53 @@ fn test_should_keep_awkward_values_inside_their_statement_on_every_engine() -> R
         }
     }
     Ok(())
+}
+
+/// The designer shows these options, so what is entered must not get lost.
+#[test]
+fn test_should_write_exactly_the_table_options_an_engine_offers() {
+    let every = [
+        TableOption::Comment,
+        TableOption::Engine(""),
+        TableOption::Charset(""),
+        TableOption::Collation(""),
+    ];
+    for kind in &ALL {
+        let Some(design) = kind.engine().design() else {
+            continue;
+        };
+        let rules = design.rules();
+        for (offered, new) in [
+            (rules.new_table_options, true),
+            (rules.table_options, false),
+        ] {
+            for option in every {
+                let mut options = TableOptions::default();
+                let field = match option {
+                    TableOption::Comment => &mut options.comment,
+                    TableOption::Engine(_) => &mut options.engine,
+                    TableOption::Charset(_) => &mut options.charset,
+                    TableOption::Collation(_) => &mut options.collation,
+                };
+                *field = Some("marker".into());
+                let clause = if new {
+                    design.table_clause(&options)
+                } else {
+                    design.change_options("t", &options).unwrap_or_default()
+                };
+                let comment = options
+                    .comment
+                    .and_then(|text| design.comment("t", "t", None, Stored::No, &text))
+                    .unwrap_or_default();
+                let same = |other: &TableOption| discriminant(other) == discriminant(&option);
+                assert_eq!(
+                    format!("{clause}{comment}").contains("marker"),
+                    offered.iter().any(same),
+                    "{kind:?} {option:?}, new table: {new}"
+                );
+            }
+        }
+    }
 }
 
 /// An engine without SQL refuses everything that writes SQL, and tells reads from writes itself.

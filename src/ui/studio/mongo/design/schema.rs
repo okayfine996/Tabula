@@ -34,52 +34,51 @@ impl Rule {
         })
     }
 
-    fn controls(&self, cx: &Context<Studio>) -> Div {
-        toolbar()
-            .child(caption(tr("校验级别")))
-            .child(choice(
-                "validator-level",
-                112.,
-                self.level.clone(),
-                LEVELS.map(str::to_owned).to_vec(),
-                cx,
-                |s, i, _, _| {
-                    if let (Some(f), Some(v)) = (&mut s.mongo.design.rule, LEVELS.get(i)) {
-                        f.level = (*v).to_owned();
-                    }
-                },
-            ))
-            .child(caption(tr("违规处理")))
-            .child(choice(
-                "validator-action",
-                128.,
-                self.action.clone(),
-                ACTIONS.map(str::to_owned).to_vec(),
-                cx,
-                |s, i, _, _| {
-                    if let (Some(f), Some(v)) = (&mut s.mongo.design.rule, ACTIONS.get(i)) {
-                        f.action = (*v).to_owned();
-                    }
-                },
-            ))
-            .child(div().flex_1())
-            .child(
-                tool("validator-example", I::Braces, tr("插入模板"))
-                    .disabled(!matches!(self.editor.read(cx).value().trim(), "" | "{}"))
-                    .on_click(cx.listener(|s, _, w, cx| {
-                        if let Some(f) = &s.mongo.design.rule {
-                            let template = r#"{
+    fn controls(&self, bar: Div, half: bool, cx: &Context<Studio>) -> Div {
+        let level = row().gap_2().child(caption(tr("校验级别"))).child(choice(
+            "validator-level",
+            if half { 100. } else { 112. },
+            self.level.clone(),
+            LEVELS.map(str::to_owned).to_vec(),
+            cx,
+            |s, i, _, _| {
+                if let (Some(f), Some(v)) = (&mut s.mongo.design.rule, LEVELS.get(i)) {
+                    f.level = (*v).to_owned();
+                }
+            },
+        ));
+        let action = row().gap_2().child(caption(tr("违规处理"))).child(choice(
+            "validator-action",
+            if half { 116. } else { 128. },
+            self.action.clone(),
+            ACTIONS.map(str::to_owned).to_vec(),
+            cx,
+            |s, i, _, _| {
+                if let (Some(f), Some(v)) = (&mut s.mongo.design.rule, ACTIONS.get(i)) {
+                    f.action = (*v).to_owned();
+                }
+            },
+        ));
+        bar.child(level).child(action)
+    }
+
+    /// Fills an empty rule with the outline of a JSON schema.
+    fn template(&self, cx: &Context<Studio>) -> Button {
+        tool("validator-example", I::Braces, tr("插入模板"))
+            .disabled(!matches!(self.editor.read(cx).value().trim(), "" | "{}"))
+            .on_click(cx.listener(|s, _, w, cx| {
+                if let Some(f) = &s.mongo.design.rule {
+                    let template = r#"{
   "$jsonSchema": {
     "bsonType": "object",
     "required": [],
     "properties": {}
   }
 }"#;
-                            f.editor.update(cx, |e, cx| e.set_value(template, w, cx));
-                            w.focus(f.editor.read(cx).presentation().focus_handle(), cx);
-                        }
-                    })),
-            )
+                    f.editor.update(cx, |e, cx| e.set_value(template, w, cx));
+                    w.focus(f.editor.read(cx).presentation().focus_handle(), cx);
+                }
+            }))
     }
 }
 
@@ -164,7 +163,12 @@ impl Studio {
         cx: &Context<Self>,
     ) -> Div {
         footer()
-            .child(footer_note(caption_text))
+            .child(if self.narrow_pane() {
+                // The commands leave it a few letters.
+                div().flex_1()
+            } else {
+                footer_note(caption_text)
+            })
             .child(
                 tool(
                     "design-sample",
@@ -231,8 +235,12 @@ impl Studio {
         column()
             .flex_1()
             .min_h_0()
-            .child(rule.controls(cx))
-            .child(table_header().child(cell(0., tr("validator · 支持 $jsonSchema 与查询表达式"))))
+            .child(rule.controls(self.page_toolbar(), self.half_width(), cx))
+            .child(
+                table_header()
+                    .child(cell(0., tr("validator · 支持 $jsonSchema 与查询表达式")))
+                    .child(rule.template(cx)),
+            )
             .child(editor_body(
                 &rule.editor,
                 tr("文档校验规则"),

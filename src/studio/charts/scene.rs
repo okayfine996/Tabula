@@ -8,6 +8,8 @@ mod series;
 use axis::Scale;
 pub const WIDTH: f32 = 640.;
 pub const HEIGHT: f32 = 300.;
+/// The columns of a name shown whole. Nothing in a chart has room for more.
+const LONGEST_NAME: usize = 48;
 /// The most groups that a heatmap draws.
 pub const MATRIX_ROWS: usize = 12;
 pub type Point = (f32, f32);
@@ -72,6 +74,12 @@ pub struct Label {
     pub ink: Ink,
     pub size: f32,
     pub anchor: f32,
+    /// The whole name of a group and the width it may take. `text` is cut by an estimate. A
+    /// renderer that measures text cuts the whole name to the width instead.
+    pub whole: Option<(String, f32)>,
+    /// The end of the bar that the text belongs to. A renderer that makes the scene lower than its
+    /// text keeps the text clear of it.
+    pub bar_end: Option<f32>,
 }
 #[derive(Default)]
 pub struct Scene {
@@ -99,15 +107,57 @@ pub fn short(text: &str, max: usize) -> String {
     }
     out
 }
+/// The length of a number in digits. The commas between them take little room.
+fn label_len(text: &str) -> usize {
+    text.chars().filter(|c| *c != ',').count()
+}
 fn tick(value: f64) -> String {
     let s = decimal(value);
-    if s.len() <= 8 {
+    if label_len(&s) <= 8 {
         s
     } else if value.abs() >= 1000. || value.abs() < 0.0001 {
         format!("{value:.1e}")
     } else {
         format!("{value:.3}")
     }
+}
+/// A mark on an axis of field values, which may be years or identifiers.
+fn plain_tick(value: f64) -> String {
+    tick(value).replace(',', "")
+}
+/// Two to seven marks at round values between `low` and `high`. Whole numbers get whole marks.
+fn marks(low: f64, high: f64, whole: bool) -> Vec<f64> {
+    let raw = (high - low) / 6.;
+    if !raw.is_normal() || raw < 0. {
+        return vec![low];
+    }
+    let power = if whole {
+        raw.log10().floor().max(0.)
+    } else {
+        raw.log10().floor()
+    };
+    // Dividing by a whole power of ten gives 0.3, where a product with 0.1 gives
+    // 0.30000000000000004.
+    let scaled = |value: f64| {
+        if power < 0. {
+            value / 10_f64.powf(-power)
+        } else {
+            value * 10_f64.powf(power)
+        }
+    };
+    let step = [1., 2., 2.5, 5., 10.]
+        .into_iter()
+        .find(|&step| scaled(step) >= raw && (!whole || scaled(step).fract() == 0.))
+        .unwrap_or(10.);
+    let first = (low / scaled(step)).ceil();
+    (0..7)
+        .map(|i| scaled((first + f64::from(i)) * step))
+        .filter(|&mark| mark <= high)
+        .collect()
+}
+/// The width of a text in half-width characters.
+fn columns(text: &str) -> usize {
+    text.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum()
 }
 fn polar((x, y): Point, radius: f32, angle: f32) -> Point {
     (x + radius * angle.cos(), y + radius * angle.sin())
@@ -119,6 +169,77 @@ fn extent(items: impl Iterator<Item = f64>) -> (f64, f64) {
     items.fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), v| {
         (a.min(v), b.max(v))
     })
+}
+
+/// The columns of a heat map: near the shape of the plot, with the fewest empty cells at the end.
+fn tile_columns(count: usize) -> usize {
+    let near = (count as f32 * 1.88).sqrt().ceil() as usize;
+    [near, near + 1, near.saturating_sub(1)]
+        .into_iter()
+        .filter(|cols| (1..=count).contains(cols))
+        .min_by_key(|cols| count.div_ceil(*cols) * cols - count)
+        .unwrap_or(1)
+}
+/// Splits a box into one part for each value, with its share of the area and close to a square.
+/// Strips fill the shorter side of what is left, and take values while that improves their shape.
+fn squares(
+    values: &[f64],
+    (mut x, mut y, mut w, mut h): (f32, f32, f32, f32),
+) -> Vec<(f32, f32, f32, f32)> {
+    let sum = values.iter().sum::<f64>();
+    if sum <= 0. {
+        return Vec::new();
+    }
+    let areas = values
+        .iter()
+        .map(|v| (v / sum) as f32 * w * h)
+        .collect::<Vec<_>>();
+    // The length to width of the worst part in a strip along `side`.
+    let worst = |strip: &[f32], side: f32| {
+        let total = strip.iter().sum::<f32>();
+        strip
+            .iter()
+            .filter(|area| **area > 0.)
+            .map(|area| {
+                let ratio = side * side * area / (total * total);
+                ratio.max(1. / ratio)
+            })
+            .fold(1., f32::max)
+    };
+    let mut parts = Vec::with_capacity(values.len());
+    let mut rest = areas.as_slice();
+    while !rest.is_empty() {
+        let side = w.min(h);
+        let mut count = 1;
+        while count < rest.len() && worst(&rest[..=count], side) <= worst(&rest[..count], side) {
+            count += 1;
+        }
+        let (strip, after) = rest.split_at(count);
+        rest = after;
+        let depth = if side > 0. {
+            strip.iter().sum::<f32>() / side
+        } else {
+            0.
+        };
+        let mut along = 0.;
+        for area in strip {
+            let length = if depth > 0. { area / depth } else { 0. };
+            parts.push(if w >= h {
+                (x, y + along, depth, length)
+            } else {
+                (x + along, y, length, depth)
+            });
+            along += length;
+        }
+        if w >= h {
+            x += depth;
+            w = (w - depth).max(0.);
+        } else {
+            y += depth;
+            h = (h - depth).max(0.);
+        }
+    }
+    parts
 }
 
 impl Scene {
@@ -173,7 +294,31 @@ impl Scene {
             size,
             ink,
             anchor,
+            whole: None,
+            bar_end: None,
         })
+    }
+    /// The name of a group. A renderer that cannot measure `room` shows about `max` columns.
+    fn name(
+        &mut self,
+        at: Point,
+        name: &str,
+        (max, room): (usize, f32),
+        size: f32,
+        ink: Ink,
+        anchor: f32,
+    ) {
+        let text = short(name, max);
+        let whole = Some((short(name, LONGEST_NAME), room));
+        self.labels.push(Label {
+            at,
+            text,
+            ink,
+            size,
+            anchor,
+            whole,
+            bar_end: None,
+        });
     }
     fn rect(&mut self, (x, y): Point, (w, h): Point, ink: Ink, opacity: f32, d: &Datum) {
         if w > 0. && h > 0. {
@@ -393,13 +538,12 @@ impl Scene {
                 }
             }
             if i % data.len().div_ceil(13) == 0 {
-                self.label(
-                    (12., cy),
-                    short(&d.label, if kind == Kind::Table { 23 } else { 13 }),
-                    15.,
-                    Text,
-                    0.,
-                );
+                let limit = if kind == Kind::Table {
+                    (23, 200.)
+                } else {
+                    (13, 122.)
+                };
+                self.name((12., cy), &d.label, limit, 15., Text, 0.);
                 if kind == Kind::Table {
                     self.label(
                         (492., cy),
@@ -416,9 +560,10 @@ impl Scene {
     fn tile(&mut self, d: &Datum, (x, y, w, h): (f32, f32, f32, f32), level: f32, ink: Ink) {
         self.rect((x, y), ((w - 3.).max(0.), (h - 3.).max(0.)), ink, level, d);
         if w > 45. && h > 23. {
-            self.label(
+            self.name(
                 (x + w / 2., y + h / 2. - if h > 60. { 13. } else { 0. }),
-                short(&d.label, ((w - 18.) / 9.) as usize),
+                &d.label,
+                (((w - 18.) / 9.) as usize, w - 12.),
                 15.,
                 Text,
                 0.5,
@@ -435,32 +580,13 @@ impl Scene {
         }
     }
     fn treemap(&mut self, data: &[Datum], bbox: (f32, f32, f32, f32)) {
-        let (x, y, w, h) = bbox;
-        let sum = data.iter().map(|d| d.value).sum::<f64>();
-        if sum <= 0. {
-            return;
+        let values = data.iter().map(|d| d.value).collect::<Vec<_>>();
+        for (d, place) in data.iter().zip(squares(&values, bbox)) {
+            self.tile(d, place, 0.33, Series(d.rank));
         }
-        if data.len() == 1 {
-            self.tile(&data[0], bbox, 0.33, Series(data[0].rank));
-            return;
-        }
-        let mut i = 1;
-        let mut partial = data[0].value;
-        while i + 1 < data.len() && partial < sum / 2. {
-            partial += data[i].value;
-            i += 1
-        }
-        let frac = (partial / sum) as f32;
-        let (left, right) = if w >= h {
-            ((x, y, w * frac, h), (x + w * frac, y, w * (1. - frac), h))
-        } else {
-            ((x, y, w, h * frac), (x, y + h * frac, w, h * (1. - frac)))
-        };
-        self.treemap(&data[..i], left);
-        self.treemap(&data[i..], right);
     }
     fn tiles(&mut self, data: &[Datum]) {
-        let cols = ((data.len() as f32 * 1.88).sqrt().ceil() as usize).min(data.len());
+        let cols = tile_columns(data.len());
         let rows = data.len().div_ceil(cols);
         let w = 620. / cols as f32;
         let h = 278. / rows as f32;
@@ -532,29 +658,18 @@ impl Scene {
                 .collect::<Vec<_>>();
             let (a, b) = extent(xs.iter().copied());
             let most = data.iter().map(|d| d.count).max().unwrap_or(1);
-            for i in 0..=5 {
-                if a == b && i != 0 {
-                    break;
-                }
-                let x = if a == b {
+            let place = |value: f64| {
+                if a == b {
                     350.
                 } else {
-                    left + 14. + (right - left - 31.) * i as f32 / 5.
-                };
-                self.label(
-                    (x, 284.),
-                    tick(a + (b - a) * i as f64 / 5.),
-                    14.,
-                    Label,
-                    0.5,
-                );
+                    left + 14. + (right - left - 31.) * ((value - a) / (b - a)) as f32
+                }
+            };
+            for mark in marks(a, b, xs.iter().all(|x| x.fract() == 0.)) {
+                self.label((place(mark), 284.), plain_tick(mark), 14., Label, 0.5);
             }
             for (i, d) in data.iter().enumerate() {
-                let x = if a == b {
-                    350.
-                } else {
-                    left + 14. + (right - left - 31.) * ((xs[i] - a) / (b - a)) as f32
-                };
+                let x = place(xs[i]);
                 let r = if kind == Kind::Bubble {
                     4. + (d.count as f32 / most as f32).sqrt() * 12.
                 } else {
@@ -598,7 +713,7 @@ impl Scene {
                         series.push((x(i), 260. - 236. * (totals[i] / cumulative) as f32))
                     } else if kind == Kind::Columns && data.len() <= 9 {
                         let text = tick(d.value);
-                        if text.len() as f32 * 7. < step - 4. {
+                        if label_len(&text) as f32 * 7. < step - 4. {
                             self.label(
                                 (x(i), y(end) + if end < 0. { 11. } else { -11. }),
                                 text,
@@ -606,6 +721,9 @@ impl Scene {
                                 Text,
                                 0.5,
                             );
+                            if let Some(label) = self.labels.last_mut() {
+                                label.bar_end = Some(y(end));
+                            }
                         }
                     }
                 }
@@ -722,6 +840,73 @@ fn point_in_polygon((px, py): Point, pts: &[Point]) -> bool {
 #[cfg(test)]
 mod hit_test_tests {
     use super::*;
+
+    #[test]
+    fn test_should_split_treemap_into_shares_close_to_squares() {
+        let values = [45_948.5, 33_139.4, 30_136., 16_268.2, 15_565.2];
+        let parts = squares(&values, (10., 10., 620., 280.));
+        assert_eq!(parts.len(), values.len());
+        let sum = values.iter().sum::<f64>();
+        for (value, (x, y, w, h)) in values.iter().zip(&parts) {
+            let share = (w * h / (620. * 280.)) as f64;
+            assert!((share - value / sum).abs() < 0.001);
+            assert!((w / h).max(h / w) < 2.2, "{w} x {h}");
+            assert!(*x >= 9.9 && *y >= 9.9 && x + w < 630.1 && y + h < 290.1);
+        }
+        assert!(squares(&[0., 0.], (0., 0., 10., 10.)).is_empty());
+        assert_eq!(squares(&[3., 0., 0.], (0., 0., 10., 10.)).len(), 3);
+    }
+
+    #[test]
+    fn test_should_keep_the_whole_name_and_its_room_beside_a_cut_one() {
+        let mut s = Scene::default();
+        s.name((0., 0.), "Noah Walker", (9, 91.), 15., Ink::Text, 0.5);
+        s.name((0., 0.), "Paid", (9, 91.), 15., Ink::Text, 0.5);
+        assert_eq!(s.labels[0].text, "Noah Walk…");
+        assert_eq!(s.labels[0].whole, Some(("Noah Walker".into(), 91.)));
+        assert_eq!(s.labels[1].text, "Paid");
+        assert_eq!(s.labels[1].whole, Some(("Paid".into(), 91.)));
+    }
+
+    #[test]
+    fn test_should_leave_few_empty_cells_in_heat_map() {
+        for (count, cols) in [(1, 1), (2, 2), (5, 5), (6, 3), (10, 5), (12, 6), (15, 5)] {
+            assert_eq!(tile_columns(count), cols, "{count}");
+        }
+    }
+
+    #[test]
+    fn test_should_mark_whole_numbers_with_whole_numbers() {
+        assert_eq!(marks(1., 13., true), [2., 4., 6., 8., 10., 12.]);
+        assert_eq!(marks(1., 3., true), [1., 2., 3.]);
+        assert_eq!(marks(2026., 2026., true), [2026.]);
+        assert_eq!(marks(0., 2.5, false), [0., 0.5, 1., 1.5, 2., 2.5]);
+    }
+
+    #[test]
+    fn test_should_mark_an_axis_at_round_values_within_the_data() {
+        assert_eq!(
+            marks(179., 1299., true),
+            [200., 400., 600., 800., 1000., 1200.]
+        );
+        assert_eq!(marks(0.12, 0.61, false), [0.2, 0.3, 0.4, 0.5, 0.6]);
+        assert_eq!(
+            marks(-30., 30., true),
+            [-30., -20., -10., 0., 10., 20., 30.]
+        );
+        for (low, high) in [
+            (2019., 2026.),
+            (0.001, 987.),
+            (-1e9, 3.),
+            (5., 6.),
+            (1e-7, 3e-7),
+        ] {
+            let whole = f64::fract(low) == 0. && f64::fract(high) == 0.;
+            let marks = marks(low, high, whole);
+            assert!((2..=7).contains(&marks.len()), "{low} to {high}: {marks:?}");
+            assert!(marks.iter().all(|mark| (low..=high).contains(mark)));
+        }
+    }
 
     #[test]
     fn test_should_hit_test_filled_bar_polygon_and_miss_empty_space() {

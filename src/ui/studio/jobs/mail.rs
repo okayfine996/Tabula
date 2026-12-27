@@ -226,7 +226,7 @@ impl Studio {
     pub(super) fn job_notify_row(&self, job: &Job, blocked: bool, cx: &Context<Self>) -> Div {
         let notify = job.notify.as_ref();
         let mut line = row().gap_2().child(
-            switch("job-notify", tr("邮件通知"), notify.is_some()).on_click(cx.listener(
+            leading_switch("job-notify", tr("邮件通知"), notify.is_some()).on_click(cx.listener(
                 move |s, _, _, cx| {
                     if !blocked && let Some(job) = &mut s.jobs.current {
                         job.notify = if job.notify.is_some() {

@@ -477,10 +477,17 @@ impl Studio {
                 )
             })
             .child(separator())
-            .child(caption(info).flex_1().truncate())
+            .child(caption(info).flex_shrink_0())
+            .child(div().flex_1())
             .when(
                 !compact && !m.dirty && m.doc.level != Level::Conceptual,
-                |r| r.child(caption(tr("拖动字段到目标键以建立关系"))),
+                |r| {
+                    r.child(
+                        caption(tr("拖动字段到目标键以建立关系"))
+                            .min_w_0()
+                            .truncate(),
+                    )
+                },
             )
             .when(!compact && m.dirty, |r| r.child(caption(tr("会话草稿"))))
             .child(

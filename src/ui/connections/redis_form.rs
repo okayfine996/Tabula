@@ -119,14 +119,8 @@ impl RedisForm {
                         .gap_3()
                         .child(field(tr("服务名"), &self.service))
                         .child(
-                            chip("sentinel-auth")
+                            check_chip("sentinel-auth", tr("哨兵使用相同凭据"), self.auth)
                                 .h(px(32.))
-                                .child(glyph(
-                                    if self.auth { I::SquareCheck } else { I::Square },
-                                    15.,
-                                ))
-                                .when(self.auth, |b| b.text_color(accent()))
-                                .child(tr("哨兵使用相同凭据"))
                                 .on_click(cx.listener(|s, _, _, cx| {
                                     if let Some(form) = &mut s.redis_form {
                                         form.auth = !form.auth;

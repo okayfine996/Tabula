@@ -3,7 +3,8 @@ use crate::engine::{EditorRules, NameRules, SNIPPETS};
 
 pub(super) static RULES: EditorRules = EditorRules {
     language: "sql-sqlite",
-    highlights: &["CONFLICT", "NOTHING", "WITHOUT"],
+    quoted_names: true,
+    highlights: &["COLLATE", "CONFLICT", "NOTHING", "WITHOUT"],
     keywords: &[
         "PRAGMA",
         "GLOB",

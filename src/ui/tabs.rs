@@ -2,6 +2,9 @@
 use super::*;
 use crate::i18n::{tf, tr};
 
+/// How many closed queries can be opened again, enough for closing many tabs at once.
+const CLOSED_QUERIES: usize = 50;
+
 /// A closed query that can be opened again.
 pub(super) struct ClosedQuery {
     sql: String,
@@ -272,6 +275,7 @@ impl Workspace {
         self.schema_diff_revision.fetch_add(1, Ordering::Relaxed);
         self.clear_grid_inspector_selection();
         self.grid_conditions_open = false;
+        self.condition_incomplete = false;
         let view = &self.query_tabs[index].presentation;
         self.hidden_columns = view.hidden.clone();
         self.column_widths = view.widths.clone();
@@ -734,6 +738,42 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Closes every tab but `keep`. A tab with changes to its table stays open and says so.
+    pub(super) fn close_tabs_except(
+        &mut self,
+        keep: Option<EntityId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(index) = keep.and_then(|id| self.tab_index(id)) {
+            self.select_tab(index, window, cx);
+        }
+        // The active tab goes last, so that the others close without being shown first.
+        let active = self
+            .query_tabs
+            .get(self.active_tab_index)
+            .map(|tab| tab.state.entity_id());
+        let closing = self
+            .query_tabs
+            .iter()
+            .map(|tab| tab.state.entity_id())
+            .filter(|id| Some(*id) != keep && Some(*id) != active)
+            .chain(active.filter(|id| Some(*id) != keep))
+            .collect::<Vec<_>>();
+        for id in closing {
+            if let Some(index) = self.tab_index(id) {
+                self.close_query_tab(index, window, cx);
+            }
+        }
+    }
+
+    /// The place of the tab with the editor `id`.
+    pub(super) fn tab_index(&self, id: EntityId) -> Option<usize> {
+        self.query_tabs
+            .iter()
+            .position(|tab| tab.state.entity_id() == id)
+    }
+
     pub(super) fn close_query_tab(
         &mut self,
         index: usize,
@@ -778,7 +818,7 @@ impl Workspace {
                     path: tab.panel.read(cx).script_path.clone(),
                     connection: tab.connection.clone(),
                 });
-                if self.closed_queries.len() > 10 {
+                if self.closed_queries.len() > CLOSED_QUERIES {
                     self.closed_queries.remove(0);
                 }
             }
@@ -915,7 +955,13 @@ impl Workspace {
         .detach();
     }
 
-    pub(super) fn save_named_snippet(&mut self, name: String, sql: String, cx: &mut Context<Self>) {
+    pub(super) fn save_named_snippet(
+        &mut self,
+        name: String,
+        sql: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let name = name.trim().to_owned();
         if name.is_empty() || sql.trim().is_empty() {
             *self.notice.lock() = tr("请填写片段名称和 SQL 内容").into();
@@ -928,13 +974,19 @@ impl Workspace {
         let notice = self.notice.clone();
         let save_name = name.clone();
         let save_sql = sql;
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let result = runtime
                 .run_blocking(move || state.save_snippet(&save_name, &save_sql))
                 .await;
-            let _ = this.update(cx, |workspace, cx| {
+            let _ = this.update_in(cx, |workspace, window, cx| {
                 match result {
                     Ok(()) => {
+                        workspace.fields.snippet_name.update(cx, |field, cx| {
+                            // The field may hold the name of the next snippet by now.
+                            if field.value().trim() == name {
+                                field.set_value("", window, cx);
+                            }
+                        });
                         *notice.lock() =
                             tf!("已保存 SQL 片段 · {name}", "SQL snippet saved · {name}");
                         workspace.requested_history = None;

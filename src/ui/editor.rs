@@ -1,15 +1,16 @@
-use gpui_kit::component::Side;
-
-use super::*;
+use super::{editor_menu::EditorMenu, *};
 use crate::{
     db::explain::can_profile,
-    i18n::{tf, tr},
-    studio::assistant::inline::Task,
+    i18n::{count_text, tf, tr},
 };
+
+/// The longest text, in bytes, whose matches are counted on every redraw.
+const COUNTED_TEXT: usize = 1024 * 1024;
 
 impl Workspace {
     fn toggle_find(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.find_replace_open = !self.find_replace_open;
+        self.clear_found(cx);
         if self.find_replace_open {
             w.focus(self.fields.find.read(cx).presentation().focus_handle(), cx);
         } else if let Some(input) = &self.input {
@@ -17,7 +18,32 @@ impl Workspace {
         }
         cx.notify();
     }
+
+    /// How many matches the open find bar has, shown at the end of its field.
+    fn find_count(&self, cx: &Context<Self>) -> Option<Div> {
+        if !self.find_replace_open || self.fields.find.read(cx).value().is_empty() {
+            return None;
+        }
+        let text = self.input.as_ref()?.read(cx).value();
+        if text.len() > COUNTED_TEXT {
+            return None;
+        }
+        let (label, color) = match self.find_pattern(cx).map(|p| p.find_iter(&text).count()) {
+            Ok(0) => (tr("没有匹配项").to_owned(), warning()),
+            Ok(count) => (count_text(count), muted()),
+            Err(_) => (tr("表达式无效").to_owned(), danger()),
+        };
+        Some(
+            div()
+                .flex_shrink_0()
+                .text_size(px(12.))
+                .text_color(color)
+                .child(label),
+        )
+    }
+
     fn render_find_replace_dock(&self, cx: &mut Context<Self>) -> Div {
+        let count = self.find_count(cx);
         row()
             .h(px(44.))
             .flex_shrink_0()
@@ -27,31 +53,35 @@ impl Workspace {
             .border_b_1()
             .border_color(line())
             .child(
-                div()
-                    .flex_1()
-                    .child(text_field(&self.fields.find).aria_label(tr("查找"))),
+                div().flex_1().child(
+                    text_field(&self.fields.find)
+                        .aria_label(tr("查找"))
+                        .when_some(count, Input::suffix),
+                ),
             )
             .child(
-                icon_btn("case-sensitive", I::CaseSensitive, tr("区分大小写"))
-                    .when(self.find_case_sensitive, |b| {
-                        b.text_color(accent()).bg(selected())
-                    })
-                    .on_click(cx.listener(|s, _, _, cx| {
-                        s.find_case_sensitive = !s.find_case_sensitive;
-                        cx.notify();
-                    })),
+                switched(
+                    icon_btn("case-sensitive", I::CaseSensitive, tr("区分大小写")),
+                    self.find_case_sensitive,
+                )
+                .on_click(cx.listener(|s, _, _, cx| {
+                    s.find_case_sensitive = !s.find_case_sensitive;
+                    cx.notify();
+                })),
             )
             .child(
-                icon_btn("find-regex", I::Regex, tr("正则表达式"))
-                    .when(self.find_regex, |b| b.text_color(accent()).bg(selected()))
-                    .on_click(cx.listener(|s, _, _, cx| {
-                        s.find_regex = !s.find_regex;
-                        cx.notify();
-                    })),
+                switched(
+                    icon_btn("find-regex", I::Regex, tr("正则表达式")),
+                    self.find_regex,
+                )
+                .on_click(cx.listener(|s, _, _, cx| {
+                    s.find_regex = !s.find_regex;
+                    cx.notify();
+                })),
             )
             .child(
                 icon_btn("find-next", I::ArrowDown, tr("下一处"))
-                    .on_click(cx.listener(|s, _, w, cx| s.find_next(w, cx))),
+                    .on_click(cx.listener(|s, _, w, cx| s.find_next(true, w, cx))),
             )
             .child(
                 icon_btn("find-all", I::ListChecks, tr("选择所有匹配"))
@@ -88,6 +118,7 @@ impl Workspace {
         let controls = session.filter(|session| session.has_transaction_controls());
         let can_begin = controls.is_some_and(|session| !session.editor_transaction().is_open());
         let session_busy = self.grid_locked();
+        let tables = active.is_some_and(|a| a.config.kind.has_tables());
         let tools = active.is_some_and(|a| studio::Page::Query.supported(&a.config.kind));
         let explain = active.is_some_and(|a| {
             a.dialect()
@@ -97,170 +128,31 @@ impl Workspace {
         });
         let sql_editor = active.is_none_or(|a| a.config.kind.is_sql());
         let profile = active.is_some_and(|a| can_profile(a.dialect()));
-        let extra = icon_btn("query-more", I::Ellipsis, tr("更多查询工具"))
-            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
-                // Every command has an icon, so the check mark of a switch goes on the other side.
-                menu.check_side(Side::Right)
-                    .item(item(
-                        &owner,
-                        tr("执行全部语句"),
-                        I::FilePlay,
-                        |s, w, cx| s.run_all_query(w, cx),
-                    ))
-                    .when(explain, |m| {
-                        m.item(item(
-                            &owner,
-                            tr("执行并分析 · EXPLAIN ANALYZE"),
-                            I::ChartNoAxesColumn,
-                            |s, w, cx| s.run_explain(true, w, cx),
-                        ))
-                    })
-                    .when(profile, |m| {
-                        m.item(item(
-                            &owner,
-                            tr("剖析执行阶段 · SHOW PROFILE"),
-                            I::Clock,
-                            |s, w, cx| s.run_profile(w, cx),
-                        ))
-                    })
-                    .when(tools, |menu| {
-                        menu.item(item(
-                            &owner,
-                            tr("跳转到声明"),
-                            I::ArrowRight,
-                            |s, w, cx| s.select_usages(true, w, cx),
-                        ))
-                        .item(item(
-                            &owner,
-                            tr("选择全部引用"),
-                            I::ListChecks,
-                            |s, w, cx| s.select_usages(false, w, cx),
-                        ))
-                        .item(item(&owner, tr("重构 SQL…"), I::Braces, |s, w, cx| {
-                            s.show_tool(studio::Page::Refactor, None, w, cx)
-                        }))
-                        .item(item(
-                            &owner,
-                            tr("可视化查询生成器"),
-                            I::Workflow,
-                            |s, w, cx| s.show_tool(studio::Page::Query, None, w, cx),
-                        ))
-                        .item(item(
-                            &owner,
-                            tr("新建参数查询"),
-                            I::Braces,
-                            |s, w, cx| {
-                                let sql = if s
-                                    .session
-                                    .active
-                                    .as_ref()
-                                    .is_some_and(|a| a.config.is_demo)
-                                {
-                                    tr("-- 运行时填写参数。同名参数只需填写一次。\nSELECT id, \
-                                        amount, status, ordered_at\nFROM orders\nWHERE status = \
-                                        :status AND amount >= :minimum\nORDER BY ordered_at DESC;")
-                                } else {
-                                    tr("-- 使用 :参数名 \
-                                        引用值，点击运行时选择类型并填写。\nSELECT :value AS \
-                                        example_value;")
-                                };
-                                s.open_sql_copy(sql, w, cx)
-                            },
-                        ))
-                    })
-                    .when(can_begin && width <= 760., |m| {
-                        m.item(
-                            item(&owner, tr("开启事务"), I::GitBranch, |s, _, cx| {
-                                s.transaction_action(TransactionAction::Begin, cx)
-                            })
-                            .disabled(session_busy),
-                        )
-                    })
-                    .separator()
-                    .item(item(
-                        &owner,
-                        tr("打开 SQL 脚本…"),
-                        I::FolderOpen,
-                        |s, w, cx| s.open_script(w, cx),
-                    ))
-                    .item(item(
-                        &owner,
-                        tr("另存 SQL 脚本…"),
-                        I::Save,
-                        |s, _, cx| s.save_script_as(cx),
-                    ))
-                    .separator()
-                    .when(sql_editor, |menu| {
-                        menu.item(item(
-                            &owner,
-                            tr("格式化 · 紧凑"),
-                            I::Wand,
-                            |s, w, cx| {
-                                s.format_with_profile(
-                                    crate::db::sql_splitter::FormatProfile::compact(),
-                                    w,
-                                    cx,
-                                )
-                            },
-                        ))
-                        .item(item(
-                            &owner,
-                            tr("格式化 · 展开（前置逗号）"),
-                            I::Wand,
-                            |s, w, cx| {
-                                s.format_with_profile(
-                                    crate::db::sql_splitter::FormatProfile::expanded(),
-                                    w,
-                                    cx,
-                                )
-                            },
-                        ))
-                        .item(item(
-                            &owner,
-                            tr("压缩 SQL 选区或全文"),
-                            I::FileCode,
-                            |s, w, cx| s.reformat(true, w, cx),
-                        ))
-                    })
-                    .item(item(
-                        &owner,
-                        tr("定位配对括号"),
-                        I::Braces,
-                        |s, _, cx| s.highlight_matching_bracket(cx),
-                    ))
-                    .when(sql_editor, |m| {
-                        m.item(item(
-                            &owner,
-                            tr("用 AI 解释语句"),
-                            I::Sparkles,
-                            |s, w, cx| s.ai_task(Task::Explain, w, cx),
-                        ))
-                    })
-                    .item(
-                        item(&owner, tr("Vim 模式"), I::Keyboard, |s, _, cx| {
-                            s.vim_mode_enabled = !s.vim_mode_enabled;
-                            s.vim_insert_mode = false;
-                            if let Err(error) =
-                                crate::config::settings::set_vim_mode_enabled(s.vim_mode_enabled)
-                            {
-                                *s.notice.lock() = tf!(
-                                    "无法保存 Vim 设置 · {error}",
-                                    "Could not save the Vim setting · {error}"
-                                );
-                            }
-                            cx.notify();
-                        })
-                        .checked(vim),
-                    )
-                    .separator()
-                    .item(item(
-                        &owner,
-                        tr("编辑器设置"),
-                        I::SlidersHorizontal,
-                        |s, w, cx| s.preferences(0, w, cx),
-                    ))
-            });
         let running = session.is_some_and(|session| session.is_running);
+        // What the bar has no room for goes to the menu.
+        let wide_enough_to_format = width > 362.;
+        let wide_enough_to_explain = width > 495.;
+        let wide_enough_to_run_all = width > 640.;
+        let wide_enough_to_begin = width > 760.;
+        let commands = EditorMenu {
+            owner,
+            run_all: !wide_enough_to_run_all,
+            explain: explain && !wide_enough_to_explain,
+            analyze: explain,
+            profile,
+            begin: can_begin && !wide_enough_to_begin,
+            format: !wide_enough_to_format,
+            sql: sql_editor,
+            tables,
+            tools,
+            running,
+            locked: session_busy,
+            vim,
+        };
+        let extra = icon_btn("query-more", I::Ellipsis, tr("更多查询工具"))
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, _| {
+                commands.build(tall_menu(menu, 125., window))
+            });
         let format = tool("format-sql", I::Wand, tr("格式化"))
             .tooltip(tr("格式化选区或全文"))
             .on_click(cx.listener(|s, _, w, cx| s.format_active_query(w, cx)));
@@ -298,7 +190,7 @@ impl Workspace {
                         ))
                         .on_click(cx.listener(|s, _, w, cx| s.run_current_query(w, cx))),
                 )
-                .when(width > 640., |bar| {
+                .when(wide_enough_to_run_all, |bar| {
                     bar.child(
                         tool("run-all", I::FilePlay, tr("运行全部"))
                             .tooltip(tf!(
@@ -326,8 +218,10 @@ impl Workspace {
                         })),
                 )
             })
-            .when(width > 362., |bar| bar.child(separator()).child(format))
-            .when(width > 495. && explain, |bar| {
+            .when(wide_enough_to_format, |bar| {
+                bar.child(separator()).child(format)
+            })
+            .when(wide_enough_to_explain && explain, |bar| {
                 bar.child(
                     tool("explain", I::ListTree, tr("执行计划"))
                         .disabled(active.is_none() || running)
@@ -375,15 +269,15 @@ impl Workspace {
                         }),
                 )
             })
-            .when(width > 480., |bar| {
-                bar.child(self.connection_picker(tab, cx))
+            .when(width > 480. || active.is_some(), |bar| {
+                bar.child(self.connection_picker(tab, width <= 480., cx))
             })
             .child(
-                icon_btn("editor-find", I::Search, tr("查找和替换"))
-                    .when(self.find_replace_open, |b| {
-                        b.bg(selected()).text_color(accent())
-                    })
-                    .on_click(cx.listener(|s, _, w, cx| s.toggle_find(w, cx))),
+                switched(
+                    icon_btn("editor-find", I::Search, tr("查找和替换")),
+                    self.find_replace_open,
+                )
+                .on_click(cx.listener(|s, _, w, cx| s.toggle_find(w, cx))),
             )
             .child(extra)
     }
@@ -423,7 +317,12 @@ impl Workspace {
     }
 
     /// Shows the connection of the tab and moves the tab to another one.
-    fn connection_picker(&self, tab: &QueryTab, cx: &Context<Self>) -> impl IntoElement + use<> {
+    fn connection_picker(
+        &self,
+        tab: &QueryTab,
+        compact: bool,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
         let owner = cx.entity();
         let selected = tab.connection().map(str::to_owned);
         let current = self
@@ -441,15 +340,22 @@ impl Workspace {
                 )
             })
             .collect::<Vec<_>>();
+        let name = current.map_or_else(|| tr("选择连接").to_owned(), |config| config.name.clone());
         Button::new("editor-connection")
             .ghost()
             .small()
             .h(px(28.))
             .max_w(px(190.))
             .icon(glyph(I::Database, 14.).text_color(current.map_or_else(muted, connection_color)))
-            .label(current.map_or_else(|| tr("选择连接").to_owned(), |config| config.name.clone()))
-            .dropdown_caret(true)
-            .tooltip(tr("此查询运行在哪个连接上"))
+            .dropdown_caret(!compact)
+            .map(|button| {
+                if compact {
+                    let hint = tf!("查询连接：{name}", "Query connection: {name}");
+                    button.accessibility_label(hint.clone()).tooltip(hint)
+                } else {
+                    button.label(name).tooltip(tr("此查询运行在哪个连接上"))
+                }
+            })
             .dropdown_menu(move |menu, _, _| {
                 let mut menu = menu
                     .min_w(px(210.))

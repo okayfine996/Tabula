@@ -129,7 +129,6 @@ impl Records {
     }
     pub(super) fn may_close(&mut self, cx: &mut Context<Self>) -> bool {
         if self.lookup.take().is_some() {
-            self.busy = false;
             cx.notify();
             return false;
         }
@@ -170,7 +169,15 @@ impl Records {
                 .get(&(row, col))
                 .cloned()
                 .unwrap_or_else(|| original.clone());
-            let input = cx.new(|cx| InputState::new(w, cx).default_value(text));
+            let missing = self.page.missing(row, col);
+            let input = cx.new(|cx| {
+                let input = InputState::new(w, cx).default_value(text);
+                if missing {
+                    input.placeholder(tr("必填"))
+                } else {
+                    input
+                }
+            });
             cx.subscribe(&input, move |s, input, e: &InputEvent, cx| {
                 if !matches!(e, InputEvent::Change)
                     || s.row != row
@@ -208,42 +215,101 @@ impl Records {
         cx.notify()
     }
 
+    /// Whether the table still shows the page the form was opened on, and takes changes.
+    fn can_publish(&self, workspace: &Workspace, writes: bool) -> bool {
+        workspace
+            .input
+            .as_ref()
+            .is_some_and(|input| input.entity_id() == self.editor)
+            && workspace
+                .results
+                .lock()
+                .get(workspace.selected_result)
+                .is_some_and(|result| Arc::ptr_eq(&result.rows, &self.page.set.rows))
+            && !workspace.session.is_running
+            && !workspace.is_importing
+            && workspace.session.export_cancel.is_none()
+            && (!writes || workspace.grid_query && !workspace.grid_is_read_only())
+    }
+
+    /// Changes the drafts of the table and shows them in the form. Returns what the table said, or
+    /// nothing if the table did not take the change.
+    fn change_drafts(
+        &mut self,
+        cx: &mut Context<Self>,
+        change: impl FnOnce(&mut Workspace, &mut Context<Workspace>),
+    ) -> Option<String> {
+        let owner = self.owner.clone();
+        let changed = owner.update(cx, |workspace, cx| {
+            if !self.can_publish(workspace, true) {
+                return Err(tr("当前数据源已更改，请重新打开表单").to_owned());
+            }
+            let before = workspace.grid_snapshot();
+            change(workspace, cx);
+            // The form edits the record, not the cell behind it.
+            workspace.editing_cell = None;
+            let notice = workspace.notice.lock().clone();
+            let after = workspace.grid_snapshot();
+            let same = before.inserts.len() == after.inserts.len()
+                && before.deletions.len() == after.deletions.len();
+            if same {
+                Err(notice)
+            } else {
+                Ok((after, notice))
+            }
+        });
+        self.find.hits = None;
+        self.error = None;
+        self.status = None;
+        match changed {
+            Ok(Ok((drafts, notice))) => {
+                self.page = Arc::new(self.page.clone_meta(drafts));
+                Some(notice)
+            }
+            Ok(Err(error)) => {
+                self.error = Some(error);
+                None
+            }
+            Err(_) => None,
+        }
+    }
+
     fn insert_new_row(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.busy || !self.page.writable {
             return;
         }
-        let owner = self.owner.clone();
-        let ok = owner.update(cx, |ws, cx| {
-            ws.duplicate_grid_row(w, cx);
-            ws.grid_snapshot()
-        });
-        if let Ok(drafts) = ok {
-            let mut next_page = (*self.page).clone_meta(drafts);
-            let target = next_page.len().saturating_sub(1);
-            next_page.order = self.page.order.clone();
-            self.page = Arc::new(next_page);
-            self.move_to(target, w, cx);
-            self.status = Some(tr("已新增空白记录草稿").into());
+        if self
+            .change_drafts(cx, |workspace, cx| workspace.add_grid_row(w, cx))
+            .is_some()
+        {
+            self.move_to(self.page.len().saturating_sub(1), w, cx);
         }
         cx.notify();
     }
 
-    fn delete_current_row(&mut self, cx: &mut Context<Self>) {
+    /// Marks the record in the form for deletion, takes the mark away, or removes an added record.
+    fn delete_current_row(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.busy || !self.page.writable {
             return;
         }
-        let target_global = self.page.offset + self.row;
-        let owner = self.owner.clone();
-        let res = owner.update(cx, |ws, cx| {
-            if let Some(pick) = &mut ws.selected_cell {
-                pick.row = target_global;
-            }
-            ws.stage_grid_row_delete(cx);
-            ws.grid_snapshot()
-        });
-        if let Ok(drafts) = res {
-            self.page = Arc::new(self.page.clone_meta(drafts));
-            self.status = Some(tr("已切换当前记录的删除标记").into());
+        let row = self.row;
+        let pick = self.page.pick(row, self.col);
+        let Some(notice) = self.change_drafts(cx, |workspace, cx| {
+            workspace.pick_cell(&pick, false, cx);
+            workspace.stage_grid_row_delete(cx);
+        }) else {
+            cx.notify();
+            return;
+        };
+        let added = row >= self.page.set.rows.len();
+        data::forget_record(&mut self.changes, row, added);
+        if self.page.len() == 0 {
+            self.dismiss(cx);
+            return;
+        }
+        self.move_to(row.min(self.page.len() - 1), w, cx);
+        if added {
+            self.status = Some(notice);
         }
         cx.notify();
     }
@@ -265,23 +331,11 @@ impl Records {
             None
         };
         let local = self.row;
-        let row = local + self.page.offset;
         let col = self.col;
         let published = self
             .owner
             .update(cx, |s, cx| {
-                if s.input
-                    .as_ref()
-                    .is_none_or(|i| i.entity_id() != self.editor)
-                    || s.results
-                        .lock()
-                        .get(s.selected_result)
-                        .is_none_or(|r| !Arc::ptr_eq(&r.rows, &self.page.set.rows))
-                    || s.session.is_running
-                    || s.is_importing
-                    || s.session.export_cancel.is_some()
-                    || next.is_some() && (!s.grid_query || s.grid_is_read_only())
-                {
+                if !self.can_publish(s, next.is_some()) {
                     return false;
                 }
                 if let Some(drafts) = next {
@@ -297,28 +351,9 @@ impl Records {
                         self.changes.len()
                     );
                 }
-                let values = if let Some(i) = local.checked_sub(self.page.set.rows.len()) {
-                    GridRowSelection::Owned(s.staged_row_inserts[i].values.clone())
-                } else if let Some(edit) = s.staged_row_edits.get(&row) {
-                    GridRowSelection::Owned(edit.updated.clone())
-                } else {
-                    GridRowSelection::Query {
-                        rows: self.page.set.rows.clone(),
-                        index: local,
-                    }
-                };
                 s.records = None;
-                s.pick_cell(
-                    &GridPick {
-                        row,
-                        col,
-                        values,
-                        columns: self.page.names.clone(),
-                        order: self.page.order.clone(),
-                    },
-                    false,
-                    cx,
-                );
+                let page = self.page.clone_meta(s.grid_snapshot());
+                s.pick_cell(&page.pick(local, col), false, cx);
                 s.grid_vertical_scroll
                     .scroll_to_item(local, ScrollStrategy::Nearest);
                 s.reveal_grid_column(&self.page.set, &self.page.order, col);

@@ -119,11 +119,16 @@ impl Studio {
             .child(div().flex_1())
             .when(editable, |b| {
                 b.child(
-                    tool("account-back", I::ArrowLeft, tr("继续编辑"))
-                        .disabled(busy)
-                        .on_click(cx.listener(|s, _, w, cx| {
-                            s.dismiss_account(w, cx);
-                        })),
+                    compact_tool(
+                        "account-back",
+                        I::ArrowLeft,
+                        tr("继续编辑"),
+                        self.narrow_pane(),
+                    )
+                    .disabled(busy)
+                    .on_click(cx.listener(|s, _, w, cx| {
+                        s.dismiss_account(w, cx);
+                    })),
                 )
             })
             .child(

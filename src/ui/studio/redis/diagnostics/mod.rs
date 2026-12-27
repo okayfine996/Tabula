@@ -48,7 +48,7 @@ impl Studio {
         cx: &Context<Self>,
     ) -> Div {
         let d = &self.redis.diagnostics;
-        let mut bar = toolbar().gap_1();
+        let mut bar = self.page_toolbar().gap_1();
         for (tab, id, icon, label) in [
             (Tab::Large, "redis-diag-usage", I::Database, tr("大键")),
             (Tab::Slow, "redis-diag-slow", I::Clock, tr("慢日志")),

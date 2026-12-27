@@ -86,11 +86,11 @@ impl Studio {
                     },
                     |s, (r, path), _| {
                         s.message = Some(tf!(
-                            "已保存 {} 个键 · 跳过 {} 个 · {:.1} KiB · {}",
-                            "Keys saved: {} · {} skipped · {:.1} KiB · {}",
+                            "已保存 {} 个键 · 跳过 {} 个 · {} · {}",
+                            "Keys saved: {} · {} skipped · {} · {}",
                             r.keys,
                             r.skipped,
-                            r.bytes as f64 / 1024.,
+                            byte_label(r.bytes),
                             path.display()
                         ))
                     },

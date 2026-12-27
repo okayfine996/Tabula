@@ -46,6 +46,7 @@ pub struct MongoDb;
 
 static EDITOR: EditorRules = EditorRules {
     language: "json",
+    quoted_names: false,
     highlights: &[],
     keywords: &[],
     functions: &[],

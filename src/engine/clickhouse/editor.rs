@@ -2,8 +2,9 @@
 use crate::engine::{EditorRules, SNIPPETS};
 
 pub(super) static RULES: EditorRules = EditorRules {
-    language: "sql",
-    highlights: &[],
+    language: "sql-clickhouse",
+    quoted_names: true,
+    highlights: &["FINAL"],
     keywords: &[
         "FINAL",
         "SAMPLE",

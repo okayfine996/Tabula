@@ -101,11 +101,19 @@ impl Studio {
             .cloned()
             .collect::<Vec<_>>();
         let full = !visible.is_empty() && visible.iter().all(|v| p.selected.contains(v));
+        let page_state = if full {
+            Toggled::True
+        } else if visible.iter().any(|name| p.selected.contains(name)) {
+            Toggled::Mixed
+        } else {
+            Toggled::False
+        };
         let no_room = p.selected.len() >= p.cap;
         let mut body = column().w_full();
         for (i, name) in visible.iter().enumerate() {
             let on = p.selected.contains(name);
             let enabled = on || !no_room;
+            let is_view = self.views.contains(name);
             let name = name.clone();
             body =
                 body.child(
@@ -119,7 +127,13 @@ impl Studio {
                             glyph(if on { I::SquareCheck } else { I::Square }, 15.)
                                 .text_color(if on { accent() } else { muted() }),
                         )
+                        .child(
+                            glyph(object_icon(Some(self.kind().info().model), is_view), 15.)
+                                .text_color(soft_icon()),
+                        )
                         .child(cell(0., name.clone()))
+                        // The icons of a table and a view look alike at this size.
+                        .when(is_view, |r| r.child(caption(tr("视图")).flex_shrink_0()))
                         .on_click(cx.listener(move |s, _, _, cx| {
                             if enabled && s.busy.is_none() {
                                 s.picker.apply(std::slice::from_ref(&name), !on);
@@ -153,14 +167,17 @@ impl Studio {
                     })),
             );
         let head = table_header()
-            .child(switch("pick-all", tr("本页"), full).on_click(cx.listener(
-                move |s, _, _, cx| {
-                    if s.busy.is_none() {
-                        s.picker.apply(&visible, !full);
-                        cx.notify()
-                    }
-                },
-            )))
+            .child(
+                check_all_chip("pick-all", tr("本页"), page_state)
+                    .gap_1()
+                    .ml_neg_2()
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        if s.busy.is_none() {
+                            s.picker.apply(&visible, !full);
+                            cx.notify()
+                        }
+                    })),
+            )
             .child(caption(tf!(
                 "已选 {} / {} · 匹配 {total}",
                 "{} / {} selected · {total} match",

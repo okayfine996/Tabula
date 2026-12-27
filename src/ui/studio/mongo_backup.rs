@@ -6,7 +6,7 @@ use super::{
     mongo::{field, value},
     *,
 };
-use crate::i18n::{tf, tr};
+use crate::i18n::{by_locale, tf, tr};
 
 pub(super) struct MongoBackup {
     name: String,
@@ -238,17 +238,21 @@ impl Studio {
                 tr("将先校验完整文件并显示目标集合。仅写入新集合。"),
             );
         };
-        let mut bar = toolbar()
+        let mut bar = self
+            .page_toolbar()
             .child(caption(if p.archive {
                 tr("目标前缀")
             } else {
                 tr("集合名称")
             }))
-            .child(field(
-                if p.archive { &m.prefix } else { &m.target },
-                tr("目标集合"),
-                0.,
-            ));
+            .child(
+                field(
+                    if p.archive { &m.prefix } else { &m.target },
+                    tr("目标集合"),
+                    0.,
+                )
+                .min_w(px(130.)),
+            );
         if p.archive {
             bar = bar.child(
                 switch("restore-indexes", tr("恢复索引"), m.indexes).on_click(cx.listener(
@@ -335,10 +339,10 @@ impl Studio {
                 table_header()
                     .child(cell(0., m.file.clone()))
                     .child(caption(tf!(
-                        "{} 条 · {:.1} KiB",
-                        "Documents: {} · {:.1} KiB",
+                        "{} 条 · {}",
+                        "Documents: {} · {}",
                         p.documents(),
-                        p.size as f64 / 1024.
+                        byte_label(p.size)
                     ))),
             )
             .child(scroll_body(table))
@@ -373,7 +377,7 @@ impl Studio {
     }
     pub(super) fn mongo_backup_body(&self, compact: bool, cx: &Context<Self>) -> Div {
         let m = &self.mongo_backup;
-        let mut bar = toolbar();
+        let mut bar = self.page_toolbar();
         for (i, label) in [tr("导出与备份"), tr("导入与恢复")].into_iter().enumerate() {
             bar = bar.child(
                 choice_chip(("archive-mode", i), m.import == (i == 1))
@@ -389,10 +393,10 @@ impl Studio {
             )
         }
         bar = bar
-            .child(separator())
+            .when(!self.narrow_pane(), |bar| bar.child(separator()))
             .child(choice(
                 "archive-format",
-                if compact { 158. } else { 192. },
+                if compact { by_locale(158., 200.) } else { 192. },
                 m.format.label(),
                 Format::ALL.iter().map(|f| f.label().into()).collect(),
                 cx,

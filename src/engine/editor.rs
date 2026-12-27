@@ -5,6 +5,8 @@
 pub struct EditorRules {
     /// The language of the highlighter. An engine with [`EditorRules::highlights`] has its own.
     pub language: &'static str,
+    /// Whether double quotes hold a name, as in standard SQL, and not a text.
+    pub quoted_names: bool,
     /// Words that the shared SQL grammar does not highlight as keywords.
     pub highlights: &'static [&'static str],
     /// Completed in addition to the words of standard SQL.
@@ -66,6 +68,7 @@ pub const SNIPPETS: &[(&str, &str)] = &[
 /// Standard SQL.
 pub static PLAIN: EditorRules = EditorRules {
     language: "sql",
+    quoted_names: true,
     highlights: &[],
     keywords: &[],
     functions: &[],

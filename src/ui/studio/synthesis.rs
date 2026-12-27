@@ -37,6 +37,12 @@ impl Synthesis {
     }
 }
 
+/// What a rule does with a column, in full under the pointer where the pane cuts it off.
+fn explained(note: &str, room: f32, column: &str) -> AnyElement {
+    let line = caption(note.to_owned()).flex_1().min_w_0().truncate();
+    readable(line, ("rule-note", column.to_owned()), note, room)
+}
+
 impl Studio {
     pub(super) fn init_synthesis(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.synthesis.schema.is_some() {
@@ -139,10 +145,14 @@ impl Studio {
             .as_ref()
             .map(|s| s.name.clone())
             .unwrap_or_else(|| tr("选择数据表").into());
-        let mut bar = toolbar()
+        let mut bar = wrapping_toolbar()
             .child(choice(
                 "data-generator-table",
-                if compact { 174. } else { 248. },
+                match (self.half_width(), compact) {
+                    (true, _) => 140.,
+                    (_, true) => 174.,
+                    _ => 248.,
+                },
                 title,
                 tables.clone(),
                 cx,
@@ -166,12 +176,17 @@ impl Studio {
             );
         }
         bar = bar.child(div().flex_1()).child(
-            tool("reset-rules", I::RotateCcw, tr("重置规则"))
-                .disabled(self.busy.is_some())
-                .on_click(cx.listener(|s, _, _, cx| {
-                    s.synthesis.reset(&s.active.config.kind);
-                    cx.notify()
-                })),
+            compact_tool(
+                "reset-rules",
+                I::RotateCcw,
+                tr("重置规则"),
+                self.half_width(),
+            )
+            .disabled(self.busy.is_some())
+            .on_click(cx.listener(|s, _, _, cx| {
+                s.synthesis.reset(&s.active.config.kind);
+                cx.notify()
+            })),
         );
         let mut root = column().flex_1().overflow_hidden().child(bar);
         let Some(schema) = &t.schema else {
@@ -181,6 +196,14 @@ impl Studio {
                 tr("将按字段类型推荐规则。"),
             ));
         };
+        // The notes have at least this much room.
+        let (field_w, rule_w, note_w, number_width) = if self.narrow_pane() {
+            (110., 132., 100., 72.)
+        } else if compact {
+            (168., 172., 110., 108.)
+        } else {
+            (218., 172., 240., 108.)
+        };
         if t.mask {
             root = root.child(
                 section()
@@ -188,10 +211,8 @@ impl Studio {
                         row()
                             .gap_3()
                             .child(
-                                switch("overwrite-mask", tr("直接覆盖原表"), t.overwrite)
-                                    .when(t.overwrite, |c| {
-                                        c.bg(faint_danger()).text_color(danger())
-                                    })
+                                danger_switch("overwrite-mask", tr("直接覆盖原表"), t.overwrite)
+                                    .ml_neg_2()
                                     .on_click(cx.listener(|s, _, _, cx| {
                                         if s.busy.is_none() {
                                             s.synthesis.overwrite = !s.synthesis.overwrite;
@@ -202,13 +223,17 @@ impl Studio {
                             .when(!t.overwrite, |r| {
                                 r.child(caption(tr("新表"))).child(
                                     div()
-                                        .w(px(206.))
+                                        .flex_1()
+                                        .min_w_0()
+                                        .max_w(px(206.))
                                         .child(text_field(&t.name).aria_label(tr("脱敏副本表名"))),
                                 )
                             })
                             .when(t.overwrite, |r| {
                                 r.child(
                                     caption(tr("原值将被覆盖，请先做好备份。"))
+                                        .flex_1()
+                                        .min_w_0()
                                         .text_color(danger()),
                                 )
                             }),
@@ -218,17 +243,17 @@ impl Studio {
             );
         } else {
             root = root.child(
-                toolbar()
+                wrapping_toolbar()
                     .child(caption(tr("生成行数")))
                     .child(
                         div()
-                            .w(px(108.))
+                            .w(px(number_width))
                             .child(text_field(&t.count).aria_label(tr("行数"))),
                     )
                     .child(caption(tr("随机种子")))
                     .child(
                         div()
-                            .w(px(108.))
+                            .w(px(number_width))
                             .child(text_field(&t.seed).aria_label(tr("随机种子"))),
                     )
                     .child(caption(tr("最多 10,000 行"))),
@@ -239,7 +264,6 @@ impl Studio {
             .iter()
             .map(|r| r.label().to_owned())
             .collect::<Vec<_>>();
-        let field_w = if compact { 168. } else { 218. };
         let mut list = column();
         for (i, (setting, input)) in t.fields.iter().zip(&t.args).enumerate() {
             let col = &schema.columns[i];
@@ -255,7 +279,7 @@ impl Studio {
             let note = match current {
                 Rule::Next => tr("从现有最大值加一开始"),
                 Rule::Reference => tr("从关联表的前 1,000 个键值中选择"),
-                Rule::Omit => tr("跳过此列，由数据库填充"),
+                Rule::Omit => tr("由数据库填充"),
                 Rule::Alias => tr("生成随机代号"),
                 Rule::MaskedEmail | Rule::Email => tr("使用 example.invalid 域名"),
                 Rule::Keep => tr("保留字段内容"),
@@ -278,18 +302,16 @@ impl Studio {
                     .child(caption(col.data_type.clone()).truncate()),
             );
             if locked {
-                r = r.child(
-                    caption(if t.mask {
-                        tr("保留主键、外键或系统字段")
-                    } else {
-                        tr("由数据库生成")
-                    })
-                    .flex_1(),
-                );
+                let note = if t.mask {
+                    tr("保留主键、外键或系统字段")
+                } else {
+                    tr("由数据库生成")
+                };
+                r = r.child(explained(note, note_w + rule_w, &col.name));
             } else {
                 r = r.child(choice(
                     ("rule", i),
-                    172.,
+                    rule_w,
                     current.label(),
                     labels.clone(),
                     cx,
@@ -313,7 +335,7 @@ impl Studio {
                         col.name
                     ))));
                 } else {
-                    r = r.child(caption(note).flex_1().truncate());
+                    r = r.child(explained(note, note_w, &col.name));
                 }
             }
             list = list.child(r);
@@ -321,7 +343,7 @@ impl Studio {
         root.child(
             table_header()
                 .child(cell(field_w, tr("字段")))
-                .child(cell(172., tr("规则")))
+                .child(cell(rule_w, tr("规则")))
                 .child(cell(0., tr("参数或说明"))),
         )
         .child(scroll_body(list))

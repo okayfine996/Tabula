@@ -1,4 +1,4 @@
-use std::borrow::Cow;
+use std::{borrow::Cow, mem::take, ops::Range};
 
 use anyhow::{Result, ensure};
 use regex::{Regex, RegexBuilder};
@@ -82,8 +82,49 @@ impl Page {
                     })
             })
     }
+    /// Whether an added record still needs a value here.
+    pub fn missing(&self, row: usize, col: usize) -> bool {
+        row.checked_sub(self.set.rows.len())
+            .and_then(|i| self.drafts.inserts.get(i))
+            .is_some_and(|insert| !insert.explicit_values[col])
+            && self
+                .schema
+                .as_ref()
+                .zip(self.field(col))
+                .is_some_and(|(schema, field)| edits::needs_value(&self.kind, schema, field))
+    }
+    pub fn deleted(&self, row: usize) -> bool {
+        self.drafts.deletions.contains_key(&(self.offset + row))
+    }
+    /// The cell of the table that holds this value.
+    pub fn pick(&self, row: usize, col: usize) -> GridPick {
+        let global = self.offset + row;
+        let values = if let Some(insert) = row
+            .checked_sub(self.set.rows.len())
+            .and_then(|i| self.drafts.inserts.get(i))
+        {
+            GridRowSelection::Owned(insert.values.clone())
+        } else if let Some(edit) = self.drafts.edits.get(&global) {
+            GridRowSelection::Owned(edit.updated.clone())
+        } else {
+            GridRowSelection::Query {
+                rows: self.set.rows.clone(),
+                index: row,
+            }
+        };
+        GridPick {
+            order: self.order.clone(),
+            columns: self.names.clone(),
+            values,
+            row: global,
+            col,
+        }
+    }
     pub fn text(&self, row: usize, col: usize) -> String {
-        if self.implicit(row, col) {
+        if self.missing(row, col) {
+            // A null would be refused.
+            String::new()
+        } else if self.implicit(row, col) {
             "DEFAULT".into()
         } else {
             grid_edit_text(&self.values(row)[col])
@@ -158,6 +199,23 @@ impl Page {
     }
 }
 
+/// Drops the unsaved changes of a record. The records after an added one move up when it is
+/// removed.
+pub(super) fn forget_record(changes: &mut Changes, record: usize, removed: bool) {
+    *changes = take(changes)
+        .into_iter()
+        .filter(|((row, _), _)| *row != record)
+        .map(|((row, col), text)| {
+            let row = if removed && row > record {
+                row - 1
+            } else {
+                row
+            };
+            ((row, col), text)
+        })
+        .collect();
+}
+
 pub(super) struct Match {
     pub row: usize,
     pub col: usize,
@@ -177,6 +235,12 @@ fn searchable(value: &DbValue) -> Option<Cow<'_, str>> {
     }
 }
 impl Matches {
+    /// Where the text that was looked for is in a label.
+    pub fn marks(&self, label: &str) -> Vec<Range<usize>> {
+        let found = self.regex.find_iter(label).map(|found| found.range());
+        found.filter(|range| !range.is_empty()).collect()
+    }
+
     #[cfg(test)]
     pub fn find(
         page: &Page,
@@ -316,9 +380,10 @@ impl Matches {
                     let _ =
                         parse_grid_input(&new, raw_val, &page.kind, field).with_context(|| {
                             tf!(
-                                "第 {} 行替换值无效",
-                                "The replacement for row {} is not valid",
-                                page.offset + hit.row + 1
+                                "第 {} 行 {} 的替换值无效",
+                                "The replacement for {1} in row {0} is not valid",
+                                page.offset + hit.row + 1,
+                                page.names[hit.col]
                             )
                         })?;
                     new.into_owned()
@@ -334,6 +399,8 @@ impl Matches {
 
 #[cfg(test)]
 mod tests {
+    use std::prelude::v1::test;
+
     use super::*;
     async fn page() -> Result<Page> {
         let db = crate::db::demo::open().await?;
@@ -379,11 +446,31 @@ mod tests {
         let mut edits = Changes::from([((0, 1), "A.+".into())]);
         let hits = Matches::find(&page, &edits, "a.+", Some(1), true, false)?;
         assert_eq!(hits.hits.len(), 5);
+        assert_eq!(hits.marks("a.+"), vec![0..3]);
         assert_eq!(hits.replace(&page, &mut edits, "NULL", None)?, 4);
         let staged = page.stage(&edits)?;
         assert_eq!(staged.edits.len(), 4);
         assert_eq!(staged.edits[&11].updated[1], DbValue::Text("NULL".into()));
         Ok(())
+    }
+
+    #[test]
+    fn test_should_keep_changes_with_their_record_when_an_added_one_goes() {
+        let changes = || {
+            Changes::from([
+                ((4, 1), "before".into()),
+                ((5, 0), "gone".into()),
+                ((6, 1), "after".into()),
+            ])
+        };
+        let mut removed = changes();
+        forget_record(&mut removed, 5, true);
+        let texts = [((4, 1), "before".into()), ((5, 1), "after".into())];
+        assert_eq!(removed, Changes::from(texts));
+        let mut marked = changes();
+        forget_record(&mut marked, 5, false);
+        let texts = [((4, 1), "before".into()), ((6, 1), "after".into())];
+        assert_eq!(marked, Changes::from(texts));
     }
 
     #[tokio::test]

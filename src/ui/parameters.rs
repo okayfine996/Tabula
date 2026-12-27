@@ -209,7 +209,7 @@ impl Workspace {
         column()
             .w(px(678.))
             .text_size(px(13.))
-            .child(self.modal_header(I::Braces, tr("查询参数"), cx))
+            .child(self.modal_header(I::Variable, tr("查询参数"), cx))
             .child(
                 div()
                     .max_h(px((h - 380.).clamp(90., 330.)))
@@ -264,6 +264,8 @@ impl Workspace {
                     .child(
                         div()
                             .flex_1()
+                            .min_w_0()
+                            .line_clamp(2)
                             .text_size(px(12.))
                             .text_color(muted())
                             .child(tr("执行记录将包含参数值，请勿填写密码等敏感信息。")),

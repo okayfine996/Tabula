@@ -75,7 +75,6 @@ impl Workspace {
                     match result {
                         Ok(Ok(ObjectCatalog {
                             tables,
-                            views,
                             indexes,
                             functions,
                             databases,
@@ -83,11 +82,9 @@ impl Workspace {
                         })) => {
                             workspace.session.databases = databases;
                             workspace.session.schemas = schemas;
-                            *workspace.session.objects.lock() = tables;
-                            *workspace.session.object_views.lock() = views;
+                            workspace.session.show_tables(tables);
                             *workspace.session.object_indexes.lock() = indexes;
                             *workspace.session.object_functions.lock() = functions;
-                            workspace.session.tables_loaded = true;
                             workspace.session.indexes_loaded = true;
                             workspace.session.functions_loaded = true;
                         }
@@ -161,15 +158,9 @@ impl Workspace {
             let result = runtime
                 .run(async move {
                     match category {
-                        ObjectCatalogCategory::Tables => {
-                            let mut tables = driver.list_tables(&database).await?;
-                            let views = driver.list_views(&database).await?;
-                            let view_names = views.iter().cloned().collect();
-                            tables.extend(views);
-                            tables.sort_unstable();
-                            tables.dedup();
-                            Ok(LoadedObjectCategory::Tables(tables, view_names))
-                        }
+                        ObjectCatalogCategory::Tables => Ok(LoadedObjectCategory::Tables(
+                            TableNames::load(driver.as_ref(), &database).await?,
+                        )),
                         ObjectCatalogCategory::Indexes => Ok(LoadedObjectCategory::Indexes(
                             driver.list_indexes(&database).await?,
                         )),
@@ -189,10 +180,8 @@ impl Workspace {
                         *workspace.notice.lock() = String::new();
                     }
                     match result {
-                        Ok(Ok(LoadedObjectCategory::Tables(tables, views))) => {
-                            *workspace.session.objects.lock() = tables;
-                            *workspace.session.object_views.lock() = views;
-                            workspace.session.tables_loaded = true;
+                        Ok(Ok(LoadedObjectCategory::Tables(tables))) => {
+                            workspace.session.show_tables(tables);
                         }
                         Ok(Ok(LoadedObjectCategory::Indexes(indexes))) => {
                             *workspace.session.object_indexes.lock() = indexes;

@@ -22,8 +22,9 @@ impl Monitor for Server {
         &[
             (
                 Topic::Summary,
-                "SELECT version() AS version,currentDatabase() AS db,currentUser() AS \
-                 user,uptime() AS seconds",
+                "SELECT (arrayJoin([('版本',version()),('数据库',currentDatabase()),('用户',\
+                 currentUser()),('时区',timezone()),('运行时长',\
+                 formatReadableTimeDelta(uptime()))]) AS item).1 AS metric,item.2 AS value",
             ),
             (
                 Topic::Sessions,
@@ -72,7 +73,13 @@ impl Monitor for Server {
                 ));
             }
         }
-        Ok(Report::of_topic(topic, db.rows(sql).await?, started))
+        let report = Report::of_topic(topic, db.rows(sql).await?, started);
+        Ok(if topic == Topic::Sessions {
+            // The driver adds a format to the end of the query.
+            report.without_own("query", |query| query.starts_with(sql))
+        } else {
+            report
+        })
     }
 
     fn stop(&self, session: &[String], end: bool) -> Result<String> {

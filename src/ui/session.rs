@@ -1,6 +1,7 @@
 //! Tie object tabs to the database they came from. Switching a connection's
 //! database or PostgreSQL schema must not redirect an existing tab's edits.
 use super::*;
+use crate::engine::DataModel;
 
 #[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) struct TabSource {
@@ -84,12 +85,19 @@ impl TabSource {
             .join(" / ")
     }
 
+    pub(super) fn model(&self) -> Option<DataModel> {
+        self.catalog.as_ref().map(|c| c.kind.info().model)
+    }
+
     pub(super) fn qualified_title(&self, table: &str) -> String {
         let Some(catalog) = &self.catalog else {
             return table.to_owned();
         };
         let label = catalog.schema.as_deref().or(catalog.database.as_deref());
+        let numbered = catalog.kind.info().model == DataModel::KeyValue;
         match label.filter(|s| !s.is_empty()) {
+            // A bare number in front of a key reads as part of its name.
+            Some(number) if numbered => format!("DB {number} · {table}"),
             Some(prefix) => format!("{prefix}.{table}"),
             None => table.to_owned(),
         }
@@ -219,6 +227,18 @@ mod tests {
         assert!(tab.matches(&expected));
         config.host = Some("other.example".into());
         assert!(tab.reconnect_config(&config).is_none());
+    }
+
+    #[test]
+    fn test_should_not_make_a_redis_database_number_look_like_part_of_a_key() {
+        let mut redis = ConnectionConfig::from_uri("cache", "redis://localhost/0").unwrap();
+        redis.database = Some("0".into());
+        assert_eq!(
+            TabSource::new(&redis).qualified_title("user:1"),
+            "DB 0 · user:1"
+        );
+        let shop = ConnectionConfig::from_uri("work", "postgres://tester@localhost/shop").unwrap();
+        assert_eq!(TabSource::new(&shop).qualified_title("city"), "shop.city");
     }
 
     #[test]

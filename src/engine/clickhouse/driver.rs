@@ -442,6 +442,8 @@ impl DatabaseDriver for ClickHouseDriver {
             .rows
             .iter()
             .filter_map(|row| row.first().map(DbValue::display))
+            // The server keeps the rows of a materialized view in a table that it names itself.
+            .filter(|name| !name.starts_with(".inner"))
             .collect())
     }
 
@@ -819,11 +821,30 @@ mod tests {
             anyhow::ensure!(page.rows[0][0] == DbValue::Int(2));
             anyhow::ensure!(page.rows[0][1] == DbValue::Text("beta".into()));
             anyhow::ensure!(driver.count_rows(&table, Some("payload = 'beta'")).await? == 1);
+            driver
+                .execute_sql(&format!(
+                    "CREATE MATERIALIZED VIEW {table}_view ENGINE = MergeTree ORDER BY id AS \
+                     SELECT id FROM {table}"
+                ))
+                .await?;
+            let database = config.database.as_deref().unwrap_or("default");
+            anyhow::ensure!(
+                driver.list_tables(database).await? == tables,
+                "the storage of a materialized view is not a table of the user"
+            );
+            anyhow::ensure!(
+                driver
+                    .list_views(database)
+                    .await?
+                    .contains(&format!("{table}_view"))
+            );
             Ok::<_, anyhow::Error>(())
         }
         .await;
         let cleanup = driver
-            .execute_sql(&format!("DROP TABLE IF EXISTS {table}"))
+            .execute_sql(&format!(
+                "DROP TABLE IF EXISTS {table}_view; DROP TABLE IF EXISTS {table}"
+            ))
             .await;
         result.expect("ClickHouse table catalog and paging smoke test");
         cleanup.expect("drop ClickHouse smoke table");

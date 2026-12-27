@@ -181,7 +181,7 @@ impl Studio {
             )
             .when(starred, |r| {
                 r.child(div().flex_1())
-                    .child(caption(tr("收藏后可以在侧栏快速筛选")))
+                    .child(caption(tr("收藏后可以在侧栏快速筛选")).min_w_0().truncate())
             })
             .when(!starred, |r| {
                 r.child(

@@ -29,13 +29,37 @@ enum Stage {
     Sql,
 }
 impl Stage {
-    const ALL: [(Self, &'static str); 5] = [
-        (Self::Diagram, "关系图"),
-        (Self::Fields, "字段"),
-        (Self::Links, "关系与索引"),
-        (Self::Standards, "模型设置"),
-        (Self::Sql, "SQL 与比较"),
+    const ALL: [Self; 5] = [
+        Self::Diagram,
+        Self::Fields,
+        Self::Links,
+        Self::Standards,
+        Self::Sql,
     ];
+
+    /// The full name, and the one on the tab. All tabs fit on one row with the other commands.
+    fn names(self, compact: bool) -> (&'static str, &'static str) {
+        let same = |name| (name, name);
+        match self {
+            Self::Diagram | Self::Subset => same(tr("关系图")),
+            Self::Fields => same(by_locale(tr("字段"), "Columns")),
+            Self::Links => (
+                tr("关系与索引"),
+                by_locale(
+                    tr("关系与索引"),
+                    if compact {
+                        "Relations"
+                    } else {
+                        "Relationships"
+                    },
+                ),
+            ),
+            Self::Standards if compact => (tr("模型设置"), tr("设置")),
+            Self::Standards => (tr("模型设置"), by_locale(tr("模型设置"), "Settings")),
+            Self::Sql if compact => (tr("SQL 与比较"), "SQL"),
+            Self::Sql => same(tr("SQL 与比较")),
+        }
+    }
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
@@ -525,27 +549,15 @@ impl Studio {
         }
         self.model.reset_inputs(w, cx);
         let m = &self.model;
-        let mut top = toolbar()
-            .gap_1()
-            .px_2()
-            .child(self.model_menu(cx))
-            .child(separator());
-        for (stage, label) in Stage::ALL {
-            let title = if compact && stage == Stage::Sql {
-                "SQL"
-            } else if compact && stage == Stage::Standards {
-                tr("设置")
-            } else if compact && stage == Stage::Links {
-                by_locale(tr(label), "Relationships")
-            } else {
-                tr(label)
-            };
-            top = top.child(
+        let mut stages = row().gap_1();
+        for stage in Stage::ALL {
+            let (name, title) = stage.names(compact);
+            stages = stages.child(
                 Button::new(SharedString::from(format!("model-page-{stage:?}")))
                     .small()
                     .ghost()
                     .label(title)
-                    .accessibility_label(tr(label))
+                    .accessibility_label(name)
                     .disabled(self.busy.is_some())
                     .selected(stage == m.stage)
                     .toggled(stage == m.stage)
@@ -554,8 +566,8 @@ impl Studio {
             );
         }
         let disabled = self.busy.is_some();
-        top = top
-            .child(div().flex_1())
+        let commands = row()
+            .gap_1()
             .child(
                 icon_btn("undo-model", I::Undo2, tr("撤销模型修改"))
                     .disabled(disabled || m.history.is_empty())
@@ -579,6 +591,19 @@ impl Studio {
                     .disabled(disabled)
                     .on_click(cx.listener(|s, _, _, cx| s.save_model(false, cx))),
             );
+        // The stages take a line of their own when the page is too narrow for one toolbar.
+        let bar = toolbar().gap_1().px_2().child(self.model_menu(cx));
+        let top = if self.half_width() {
+            column()
+                .flex_shrink_0()
+                .child(bar.child(div().flex_1()).child(commands))
+                .child(toolbar().px_2().child(stages))
+        } else {
+            bar.child(separator())
+                .child(stages)
+                .child(div().flex_1())
+                .child(commands)
+        };
         let mut out = column().size_full().child(top);
         if m.pending_delete {
             out = out.child(

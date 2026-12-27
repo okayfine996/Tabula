@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use super::*;
-use crate::i18n::{tf, tr};
+use crate::i18n::{count_text, tf, tr};
 
 fn suggested_filename(label: &str, extension: &str) -> String {
     let stem = label
@@ -311,6 +311,13 @@ impl Workspace {
         let ddl = proposal.schema.sql(&target);
         let existing = self.session.objects.lock().contains(&target);
         let busy = self.is_importing || self.session.is_running;
+        let note = if target.is_empty() {
+            Some(tr("请输入表名").to_owned())
+        } else if existing {
+            Some(tr("同名对象已存在，请更换表名。").to_owned())
+        } else {
+            None
+        };
         let input = proposal
             .path
             .file_name()
@@ -320,7 +327,7 @@ impl Workspace {
         let stats = tf!(
             "{} 行 · {} 列",
             "Rows: {} · Columns: {}",
-            proposal.data.rows.len(),
+            count_text(proposal.data.rows.len()),
             proposal.data.columns.len()
         );
         let options = self.import_controls(&proposal.path, &proposal.file, true, cx);
@@ -347,21 +354,12 @@ impl Workspace {
                 row()
                     .gap_3()
                     .child(div().text_sm().child(tr("新表名称")))
-                    .child(
-                        div()
-                            .flex_1()
-                            .child(Input::new(name).aria_label(tr("新表名称")).disabled(busy)),
-                    ),
+                    .child(div().flex_1().child(rejected(
+                        Input::new(name).aria_label(tr("新表名称")).disabled(busy),
+                        existing,
+                    ))),
             )
             .child(options)
-            .when(existing, |c| {
-                c.child(
-                    div()
-                        .text_xs()
-                        .text_color(danger())
-                        .child(tr("同名对象已存在，请更换表名。")),
-                )
-            })
             .child(div().text_sm().font_medium().child(tr("建表 SQL")))
             .child(
                 div()
@@ -388,7 +386,7 @@ impl Workspace {
                     let ddl = ddl.clone();
                     move |_, _, cx| cx.write_to_clipboard(ddl.clone().into())
                 }))
-                .child(div().flex_1())
+                .child(action_note(note, if existing { danger() } else { muted() }))
                 .child(
                     Button::new("cancel-create-import")
                         .ghost()

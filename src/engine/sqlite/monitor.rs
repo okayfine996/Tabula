@@ -15,7 +15,8 @@ UNION ALL SELECT '数据库大小 / B', CAST(page_count*page_size AS TEXT) FROM 
 UNION ALL SELECT '空闲页 / B', CAST(freelist_count*page_size AS TEXT) FROM pragma_freelist_count, \
                  pragma_page_size
 UNION ALL SELECT '日志模式', journal_mode FROM pragma_journal_mode
-UNION ALL SELECT '外键约束', CAST(foreign_keys AS TEXT) FROM pragma_foreign_keys
+UNION ALL SELECT '外键约束', CASE foreign_keys WHEN 0 THEN 'OFF' ELSE 'ON' END FROM \
+                 pragma_foreign_keys
 UNION ALL SELECT '表数量', CAST(count(*) AS TEXT) FROM main.sqlite_master WHERE type='table' AND \
                  name NOT LIKE 'sqlite_%'
 UNION ALL SELECT '视图数量', CAST(count(*) AS TEXT) FROM main.sqlite_master WHERE type='view'

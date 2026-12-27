@@ -27,7 +27,9 @@ pub(super) struct Session {
     pub(super) connection_server_version: Option<String>,
     pub(super) connection_latency_ms: Option<u64>,
     pub(super) objects: Arc<Mutex<Vec<String>>>,
+    /// Views of every kind, also those in `materialized_views`.
     pub(super) object_views: Arc<Mutex<BTreeSet<String>>>,
+    pub(super) materialized_views: BTreeSet<String>,
     pub(super) object_indexes: Arc<Mutex<Vec<String>>>,
     pub(super) object_functions: Arc<Mutex<Vec<String>>>,
     pub(super) object_catalog_loading: bool,
@@ -66,6 +68,7 @@ impl Default for Session {
             completion_provider: Rc::new(SqlCompletionProvider::new(objects.clone())),
             objects,
             object_views: Arc::default(),
+            materialized_views: BTreeSet::new(),
             object_indexes: Arc::default(),
             object_functions: Arc::default(),
             object_catalog_loading: false,
@@ -90,6 +93,14 @@ impl Default for Session {
 }
 
 impl Session {
+    /// Replaces the tables and views in the sidebar.
+    pub(super) fn show_tables(&mut self, tables: TableNames) {
+        *self.objects.lock() = tables.all;
+        *self.object_views.lock() = tables.views;
+        self.materialized_views = tables.materialized;
+        self.tables_loaded = true;
+    }
+
     /// The ID of the connection, if it is open.
     pub(super) fn id(&self) -> Option<&str> {
         self.active.as_ref().map(|active| active.config.id.as_str())

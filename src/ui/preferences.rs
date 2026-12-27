@@ -1,6 +1,6 @@
 use super::{connections::field, *};
 use crate::{
-    i18n::{tf, tr},
+    i18n::{reads_as_failure, tf, tr},
     shortcuts::{self, SHORTCUTS},
 };
 
@@ -17,6 +17,9 @@ const PAGES: [(I, &str); 7] = [
     (I::Info, "关于"),
 ];
 
+/// The height of the bar under a settings page.
+const FOOTER_HEIGHT: f32 = 54.;
+
 impl Workspace {
     pub(super) fn preferences(&mut self, page: usize, w: &mut Window, cx: &mut Context<Self>) {
         if !self.workspace_tools_open {
@@ -26,9 +29,13 @@ impl Workspace {
         }
         self.workspace_tools_open = true;
         self.preferences_page = page;
+        self.preferences_notice.clone_from(&self.notice.lock());
         self.shortcut_capture = None;
         if page == 4 {
             self.refresh_plugin_catalog(cx);
+        }
+        if page == about::PAGE {
+            Self::close_crash_notice(w, cx);
         }
         self.overlay_feedback = None;
         if let Some(handle) = &self.workspace_focus {
@@ -273,7 +280,7 @@ impl Workspace {
                     ),
             )
             .when_some(self.overlay_feedback.clone(), |r, message| {
-                r.child(div().text_xs().text_color(danger()).child(message))
+                r.child(failure_text(message))
             })
             .child(setting_choices(
                 tr("编辑器字号"),
@@ -462,20 +469,25 @@ impl Workspace {
     fn shortcut_footer(&self, cx: &mut Context<Self>) -> Div {
         let recording = self.shortcut_capture.is_some();
         let dirty = self.shortcut_draft != self.settings_snapshot.shortcut_overrides;
-        let message = self.overlay_feedback.clone().unwrap_or_else(|| {
-            if recording {
-                tr("按 Esc 取消录制")
-            } else {
-                tr("点击快捷键后按下新的组合键")
-            }
-            .into()
-        });
+        let message = match self.overlay_feedback.clone() {
+            Some(done) if done == tr("快捷键已生效") => remark(I::CircleCheck, good(), done),
+            Some(reason) => failure_text(div().line_clamp(2).child(reason)),
+            None => div()
+                .text_xs()
+                .text_color(muted())
+                .text_center()
+                .child(if recording {
+                    tr("按 Esc 取消录制")
+                } else {
+                    tr("点击快捷键后按下新的组合键")
+                }),
+        };
         row()
             .rounded_b(px(FRAME_RADIUS - 1.))
             .border_t_1()
             .border_color(line())
             .px_4()
-            .h(px(54.))
+            .h(px(FOOTER_HEIGHT))
             .gap_2()
             .child(
                 tool("reset-bindings", I::RotateCcw, tr("恢复默认"))
@@ -487,15 +499,7 @@ impl Workspace {
                         cx.notify();
                     })),
             )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_xs()
-                    .text_color(muted())
-                    .text_center()
-                    .child(message),
-            )
+            .child(div().flex_1().min_w_0().px_2().child(message))
             .child(
                 action_btn("save-bindings", I::Check, tr("应用快捷键"))
                     .disabled(recording || !dirty)
@@ -510,6 +514,12 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Div {
         let page = self.preferences_page;
+        let message = matches!(page, 2 | 4)
+            .then(|| self.settings_message())
+            .flatten();
+        let footer = page == 1 || message.is_some();
+        // The footer takes its room from the page, so the window keeps its height on every page.
+        let body = (h - 92.).clamp(394., 506.) - if footer { FOOTER_HEIGHT } else { 0. };
         let content = match page {
             1 => self.shortcut_list(cx),
             2 => column()
@@ -522,8 +532,7 @@ impl Workspace {
                         .child(tr("导出 TOML 仅包含连接信息，密码保留在本机系统凭据库中。")),
                 )
                 .child(
-                    row()
-                        .gap_2()
+                    tool_row()
                         .child(tool("config-import", I::FileUp, tr("导入 TOML")).on_click(
                             cx.listener(|s, _, _, cx| s.choose_connection_import(false, cx)),
                         ))
@@ -534,8 +543,7 @@ impl Workspace {
                         ),
                 )
                 .child(
-                    row()
-                        .gap_2()
+                    tool_row()
                         .child(
                             tool("ncx-import", I::FileUp, tr("导入 Navicat (.ncx)"))
                                 .on_click(cx.listener(|s, _, _, cx| s.choose_ncx_import(cx))),
@@ -547,17 +555,10 @@ impl Workspace {
                 )
                 .child(rule())
                 .child(div().font_semibold().child(tr("加密同步")))
-                .child(field(
-                    tr("同步口令"),
-                    &self.fields.connection_sync_passphrase,
-                ))
-                .child(field(
-                    tr("本地同步目录"),
-                    &self.fields.connection_sync_folder,
-                ))
+                .child(field(tr("同步口令"), &self.fields.connection_sync_passphrase).flex_none())
+                .child(field(tr("本地同步目录"), &self.fields.connection_sync_folder).flex_none())
                 .child(
-                    row()
-                        .gap_2()
+                    tool_row()
                         .child(
                             tool("enable-sync", I::RefreshCw, tr("开启同步"))
                                 .on_click(cx.listener(|s, _, _, cx| s.enable_auto_sync(cx))),
@@ -568,8 +569,7 @@ impl Workspace {
                         ),
                 )
                 .child(
-                    row()
-                        .gap_2()
+                    tool_row()
                         .child(tool("bundle-import", I::FileUp, tr("导入加密包")).on_click(
                             cx.listener(|s, _, _, cx| s.choose_connection_import(true, cx)),
                         ))
@@ -641,7 +641,7 @@ impl Workspace {
                                         div().text_xs().text_color(danger()).child(error)
                                     }))
                                     .children(self.agent_tools_hint(&id))
-                                    .child(row().child(
+                                    .child(tool_row().child(
                                         tool(format!("load-{id}"), I::Puzzle, load).on_click(
                                             cx.listener(move |s, _, w, cx| {
                                                 s.load_plugin_panel(&id, w, cx)
@@ -661,7 +661,7 @@ impl Workspace {
             .child(
                 row()
                     .items_start()
-                    .h(px((h - 146.).clamp(340., 452.)))
+                    .h(px(body))
                     .child({
                         let nav_y = motion::spring_px(
                             "settings-nav-y",
@@ -674,9 +674,7 @@ impl Workspace {
                             .w(px(168.))
                             .h_full()
                             .bg(panel())
-                            .when(matches!(page, 0 | 3 | 5 | about::PAGE), |nav| {
-                                nav.rounded_bl(px(FRAME_RADIUS - 1.))
-                            })
+                            .when(!footer, |nav| nav.rounded_bl(px(FRAME_RADIUS - 1.)))
                             .border_r_1()
                             .border_color(line())
                             .gap_1()
@@ -698,7 +696,7 @@ impl Workspace {
                                     window,
                                     cx,
                                 );
-                                chip(("settings-page", ix))
+                                choice_chip(("settings-page", ix), page == ix)
                                     .relative()
                                     .h(px(35.))
                                     .gap_2()
@@ -724,24 +722,32 @@ impl Workspace {
                     ),
             )
             .when(page == 1, |d| d.child(self.shortcut_footer(cx)))
-            .when(matches!(page, 2 | 4), |d| {
+            .when_some(message, |d, message| {
                 d.child(
-                    div()
+                    row()
+                        .h(px(FOOTER_HEIGHT))
                         .bg(panel())
                         .rounded_b(px(FRAME_RADIUS - 1.))
-                        .text_xs()
-                        .text_color(muted())
-                        .py_2()
+                        .border_t_1()
+                        .border_color(line())
                         .px_5()
-                        .max_h(px(58.))
-                        .overflow_hidden()
-                        .child(
-                            self.overlay_feedback
-                                .clone()
-                                .unwrap_or_else(|| self.notice.lock().clone()),
-                        ),
+                        .child(div().flex_1().min_w_0().text_xs().text_color(muted()).map(
+                            |note| {
+                                let failed = reads_as_failure(&message);
+                                let text = div().line_clamp(2).child(message);
+                                note.child(if failed { failure_text(text) } else { text })
+                            },
+                        )),
                 )
             })
+    }
+
+    /// What the last command on this settings page reported.
+    fn settings_message(&self) -> Option<String> {
+        self.overlay_feedback.clone().or_else(|| {
+            let notice = self.notice.lock();
+            (*notice != self.preferences_notice).then(|| notice.clone())
+        })
     }
 }
 

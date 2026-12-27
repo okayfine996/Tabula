@@ -9,6 +9,9 @@ use dbtools::charts::{
 use super::*;
 use crate::i18n::{tf, tr};
 
+/// Text does not shrink with a small chart. Below this height the value above a bar touches it.
+pub(super) const LEAST_HEIGHT: f32 = 230.;
+
 fn color(ink: Ink) -> Rgba {
     tone(ink.color(false), ink.color(true))
 }
@@ -76,8 +79,12 @@ fn render_plot(
         ))
         .relative()
         .w_full()
-        .when(height.is_none() || keep_ratio, |r| {
-            r.aspect_ratio(WIDTH / HEIGHT)
+        .when(keep_ratio, |r| r.aspect_ratio(WIDTH / HEIGHT))
+        .when(height.is_none() && !keep_ratio, |r| {
+            // The least height would widen a plot that has the ratio itself. A spacer with the
+            // ratio only makes it taller.
+            r.min_h(px(LEAST_HEIGHT))
+                .child(div().w_full().aspect_ratio(WIDTH / HEIGHT))
         })
         .when_some(height, |r, h| {
             if keep_ratio {
@@ -174,17 +181,46 @@ fn paint_scene(
         } else {
             (scale * l.size).clamp(rem * 0.69, rem * 0.875)
         });
-        let mut run = win.text_style().to_run(l.text.len());
-        run.color = color(l.ink).into();
-        if l.size >= 18. {
-            run.font.weight = FontWeight::SEMIBOLD
+        let shape = |text: &str| {
+            let mut run = win.text_style().to_run(text.len());
+            run.color = color(l.ink).into();
+            if l.size >= 18. {
+                run.font.weight = FontWeight::SEMIBOLD
+            }
+            win.text_system()
+                .shape_line(text.to_owned().into(), height, &[run], None)
+        };
+        let shaped = match &l.whole {
+            Some((name, room)) => fit(name, px(sx * room), shape),
+            None => shape(&l.text),
+        };
+        let mut at = p(l.at);
+        if let Some(end) = l.bar_end {
+            let end = p((l.at.0, end)).y;
+            let clear = height * 0.5 + px(3.);
+            at.y = if at.y < end {
+                at.y.min(end - clear)
+            } else {
+                at.y.max(end + clear)
+            };
         }
-        let shaped = win
-            .text_system()
-            .shape_line(l.text.clone().into(), height, &[run], None);
-        let origin = p(l.at) - point(shaped.width * l.anchor, height * 0.5);
+        let origin = at - point(shaped.width * l.anchor, height * 0.5);
         let _ = shaped.paint(origin, height, TextAlign::Left, None, win, cx);
     }
+}
+
+/// Shapes as much of a name as the room takes, with an ellipsis where it is cut.
+fn fit(name: &str, room: Pixels, shape: impl Fn(&str) -> ShapedLine) -> ShapedLine {
+    let mut line = shape(name);
+    let mut kept = name.chars().count();
+    while line.width > room && kept > 1 {
+        // The share of the room gives a first guess, and single steps do the rest.
+        let share = (kept as f32 * (room / line.width)).ceil() as usize;
+        kept = share.clamp(1, kept - 1);
+        let cut = name.chars().take(kept).collect::<String>();
+        line = shape(&format!("{}…", cut.trim_end()));
+    }
+    line
 }
 
 fn paint_readout(
@@ -340,9 +376,27 @@ fn table_line(graph: &Graph, point: Option<&Datum>, is_total: bool) -> Div {
     .child(div().w_2().when_some(point, |d, p| {
         d.child(dot(color(series_color(graph.spec.kind, p))))
     }))
-    .child(div().flex_1().min_w_0().truncate().child(label))
+    // Names are longer than numbers.
+    .child(
+        div()
+            .flex_1()
+            .flex_grow(1.6)
+            .min_w_0()
+            .truncate()
+            .child(label),
+    )
     .children(metrics.into_iter().map(column))
-    .child(div().w_16().text_right().child(count))
+    .child(
+        div()
+            .w(rems(if graph.spec.kind == Kind::DualAxis {
+                5.6
+            } else {
+                4.
+            }))
+            .flex_shrink_0()
+            .text_right()
+            .child(count),
+    )
 }
 
 pub(super) fn data_table(graph: &Graph) -> Div {
@@ -358,10 +412,13 @@ pub(super) fn data_table(graph: &Graph) -> Div {
         .when_some(graph.rollup.as_ref(), |t, p| {
             t.child(table_line(graph, Some(p), true).font_semibold().bg(panel()))
         });
-    if graph.series.is_empty() {
+    let numbers = graph.metrics().len();
+    if numbers < 3 {
         return table;
     }
-    let width = 7.5 + (graph.series.len() as f32 + 2.) * 4.75;
+    // Series are named by their values, which are shorter than the names of statistics.
+    let number = if graph.series.is_empty() { 6.2 } else { 4.75 };
+    let width = 14.5 + numbers as f32 * number;
     column().flex_shrink_0().child(
         div()
             .id(("series-table", graph.identity))

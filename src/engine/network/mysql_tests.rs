@@ -16,7 +16,55 @@ async fn mysql_driver_live_dump_round_trip() -> Result<()> {
 #[tokio::test]
 #[ignore = "requires TABULA_TEST_MARIADB_DUMP_URI pointing to an empty disposable MariaDB database"]
 async fn mariadb_driver_live_dump_round_trip() -> Result<()> {
-    round_trip("TABULA_TEST_MARIADB_DUMP_URI").await
+    round_trip("TABULA_TEST_MARIADB_DUMP_URI").await?;
+    history_round_trip("TABULA_TEST_MARIADB_DUMP_URI").await
+}
+
+/// A dump of a table that keeps history has its current rows, and restores as such a table.
+async fn history_round_trip(variable: &str) -> Result<()> {
+    let settings = ConnectionConfig::from_uri("test", &std::env::var(variable)?)?;
+    let database = settings.catalog_namespace();
+    let driver = Arc::new(NetworkDriver::connect(&settings, None, None).await?);
+    driver
+        .execute_sql(
+            "CREATE TABLE tabula_history (id INT PRIMARY KEY, code UUID DEFAULT UUID(), ip INET6) \
+             WITH SYSTEM VERSIONING; INSERT INTO tabula_history (id, ip) VALUES (1, '::1'), (2, \
+             '::3'); UPDATE tabula_history SET ip = '::2' WHERE id = 1; DELETE FROM \
+             tabula_history WHERE id = 2",
+        )
+        .await?;
+    let query = "SELECT * FROM tabula_history";
+    let expected = driver.execute_sql(query).await?;
+    let schema = driver.describe_table(database, "tabula_history").await?;
+    let folder = tempfile::tempdir()?;
+    let (file, objects, rows) = export::dump_database_sql(
+        driver.as_ref(),
+        settings.kind.clone(),
+        database,
+        SqlDumpMode::StructureAndData,
+        folder.path().join("history.sql"),
+        CancellationToken::new(),
+        Arc::new(AtomicU64::new(0)),
+    )
+    .await?;
+    assert_eq!((objects, rows), (1, 1));
+    driver.execute_sql("DROP TABLE tabula_history").await?;
+    let (tx, _) = tokio::sync::watch::channel(0);
+    restore::restore_sql_file(
+        file,
+        driver.clone(),
+        settings.kind.clone(),
+        tx,
+        CancellationToken::new(),
+        false,
+    )
+    .await?;
+    let actual = driver.execute_sql(query).await?;
+    let restored = driver.describe_table(database, "tabula_history").await?;
+    driver.execute_sql("DROP TABLE tabula_history").await?;
+    assert_eq!(expected[0].rows, actual[0].rows);
+    assert_eq!(schema.ddl, restored.ddl);
+    Ok(())
 }
 
 async fn round_trip(variable: &str) -> Result<()> {

@@ -1,9 +1,16 @@
 //! Search, replace, format and navigate the active editor.
+use gpui_kit::component::input::{RangeDecoration, RangeDecorationStyle};
+
 use super::*;
 use crate::i18n::{tf, tr};
 
+/// A mark behind text, light enough to read the text through it.
+fn marked(color: Rgba) -> Hsla {
+    Hsla::from(color).opacity(0.28)
+}
+
 impl Workspace {
-    fn find_pattern(&self, cx: &Context<Self>) -> anyhow::Result<regex::Regex> {
+    pub(super) fn find_pattern(&self, cx: &Context<Self>) -> anyhow::Result<regex::Regex> {
         let query = self.fields.find.read(cx).value().to_string();
         if query.is_empty() {
             anyhow::bail!(tr("请输入查找内容"));
@@ -19,7 +26,14 @@ impl Workspace {
             .map_err(Into::into)
     }
 
-    pub(super) fn find_next(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Selects the next match. From the find field the focus stays there, so that Enter can be
+    /// pressed again without typing over the match.
+    pub(super) fn find_next(
+        &mut self,
+        focus_editor: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(input) = self.input.as_ref().cloned() else {
             return;
         };
@@ -51,11 +65,28 @@ impl Workspace {
         };
         input.update(cx, |editor, cx| {
             let focus = editor.presentation().focus_handle().clone();
-            editor.set_selected_range(range, cx);
-            window.focus(&focus, cx);
+            editor.set_selected_range(range.clone(), cx);
+            if focus_editor {
+                window.focus(&focus, cx);
+            }
         });
+        self.clear_found(cx);
+        if !focus_editor {
+            let mark = RangeDecoration::new(range)
+                .with_style(RangeDecorationStyle::Fill)
+                .with_color(marked(accent()));
+            self.found_decoration = Some(input.update(cx, |editor, cx| {
+                editor.create_range_decorations_collection(vec![mark], cx)
+            }));
+        }
         *self.notice.lock() = tr("已选中匹配项").into();
         cx.notify();
+    }
+
+    pub(super) fn clear_found(&mut self, cx: &mut Context<Self>) {
+        if let Some(mark) = self.found_decoration.take() {
+            mark.dispose(cx);
+        }
     }
 
     pub(super) fn select_all_matches(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -282,15 +313,15 @@ impl Workspace {
         let collection = input.update(cx, |editor, cx| {
             editor.create_range_decorations_collection(Vec::new(), cx)
         });
-        let color = info();
+        let color = marked(info());
         collection.set(
             vec![
-                gpui_kit::component::input::RangeDecoration::new(left)
-                    .with_style(gpui_kit::component::input::RangeDecorationStyle::Fill)
-                    .with_color(color.into()),
-                gpui_kit::component::input::RangeDecoration::new(right)
-                    .with_style(gpui_kit::component::input::RangeDecorationStyle::Fill)
-                    .with_color(color.into()),
+                RangeDecoration::new(left)
+                    .with_style(RangeDecorationStyle::Fill)
+                    .with_color(color),
+                RangeDecoration::new(right)
+                    .with_style(RangeDecorationStyle::Fill)
+                    .with_color(color),
             ],
             cx,
         );

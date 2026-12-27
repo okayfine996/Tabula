@@ -12,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     Source, carried_name,
-    changes::{Destination, Plan},
+    changes::{Destination, Plan, row_counts},
     check_cancel, listed_name, quote_identifier,
     transfer::{self, Method, Request},
 };
@@ -527,15 +527,18 @@ impl Batch {
     }
     pub fn summary(&self) -> String {
         let c = self.counts();
-        tf!(
-            "{} 张表 · 新建 {} · 新增 {} · 更新 {} · 删除 {}",
-            "Tables: {} · {} created · {} inserted · {} updated · {} deleted",
-            self.plans.len(),
-            c.creates,
+        let mut parts = vec![tf!("{} 张表", "Tables: {}", self.plans.len())];
+        if c.creates > 0 {
+            parts.push(tf!("新建 {}", "{} created", c.creates));
+        }
+        parts.extend(row_counts([
             c.inserts,
             c.updates,
-            c.deletes
-        )
+            c.deletes,
+            c.unchanged,
+            c.retained,
+        ]));
+        parts.join(" · ")
     }
     pub fn empty(&self) -> bool {
         self.plans.iter().all(Plan::is_empty)

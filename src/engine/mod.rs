@@ -45,7 +45,7 @@ pub(crate) use connect::{SshAccess, open, open_with_access};
 pub use data::{ColumnTypes, Conflicts, DataRules, IdentityInsert, Merge, ReadRules, TableData};
 pub use design::{
     ColumnDifference, ColumnTarget, DesignRules, DropIndex, ForeignKeyActions, ForeignKeyRules,
-    Identity, Stored, TableDesign, Wanted,
+    Identity, Stored, TableDesign, TableOption, Wanted,
 };
 pub use dialect::{
     GuardRules, LexicalRules, MetaCommand, NameLimit, NameQuotes, Paging, ScriptStyle, SqlRules,

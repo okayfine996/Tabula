@@ -276,9 +276,7 @@ impl Console {
             Self::Postgres(conn, _) if returns_rows(sql, false) => {
                 // The text protocol gives every PostgreSQL type a lossless
                 // server representation, including arrays, enums and NUMERIC.
-                let rows = collect_rows((&mut **conn).fetch(command.clone()), drain)
-                    .await
-                    .context(tr("PostgreSQL 查询失败"))?;
+                let rows = collect_rows((&mut **conn).fetch(command.clone()), drain).await?;
                 let columns = if let Some(row) = rows.first() {
                     row.columns()
                         .iter()
@@ -304,9 +302,8 @@ impl Console {
                 });
             }
             Self::Mysql(conn, _) if returns_rows(sql, true) => {
-                let rows = collect_rows(sqlx::query(command.clone()).fetch(&mut **conn), drain)
-                    .await
-                    .context(tr("MySQL 查询失败"))?;
+                let rows =
+                    collect_rows(sqlx::query(command.clone()).fetch(&mut **conn), drain).await?;
                 let fallback = if rows.is_empty() {
                     empty_columns(&mut **conn, command).await
                 } else {
@@ -314,18 +311,10 @@ impl Console {
                 };
                 return Ok(mysql_set(rows, fallback));
             }
-            Self::Postgres(conn, _) => (&mut **conn)
-                .execute(command)
-                .await
-                .context(tr("PostgreSQL 执行失败"))?
-                .rows_affected(),
+            Self::Postgres(conn, _) => (&mut **conn).execute(command).await?.rows_affected(),
             // MySQL rejects BEGIN and some administrative commands in
             // prepared statements. The console has no parameters to bind.
-            Self::Mysql(conn, _) => (&mut **conn)
-                .execute(command)
-                .await
-                .context(tr("MySQL 执行失败"))?
-                .rows_affected(),
+            Self::Mysql(conn, _) => (&mut **conn).execute(command).await?.rows_affected(),
         };
         Ok(QueryResultSet {
             columns: Vec::new(),

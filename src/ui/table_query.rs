@@ -11,6 +11,17 @@ use crate::{
 };
 
 const MAX_SAVED_FILTERS: usize = 200;
+/// How much of its filter a table profile shows as its name, in characters.
+const MAX_PROFILE_NAME: usize = 60;
+
+/// The beginning of a filter, with … when some of it is left out.
+fn short_filter(filter: &str) -> String {
+    let mut short: String = filter.chars().take(MAX_PROFILE_NAME).collect();
+    if short.len() < filter.len() {
+        short.push('…');
+    }
+    short
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct VisualCondition {
@@ -253,17 +264,17 @@ impl Workspace {
             cx.notify();
             return;
         }
-        let filter = conditions
-            .first()
-            .map_or(raw_where.as_str(), |condition| condition.expr.as_str());
-        let name = [
-            filter.chars().take(28).collect::<String>(),
-            layout.summary(),
-        ]
-        .into_iter()
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>()
-        .join(" · ");
+        // Two profiles of a table with the same name would replace each other.
+        let filter = [raw_where.clone(), combine_visual_conditions(&conditions)]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        let name = [short_filter(&filter), layout.summary()]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(" · ");
         let saved = save_filter_preset(FilterPreset {
             connection_id,
             table,
@@ -277,6 +288,19 @@ impl Workspace {
             Err(err) => tf!(
                 "保存表配置失败 · {err}",
                 "Could not save the table profile · {err}"
+            ),
+        };
+        cx.notify();
+    }
+
+    pub(super) fn delete_table_profile(&mut self, profile: &FilterPreset, cx: &mut Context<Self>) {
+        let name = &profile.name;
+        let deleted = delete_filter_preset(&profile.connection_id, &profile.table, name);
+        *self.notice.lock() = match deleted {
+            Ok(_) => tf!("已删除表配置 · {name}", "Table profile deleted · {name}"),
+            Err(err) => tf!(
+                "删除表配置失败 · {err}",
+                "Could not delete the table profile · {err}"
             ),
         };
         cx.notify();
@@ -390,7 +414,40 @@ impl Workspace {
         self.apply_filter(cx);
     }
 
-    pub(super) fn add_visual_condition(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn has_grid_filters(&self, cx: &App) -> bool {
+        !self.visual_conditions.is_empty() || !self.fields.filter.read(cx).value().trim().is_empty()
+    }
+
+    pub(super) fn clear_grid_filters(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.grid_locked() {
+            return;
+        }
+        let filter = &self.fields.filter;
+        filter.update(cx, |filter, cx| filter.set_value("", w, cx));
+        self.visual_conditions.clear();
+        self.page_offset = 0;
+        self.apply_filter(cx);
+    }
+
+    /// Opens or closes the row that builds a condition. It starts with the selected column.
+    pub(super) fn toggle_conditions(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.grid_conditions_open = !self.grid_conditions_open;
+        self.condition_incomplete = false;
+        if self.grid_conditions_open {
+            if let Some(pick) = &self.selected_cell {
+                self.condition_column = pick.columns.get(pick.col).cloned();
+            }
+            self.focus_condition_value(w, cx);
+        }
+        cx.notify();
+    }
+
+    fn focus_condition_value(&self, w: &mut Window, cx: &mut Context<Self>) {
+        let value = &self.fields.condition_value;
+        w.focus(value.read(cx).presentation().focus_handle(), cx);
+    }
+
+    pub(super) fn add_visual_condition(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.session.is_running
             || self.is_importing
             || self.session.export_cancel.is_some()
@@ -429,8 +486,14 @@ impl Workspace {
             .unwrap_or_default();
         let value = self.fields.condition_value.read(cx).value().to_string();
         let Some(condition) = build_visual_condition_sql(&kind, &column, operator, &value) else {
+            self.condition_incomplete = true;
+            self.focus_condition_value(w, cx);
+            cx.notify();
             return;
         };
+        self.condition_incomplete = false;
+        let field = &self.fields.condition_value;
+        field.update(cx, |field, cx| field.set_value("", w, cx));
         self.visual_conditions.push(VisualCondition {
             or_connector: false,
             expr: condition,
@@ -440,6 +503,25 @@ impl Workspace {
         self.apply_filter(cx);
     }
 
+    /// Loads the open table or structure again after something changed it, and shows how that
+    /// went.
+    pub(super) fn refresh_after(&mut self, outcome: String, cx: &mut Context<Self>) {
+        self.notice.lock().clear();
+        if self.is_grid_tab() {
+            self.apply_filter(cx);
+        } else if self
+            .query_tabs
+            .get(self.active_tab_index)
+            .is_some_and(|tab| tab.structure_context.is_some())
+        {
+            self.load_structure(cx);
+        }
+        *self.notice.lock() = outcome;
+        cx.notify();
+    }
+
+    /// Shows the page of the open table that the filter selects. A message that appears while it
+    /// loads stays, because it is newer.
     pub(super) fn apply_filter(&mut self, cx: &mut Context<Self>) {
         if self.session.is_running || self.is_importing || self.session.export_cancel.is_some() {
             *self.notice.lock() = tr("请等待当前操作完成").into();
@@ -492,6 +574,7 @@ impl Workspace {
         self.grid_vertical_scroll
             .scroll_to_item(0, ScrollStrategy::Top);
         let notice = self.notice.clone();
+        let earlier_notice = notice.lock().clone();
         let offset = self.page_offset;
         let page_size = self.page_size;
         let estimate_count = self.estimated_count;
@@ -711,7 +794,12 @@ impl Workspace {
                 if latest_request_revision.load(Ordering::Relaxed) != request_revision {
                     return;
                 }
-                *notice.lock() = status;
+                {
+                    let mut notice = notice.lock();
+                    if *notice == earlier_notice {
+                        *notice = status;
+                    }
+                }
                 *output.lock() = metrics;
                 *results.lock() = page.into_iter().collect();
                 if let Some(schema) = loaded_schema
@@ -791,8 +879,9 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::{
-        FilterPreset, TableLayout, VisualCondition, add_key_order, build_visual_condition_sql,
-        combine_visual_conditions, foreign_key_jump_target,
+        FilterPreset, MAX_PROFILE_NAME, TableLayout, VisualCondition, add_key_order,
+        build_visual_condition_sql, combine_visual_conditions, foreign_key_jump_target,
+        short_filter,
     };
     use crate::{
         config::connection::DatabaseKind,
@@ -802,6 +891,15 @@ mod tests {
             value::DbValue,
         },
     };
+
+    #[test]
+    fn test_should_shorten_only_long_filters_in_profile_names() {
+        assert_eq!(short_filter("a > 1"), "a > 1");
+        let long = "灯".repeat(MAX_PROFILE_NAME + 1);
+        let short = short_filter(&long);
+        assert_eq!(short.chars().count(), MAX_PROFILE_NAME + 1);
+        assert!(short.ends_with('…'));
+    }
 
     #[test]
     fn test_should_page_in_the_order_of_the_primary_key() -> anyhow::Result<()> {

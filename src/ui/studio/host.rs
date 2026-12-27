@@ -8,6 +8,7 @@ use crate::i18n::{tf, tr};
 pub(in crate::ui) mod dock;
 pub(in crate::ui) mod layout;
 mod navigation;
+pub(super) use navigation::SHORT_TOOL;
 mod presentation;
 
 const PANEL_NAME: &str = "tabula_studio";

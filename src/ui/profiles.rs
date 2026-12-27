@@ -534,16 +534,14 @@ impl Workspace {
                 .is_none_or(|s| s.expose_secret().is_empty())
             && (ssh_secret.is_some() || old.is_none_or(|old| old.ssh_tunnel != config.ssh_tunnel))
         {
-            self.overlay_feedback =
-                Some(tr("请填写 SSH 密码，跳板机或认证方式变更后需重新输入").into());
-            cx.notify();
+            let error = self.ssh_form.password_missing(self.form_uri_mode);
+            self.reject_connection(&error, window, cx);
             return;
         }
         let (tunnel_secret, proxy_password) = match self.tunnel_form.apply_to(&mut config, cx) {
             Ok(secrets) => secrets,
             Err(error) => {
-                self.overlay_feedback = Some(error.to_string());
-                cx.notify();
+                self.reject_connection(&error, window, cx);
                 return;
             }
         };

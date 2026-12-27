@@ -352,6 +352,10 @@ impl NetworkDriver {
         }
     }
 }
+/// The definition of a view, and whether the view is materialized.
+const POSTGRES_VIEW_SQL: &str = "select pg_get_viewdef(c.oid, true), c.relkind = 'm' from \
+                                 pg_catalog.pg_class c where c.oid = $1::regclass";
+
 // Linux servers can expose case-sensitive catalog names as VARBINARY.
 // These specific columns always contain identifiers in the connection charset.
 fn mysql_catalog_name(row: MySqlRow) -> sqlx::Result<String> {
@@ -545,17 +549,20 @@ fn returns_rows(sql: &str, mysql: bool) -> bool {
 }
 /// MariaDB reports a default as the SQL expression that produces it. MySQL
 /// reports the bare text of a literal, so `ok` has to become `'ok'` before it
-/// can be written back or compared with another engine.
-fn mysql_default(version: &str, data_type: &str, extra: &str, value: String) -> String {
+/// can be written back or compared with another engine. MariaDB reports `NULL` for a nullable
+/// column without a default, which is no default.
+fn mysql_default(version: &str, data_type: &str, extra: &str, value: String) -> Option<String> {
+    let mariadb = version.to_ascii_lowercase().contains("mariadb");
+    if mariadb && value == "NULL" {
+        return None;
+    }
     let base = data_type
         .split(|c: char| !c.is_ascii_alphabetic())
         .next()
         .unwrap_or_default()
         .to_ascii_lowercase();
     let now = value.to_ascii_uppercase().starts_with("CURRENT_TIMESTAMP");
-    if version.to_ascii_lowercase().contains("mariadb")
-        || matches!(base.as_str(), "timestamp" | "datetime") && now
-    {
+    let expression = if mariadb || matches!(base.as_str(), "timestamp" | "datetime") && now {
         value
     } else if extra.to_ascii_uppercase().contains("DEFAULT_GENERATED") {
         format!("({value})")
@@ -576,7 +583,8 @@ fn mysql_default(version: &str, data_type: &str, extra: &str, value: String) -> 
         value
     } else {
         string_literal(&DatabaseKind::Mysql, &value)
-    }
+    };
+    Some(expression)
 }
 
 #[async_trait]
@@ -704,8 +712,9 @@ impl DatabaseDriver for NetworkDriver {
                  table_type='BASE TABLE' order by 1"
             }
             Self::Mysql(_, _, _) => {
+                // Only MariaDB has the second type: a table that keeps the history of its rows.
                 "select table_name from information_schema.tables where table_schema=? and \
-                 table_type='BASE TABLE' order by 1"
+                 table_type in ('BASE TABLE','SYSTEM VERSIONED') order by 1"
             }
         };
         let result = async {
@@ -783,10 +792,33 @@ impl DatabaseDriver for NetworkDriver {
         );
         result
     }
+    async fn list_materialized_views(&self, database: &str) -> Result<Vec<String>> {
+        const SQL: &str =
+            "select matviewname::text from pg_catalog.pg_matviews where schemaname=$1 order by 1";
+        let Self::Postgres(pool, ..) = self else {
+            return Ok(Vec::new());
+        };
+        let schema = if database.is_empty() {
+            self.current_schema().await?.unwrap_or_default()
+        } else {
+            database.to_owned()
+        };
+        let started = std::time::Instant::now();
+        let result = sqlx::query_scalar(SQL).bind(schema).fetch_all(pool).await;
+        self.log_query(
+            SQL,
+            started,
+            result
+                .as_ref()
+                .map_or(0, |rows: &Vec<String>| rows.len() as u64),
+            result.as_ref().err().map(ToString::to_string),
+        );
+        Ok(result?)
+    }
     async fn describe_view(&self, database: &str, view: &str) -> Result<String> {
         let started = std::time::Instant::now();
         let sql = match self {
-            Self::Postgres(_, _, _) => "select pg_get_viewdef($1::regclass, true)".to_owned(),
+            Self::Postgres(_, _, _) => POSTGRES_VIEW_SQL.to_owned(),
             Self::Mysql(_, _, _) => format!(
                 "SHOW CREATE VIEW `{}`.`{}`",
                 database.replace('`', "``"),
@@ -810,16 +842,19 @@ impl DatabaseDriver for NetworkDriver {
                     sqlx::query("SET LOCAL search_path = pg_catalog")
                         .execute(&mut *tx)
                         .await?;
-                    let definition: String =
-                        sqlx::query_scalar("select pg_get_viewdef($1::regclass, true)")
+                    let (definition, materialized): (String, bool) =
+                        sqlx::query_as(POSTGRES_VIEW_SQL)
                             .bind(qualified.clone())
                             .fetch_one(&mut *tx)
                             .await?;
                     tx.commit().await?;
                     let definition = definition.trim_end().trim_end_matches(';');
-                    Ok(format!(
-                        "CREATE OR REPLACE VIEW {qualified} AS\n{definition};"
-                    ))
+                    let create = if materialized {
+                        "CREATE MATERIALIZED VIEW"
+                    } else {
+                        "CREATE OR REPLACE VIEW"
+                    };
+                    Ok(format!("{create} {qualified} AS\n{definition};"))
                 }
                 Self::Mysql(pool, _, _tunnel) => {
                     let qualified = format!(
@@ -889,8 +924,12 @@ impl DatabaseDriver for NetworkDriver {
         let started = std::time::Instant::now();
         let sql = match self {
             Self::Postgres(_, _, _) => {
-                "select routine_name from information_schema.routines where specific_schema=$1 and \
-                 routine_type='FUNCTION' order by 1"
+                // The arguments tell functions with the same name apart. The specific name ends
+                // in the OID.
+                "select routine_name || '(' || \
+                 pg_catalog.pg_get_function_identity_arguments(substring(specific_name from \
+                 '[0-9]+$')::oid) || ')' from information_schema.routines where specific_schema=$1 \
+                 and routine_type='FUNCTION' order by 1"
             }
             Self::Mysql(_, _, _) => {
                 "select routine_name from information_schema.routines where routine_schema=? and \
@@ -905,13 +944,7 @@ impl DatabaseDriver for NetworkDriver {
                     } else {
                         database.to_owned()
                     };
-                    Ok(sqlx::query_scalar(
-                        "select routine_name from information_schema.routines where \
-                         specific_schema=$1 and routine_type='FUNCTION' order by 1",
-                    )
-                    .bind(schema)
-                    .fetch_all(pool)
-                    .await?)
+                    Ok(sqlx::query_scalar(sql).bind(schema).fetch_all(pool).await?)
                 }
                 Self::Mysql(pool, _, _tunnel) => Ok(sqlx::query(sql)
                     .bind(database)
@@ -997,7 +1030,7 @@ impl DatabaseDriver for NetworkDriver {
                             nullable: r.try_get_unchecked::<String, _>(2)? == "YES",
                             default_value: r
                                 .try_get_unchecked::<Option<String>, _>(3)?
-                                .map(|v| mysql_default(&version, &data_type, &extra, v)),
+                                .and_then(|v| mysql_default(&version, &data_type, &extra, v)),
                             data_type,
                             primary_key: r.try_get_unchecked::<String, _>(4)? == "PRI",
                             extra,
@@ -1689,7 +1722,7 @@ mod tests {
     #[test]
     fn test_should_report_mysql_defaults_as_sql_expressions() {
         let read = |version: &str, ty: &str, extra: &str, value: &str| {
-            mysql_default(version, ty, extra, value.to_owned())
+            mysql_default(version, ty, extra, value.to_owned()).unwrap_or_default()
         };
         assert_eq!(read("8.4.0", "varchar(90)", "", "o'k\\"), "'o''k\\\\'");
         assert_eq!(
@@ -1713,6 +1746,12 @@ mod tests {
             "(uuid())"
         );
         assert_eq!(read("11.4.2-MariaDB", "varchar(90)", "", "'ok'"), "'ok'");
+        assert_eq!(read("11.4.2-MariaDB", "text", "", "'NULL'"), "'NULL'");
+        assert_eq!(
+            mysql_default("11.4.2-MariaDB", "text", "", "NULL".into()),
+            None
+        );
+        assert_eq!(read("8.4.0", "text", "", "NULL"), "'NULL'");
     }
 
     #[test]
@@ -1780,6 +1819,60 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires TABULA_TEST_POSTGRES_URI pointing to a disposable PostgreSQL database"]
+    async fn test_should_list_postgres_functions_with_their_arguments() -> anyhow::Result<()> {
+        let uri = std::env::var("TABULA_TEST_POSTGRES_URI")?;
+        let config = ConnectionConfig::from_uri("function catalog test", &uri)?;
+        let driver = NetworkDriver::connect(&config, None, None).await?;
+        for sql in [
+            "DROP SCHEMA IF EXISTS tabula_functions CASCADE",
+            "CREATE SCHEMA tabula_functions",
+            "CREATE FUNCTION tabula_functions.f1() RETURNS int LANGUAGE sql AS 'SELECT 1'",
+            "CREATE FUNCTION tabula_functions.f1(x int) RETURNS int LANGUAGE sql AS 'SELECT x'",
+            "CREATE FUNCTION tabula_functions.f1(x text) RETURNS text LANGUAGE sql AS 'SELECT x'",
+        ] {
+            driver.execute_sql(sql).await?;
+        }
+        let functions = driver.list_functions("tabula_functions").await;
+        driver
+            .execute_sql("DROP SCHEMA tabula_functions CASCADE")
+            .await?;
+        assert_eq!(functions?, ["f1()", "f1(x integer)", "f1(x text)"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires TABULA_TEST_POSTGRES_URI pointing to a disposable PostgreSQL database"]
+    async fn test_should_keep_postgres_materialized_views_apart() -> anyhow::Result<()> {
+        let uri = std::env::var("TABULA_TEST_POSTGRES_URI")?;
+        let config = ConnectionConfig::from_uri("materialized view test", &uri)?;
+        let driver = NetworkDriver::connect(&config, None, None).await?;
+        let schema = "tabula_materialized";
+        for sql in [
+            "DROP SCHEMA IF EXISTS tabula_materialized CASCADE",
+            "CREATE SCHEMA tabula_materialized",
+            "CREATE VIEW tabula_materialized.plain AS SELECT 1 AS id",
+            "CREATE MATERIALIZED VIEW tabula_materialized.stored AS SELECT 2 AS id",
+        ] {
+            driver.execute_sql(sql).await?;
+        }
+        let views = driver.list_views(schema).await;
+        let materialized = driver.list_materialized_views(schema).await;
+        let columns = driver.describe_table(schema, "stored").await;
+        let plain = driver.describe_view(schema, "plain").await;
+        let stored = driver.describe_view(schema, "stored").await;
+        driver
+            .execute_sql("DROP SCHEMA tabula_materialized CASCADE")
+            .await?;
+        assert_eq!(views?, ["plain"]);
+        assert_eq!(materialized?, ["stored"]);
+        assert_eq!(columns?.columns.len(), 1);
+        assert!(plain?.starts_with("CREATE OR REPLACE VIEW \"tabula_materialized\".\"plain\""));
+        assert!(stored?.starts_with("CREATE MATERIALIZED VIEW \"tabula_materialized\".\"stored\""));
+        Ok(())
+    }
+
+    #[tokio::test]
     #[ignore = "requires TABULA_TEST_MYSQL_URI pointing to a disposable MySQL database"]
     async fn mysql_driver_live_connection_query_and_paging_smoke() {
         let uri = std::env::var("TABULA_TEST_MYSQL_URI")
@@ -1797,5 +1890,32 @@ mod tests {
         live_database_smoke(&uri, DatabaseKind::MariaDb)
             .await
             .expect("MariaDB driver smoke test");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires TABULA_TEST_MARIADB_URI pointing to a disposable MariaDB database"]
+    async fn mariadb_driver_live_lists_tables_that_keep_history() -> Result<()> {
+        let config =
+            ConnectionConfig::from_uri("live", &std::env::var("TABULA_TEST_MARIADB_URI")?)?;
+        let driver = NetworkDriver::connect(&config, None, None).await?;
+        let database = config.database.clone().unwrap_or_default();
+        let table = format!("tabula_history_{}", std::process::id());
+        driver
+            .execute_sql(&format!(
+                "CREATE TABLE {table} (id INT PRIMARY KEY, note TEXT, kind VARCHAR(9) DEFAULT \
+                 'a') WITH SYSTEM VERSIONING"
+            ))
+            .await?;
+        let tables = driver.list_tables(&database).await;
+        let schema = driver.describe_table(&database, &table).await;
+        driver.execute_sql(&format!("DROP TABLE {table}")).await?;
+        assert!(tables?.contains(&table));
+        let defaults = schema?
+            .columns
+            .into_iter()
+            .map(|column| column.default_value)
+            .collect::<Vec<_>>();
+        assert_eq!(defaults, [None, None, Some("'a'".to_owned())]);
+        Ok(())
     }
 }

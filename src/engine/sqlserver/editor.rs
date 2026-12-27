@@ -3,6 +3,7 @@ use crate::engine::{EditorRules, SNIPPETS};
 
 pub(super) static RULES: EditorRules = EditorRules {
     language: "sql",
+    quoted_names: true,
     highlights: &[],
     keywords: &[
         "TOP",

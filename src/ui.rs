@@ -43,7 +43,7 @@ use crate::{
         value::DbValue,
     },
     engine::{NameQuotes, Namespace},
-    error_text::error_text,
+    error_text::{error_report, error_text},
     export,
     i18n::{tf, tr},
     import,
@@ -76,6 +76,7 @@ mod designer;
 mod diagram;
 mod editor;
 mod editor_commands;
+mod editor_menu;
 mod edits;
 mod exchange;
 mod exports;
@@ -107,6 +108,7 @@ mod sql_insight;
 mod sql_text;
 mod structure;
 mod studio;
+mod table_menu;
 mod table_query;
 mod tabs;
 #[cfg(test)]
@@ -341,7 +343,7 @@ enum ObjectCatalogCategory {
     Functions,
 }
 enum LoadedObjectCategory {
-    Tables(Vec<String>, std::collections::BTreeSet<String>),
+    Tables(TableNames),
     Indexes(Vec<String>),
     Functions(Vec<String>),
 }
@@ -573,6 +575,9 @@ impl DockBasePanel for SqlEditorDockPanel {
             panel._group_changes = Some(cx.observe(&group, |panel, group, cx| {
                 panel.note_group_size(&group, cx);
             }));
+            // A tab that opens while the window is drawn, as after connecting, changes the group
+            // without telling its observers. The tabs beside it learn of it here.
+            group.update(cx, |_, cx| cx.notify());
         });
     }
     fn set_active(&mut self, active: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -720,6 +725,8 @@ struct RawLogDockPanel {
     state: AppState,
     focus_handle: FocusHandle,
     watch_started: bool,
+    /// Whether the panel is too narrow to show the connection beside the SQL.
+    narrow: bool,
     expanded: Option<(String, String)>,
 }
 struct CellInspectorDockPanel {
@@ -736,6 +743,7 @@ struct SidebarDockPanel {
     workspace: WeakEntity<Workspace>,
     focus_handle: FocusHandle,
     object_scroll: UniformListScrollHandle,
+    connections: sidebar::ConnectionList,
     tree: sidebar::TreeCache,
 }
 impl DockBasePanel for SidebarDockPanel {
@@ -1042,9 +1050,36 @@ impl Active {
         self.driver.sql_dialect().unwrap_or(&self.config.kind)
     }
 }
-struct ObjectCatalog {
-    tables: Vec<String>,
+/// What the sidebar lists under tables and views.
+struct TableNames {
+    /// Tables and views of every kind, in order.
+    all: Vec<String>,
     views: BTreeSet<String>,
+    /// The views that keep their rows.
+    materialized: BTreeSet<String>,
+}
+impl TableNames {
+    async fn load(driver: &dyn DatabaseDriver, database: &str) -> anyhow::Result<Self> {
+        let (mut all, views, materialized) = tokio::try_join!(
+            driver.list_tables(database),
+            driver.list_views(database),
+            driver.list_materialized_views(database),
+        )?;
+        let materialized: BTreeSet<_> = materialized.into_iter().collect();
+        let mut views: BTreeSet<_> = views.into_iter().collect();
+        views.extend(materialized.iter().cloned());
+        all.extend(views.iter().cloned());
+        all.sort_unstable();
+        all.dedup();
+        Ok(Self {
+            all,
+            views,
+            materialized,
+        })
+    }
+}
+struct ObjectCatalog {
+    tables: TableNames,
     indexes: Vec<String>,
     functions: Vec<String>,
     databases: Vec<String>,
@@ -1055,21 +1090,15 @@ async fn load_object_catalog(
     driver: &dyn DatabaseDriver,
     database: &str,
 ) -> anyhow::Result<ObjectCatalog> {
-    let (mut tables, views, indexes, functions, databases, schemas) = tokio::try_join!(
-        driver.list_tables(database),
-        driver.list_views(database),
+    let (tables, indexes, functions, databases, schemas) = tokio::try_join!(
+        TableNames::load(driver, database),
         driver.list_indexes(database),
         driver.list_functions(database),
         driver.list_databases(),
         driver.list_schemas(),
     )?;
-    let view_names = views.iter().cloned().collect();
-    tables.extend(views);
-    tables.sort_unstable();
-    tables.dedup();
     Ok(ObjectCatalog {
         tables,
-        views: view_names,
         indexes,
         functions,
         databases,
@@ -1256,12 +1285,6 @@ fn matching_sql_brackets(
         b'}' => Some(b'{'),
         _ => None,
     };
-    let closing_for = |open| match open {
-        b'(' => Some(b')'),
-        b'[' => Some(b']'),
-        b'{' => Some(b'}'),
-        _ => None,
-    };
     let mut stack: Vec<(u8, usize)> = Vec::new();
     let mut quote = None;
     let mut backslash_escapes_quote = false;
@@ -1370,8 +1393,8 @@ fn matching_sql_brackets(
             index += 1;
             continue;
         }
-        if let Some(open) = closing_for(bytes[index]) {
-            stack.push((open, index));
+        if matches!(bytes[index], b'(' | b'[' | b'{') {
+            stack.push((bytes[index], index));
         } else if let Some(open) = opening_for(bytes[index])
             && let Some((_, opening)) = stack.pop_if(|(candidate, _)| *candidate == open)
             && (opening == target || index == target)
@@ -1505,6 +1528,9 @@ pub struct Workspace {
     vim_mode_enabled: bool,
     vim_insert_mode: bool,
     bracket_decorations: Option<gpui_kit::component::input::RangeDecorationCollection>,
+    /// Marks the match while the find field has the focus: an editor without it draws no
+    /// selection.
+    found_decoration: Option<gpui_kit::component::input::RangeDecorationCollection>,
     dock_area: Option<Entity<DockArea>>,
     sidebar_panel: Option<Entity<SidebarDockPanel>>,
     structure_request_revision: Arc<AtomicU64>,
@@ -1631,12 +1657,20 @@ pub struct Workspace {
     tunnel_form: connections::TunnelForm,
     form_uri_mode: bool,
     preferences_page: usize,
+    /// The status message from before the settings page opened. Only a newer one belongs to it.
+    preferences_notice: String,
     overlay_feedback: Option<String>,
+    /// The field of the connection dialog that the feedback is about.
+    invalid_field: Option<EntityId>,
     live_inputs: Vec<Subscription>,
     palette_index: usize,
     palette_scroll: ScrollHandle,
     palette_connections: bool,
     grid_conditions_open: bool,
+    /// The condition was added without the value it needs.
+    condition_incomplete: bool,
+    /// Why the text of the cell being edited was not taken.
+    cell_error: Option<String>,
     show_messages: bool,
     workspace_focus: Option<FocusHandle>,
     overlay_was_open: bool,
@@ -1742,6 +1776,7 @@ impl Workspace {
             vim_mode_enabled: settings.vim_mode_enabled,
             vim_insert_mode: false,
             bracket_decorations: None,
+            found_decoration: None,
             dock_area: None,
             sidebar_panel: None,
             structure_request_revision: Arc::new(AtomicU64::new(0)),
@@ -1865,12 +1900,16 @@ impl Workspace {
             tunnel_form: connections::TunnelForm::new(None, window, cx),
             form_uri_mode: false,
             preferences_page: 0,
+            preferences_notice: String::new(),
             overlay_feedback: None,
+            invalid_field: None,
             live_inputs: Vec::new(),
             palette_index: 0,
             palette_scroll: ScrollHandle::new(),
             palette_connections: false,
             grid_conditions_open: false,
+            condition_incomplete: false,
+            cell_error: None,
             show_messages: false,
             workspace_focus: None,
             overlay_was_open: false,
@@ -1911,12 +1950,29 @@ mod grid_tests {
 
     use super::{
         GridRowSelection, PluginRowsCacheKey, clear_query_result_sets, format_rows_copy,
-        grid_cell_label, invalidate_plugin_rows_cache, visible_grid_columns,
+        grid_cell_label, invalidate_plugin_rows_cache, matching_sql_brackets, visible_grid_columns,
     };
     use crate::{
         config::connection::DatabaseKind,
         db::{Column, QueryResultSet, value::DbValue},
     };
+
+    #[test]
+    fn test_should_pair_the_bracket_beside_the_cursor() {
+        let pair = |sql: &str, cursor| {
+            matching_sql_brackets(sql, cursor, &DatabaseKind::Sqlite)
+                .map(|(left, right)| (left.start, right.start))
+        };
+        let nested = "select (1 + (2))";
+        assert_eq!(pair(nested, 13), Some((12, 14)));
+        assert_eq!(pair(nested, 7), Some((7, 15)));
+        assert_eq!(pair(nested, 16), Some((7, 15)));
+        assert_eq!(pair(nested, 3), None);
+        // Brackets in text and comments do not count, nor does one without a partner.
+        assert_eq!(pair("(')')", 0), Some((0, 4)));
+        assert_eq!(pair("( -- )\n)", 0), Some((0, 7)));
+        assert_eq!(pair("(1", 0), None);
+    }
 
     #[test]
     fn grid_labels_distinguish_null_empty_and_whitespace_values() {

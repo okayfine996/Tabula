@@ -53,7 +53,9 @@ impl Studio {
         let files = &self.gridfs;
         let busy = self.busy.is_some();
         let loaded = files.snapshot(cx).is_some();
-        toolbar()
+        // In a narrow pane the filter starts the second line, with the commands beside it.
+        let filter_width = if self.narrow_pane() { 200. } else { 0. };
+        self.page_toolbar()
             .child(caption(tr("存储桶")))
             .child(
                 div().w(rems(if compact { 7. } else { 10. })).child(
@@ -64,17 +66,18 @@ impl Studio {
             )
             .child(self.bucket_picker(cx))
             .child(
-                div().flex_1().min_w_0().child(
+                div().flex_1().min_w(px(filter_width)).child(
                     text_field(&files.query)
                         .aria_label(tr("文件名筛选"))
                         .disabled(busy),
                 ),
             )
             .child(
-                tool(
+                compact_tool(
                     "gridfs-open",
                     if loaded { I::RefreshCw } else { I::Search },
                     if loaded { tr("刷新") } else { tr("查询") },
+                    self.half_width(),
                 )
                 .disabled(busy)
                 .on_click(cx.listener(|s, _, _, cx| s.load_files(0, cx))),
@@ -107,6 +110,7 @@ impl Studio {
             id
         );
         let date = file.date();
+        let narrow = self.narrow_pane();
         let text = row()
             .w_full()
             .gap_2()
@@ -115,28 +119,32 @@ impl Studio {
             } else {
                 muted()
             }))
-            .child(
+            .child(if narrow {
+                stacked(file.name().to_owned(), date.clone()).text_left()
+            } else {
                 div()
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .child(file.name().to_owned()),
-            )
+                    .child(file.name().to_owned())
+            })
             .child(div().w_24().text_right().child(byte_label(file.size())))
             .when(!compact, |r| {
                 r.child(div().w_16().text_right().child(file.chunks().to_string()))
             })
-            .child(
-                div()
-                    .w(rems(11.))
-                    .text_right()
-                    .text_color(subtext())
-                    .child(date),
-            );
+            .when(!narrow, |r| {
+                r.child(
+                    div()
+                        .w(rems(11.))
+                        .text_right()
+                        .text_color(subtext())
+                        .child(date),
+                )
+            });
         Button::new(SharedString::from(format!("gridfs-revision-{id}")))
             .ghost()
             .small()
-            .h_9()
+            .h(if narrow { STACKED_ROW } else { px(36.) })
             .w_full()
             .px_4()
             .selected(selected_row)
@@ -368,7 +376,9 @@ impl Studio {
                 .when(!compact, |r| {
                     r.child(div().w_16().text_right().child(tr("分块")))
                 })
-                .child(div().w(rems(11.)).text_right().child(tr("上传时间 ↓"))),
+                .when(!self.narrow_pane(), |r| {
+                    r.child(div().w(rems(11.)).text_right().child(tr("上传时间 ↓")))
+                }),
         )
         .child(scroll_body(
             column().children(

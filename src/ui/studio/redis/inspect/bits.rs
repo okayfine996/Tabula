@@ -14,15 +14,38 @@ impl Studio {
         let locked = self.key_locked();
         let busy = self.busy.is_some();
         let end = start.saturating_add(r::BIT_PAGE).min(length);
-        let mut head = table_header().child(cell(95., tr("起始偏移")));
+        let (offset_width, hex_width) = if self.narrow_pane() {
+            (58., 40.)
+        } else {
+            (95., 62.)
+        };
+        let mut head = table_header().child(cell(
+            offset_width,
+            if self.narrow_pane() {
+                tr("偏移")
+            } else {
+                tr("起始偏移")
+            },
+        ));
         for i in 0..8 {
             head = head.child(cell(0., format!("+{i}")).text_center());
         }
-        let head = head.child(cell(62., tr("十六进制")).text_right());
+        let head = head.child(
+            cell(
+                hex_width,
+                if self.narrow_pane() {
+                    "HEX"
+                } else {
+                    tr("十六进制")
+                },
+            )
+            .text_right(),
+        );
         let mut rows = column();
         for (index, &byte) in data.iter().enumerate() {
             let offset = start.saturating_add((index as u64).saturating_mul(8));
-            let mut row = table_row().child(cell(95., offset.to_string()).text_color(muted()));
+            let mut row =
+                table_row().child(cell(offset_width, offset.to_string()).text_color(muted()));
             for i in 0..8 {
                 let bit = byte & (0x80 >> i) != 0;
                 let pos = offset.saturating_add(i);
@@ -56,7 +79,7 @@ impl Studio {
             }
             rows = rows.child(
                 row.child(
-                    cell(62., format!("{byte:02X}"))
+                    cell(hex_width, format!("{byte:02X}"))
                         .text_right()
                         .text_color(muted()),
                 ),

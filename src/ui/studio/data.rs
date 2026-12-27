@@ -1,7 +1,7 @@
 use dbtools::{Sample, Source, charts::Origin};
 
 use super::*;
-use crate::i18n::{by_locale, tf, tr};
+use crate::i18n::{by_locale, rows_text, tr};
 
 #[derive(Clone, Default)]
 pub(super) struct Picker {
@@ -144,8 +144,8 @@ impl Picker {
             .child(choice(
                 "sample-size",
                 114.,
-                tf!("{limit} 行", "{limit} rows"),
-                limits.iter().map(|n| tf!("{n} 行", "{n} rows")).collect(),
+                rows_text(limit),
+                limits.iter().map(rows_text).collect(),
                 cx,
                 move |s, i, _, cx| {
                     let mut picker = picker.clone();

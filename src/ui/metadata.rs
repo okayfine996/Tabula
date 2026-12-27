@@ -39,10 +39,14 @@ impl Workspace {
                     }
                     completion_provider.cache_schema(&value);
                     *schema.lock() = Some(value);
-                    *notice.lock() = tf!(
-                        "已读取 {table_label} 的表结构",
-                        "Structure of {table_label} loaded"
-                    )
+                    // A message that appeared in the meantime is newer.
+                    let mut notice = notice.lock();
+                    if notice.as_str() == tr("正在读取表结构…") {
+                        *notice = tf!(
+                            "已读取 {table_label} 的表结构",
+                            "Structure of {table_label} loaded"
+                        );
+                    }
                 }
                 Ok(Err(e)) | Err(e) => {
                     if latest_revision.load(Ordering::Relaxed) != request_revision {

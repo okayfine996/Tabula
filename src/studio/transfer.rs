@@ -364,19 +364,26 @@ fn key(row: &[DbValue], columns: &[String], table: &TableSchema) -> Result<Vec<S
     Ok(out)
 }
 
+/// The most fields that a row of the preview spells out.
+const MAX_LABEL_FIELDS: usize = 6;
+
 fn sample_label(
     names: &[String],
     values: &[DbValue],
     wanted: impl Fn(usize, &str) -> bool,
 ) -> String {
-    names
+    let mut shown = names
         .iter()
         .enumerate()
         .filter(|(i, c)| wanted(*i, c))
-        .take(4)
         .map(|(i, c)| format!("{c}={}", short_value(&values[i])))
-        .collect::<Vec<_>>()
-        .join("  ·  ")
+        .collect::<Vec<_>>();
+    let hidden = shown.len().saturating_sub(MAX_LABEL_FIELDS);
+    if hidden > 0 {
+        shown.truncate(MAX_LABEL_FIELDS);
+        shown.push(tf!("另有 {hidden} 个字段", "{hidden} more"));
+    }
+    shown.join(" · ")
 }
 
 pub mod stream;

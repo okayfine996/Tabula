@@ -9,11 +9,13 @@ use crate::{
     i18n::{by_locale, list_separator, tf, tr},
 };
 mod agent_form;
+mod invalid;
 mod odbc_form;
 mod redis_form;
 mod service_form;
 mod ssh_form;
 mod tunnel_form;
+use invalid::{Blame, invalid_entry};
 pub(super) use redis_form::RedisForm;
 pub(super) use service_form::{OracleForm, SnowflakeForm};
 pub(super) use ssh_form::{ConnectionPage, SshForm};
@@ -41,6 +43,16 @@ pub(super) fn watch_form_input(input: &Entity<InputState>, cx: &mut Context<Work
 }
 
 pub(super) fn field(title: &'static str, input: &Entity<InputState>) -> Div {
+    checked_field(title, input, None)
+}
+
+/// A field whose entry can be wrong. It is marked while it is the `invalid` one.
+pub(super) fn checked_field(
+    title: &'static str,
+    input: &Entity<InputState>,
+    invalid: Option<EntityId>,
+) -> Div {
+    let is_invalid = invalid == Some(input.entity_id());
     column()
         .flex_1()
         .gap(px(5.))
@@ -51,8 +63,15 @@ pub(super) fn field(title: &'static str, input: &Entity<InputState>) -> Div {
                 .text_color(subtext())
                 .child(title),
         )
-        .child(Input::new(input).aria_label(title))
+        .child(rejected(Input::new(input).aria_label(title), is_invalid))
 }
+
+/// Fails with the message when the condition does not hold.
+fn require(holds: bool, message: &'static str) -> anyhow::Result<()> {
+    anyhow::ensure!(holds, message);
+    Ok(())
+}
+
 fn value(input: &Entity<InputState>, cx: &App) -> String {
     input.read(cx).value().to_string()
 }
@@ -65,6 +84,9 @@ fn without_parent(mut profile: ConnectionConfig, removed: &ConnectionConfig) -> 
     }
     profile
 }
+
+/// The space between two entries in the list of database types.
+const ENGINE_GAP: f32 = 3.;
 
 impl Workspace {
     pub(super) fn focus_name(&self, w: &mut Window, cx: &mut Context<Self>) {
@@ -150,13 +172,16 @@ impl Workspace {
         let info = self.connection_form_kind.info();
         let uri = if self.form_uri_mode {
             let uri = read(&self.fields.uri);
-            anyhow::ensure!(!uri.is_empty(), tr("请粘贴数据库连接地址"));
+            require(!uri.is_empty(), tr("请粘贴数据库连接地址"))
+                .blame(ConnectionPage::General, &self.fields.uri)?;
             uri
         } else if info.form == FormKind::Dsn {
-            self.odbc_uri(cx)?
+            self.odbc_uri(cx)
+                .blame(ConnectionPage::General, &self.fields.connection_database)?
         } else if info.form == FormKind::File {
             let path = read(&self.fields.connection_path);
-            anyhow::ensure!(!path.is_empty(), tr("请选择 SQLite 文件或输入 :memory:"));
+            require(!path.is_empty(), tr("请选择 SQLite 文件或输入 :memory:"))
+                .blame(ConnectionPage::General, &self.fields.connection_path)?;
             format!("sqlite:{}", path.replace('%', "%25"))
         } else {
             let tls = self.connection_ssl_mode;
@@ -179,11 +204,14 @@ impl Workspace {
             };
             let scheme = info.scheme(encrypted);
             let host = read(&self.fields.connection_host);
-            anyhow::ensure!(!host.is_empty(), tr("请填写主机地址"));
-            anyhow::ensure!(
+            let host_field = &self.fields.connection_host;
+            require(!host.is_empty(), tr("请填写主机地址"))
+                .blame(ConnectionPage::General, host_field)?;
+            require(
                 !host.contains(['/', '@', '?', '#']) && !host.contains(char::is_whitespace),
-                tr("主机地址格式不正确")
-            );
+                tr("主机地址格式不正确"),
+            )
+            .blame(ConnectionPage::General, host_field)?;
             let host = if matches!(
                 host.parse::<std::net::IpAddr>(),
                 Ok(std::net::IpAddr::V6(_))
@@ -194,14 +222,16 @@ impl Workspace {
             };
             let mut url = url::Url::parse(&format!("{scheme}://localhost"))?;
             url.set_host(Some(&host))
-                .context(tr("主机地址格式不正确"))?;
+                .context(tr("主机地址格式不正确"))
+                .blame(ConnectionPage::General, host_field)?;
             let port = read(&self.fields.connection_port);
             if !port.is_empty() && !srv {
                 let port = port
                     .parse::<u16>()
                     .ok()
                     .filter(|p| *p > 0)
-                    .context(tr("端口应为 1 到 65535 之间的整数"))?;
+                    .context(tr("端口应为 1 到 65535 之间的整数"))
+                    .blame(ConnectionPage::General, &self.fields.connection_port)?;
                 url.set_port(Some(port))
                     .map_err(|_| anyhow::anyhow!(tr("端口不可用")))?;
             }
@@ -300,7 +330,7 @@ impl Workspace {
                     }
                 }
             }
-            self.ssh_form.append(&mut url, cx);
+            self.ssh_form.append(&mut url, cx)?;
             url.to_string()
         };
         let mut name = read(&self.fields.connection_name);
@@ -368,7 +398,7 @@ impl Workspace {
                     .connection_password
                     .update(cx, |s, cx| s.set_value(password, w, cx));
             }
-            Err(e) => self.overlay_feedback = Some(e.to_string()),
+            Err(error) => self.reject_connection(&error, w, cx),
         }
         cx.notify();
     }
@@ -376,16 +406,15 @@ impl Workspace {
         self.overlay_feedback = None;
         self.form_connect_on_save = connect;
         match self.connection_input(cx) {
-            Err(error) => self.overlay_feedback = Some(error.to_string()),
+            Err(error) => self.reject_connection(&error, w, cx),
             Ok(ConnectionInput {
                 mut config,
                 password,
                 ssh_secret,
             }) if test => {
                 config.read_only = self.connection_form_read_only;
-                if let Err(err) = self.tunnel_form.apply_to(&mut config, cx) {
-                    self.overlay_feedback = Some(err.to_string());
-                    cx.notify();
+                if let Err(error) = self.tunnel_form.apply_to(&mut config, cx) {
+                    self.reject_connection(&error, w, cx);
                     return;
                 }
                 let saved = self
@@ -656,14 +685,36 @@ impl Workspace {
         let kind = &self.connection_form_kind;
         let info = kind.info();
         let uri = self.form_uri_mode;
+        let invalid = self.field_to_mark();
         let sqlite = info.form == FormKind::File;
+        let height = (h - if self.overlay_feedback.is_some() {
+            226.
+        } else {
+            164.
+        })
+        .clamp(
+            332.,
+            if matches!(
+                info.form,
+                FormKind::Redis | FormKind::Oracle | FormKind::Snowflake
+            ) && !uri
+            {
+                570.
+            } else {
+                438.
+            },
+        );
+        // The list does not scroll, so its rows give way until the URI entry below them fits.
+        // Besides the rows there are the padding, the caption and the rule.
+        let entries = (engine::ALL.len() + 1) as f32;
+        let engine_height = ((height - 72.) / entries - ENGINE_GAP).clamp(22., 35.);
         let engines = column()
             .w(px(172.))
             .flex_shrink_0()
             .h_full()
             .bg(panel())
             .p_3()
-            .gap_1()
+            .gap(px(ENGINE_GAP))
             .border_r_1()
             .border_color(line())
             .child(
@@ -679,7 +730,7 @@ impl Workspace {
                 choice_chip(format!("engine-{name}"), !uri && kind == engine)
                     .test_support()
                     .aria_label(name)
-                    .h(px(if h < 645. { 30. } else { 35. }))
+                    .h(px(engine_height))
                     .gap_2()
                     .child(engine_icon(engine))
                     .child(name)
@@ -700,7 +751,7 @@ impl Workspace {
             .when(!edit, |e| {
                 e.child(rule().my_2()).child(
                     choice_chip("use-uri", uri)
-                        .h(px(if h < 645. { 30. } else { 35. }))
+                        .h(px(engine_height))
                         .gap_2()
                         .child(glyph(I::Link, 16.))
                         .child(tr("连接 URI"))
@@ -732,10 +783,14 @@ impl Workspace {
                 "Supports {names}. A URI with SSH and TLS options can be saved directly."
             );
             form = form
-                .child(row().child(field(tr("数据库连接地址"), &self.fields.uri)))
+                .child(row().child(checked_field(
+                    tr("数据库连接地址"),
+                    &self.fields.uri,
+                    invalid,
+                )))
                 .child(div().text_size(px(12.)).text_color(muted()).child(help))
                 .child(
-                    row().child(
+                    tool_row().child(
                         tool("parse-uri", I::ListFilter, tr("解析到表单"))
                             .on_click(cx.listener(|s, _, w, cx| s.parse_uri(w, cx))),
                     ),
@@ -748,7 +803,11 @@ impl Workspace {
                     row()
                         .items_end()
                         .gap_2()
-                        .child(field(tr("数据库文件"), &self.fields.connection_path))
+                        .child(checked_field(
+                            tr("数据库文件"),
+                            &self.fields.connection_path,
+                            invalid,
+                        ))
                         .child(
                             tool("sqlite-picker", I::FolderOpen, tr("浏览"))
                                 .h(px(32.))
@@ -781,19 +840,20 @@ impl Workspace {
                 .child(
                     row()
                         .gap_3()
-                        .child(field(
+                        .child(checked_field(
                             match self.redis_form.as_ref().map(|f| f.mode) {
                                 Some(2) => tr("Sentinel 主机"),
                                 Some(1) => tr("集群入口"),
                                 _ => tr("主机"),
                             },
                             &self.fields.connection_host,
+                            invalid,
                         ))
-                        .child(
-                            div()
-                                .w(px(115.))
-                                .child(field(tr("端口"), &self.fields.connection_port)),
-                        ),
+                        .child(div().w(px(115.)).child(checked_field(
+                            tr("端口"),
+                            &self.fields.connection_port,
+                            invalid,
+                        ))),
                 )
                 .child(
                     row()
@@ -875,36 +935,19 @@ impl Workspace {
         if tabs {
             form = match self.connection_page {
                 ConnectionPage::General => form,
-                ConnectionPage::Ssh => self.ssh_form.fields(edit, cx),
+                ConnectionPage::Ssh => self.ssh_form.fields(edit, invalid, cx),
                 ConnectionPage::Tls => self.tls_fields(cx),
                 ConnectionPage::Agent => self.agent_fields(cx),
-                ConnectionPage::Tunnel => self.tunnel_form.tunnel_fields(cx),
+                ConnectionPage::Tunnel => self.tunnel_form.tunnel_fields(invalid, cx),
                 ConnectionPage::Advanced => {
                     let typed = uri
                         .then(|| self.fields.uri.read(cx).value().to_string())
                         .and_then(|text| ConnectionConfig::from_uri("", text.trim()).ok());
                     let form_kind = typed.map_or_else(|| kind.clone(), |config| config.kind);
-                    self.tunnel_form.advanced_fields(&form_kind, cx)
+                    self.tunnel_form.advanced_fields(&form_kind, invalid, cx)
                 }
             };
         }
-        let height = (h - if self.overlay_feedback.is_some() {
-            226.
-        } else {
-            164.
-        })
-        .clamp(
-            332.,
-            if matches!(
-                info.form,
-                FormKind::Redis | FormKind::Oracle | FormKind::Snowflake
-            ) && !uri
-            {
-                570.
-            } else {
-                438.
-            },
-        );
         column()
             .w(px(708.))
             .child(self.modal_header(
@@ -932,20 +975,19 @@ impl Workspace {
                     ),
             )
             .when_some(self.overlay_feedback.clone(), |dialog, msg| {
+                let text = if msg.starts_with(tr("连接成功")) {
+                    remark(I::CircleCheck, good(), msg)
+                } else {
+                    failure_text(msg)
+                };
                 dialog.child(
                     div()
                         .bg(panel())
+                        .border_t_1()
+                        .border_color(line())
                         .px_5()
                         .py_2()
-                        .text_size(px(12.))
-                        .text_color(if msg.starts_with(tr("连接成功")) {
-                            good()
-                        } else {
-                            danger()
-                        })
-                        .max_h(px(62.))
-                        .child(msg)
-                        .overflow_y_scrollbar(),
+                        .child(div().max_h(px(54.)).overflow_y_scrollbar().child(text)),
                 )
             })
             .child(
@@ -1045,7 +1087,7 @@ impl Workspace {
             "{}  ·  {}  ·  {}",
             cfg.kind.info().name,
             cfg.host.as_deref().unwrap_or_default(),
-            database_name(cfg)
+            database_title(cfg)
         );
         column()
             .w(px(470.))

@@ -56,11 +56,16 @@ impl Objects for Catalog {
         let schema = schema_or(db, "current_schema()");
         Some(match kind {
             Kind::Trigger => format!(
-                "SELECT t.tgname::text, c.relname::text, n.nspname::text, '', t.tgenabled::text, \
+                "SELECT t.tgname::text, c.relname::text, n.nspname::text, '', CASE t.tgenabled \
+                 WHEN 'O' THEN '{}' WHEN 'D' THEN '{}' WHEN 'R' THEN '{}' WHEN 'A' THEN '{}' END, \
                  pg_catalog.pg_get_triggerdef(t.oid,true)
             FROM pg_catalog.pg_trigger t JOIN pg_catalog.pg_class c ON c.oid=t.tgrelid
             JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
-            WHERE NOT t.tgisinternal AND n.nspname={schema} ORDER BY 2,1"
+            WHERE NOT t.tgisinternal AND n.nspname={schema} ORDER BY 2,1",
+                tr("已启用"),
+                tr("已停用"),
+                tr("仅在复制时触发"),
+                tr("始终触发"),
             ),
             Kind::Index => format!(
                 "SELECT indexname::text,tablename::text,schemaname::text,'','',indexdef FROM \

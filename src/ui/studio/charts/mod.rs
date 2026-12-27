@@ -4,7 +4,6 @@ use dbtools::{
     charts::{Bucket, Graph, Kind, Metric, Order, Origin, Spec, board::Board, scene::MATRIX_ROWS},
     library::{Library, Snapshot},
 };
-use gpui_kit::component::checkbox::Checkbox;
 
 use super::*;
 use crate::i18n::{by_locale, tr};
@@ -220,6 +219,12 @@ impl Studio {
     pub(super) fn charts_body(&self, compact: bool, height: f32, cx: &Context<Self>) -> Div {
         let c = &self.charts;
         let busy = self.busy.is_some();
+        let narrow = self.narrow_pane();
+        let refresh = || {
+            icon_btn("chart-refresh", I::RefreshCw, tr("重读"))
+                .disabled(busy)
+                .on_click(cx.listener(|s, _, _, cx| s.load_chart(cx)))
+        };
         let controls = c
             .picker
             .controls(self, compact, compact, cx, |s, pick, cx| {
@@ -228,22 +233,20 @@ impl Studio {
             })
             .child(self.chart_query_button(compact, cx))
             .child(div().flex_1())
+            // The formula and the table continue on a second line.
+            .when(narrow, |bar| {
+                bar.h_auto().py_2().flex_wrap().child(refresh())
+            })
             .child(self.formula_button(compact, cx))
             .child(
-                Checkbox::new("chart-data")
-                    .small()
-                    .label(tr("汇总表"))
-                    .checked(c.data_only)
-                    .on_change(cx.listener(|s, checked, _, cx| {
-                        s.charts.data_only = *checked;
+                switch("chart-data", tr("汇总表"), c.data_only).on_click(cx.listener(
+                    |s, _, _, cx| {
+                        s.charts.data_only = !s.charts.data_only;
                         cx.notify()
-                    })),
+                    },
+                )),
             )
-            .child(
-                tool("chart-refresh", I::RefreshCw, tr("重读"))
-                    .disabled(busy)
-                    .on_click(cx.listener(|s, _, _, cx| s.load_chart(cx))),
-            );
+            .when(!narrow, |bar| bar.child(refresh()));
         let mut root = column()
             .flex_1()
             .overflow_hidden()
@@ -277,8 +280,18 @@ impl Studio {
                 0.
             };
             // English pickers continue on a second line of both rows when the page is narrow.
-            let wrapped = if compact { by_locale(0., 76.) } else { 0. };
-            let plot_height = (height - 308. - extra - wrapped).clamp(170. - extra, 378.);
+            // In a narrow pane they do so in every language, and so does the first toolbar.
+            let wrapped = if narrow {
+                114.
+            } else if compact {
+                by_locale(0., 76.)
+            } else {
+                0.
+            };
+            let room = height - 308. - extra - wrapped;
+            // The table below shows at least its header and one row, or the plot takes the space.
+            let tallest = if room < 378. + 58. { room } else { 378. };
+            let plot_height = tallest.max(170. - extra);
             // A heatmap prints a value in every row, so its rows stay taller than the text. The
             // page scrolls instead.
             let plot_height = if g.spec.kind == Kind::Matrix {
@@ -319,14 +332,16 @@ impl Studio {
         } else {
             footer()
                 .child(Output::Editor.menu(self, cx))
-                .child(div().flex_1())
-                .child(caption(if c.edited {
-                    tr("调整后请更新图表")
-                } else if g.live() {
-                    tr("图表会从数据库刷新")
-                } else {
-                    tr("当前结果保存为快照")
-                }))
+                .child(
+                    footer_note(if c.edited {
+                        tr("调整后请更新图表")
+                    } else if g.live() {
+                        tr("图表会从数据库刷新")
+                    } else {
+                        tr("当前结果保存为快照")
+                    })
+                    .text_right(),
+                )
                 .child(
                     action_btn("add-chart", I::Plus, tr("加入看板"))
                         .disabled(busy || c.edited || c.formula.is_some())

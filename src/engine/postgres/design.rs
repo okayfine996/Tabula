@@ -16,8 +16,9 @@ use crate::{
     },
     engine::{
         ColumnDifference, ColumnTarget, DesignRules, DropIndex, ForeignKeyActions, ForeignKeyRules,
-        Identity, Stored, TableDesign, Wanted,
+        Identity, Stored, TableDesign, TableOption, Wanted,
     },
+    i18n::tr,
 };
 
 pub(super) struct Design;
@@ -29,6 +30,8 @@ static RULES: DesignRules = DesignRules {
     )),
     default_first: false,
     inline_comments: false,
+    new_table_options: &[TableOption::Comment],
+    table_options: &[TableOption::Comment],
     time_defaults: &[],
     add_column: "ADD COLUMN",
     drop_foreign_key: "DROP CONSTRAINT",
@@ -124,6 +127,26 @@ impl TableDesign for Design {
             }
             None => format!("COMMENT ON TABLE {table} IS {text};"),
         })
+    }
+
+    fn copies_keys(&self) -> bool {
+        true
+    }
+
+    /// `AS SELECT` would keep only the names and types of the columns.
+    fn duplicate(&self, source: &str, target: &str, with_data: bool) -> String {
+        if !with_data {
+            return format!("CREATE TABLE {target} (LIKE {source} INCLUDING ALL);");
+        }
+        // A generated column takes no value, so the copy stores what the source has.
+        format!(
+            "-- {}\nCREATE TABLE {target} (LIKE {source} INCLUDING ALL EXCLUDING \
+             GENERATED);\nINSERT INTO {target} OVERRIDING SYSTEM VALUE SELECT * FROM {source};",
+            tr(
+                "计算字段在副本中保存为普通值；标识（IDENTITY）字段会从头计数，\
+                 写入新行前请先调整。"
+            )
+        )
     }
 
     fn model_identity(&self, _data_type: &str, _primary: bool) -> Option<&'static str> {

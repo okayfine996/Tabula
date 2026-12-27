@@ -223,7 +223,7 @@ impl Studio {
         } else {
             171.
         };
-        let fit = (((width - padding).max(692.) - 66.) / layout.width)
+        let fit = (((width - padding).max(500.) - 66.) / layout.width)
             .min(((height - 268.).max(86.)) / layout.height)
             .clamp(0.15, 1.25);
         if self.model.initial_scale {
@@ -357,13 +357,13 @@ impl Studio {
     fn diagram_header(&self, compact: bool, fit: f32, cx: &Context<Self>) -> Div {
         let m = &self.model;
         let z = m.zoom;
-        let mut header = toolbar()
+        let header = wrapping_toolbar()
             .gap_1()
             .px_2()
-            .child(self.model_table_choice(if compact { 126. } else { 168. }, cx))
+            .child(self.model_table_choice(if compact { by_locale(126., 112.) } else { 160. }, cx))
             .child(choice(
                 "diagram-level",
-                92.,
+                by_locale(92., 110.),
                 m.doc.level.label(),
                 names(&Level::ALL, Level::label),
                 cx,
@@ -431,14 +431,21 @@ impl Studio {
             )
             .child(
                 (if compact {
-                    icon_btn("edit-entity", I::Pencil, tr("编辑字段"))
+                    icon_btn(
+                        "edit-entity",
+                        I::Pencil,
+                        by_locale(tr("编辑字段"), "Edit column"),
+                    )
                 } else {
                     tool("edit-entity", I::Pencil, tr("编辑"))
                 })
                 .disabled(m.doc.entities.is_empty())
                 .on_click(cx.listener(|s, _, _, cx| s.model_stage(Stage::Fields, cx))),
             )
-            .child(div().flex_1())
+            .child(div().flex_1());
+        // One group, so that it moves to the next line together.
+        let view = row()
+            .gap_1()
             .child(
                 Button::new("toggle-model-grid")
                     .ghost()
@@ -471,27 +478,28 @@ impl Studio {
                 )),
             );
         let zooms = [0.5, 0.68, 0.86, 1., 1.15, 1.35, 1.6];
-        header = header.child(choice(
-            "zoom-model",
-            84.,
-            format!("{:.0}%", z * 100.),
-            std::iter::once(tr("适应画布").to_string())
-                .chain(zooms.iter().map(|z| format!("{:.0}%", z * 100.)))
-                .collect(),
-            cx,
-            move |s, n, _, _| {
-                s.model.zoom = n
-                    .checked_sub(1)
-                    .and_then(|i| zooms.get(i).copied())
-                    .unwrap_or(fit);
-                if n == 0 {
-                    s.model.pan.set_offset(point(px(0.), px(0.)))
-                } else {
-                    s.model.center_selected()
-                }
-            },
-        ));
-        header
+        header.child(
+            view.child(choice(
+                "zoom-model",
+                80.,
+                format!("{:.0}%", z * 100.),
+                std::iter::once(tr("适应画布").to_string())
+                    .chain(zooms.iter().map(|z| format!("{:.0}%", z * 100.)))
+                    .collect(),
+                cx,
+                move |s, n, _, _| {
+                    s.model.zoom = n
+                        .checked_sub(1)
+                        .and_then(|i| zooms.get(i).copied())
+                        .unwrap_or(fit);
+                    if n == 0 {
+                        s.model.pan.set_offset(point(px(0.), px(0.)))
+                    } else {
+                        s.model.center_selected()
+                    }
+                },
+            )),
+        )
     }
 
     fn table_card(&self, node: model::Node, cx: &Context<Self>) -> Stateful<Div> {

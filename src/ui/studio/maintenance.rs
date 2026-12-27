@@ -89,10 +89,10 @@ impl Studio {
                     },
                     move |s, (path, bytes), _| {
                         s.message = Some(tf!(
-                            "已{}并校验 · {:.1} KiB · {path}",
-                            "Done and verified: {} · {:.1} KiB · {path}",
+                            "已{}并校验 · {} · {path}",
+                            "Done and verified: {} · {} · {path}",
                             label,
-                            bytes as f64 / 1024.
+                            byte_label(bytes)
                         ))
                     },
                     cx,
@@ -145,7 +145,7 @@ impl Studio {
         });
     }
 
-    fn backup_body(&self, compact: bool, cx: &Context<Self>) -> Div {
+    fn backup_body(&self, cx: &Context<Self>) -> Div {
         use SqlDumpMode::*;
         let busy = self.busy.is_some();
         let active = self.active.driver.editor_transaction().is_open();
@@ -210,7 +210,7 @@ impl Studio {
                         .gap_2()
                         .child(choice(
                             "dump-mode",
-                            if compact { 122. } else { 162. },
+                            by_locale(122., 166.),
                             labels[idx],
                             labels.iter().map(|v| v.to_string()).collect(),
                             cx,
@@ -232,7 +232,7 @@ impl Studio {
                     "文件中的语句会按顺序写入当前数据库。执行中断时，前面的语句可能已经生效。"
                 )))
                 .child(
-                    row().child(
+                    tool_row().child(
                         tool("restore-sql", I::FolderOpen, tr("选择并执行 SQL 文件"))
                             .disabled(busy || active || self.active.config.read_only)
                             .on_click(cx.listener(|s, _, _, cx| s.launch_dump(true, cx))),
@@ -278,7 +278,7 @@ impl Studio {
         let root = column().flex_1().overflow_hidden().child(header);
         match view {
             View::Checks => (),
-            View::Backup => return root.child(self.backup_body(compact, cx)),
+            View::Backup => return root.child(self.backup_body(cx)),
             View::Server => return root.child(self.server_backup_body(compact, w, cx)),
         }
         let ops = Operation::available(self.kind());
@@ -286,7 +286,7 @@ impl Studio {
         let tbl = self.maintenance.table.clone().unwrap_or_default();
         let mut controls = toolbar().child(choice(
             "maintenance-task",
-            175.,
+            by_locale(175., 240.),
             active.title(),
             ops.iter().map(|x| x.title().to_owned()).collect(),
             cx,
