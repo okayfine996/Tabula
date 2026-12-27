@@ -431,7 +431,8 @@ impl Studio {
         match a.action {
             Action::Grant | Action::Revoke | Action::Deny => {
                 let names = self.objects.clone();
-                let mut perms = row().gap_1().flex_wrap();
+                // The box of the first right lines up with the text above it.
+                let mut perms = row().gap_1().flex_wrap().ml_neg_2();
                 for (i, &right) in access::rights(self.kind()).iter().enumerate() {
                     perms = perms.child(
                         switch(("grant-right", i), right, a.rights.contains(right)).on_click(
@@ -456,7 +457,7 @@ impl Studio {
                     .child(perms)
                     .when(a.action == Action::Grant, |c| {
                         c.child(
-                            switch(
+                            leading_switch(
                                 "grant-option",
                                 tr("可转授 (WITH GRANT OPTION)"),
                                 a.grant_option,

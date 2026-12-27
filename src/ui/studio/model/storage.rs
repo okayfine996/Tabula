@@ -193,6 +193,20 @@ impl Studio {
                     cx,
                 )
             }
+            Action::Promote => {
+                let next = if self.model.doc.level == Level::Conceptual {
+                    Level::Logical
+                } else {
+                    Level::Physical
+                };
+                self.revise(
+                    |d| {
+                        d.promote_level(next);
+                        Ok(())
+                    },
+                    cx,
+                );
+            }
             Action::Import => self.pick_model(cx),
             Action::SaveCopy => self.save_model(true, cx),
             Action::AllPdf => {

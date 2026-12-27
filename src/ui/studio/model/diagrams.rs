@@ -477,7 +477,14 @@ impl Studio {
                 )
             })
             .child(separator())
-            .child(caption(info).flex_shrink_0())
+            .child(caption(info).map(|text| {
+                // In a narrow pane, the buttons at the end stay in view.
+                if self.half_width() {
+                    text.min_w_0().truncate()
+                } else {
+                    text.flex_shrink_0()
+                }
+            }))
             .child(div().flex_1())
             .when(
                 !compact && !m.dirty && m.doc.level != Level::Conceptual,
