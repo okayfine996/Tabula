@@ -834,6 +834,9 @@ impl DatabaseDriver for MongoDriver {
                 let options: IndexOptions = index.options.unwrap_or_default();
                 indexes.push(IndexSchema {
                     simple: false,
+                    // A sparse index leaves out the documents without the field.
+                    partial: options.partial_filter_expression.is_some()
+                        || options.sparse == Some(true),
                     name: options.name.unwrap_or_default(),
                     columns: index.keys.keys().cloned().collect(),
                     unique: options.unique.unwrap_or(false),

@@ -301,7 +301,8 @@ async fn live_references_to_other_schemas() -> Result<()> {
     let tables = driver.list_tables("Old Sales").await?;
     assert_eq!(tables, ["it's \"odd\""]);
 
-    let (address, server) = serve(vec![answer(&["ok"])]).await?;
+    let (address, server) =
+        serve(vec![calls(&[("list_tables", json!({}))]), answer(&["ok"])]).await?;
     let setting = Setting {
         access: Access::new(config, password, state, driver.clone()),
         brain: Brain::Service(Service::new(
@@ -334,9 +335,12 @@ async fn live_references_to_other_schemas() -> Result<()> {
         watch(received, |_| true)
     );
     assert_eq!(end, End::Done);
-    assert_eq!(steps.len(), 2);
+    assert_eq!(steps.len(), 3);
     assert!(steps[0].result.contains("\"here\"") && !steps[0].result.contains("\"there\""));
     assert!(steps[1].result.contains("\"there\"") && steps[1].result.contains("\"Old Sales\"."));
+    // The list only covers one schema, and says so without the names of the others.
+    assert!(steps[2].result.contains("架构 \"public\""));
+    assert!(!steps[2].result.contains("Old Sales"));
     let sent = sent(server).await?;
     assert!(last(&sent[0]).contains("\"there\""));
     driver

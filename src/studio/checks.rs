@@ -1244,6 +1244,12 @@ async fn live_read_only_queries_cannot_write() -> Result<()> {
     ensure!(after.rows[0][0].display() == "3", "{after:?}");
     // The session of the editor can still write.
     run("INSERT INTO ro_t VALUES (4)").await?;
+    // Later tests need an empty database.
+    run("DROP TABLE ro_t").await?;
+    if db.kind.is_mysql_family() {
+        run("DROP TABLE ro_big").await?;
+        run("DROP TABLE ro_myisam").await?;
+    }
     Ok(())
 }
 
@@ -1397,6 +1403,11 @@ async fn live_writes_wait_for_a_decision() -> Result<()> {
     }
     let sets = run("SELECT COUNT(*) FROM wr_t WHERE note = 'slow'").await?;
     ensure!(sets[0].rows[0][0].display() == "0");
+    // Later tests need an empty database.
+    run("DROP TABLE wr_t").await?;
+    if !postgres {
+        run("DROP TABLE wr_old").await?;
+    }
     Ok(())
 }
 

@@ -656,6 +656,19 @@ async fn tables(open: &Open, asked: &str) -> Result<String> {
     }
     if text.is_empty() {
         text.push_str(tr("没有符合条件的表或视图"));
+        text.push('\n');
+    }
+    // Without this, a model takes a table of another schema for one that does not exist. If the
+    // schemas cannot be read, the list is still worth having.
+    let schemas = open.driver.list_schemas().await.unwrap_or_default();
+    if schemas.iter().any(|schema| *schema != open.namespace) {
+        text.push_str(&tf!(
+            "（只列出了架构 {} \
+             中的对象。此数据库还有其他架构，其中的表没有列出，需要时用“架构.表”查询）",
+            "(Only objects of the schema {} are listed. This database has other schemas, whose \
+             tables are not listed. Query them as schema.table if you need them.)",
+            quoted(&open.namespace)
+        ));
     }
     Ok(text)
 }
@@ -702,7 +715,7 @@ async fn describe(open: &Open, schema: Option<&str>, tables: &[String]) -> Resul
     Ok(parts.join("\n\n"))
 }
 
-/// Defaults are left out, because they can hold values.
+/// Defaults and the conditions of indexes are left out, because they can hold values.
 fn structure(name: &str, schema: &TableSchema) -> String {
     let mut text = tf!("表 {name}", "Table {name}");
     for column in schema.columns.iter().take(MAX_COLUMNS) {
@@ -759,6 +772,11 @@ fn structure(name: &str, schema: &TableSchema) -> String {
             columns.collect::<Vec<_>>().join(", "),
             if index.unique { tr(" · 唯一") } else { "" }
         ));
+        if index.partial {
+            text.push_str(tr(
+                " · 部分索引，只包含符合条件的行。条件可能含有数据，因此没有列出"
+            ));
+        }
     }
     text
 }

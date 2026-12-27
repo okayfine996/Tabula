@@ -877,7 +877,7 @@ def suite(binary, engine):
     if engine in ("postgres", "mysql", "mariadb"):
         filters.append("live_writes_")
     if engine == "postgres":
-        filters.append("test_should_enforce_live_postgres_row_security")
+        filters.extend(["test_should_enforce_live_postgres_row_security", "live_references_to_other_schemas"])
     if engine in ("redis", "mongodb"):
         filters.extend([f"engine::{engine}::reading::tests::live_", "live_agent_reads_without_sql"])
     if engine == "redis":

@@ -93,6 +93,8 @@ async fn mysql_constraints(
             index_type: kind,
             columns: vec![],
             simple: true,
+            // MySQL and MariaDB have no such indexes.
+            partial: false,
         });
         entry.simple &= r.try_get::<Option<i64>, _>(4)? == Some(1);
         entry.columns.push(col);

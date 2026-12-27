@@ -21,6 +21,9 @@ pub struct IndexSchema {
     /// without expressions, partial predicates, included fields or prefixes.
     #[serde(skip)]
     pub simple: bool,
+    /// Whether a live catalog says that the index leaves out rows that do not match a condition.
+    #[serde(skip)]
+    pub partial: bool,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ForeignKeySchema {

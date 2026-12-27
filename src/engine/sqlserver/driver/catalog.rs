@@ -502,6 +502,7 @@ impl TableInfo {
                     unique: index.unique,
                     index_type: index.kind.clone(),
                     simple: index.is_simple(),
+                    partial: index.filter.is_some(),
                 })
                 .collect(),
             foreign_keys: self.foreign_keys.clone(),

@@ -363,7 +363,7 @@ struct Line<'a> {
 }
 
 /// Asks one question in a new conversation. The user agrees to everything.
-async fn ask_model<'a>(stage: &Stage, service: Service, ask: &'a Ask) -> Result<Line<'a>> {
+async fn ask_model<'a>(stage: &Stage, brain: Brain, ask: &'a Ask) -> Result<Line<'a>> {
     let level = if ask.kind == Subject::Write {
         Level::Write
     } else {
@@ -371,7 +371,7 @@ async fn ask_model<'a>(stage: &Stage, service: Service, ask: &'a Ask) -> Result<
     };
     let setting = Setting {
         access: stage.access(),
-        brain: Brain::Service(service),
+        brain,
         level: Dial::new(level),
         rules: AgentRules::default(),
         preview: false,
@@ -394,11 +394,13 @@ async fn ask_model<'a>(stage: &Stage, service: Service, ask: &'a Ask) -> Result<
     let watch = async {
         while let Some(news) = received.recv().await {
             match news {
+                // What it says between the steps is not the answer.
                 News::Asking(_) => {
-                    // What it says between the steps is not the answer.
                     answer.clear();
                     requests += 1;
                 }
+                // An external agent goes on after a step without another request.
+                News::Thinking => answer.clear(),
                 News::Text(piece) => answer.push_str(&piece),
                 News::Usage(usage) => {
                     input += usage.input.unwrap_or_default();
@@ -457,6 +459,21 @@ async fn ask_model<'a>(stage: &Stage, service: Service, ask: &'a Ask) -> Result<
     })
 }
 
+/// The model service or the external agent that the script names.
+fn brain() -> Result<Brain> {
+    let Ok(address) = env::var("TABULA_TEST_AI_URL") else {
+        return Ok(Brain::External(external::adapter()?));
+    };
+    let model = env::var("TABULA_TEST_AI_MODEL")?;
+    let key = env::var("TABULA_TEST_AI_KEY").ok().map(Zeroizing::new);
+    let service = Service::new(
+        address.as_str().try_into()?,
+        model.as_str().try_into()?,
+        key,
+    )?;
+    Ok(Brain::Service(service))
+}
+
 /// Asks a real model. This costs money, and everything goes to the service that is named.
 #[tokio::test]
 #[ignore = "requires a model, use scripts/ai-questions.py"]
@@ -464,11 +481,6 @@ async fn live_model_answers_the_questions() -> Result<()> {
     let server = env::var("TABULA_TEST_STUDIO_URI")
         .ok()
         .filter(|uri| !uri.is_empty());
-    let (address, model) = (
-        env::var("TABULA_TEST_AI_URL")?,
-        env::var("TABULA_TEST_AI_MODEL")?,
-    );
-    let key = env::var("TABULA_TEST_AI_KEY").ok().map(Zeroizing::new);
     let only = env::var("TABULA_TEST_AI_ONLY").unwrap_or_default();
     let only = only
         .split(',')
@@ -481,12 +493,7 @@ async fn live_model_answers_the_questions() -> Result<()> {
         .iter()
         .filter(|ask| only.is_empty() || only.contains(&&*ask.id))
     {
-        let service = Service::new(
-            address.as_str().try_into()?,
-            model.as_str().try_into()?,
-            key.clone(),
-        )?;
-        let line = ask_model(&stage, service, ask).await?;
+        let line = ask_model(&stage, brain()?, ask).await?;
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)

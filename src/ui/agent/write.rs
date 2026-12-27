@@ -90,8 +90,8 @@ impl Agent {
         let config = self.access.config();
         let proposal = &draft.proposal;
         let environment = match config.environment.trim() {
-            "" => tr("未设置环境"),
-            name => name,
+            "" => tr("未设置环境").into(),
+            name => environment_label(name),
         };
         let title = tf!(
             "在“{} · {}”（{environment}）上执行这条写入？",

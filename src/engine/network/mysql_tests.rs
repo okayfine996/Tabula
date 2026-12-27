@@ -77,10 +77,11 @@ async fn round_trip(variable: &str) -> Result<()> {
     let database = settings.catalog_namespace();
     anyhow::ensure!(settings.kind.is_mysql_family() && !database.is_empty());
     let driver = Arc::new(NetworkDriver::connect(&settings, secret.as_deref(), None).await?);
+    let mut found = driver.list_tables(database).await?;
+    found.extend(driver.list_views(database).await?);
     anyhow::ensure!(
-        driver.list_tables(database).await?.is_empty()
-            && driver.list_views(database).await?.is_empty(),
-        "use a separate empty test database"
+        found.is_empty(),
+        "use a separate empty test database, not one with {found:?}"
     );
     // Both table names are test fixtures. No DROP or replacement of pre-existing objects.
     driver.execute_sql(r#"
