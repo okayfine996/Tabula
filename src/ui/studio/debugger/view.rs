@@ -20,9 +20,8 @@ impl Studio {
                 )
                 .child(
                     icon_btn("dbg-edit-cancel", I::X, tr("取消")).on_click(cx.listener(
-                        |s, _, _, cx| {
-                            s.debugger.edit = None;
-                            cx.notify()
+                        |s, _, w, cx| {
+                            s.dismiss_debug_step(w, cx);
                         },
                     )),
                 ),
@@ -439,8 +438,9 @@ impl Studio {
                         Button::new(("dbg-var", index))
                             .ghost()
                             .small()
-                            .w_full()
-                            .px_0()
+                            // Room for the focus ring, with the text still in line with the rest.
+                            .mx(px(-4.))
+                            .px_1()
                             .accessibility_label(format!("{} · {shown}", v.name))
                             .toggled(open)
                             .child(
@@ -660,9 +660,8 @@ impl Studio {
                 footer()
                     .child(
                         tool("dbg-edit", I::ArrowLeft, tr("返回设置")).on_click(cx.listener(
-                            |s, _, _, cx| {
-                                s.debugger.confirmation = None;
-                                cx.notify()
+                            |s, _, w, cx| {
+                                s.dismiss_debug_step(w, cx);
                             },
                         )),
                     )

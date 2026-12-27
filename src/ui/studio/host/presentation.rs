@@ -260,9 +260,6 @@ impl Studio {
                         && !s.writing
                     {
                         cancel.cancel();
-                    } else if s.review.is_some() && s.busy.is_none() {
-                        s.review = None;
-                        cx.notify();
                     } else {
                         w.focus(&s.focus, cx);
                     }

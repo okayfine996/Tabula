@@ -374,11 +374,12 @@ impl Studio {
                 section = section.child(
                     row()
                         .gap_2()
+                        // As wide as the name and the type of a column above.
                         .child(readable(
-                            cell(name_width, ix.name.clone()).font_medium(),
+                            cell(name_width + type_width + 8., ix.name.clone()).font_medium(),
                             ("dict-index", ix.name.clone()),
                             &ix.name,
-                            name_width,
+                            name_width + type_width + 8.,
                         ))
                         .child(
                             caption(format!(

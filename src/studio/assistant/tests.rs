@@ -6,7 +6,11 @@ use tokio::{
 };
 
 use super::*;
-use crate::{config::connection::DatabaseKind, studio::checks::named};
+use crate::{
+    config::connection::DatabaseKind,
+    i18n::{Locale, set_current},
+    studio::checks::named,
+};
 
 fn settings(endpoint: &str) -> AppSettings {
     AppSettings {
@@ -170,6 +174,46 @@ fn pinned_custom_prompts_round_trip_without_storing_history() -> Result<()> {
     let saved = lib.load::<Actions>()?.data;
     assert_eq!(saved.names()[0], "新建索引");
     assert_eq!(saved.instruction("新建索引")?, "根据字段类型和查询设计索引");
+    Ok(())
+}
+
+/// The names are stored in `ai-actions.json`, so a change would lose the pins of the user.
+#[test]
+fn test_should_keep_the_stored_names_of_the_built_in_actions() {
+    assert_eq!(
+        BuiltIn::ALL.map(BuiltIn::name),
+        [
+            "自由提问",
+            "审阅 SQL",
+            "解释语句",
+            "优化查询",
+            "排查报错",
+            "转换方言",
+            "格式化",
+            "设计表结构",
+            "补充注释",
+            "生成样例数据",
+        ]
+    );
+}
+
+#[test]
+fn test_should_resolve_every_built_in_action_in_english() -> Result<()> {
+    set_current(Locale::EnUs);
+    let actions = Actions::default();
+    for action in BuiltIn::ALL {
+        let name = action.name();
+        let instruction = actions.instruction(name)?;
+        assert_eq!(instruction, action.instruction());
+        assert!(instruction.is_ascii(), "{name} has no English instruction");
+        assert!(
+            Actions::title(name).is_ascii(),
+            "{name} has no English title"
+        );
+        // A translated title is not an identifier.
+        assert!(actions.instruction(Actions::title(name)).is_err());
+    }
+    set_current(Locale::ZhCn);
     Ok(())
 }
 
