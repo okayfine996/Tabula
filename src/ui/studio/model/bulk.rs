@@ -55,7 +55,7 @@ impl Action {
             Self::Default => tr("设置默认值"),
             Self::Comment => tr("设置注释"),
             Self::Rename => tr("替换名称"),
-            Self::Add => tr("添加字段"),
+            Self::Add => by_locale(tr("添加字段"), "Add column"),
             Self::Remove => tr("移除字段"),
         }
     }
@@ -196,10 +196,7 @@ impl Studio {
         let text = |label: &'static str, state: &Entity<InputState>| {
             field(
                 label,
-                Input::new(state)
-                    .small()
-                    .aria_label(label)
-                    .into_any_element(),
+                text_field(state).aria_label(label).into_any_element(),
             )
         };
         // Without a selected page, the diagram shows every entity.
@@ -210,7 +207,7 @@ impl Studio {
             .collect::<Vec<_>>();
         let scopes = choice(
             "bulk-field-scope",
-            120.,
+            132.,
             bulk.scope.label(),
             names(&choices, Scope::label),
             cx,
@@ -222,7 +219,7 @@ impl Studio {
         );
         let actions = choice(
             "bulk-field-action",
-            120.,
+            by_locale(120., 156.),
             bulk.action.label(),
             names(&Action::ALL, Action::label),
             cx,
@@ -245,7 +242,7 @@ impl Studio {
                     .items_end()
                     .child(field(tr("范围"), scopes).flex_none())
                     .when(!adding, |r| {
-                        r.child(text(tr("字段名"), &bulk.name))
+                        r.child(text(by_locale(tr("字段名"), "Column name"), &bulk.name))
                             .child(text(tr("原类型"), &bulk.data_type))
                     }),
             )

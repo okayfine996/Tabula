@@ -18,10 +18,72 @@ use super::{
 };
 use crate::{
     config::connection::DatabaseKind,
-    db::{quote_identifier, schema::TableSchema},
-    i18n::{tf, tr},
+    db::{
+        quote_identifier,
+        schema::{TableColumn, TableSchema},
+    },
+    i18n::{by_locale, tf, tr},
     local_file::{MIB, read_limited},
 };
+
+/// The most characters of a default that a note shows.
+const MAX_DEFAULT_CHARS: usize = 60;
+
+/// One note for each attribute, besides the type and the comment, that `target` has differently.
+fn changed_attributes(source: &TableColumn, target: &TableColumn) -> Vec<String> {
+    let mut notes = Vec::new();
+    let name = &source.name;
+    if source.primary_key != target.primary_key {
+        notes.push(if source.primary_key {
+            tf!(
+                "字段 {name} 只在源表中是主键",
+                "Column {name} is a primary key only in the source"
+            )
+        } else {
+            tf!(
+                "字段 {name} 只在目标表中是主键",
+                "Column {name} is a primary key only in the target"
+            )
+        });
+    }
+    if source.nullable != target.nullable {
+        notes.push(if source.nullable {
+            tf!(
+                "字段 {name} 只在源表中允许 NULL",
+                "Column {name} allows NULL only in the source"
+            )
+        } else {
+            tf!(
+                "字段 {name} 只在目标表中允许 NULL",
+                "Column {name} allows NULL only in the target"
+            )
+        });
+    }
+    if source.default_value != target.default_value {
+        let text = |column: &TableColumn| match column.default_value.as_deref() {
+            Some(value) if value.chars().count() > MAX_DEFAULT_CHARS => {
+                let start = value.chars().take(MAX_DEFAULT_CHARS).collect::<String>();
+                format!("{start}…")
+            }
+            Some("") => "''".to_owned(),
+            Some(value) => value.to_owned(),
+            None => by_locale(tr("无"), "none").to_owned(),
+        };
+        notes.push(tf!(
+            "字段 {name} 默认值不同 · 源 {} / 目标 {}",
+            "Column {name} has a different default · source {} / target {}",
+            text(source),
+            text(target)
+        ));
+    }
+    if source.extra != target.extra {
+        notes.push(tf!(
+            "字段 {name} 的附加属性不同",
+            "Column {name} has different extra attributes"
+        ));
+    }
+    notes
+}
 
 #[derive(Default)]
 pub struct Report {
@@ -172,17 +234,7 @@ fn table_delta(
                     t.data_type
                 ));
             }
-            if c.primary_key != t.primary_key
-                || c.nullable != t.nullable
-                || c.default_value != t.default_value
-                || c.extra != t.extra
-            {
-                delta.notes.push(tf!(
-                    "字段 {} 的主键、空值规则、默认值或附加属性不同",
-                    "Column {} differs in primary key, null rule, default or extra attributes",
-                    c.name
-                ));
-            }
+            delta.notes.extend(changed_attributes(c, t));
             if c.comment != t.comment {
                 delta.notes.push(tf!(
                     "字段 {} 的注释不同",
@@ -408,6 +460,31 @@ pub fn compare(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn test_should_name_each_attribute_that_differs() {
+        let column = |default: Option<&str>, nullable, primary_key| TableColumn {
+            name: "kind".into(),
+            data_type: "text".into(),
+            nullable,
+            default_value: default.map(Into::into),
+            primary_key,
+            extra: String::new(),
+            comment: None,
+        };
+        let plain = column(None, true, false);
+        assert!(changed_attributes(&plain, &plain).is_empty());
+        let notes = changed_attributes(&column(Some("big"), true, false), &plain);
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("big"));
+        assert_eq!(
+            changed_attributes(&column(Some(""), false, true), &plain).len(),
+            3
+        );
+        let long = "值".repeat(MAX_DEFAULT_CHARS + 1);
+        let notes = changed_attributes(&column(Some(&long), true, false), &plain);
+        assert!(notes[0].contains('…') && !notes[0].contains(&long));
+    }
+
     #[tokio::test]
     async fn compare_labels_and_untrusted_metadata_are_separate_from_sql() -> Result<()> {
         let db = crate::studio::demo().await?;

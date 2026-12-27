@@ -289,6 +289,7 @@ impl Studio {
                 },
             ))
             .child(caption(format!("{}  ·  {}", table.table, table.role.name)).truncate());
+        let narrow = self.narrow_pane();
         let mut content = section().gap_3();
         if let Some(policy) = form.replacing.and_then(|idx| table.policies.get(idx)) {
             content = content
@@ -309,7 +310,7 @@ impl Studio {
                         .child(caption(tr("命令")).w_20())
                         .child(choice(
                             "policy-command",
-                            139.,
+                            if narrow { 130. } else { 139. },
                             form.command.label(),
                             Command::ALL.iter().map(|v| v.label().into()).collect(),
                             cx,
@@ -321,7 +322,7 @@ impl Studio {
                         ))
                         .child(choice(
                             "policy-mode",
-                            158.,
+                            if narrow { 150. } else { 158. },
                             if form.restrictive {
                                 tr("限制 · AND")
                             } else {
@@ -339,35 +340,42 @@ impl Studio {
         } else {
             &form.column
         };
-        content = content.child(
-            row()
-                .gap_2()
-                .child(caption(tr("行条件")).w_20())
-                .child(choice(
-                    "policy-column",
-                    215.,
-                    selected.to_owned(),
-                    columns.clone(),
-                    cx,
-                    move |s, i, _, _| {
-                        if let Some(column) = columns.get(i) {
-                            s.edit_policy(|f| f.column = column.clone());
-                        }
-                    },
-                ))
-                .child(choice(
-                    "policy-test",
-                    169.,
-                    form.test.label(),
-                    Test::ALL.iter().map(|v| v.label().into()).collect(),
-                    cx,
-                    |s, i, _, _| {
-                        if let Some(test) = Test::ALL.get(i) {
-                            s.edit_policy(|f| f.test = *test);
-                        }
-                    },
-                )),
+        let subject = choice(
+            "policy-column",
+            if narrow { 296. } else { 215. },
+            selected.to_owned(),
+            columns.clone(),
+            cx,
+            move |s, i, _, _| {
+                if let Some(column) = columns.get(i) {
+                    s.edit_policy(|f| f.column = column.clone());
+                }
+            },
         );
+        let test = choice(
+            "policy-test",
+            if narrow { 296. } else { 169. },
+            form.test.label(),
+            Test::ALL.iter().map(|v| v.label().into()).collect(),
+            cx,
+            |s, i, _, _| {
+                if let Some(test) = Test::ALL.get(i) {
+                    s.edit_policy(|f| f.test = *test);
+                }
+            },
+        );
+        let condition = row()
+            .gap_2()
+            .child(caption(tr("行条件")).w_20())
+            .child(subject);
+        // Side by side, a narrow pane cuts off the column and the test.
+        content = if narrow {
+            content
+                .child(condition)
+                .child(row().gap_2().child(div().w_20()).child(test))
+        } else {
+            content.child(condition.child(test))
+        };
         if form.test.needs_value() {
             content = content.child(
                 row()
@@ -587,7 +595,7 @@ impl Studio {
                         })),
                 )
             })
-            .child(caption(tf!("{total} 条策略", "{total} policies")))
+            .child(caption(tf!("{total} 条策略", "Policies: {total}")))
             .when(total > 10, |bar| {
                 bar.child(
                     icon_btn("policy-next", I::ChevronRight, tr("下一页"))

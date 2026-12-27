@@ -4,7 +4,7 @@ use dbtools::{
 };
 
 use super::*;
-use crate::i18n::{tf, tr};
+use crate::i18n::{by_locale, count_text, tf, tr};
 
 pub(super) struct Review {
     plan: Arc<Plan>,
@@ -104,7 +104,7 @@ impl Studio {
                     "已分 {} 批写入 {} 行",
                     "Batches written: {} · Rows: {}",
                     p.batches(),
-                    p.rows
+                    count_text(p.rows)
                 )
             },
         );
@@ -202,19 +202,22 @@ impl Studio {
 
     pub(super) fn review_body(&self, r: &Review, compact: bool, cx: &Context<Self>) -> Div {
         let plan = &r.plan;
+        let narrow = self.narrow_pane();
         let blocked = plan.is_empty() || r.finished || self.busy.is_some() || plan.target.read_only;
+        // What can go wrong stays in view while the data is written, and after a failure.
+        let succeeded = r.finished && self.busy.is_none() && self.error.is_none();
         let title = plan.title();
         let mut content = column().flex_1().overflow_hidden().child(
             toolbar()
                 .child(
-                    tool("back-plan", I::ArrowLeft, tr("返回设置"))
+                    compact_tool("back-plan", I::ArrowLeft, tr("返回设置"), narrow)
                         .disabled(self.busy.is_some())
                         .on_click(cx.listener(|s, _, w, cx| {
                             s.back_from_review(w, cx);
                         })),
                 )
                 .child(separator())
-                .child(caption(tr("目标")))
+                .when(!narrow, |bar| bar.child(caption(tr("目标"))))
                 .child(cell(0., title.clone()).font_semibold())
                 .when(plan.target.read_only, |b| {
                     b.child(caption(tr("只读目标")).text_color(warning()))
@@ -235,8 +238,8 @@ impl Studio {
                     tf!(
                         "共 {} 行 · 每批 {} 行 · {} 批",
                         "Rows: {} · {} rows per batch · Batches: {}",
-                        stream.rows,
-                        stream.batch(),
+                        count_text(stream.rows),
+                        count_text(stream.batch()),
                         stream.batches()
                     ),
                 ))
@@ -246,11 +249,13 @@ impl Studio {
                      Each batch is checked again before it is written.",
                     stream.keys()
                 )))
-                .child(
-                    caption(tr("每批独立提交。暂停、失败或退出时已提交的数据会保留，\
-                                关闭后不保存续传位置。"))
-                    .text_color(warning()),
-                )
+                .when(!succeeded, |stats| {
+                    stats.child(
+                        caption(tr("每批独立提交。暂停、失败或退出时已提交的数据会保留，\
+                                    关闭后不保存续传位置。"))
+                        .text_color(warning()),
+                    )
+                })
         } else {
             section().child(heading(I::ListChecks, plan.summary()))
         };
@@ -258,7 +263,7 @@ impl Studio {
             stats = stats
                 .child(caption(tr("新表包含字段类型、主键和非空约束。默认值、\
                                    自增属性、外键、索引和触发器不会复制。")));
-            if !plan.target.db.kind.info().transactional_ddl {
+            if !succeeded && !plan.target.db.kind.info().transactional_ddl {
                 stats = stats.child(
                     caption(tr(
                         "此数据库会单独提交建表操作。如果传输失败，已创建的空表仍会保留。"
@@ -269,9 +274,8 @@ impl Studio {
         }
         if plan.data.is_some() && plan.updates > 0 {
             stats = stats.child(
-                caption(tr(
-                    "原表脱敏将覆盖现有值。用于核对冲突的 SQL 和本地执行日志可能包含原始值。"
-                ))
+                caption(tr("原表脱敏将覆盖现有值，预览不显示原值。用于核对冲突的 \
+                            SQL 和本地执行日志可能包含原始值。"))
                 .text_color(danger()),
             );
         }
@@ -306,14 +310,33 @@ impl Studio {
                     ),
             ));
         } else if plan.is_empty() {
-            content = content.child(blank(
-                I::CircleCheck,
-                tr("没有待执行的变更"),
-                tr("源数据和目标表在所选同步范围内一致。"),
-            ));
+            // Rows that the rules leave alone are not the same as rows that match.
+            let (icon, reason) = if plan.retained > 0 {
+                (
+                    I::Info,
+                    tf!(
+                        "有 {} 行不同，但所选同步规则不处理这些行。可返回设置更改规则。",
+                        "Rows that differ but are left alone by the selected sync rules: {}. Go \
+                         back to the settings to change the rules.",
+                        count_text(plan.retained)
+                    ),
+                )
+            } else if plan.unchanged > 0 {
+                (I::CircleCheck, tr("源数据和目标表一致。").to_owned())
+            } else {
+                (I::Info, tr("源表没有可传输的记录。").to_owned())
+            };
+            content = content.child(blank(icon, tr("没有待执行的变更"), &reason));
         } else {
-            let width = if compact { 112. } else { 164. };
-            let compare = plan.updates > 0 || plan.deletes > 0;
+            let width = if narrow {
+                88.
+            } else if compact {
+                112.
+            } else {
+                164.
+            };
+            // Masking does not show what it replaces.
+            let compare = plan.data.is_none() && (plan.updates > 0 || plan.deletes > 0);
             let value = || {
                 div()
                     .flex_1()
@@ -338,14 +361,24 @@ impl Studio {
                         .when(compare, |row| {
                             row.child(value().text_color(muted()).child(change.before.clone()))
                         })
-                        .child(value().child(change.after.clone())),
+                        // A deleted row has nothing to write, so what it holds takes the space.
+                        .when(!compare || !change.after.is_empty(), |row| {
+                            row.child(value().child(change.after.clone()))
+                        }),
                 );
             }
             content = content
                 .child(
                     table_header()
                         .child(cell(45., tr("操作")))
-                        .child(cell(width, tr("主键 / 行")))
+                        .child(cell(
+                            width,
+                            if narrow {
+                                by_locale(tr("主键 / 行"), "Key / row")
+                            } else {
+                                tr("主键 / 行")
+                            },
+                        ))
                         .when(compare, |row| row.child(cell(0., tr("目标原值"))))
                         .child(cell(0., tr("写入值"))),
                 )
@@ -372,8 +405,8 @@ impl Studio {
             footer()
                 .when(plan.data.is_some() && !r.confirm, |b| {
                     b.child(
-                        tool("plan-data", I::FileDown, tr("导出 JSON")).on_click(cx.listener(
-                            |s, _, _, cx| {
+                        compact_tool("plan-data", I::Braces, tr("导出 JSON"), narrow).on_click(
+                            cx.listener(|s, _, _, cx| {
                                 if let Some(data) =
                                     s.review.as_ref().and_then(|r| r.plan.data.as_ref())
                                 {
@@ -385,13 +418,13 @@ impl Studio {
                                         }
                                     }
                                 }
-                            },
-                        )),
+                            }),
+                        ),
                     )
                 })
                 .when(!r.confirm, |b| {
                     b.child(
-                        tool(
+                        compact_tool(
                             "save-change-sql",
                             I::FileDown,
                             if r.stream.is_some() {
@@ -399,6 +432,7 @@ impl Studio {
                             } else {
                                 tr("保存 SQL")
                             },
+                            narrow,
                         )
                         .disabled(self.busy.is_some() || plan.is_empty())
                         .on_click(cx.listener(|s, _, _, cx| {
@@ -453,7 +487,7 @@ impl Studio {
                     b.child(
                         tool(
                             "close-plan",
-                            I::Check,
+                            if self.error.is_some() { I::X } else { I::Check },
                             if self.error.is_some() {
                                 tr("关闭")
                             } else {

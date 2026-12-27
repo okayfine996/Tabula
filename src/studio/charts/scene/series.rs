@@ -1,10 +1,15 @@
 //! Categorical series in scene coordinates. Never connect across a missing
 //! measurement. Stacked columns have separate positive and negative baselines.
-use super::{Datum, Graph, Hit, Ink, Kind, MATRIX_ROWS, Scale, Scene, WIDTH, extent, short, tick};
+use super::{
+    Datum, Graph, Hit, Ink, Kind, MATRIX_ROWS, Scale, Scene, WIDTH, columns, extent, group_name,
+    label_len, short, tick,
+};
 use crate::i18n::{tf, tr};
 
 const LEFT: f32 = 72.;
 const RIGHT: f32 = WIDTH - 16.;
+/// The mark before a name in the legend and the space around it.
+const LEGEND_MARK: f32 = 26.;
 
 fn stack_bounds(point: &Datum) -> (f64, f64) {
     point
@@ -18,11 +23,36 @@ fn stack_bounds(point: &Datum) -> (f64, f64) {
 
 fn cell_text(n: f64, max: usize) -> String {
     let text = tick(n);
-    if text.len() <= max {
+    if label_len(&text) <= max {
         text
     } else {
         format!("{n:.1e}")
     }
+}
+
+/// Where the names of a legend start if they all fit on one line. Each takes the room of its own
+/// text, so that a long name does not touch the next one, and the rest is shared between them.
+/// Empty if the names need more than a line, which puts them in equal columns instead.
+fn legend_starts(labels: &[String]) -> Vec<f32> {
+    // A small plot scales down more than its text, which then takes more of the scene.
+    const LETTER: f32 = 10.;
+    let widths = labels
+        .iter()
+        .map(|name| LEGEND_MARK + columns(group_name(name)).min(46) as f32 * LETTER)
+        .collect::<Vec<_>>();
+    let spare = RIGHT - LEFT - widths.iter().sum::<f32>();
+    if labels.len() > 5 || spare < 0. {
+        return Vec::new();
+    }
+    let gap = spare / labels.len().max(1) as f32;
+    widths
+        .iter()
+        .scan(LEFT, |next, width| {
+            let start = *next;
+            *next += width + gap;
+            Some(start)
+        })
+        .collect()
 }
 
 impl Scene {
@@ -38,12 +68,16 @@ impl Scene {
     fn series_legend(&mut self, labels: &[String]) -> f32 {
         let cols = labels.len().clamp(1, 5);
         let step = (RIGHT - LEFT) / cols as f32;
-        let limit = ((step - 26.) / 7.) as usize;
+        let limit = ((step - LEGEND_MARK) / 7.) as usize;
+        let fitted = legend_starts(labels);
         for (i, name) in labels.iter().enumerate() {
-            let x = LEFT + (i % cols) as f32 * step;
+            let (x, limit) = match fitted.get(i) {
+                Some(&x) => (x, 46),
+                None => (LEFT + (i % cols) as f32 * step, limit.min(46)),
+            };
             let y = 14. + (i / cols) as f32 * 19.;
             self.line((x, y), (x + 12., y), Ink::Series(i), 5.);
-            self.label((x + 18., y), short(name, limit.min(46)), 12., Ink::Text, 0.);
+            self.label((x + 18., y), short(name, limit), 12., Ink::Text, 0.);
         }
         if labels.len() > 5 { 56. } else { 36. }
     }
@@ -153,9 +187,10 @@ impl Scene {
         };
         self.label((103., 19.), label, 12., Ink::Label, 1.);
         for (i, item) in graph.series.iter().enumerate() {
-            self.label(
+            self.name(
                 (left(i) + width / 2., 19.),
-                short(item, limit),
+                item,
+                (limit, width - 6.),
                 12.,
                 Ink::Text,
                 0.5,
@@ -182,9 +217,10 @@ impl Scene {
         for (ix, p) in graph.points.iter().take(rows).chain(totals).enumerate() {
             let top = 34. + height * ix as f32;
             let total = ix == rows;
-            self.label(
+            self.name(
                 (103., top + height / 2.),
-                short(&p.label, 13),
+                &p.label,
+                (13, 98.),
                 12.,
                 if total { Ink::Series(0) } else { Ink::Text },
                 1.,
@@ -244,5 +280,28 @@ impl Scene {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_should_give_each_legend_name_the_room_of_its_text() {
+        let names = |names: &[&str]| names.iter().map(|&n| n.to_owned()).collect::<Vec<_>>();
+        let starts = legend_starts(&names(&["Completed", "Paid", "Pending"]));
+        assert_eq!(starts.len(), 3);
+        assert_eq!(starts[0], LEFT);
+        assert!(starts[1] - starts[0] > starts[2] - starts[1]);
+        // Equal names stay in equal columns.
+        let even = legend_starts(&names(&["2024", "2025"]));
+        assert_eq!(even[1] - even[0], (RIGHT - LEFT) / 2.);
+        // Too long for one line, or too many.
+        assert!(
+            legend_starts(&names(&["a name that is long enough to fill the line"; 3])).is_empty()
+        );
+        assert!(legend_starts(&names(&["a"; 6])).is_empty());
+        assert!(legend_starts(&[]).is_empty());
     }
 }

@@ -50,14 +50,9 @@ impl Monitor for Server {
             set => set?,
         };
         match topic {
-            Topic::Sessions => Ok(Report::from_set(set, started).lead_with(&[
-                "opid",
-                "op",
-                "ns",
-                "secs_running",
-                "active",
-                "client",
-            ])),
+            Topic::Sessions => Ok(Report::from_set(set, started)
+                .without_own("command", |command| command.contains(r#""$currentOp""#))
+                .lead_with(&["opid", "op", "ns", "secs_running", "active", "client"])),
             Topic::Statements if set.rows.is_empty() => Ok(Report::unavailable(
                 tr(
                     "当前库没有分析记录。可在查询中执行 {\"profile\":1,\"slowms\":100} \

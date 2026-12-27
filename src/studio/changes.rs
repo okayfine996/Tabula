@@ -9,7 +9,7 @@ use anyhow::{Context, Result, ensure};
 use super::{Source, table_identifier};
 use crate::{
     db::{schema::TableSchema, value::DbValue},
-    i18n::{tf, tr},
+    i18n::{count_text, tf, tr},
     import,
 };
 
@@ -18,6 +18,22 @@ pub struct Destination {
     pub db: Source,
     pub label: String,
     pub read_only: bool,
+}
+
+/// The rows that are inserted, updated, deleted, the same and kept, without those that are zero.
+pub(super) fn row_counts(counts: [usize; 5]) -> Vec<String> {
+    let [inserts, updates, deletes, unchanged, retained] = counts;
+    let count = |n: usize, text: fn(String) -> String| (n > 0).then(|| text(count_text(n)));
+    [
+        count(inserts, |n| tf!("新增 {n}", "{n} inserted")),
+        count(updates, |n| tf!("更新 {n}", "{n} updated")),
+        count(deletes, |n| tf!("删除 {n}", "{n} deleted")),
+        count(unchanged, |n| tf!("相同 {n}", "{n} same")),
+        count(retained, |n| tf!("保留 {n}", "{n} kept")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
 }
 
 pub struct Plan {
@@ -70,20 +86,17 @@ impl Plan {
         } else {
             ""
         };
-        let mut s = tf!(
-            "{prefix}新增 {} · 更新 {} · 删除 {}",
-            "{prefix}{} inserted · {} updated · {} deleted",
+        let counts = row_counts([
             self.inserts,
             self.updates,
-            self.deletes
-        );
-        if self.unchanged > 0 {
-            s.push_str(&tf!(" · 相同 {}", " · {} same", self.unchanged));
+            self.deletes,
+            self.unchanged,
+            self.retained,
+        ]);
+        if counts.is_empty() {
+            return format!("{prefix}{}", tr("没有记录"));
         }
-        if self.retained > 0 {
-            s.push_str(&tf!(" · 保留 {}", " · {} kept", self.retained));
-        }
-        s
+        format!("{prefix}{}", counts.join(" · "))
     }
     pub fn is_empty(&self) -> bool {
         self.statements.is_empty() && self.create.is_none()

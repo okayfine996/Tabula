@@ -102,10 +102,10 @@ impl Draft {
     pub fn body_hint(&self, db: &Db) -> Option<&'static str> {
         let own = db.engine().objects().and_then(|o| o.hint(self.kind));
         own.or_else(|| match self.kind {
-            Kind::Trigger => Some(tr("触发器执行的语句，可使用当前方言的行引用")),
+            Kind::Trigger => Some(tr("触发时执行的语句，可以引用变化的那一行")),
             Kind::Function => Some(tr("返回整数的表达式，例如 x * 2")),
             Kind::Procedure => Some(tr("存储过程主体，例如 SELECT 1")),
-            Kind::Event => Some(tr("事件执行语句，可自定义调度表达式与启用状态")),
+            Kind::Event => Some(tr("事件触发时执行的语句")),
             Kind::EnumType => Some(tr(
                 "枚举值列表，使用逗号或换行分隔，例如 active, pending, archived"
             )),

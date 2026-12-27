@@ -519,15 +519,11 @@ impl Studio {
                 )
             }
         }
-        let left = column()
-            .h_full()
-            .w(px(if compact { 174. } else { 213. }))
-            .flex_shrink_0()
-            .border_r_1()
-            .border_color(line())
+        let left = self
+            .list_pane(if compact { 174. } else { 213. })
             .child(self.doc_pager(cx))
-            .child(scroll_body(list));
-        let mut right = column().h_full().flex_1().min_w_0();
+            .child(side_list(list, paper()));
+        let mut right = column().flex_1().min_w_0().min_h_0();
         if d.current().is_some() {
             right = right.child(self.doc_actions(cx));
         }
@@ -545,19 +541,15 @@ impl Studio {
                 tr("请检查筛选条件，或新增文档。"),
             )
         };
-        div()
-            .flex()
-            .flex_1()
-            .min_h_0()
-            .child(left)
-            .child(right.child(body))
+        self.split_panes().child(left).child(right.child(body))
     }
 
     fn doc_profile(&self, cx: &Context<Self>) -> Div {
         let d = &self.documents;
+        let narrow = self.narrow_pane();
         let mut out = column().flex_1().min_h_0().child(
-            toolbar()
-                .child(field(&d.field_filter, tr("筛选字段路径"), 0.))
+            self.page_toolbar()
+                .child(field(&d.field_filter, tr("筛选字段路径"), 0.).min_w(px(110.)))
                 .child(caption(tr("最多取样")))
                 .child(choice(
                     "sample-docs",
@@ -593,10 +585,18 @@ impl Studio {
             }
             let types = field.counts.keys().cloned().collect::<Vec<_>>().join(" · ");
             let ratio = field.present as f32 / p.sample.max(1) as f32;
-            list = list.child(
+            let entry = if narrow {
+                let note = format!("{types} · {}", field.example);
+                table_row()
+                    .h(STACKED_ROW)
+                    .child(stacked(path.clone(), note))
+            } else {
                 table_row()
                     .child(cell(0., path.clone()).font_semibold())
                     .child(cell(126., types))
+            };
+            list = list.child(
+                entry
                     .child(
                         row()
                             .w(px(116.))
@@ -613,16 +613,18 @@ impl Studio {
                             .child(cell(0., format!("{:.0}%", ratio * 100.)).text_xs()),
                     )
                     .child(cell(53., field.nulls.to_string()))
-                    .child(cell(0., field.example.clone()).text_color(muted())),
+                    .when(!narrow, |line| {
+                        line.child(cell(0., field.example.clone()).text_color(muted()))
+                    }),
             )
         }
         out = out.child(
             table_header()
                 .child(cell(0., tr("字段路径")))
-                .child(cell(126., tr("BSON 类型")))
+                .when(!narrow, |head| head.child(cell(126., tr("BSON 类型"))))
                 .child(cell(116., tr("文档覆盖率")))
                 .child(cell(53., tr("含空值")))
-                .child(cell(0., tr("示例"))),
+                .when(!narrow, |head| head.child(cell(0., tr("示例")))),
         );
         out.child(scroll_body(list))
             .child(table_header().child(cell(
@@ -654,12 +656,20 @@ impl Studio {
             return self.edit_document_body(op, cx);
         }
         // The English labels do not fit a narrow page.
-        let tight = compact && by_locale(false, true);
-        let mut bar = toolbar()
+        let tight = self.half_width() || compact && by_locale(false, true);
+        let mut bar = self
+            .page_toolbar()
             .gap_1()
             .child(choice(
                 "doc-collection",
-                if compact { 130. } else { 185. },
+                if self.narrow_pane() {
+                    // The name takes the first line and the views go below it.
+                    340.
+                } else if compact {
+                    130.
+                } else {
+                    185.
+                },
                 if d.name.is_empty() {
                     tr("选择集合").into()
                 } else {
@@ -682,7 +692,7 @@ impl Studio {
                         cx.notify()
                     })),
             )
-            .child(separator());
+            .when(!self.narrow_pane(), |bar| bar.child(separator()));
         for (kind, id, name) in [
             (Mode::Tree, "doc-tree", tr("树形")),
             (Mode::Table, "doc-table", tr("表格")),
@@ -727,15 +737,17 @@ impl Studio {
             )
             .child(div().flex_1())
             .child(
-                action_btn("doc-new", I::Plus, by_locale(tr("文档"), "Document"))
-                    .disabled(
-                        d.name.is_empty()
-                            || self.active.config.read_only
-                            || self.views.contains(&d.name),
-                    )
-                    .on_click(
-                        cx.listener(|s, _, w, cx| s.start_document(Write::Insert, false, w, cx)),
-                    ),
+                if self.half_width() {
+                    icon_btn("doc-new", I::Plus, tr("新建文档")).primary()
+                } else {
+                    action_btn("doc-new", I::Plus, by_locale(tr("文档"), "Document"))
+                }
+                .disabled(
+                    d.name.is_empty()
+                        || self.active.config.read_only
+                        || self.views.contains(&d.name),
+                )
+                .on_click(cx.listener(|s, _, w, cx| s.start_document(Write::Insert, false, w, cx))),
             );
         let mut out = column().size_full().child(bar);
         if d.creating {
@@ -775,19 +787,24 @@ impl Studio {
                 .h(px(45.))
                 .child(field(&d.filter, tr("JSON 筛选条件"), 0.))
                 .child(
-                    tool("doc-shell", I::SquareTerminal, "mongosh…")
-                        .tooltip(tr("在查询编辑器中打开当前筛选的 mongosh 简写"))
-                        .disabled(self.busy.is_some())
-                        .on_click(cx.listener(|s, _, w, cx| {
-                            let d = &s.documents;
-                            match docs::shell_query(&d.name, &value(&d.filter, cx)) {
-                                Ok(text) => s.to_editor(text, false, w, cx),
-                                Err(e) => {
-                                    s.error = Some(error_text(&e));
-                                    cx.notify();
-                                }
+                    compact_tool(
+                        "doc-shell",
+                        I::SquareTerminal,
+                        "mongosh…",
+                        self.narrow_pane(),
+                    )
+                    .tooltip(tr("在查询编辑器中打开当前筛选的 mongosh 简写"))
+                    .disabled(self.busy.is_some())
+                    .on_click(cx.listener(|s, _, w, cx| {
+                        let d = &s.documents;
+                        match docs::shell_query(&d.name, &value(&d.filter, cx)) {
+                            Ok(text) => s.to_editor(text, false, w, cx),
+                            Err(e) => {
+                                s.error = Some(error_text(&e));
+                                cx.notify();
                             }
-                        })),
+                        }
+                    })),
                 )
                 .child(
                     tool("doc-read", I::RefreshCw, tr("应用筛选")).on_click(cx.listener(

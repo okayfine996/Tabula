@@ -584,9 +584,11 @@ impl Studio {
                         .child(tr("想了解这个数据库的什么内容？")),
                 )
                 .child(quick)
-                .child(caption(
-                    tr("每次发送前都可核对内容。对话只保留到断开连接。"),
-                ));
+                .child(
+                    caption(tr("每次发送前都可核对内容。对话只保留到断开连接。"))
+                        .px_4()
+                        .text_center(),
+                );
         }
         let i = self.assistant.turn.min(room.turns.len() - 1);
         let entry = &room.turns[i];
@@ -619,7 +621,11 @@ impl Studio {
                         cx.notify();
                     })),
             )
-            .child(caption(format!("{} / {}", i + 1, turns)))
+            .child(
+                caption(format!("{} / {}", i + 1, turns))
+                    .px_4()
+                    .text_center(),
+            )
             .child(
                 icon_btn("ai-turn-next", I::ChevronRight, tr("下一问"))
                     .disabled(i + 1 >= turns || busy)
@@ -746,7 +752,13 @@ impl Studio {
         let n = self.picker.selection().len();
         let bar = row()
             .gap_1()
-            .h(px(36.))
+            .map(|bar| {
+                if self.narrow_pane() {
+                    bar.min_h(px(36.)).flex_wrap()
+                } else {
+                    bar.h(px(36.))
+                }
+            })
             .flex_shrink_0()
             .child(choice(
                 "ai-options",

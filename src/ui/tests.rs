@@ -17,16 +17,20 @@ use std::{
 
 use anyhow::Context as _;
 use gpui_kit::{
-    AnyWindowHandle, AppContext as _, Bounds, Entity, InputEvent as _, MouseButton, Pixels, Point,
-    Role, ScrollDelta, ScrollEvent, Task, TestAppContext, Window, WindowBounds, WindowOptions,
-    point, px, size,
+    AnyWindowHandle, AppContext as _, Bounds, Entity, Focusable, InputEvent as _, MouseButton,
+    Pixels, Point, Role, ScrollDelta, ScrollEvent, Task, TestAppContext, Window, WindowBounds,
+    WindowOptions, point, px, size,
     test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _},
 };
 use rusqlite::Connection;
 use tempfile::TempDir;
 use tokio::sync::Mutex;
 
-use super::{ShowAbout, ToggleCommandPalette, Workspace, initialize_theme, plugins::PLUGIN_PANEL};
+use super::{
+    ShowAbout, TableChange, ToggleCommandPalette, Workspace, initialize_theme,
+    plugins::PLUGIN_PANEL,
+    studio::{Page, Target},
+};
 use crate::{
     bind_workspace_keys,
     config::{connection::load_connections, dirs::project_dirs, settings::AppSettings},
@@ -37,6 +41,7 @@ use crate::{
     i18n::{Locale, set_current},
     runtime::AppRuntime,
     shortcuts,
+    studio::object::Kind,
     update::Finding,
 };
 
@@ -315,7 +320,17 @@ impl App {
 
     /// Double-clicks the name in a row, replaces it and confirms with Enter.
     fn rename(&self, row: usize, text: &str, cx: &mut TestAppContext) -> anyhow::Result<()> {
-        let cell = format!("cell-0-{row}-{NAME}");
+        self.edit(row, NAME, text, cx)
+    }
+
+    fn edit(
+        &self,
+        row: usize,
+        column: usize,
+        text: &str,
+        cx: &mut TestAppContext,
+    ) -> anyhow::Result<()> {
+        let cell = format!("cell-0-{row}-{column}");
         self.act(cx, |window, cx| window.double_click(cell, cx))?;
         self.act(cx, |window, cx| {
             window.press("secondary-a", cx);
@@ -439,6 +454,31 @@ async fn test_should_run_a_query_and_show_a_failure_only_once(cx: &mut TestAppCo
 }
 
 #[gpui_kit::test]
+async fn test_should_delete_the_record_the_form_shows(cx: &mut TestAppContext) {
+    with_cities(cx, |app, cx| {
+        app.open_table("city", cx)?;
+        app.act(cx, |window, cx| {
+            window.click(format!("cell-0-0-{NAME}"), cx);
+        })?;
+        app.click("toggle-form-view", cx)?;
+        app.click("record-next", cx)?;
+        app.click("record-delete-row", cx)?;
+        // An added record that is taken away again leaves nothing behind.
+        app.click("record-insert-row", cx)?;
+        app.click("record-delete-row", cx)?;
+        app.click("cancel-record", cx)?;
+        app.commit(cx)?;
+        app.wait("the remaining names", cx, {
+            let workspace = app.workspace.clone();
+            move |_, cx| names(workspace.read(cx)) == ["北京", "深圳"]
+        })?;
+        assert_eq!(app.stored()?, ["北京", "深圳"]);
+        Ok(())
+    })
+    .await;
+}
+
+#[gpui_kit::test]
 async fn test_should_edit_a_cell_and_commit_it(cx: &mut TestAppContext) {
     with_cities(cx, |app, cx| {
         app.open_table("city", cx)?;
@@ -450,6 +490,88 @@ async fn test_should_edit_a_cell_and_commit_it(cx: &mut TestAppContext) {
             move |_, cx| names(workspace.read(cx)) == ["北京", "广州", "深圳"]
         })?;
         assert_eq!(app.stored()?, ["北京", "广州", "深圳"]);
+        Ok(())
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn test_should_mark_the_connection_field_that_is_wrong(cx: &mut TestAppContext) {
+    with_cities(cx, |app, cx| {
+        app.click("new-connection", cx)?;
+        app.click("engine-PostgreSQL", cx)?;
+        app.act(cx, |window, cx| {
+            let port = window.find_by_label("端口").bounds().center();
+            click_position(window, port, cx);
+            window.press("secondary-a", cx);
+            window.input("99999", cx);
+        })?;
+        app.click("connect-now", cx)?;
+        let workspace = app.workspace.clone();
+        app.act(cx, |window, cx| {
+            let shown = workspace.read(cx);
+            let port = &shown.fields.connection_port;
+            assert_eq!(shown.field_to_mark(), Some(port.entity_id()));
+            assert!(port.read(cx).focus_handle(cx).is_focused(window));
+            window.press("secondary-a", cx);
+            window.input("5432", cx);
+        })?;
+        let marked = app
+            .workspace
+            .read_with(cx, |workspace, _| workspace.field_to_mark());
+        assert_eq!(marked, None);
+        Ok(())
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn test_should_say_why_a_foreign_key_was_not_added(cx: &mut TestAppContext) {
+    with_cities(cx, |app, cx| {
+        app.click("new-table", cx)?;
+        let workspace = app.workspace.clone();
+        app.act(cx, |_, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.ddl_section = 2;
+                cx.notify();
+            });
+        })?;
+        app.click("add-ddl-fk", cx)?;
+        app.act(cx, |window, cx| {
+            let shown = workspace.read(cx);
+            let name = &shown.ddl_form.fk_name;
+            assert!(shown.overlay_feedback.is_some());
+            assert_eq!(shown.field_to_mark(), Some(name.entity_id()));
+            assert!(name.read(cx).focus_handle(cx).is_focused(window));
+            window.input("fk", cx);
+        })?;
+        let feedback = app
+            .workspace
+            .read_with(cx, |workspace, _| workspace.overlay_feedback.clone());
+        assert_eq!(feedback, None);
+        Ok(())
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn test_should_stay_in_a_cell_whose_text_is_refused(cx: &mut TestAppContext) {
+    with_cities(cx, |app, cx| {
+        app.open_table("city", cx)?;
+        app.edit(0, 0, "abc", cx)?;
+        let workspace = app.workspace.clone();
+        app.act(cx, |window, cx| {
+            let shown = workspace.read(cx);
+            assert!(shown.cell_error.is_some());
+            assert_eq!(shown.editing_cell, Some((0, 0)));
+            let editor = shown.fields.grid_edit.read(cx).focus_handle(cx);
+            assert!(editor.is_focused(window));
+            window.input("7", cx);
+        })?;
+        let error = app
+            .workspace
+            .read_with(cx, |workspace, _| workspace.cell_error.clone());
+        assert_eq!(error, None);
         Ok(())
     })
     .await;
@@ -522,6 +644,76 @@ async fn test_should_stay_on_the_page_after_a_tool_writes_to_the_table(cx: &mut 
 }
 
 #[gpui_kit::test]
+async fn test_should_offer_to_close_a_table_that_is_gone(cx: &mut TestAppContext) {
+    with_cities(cx, |app, cx| {
+        app.open_table("city", cx)?;
+        let workspace = app.workspace.clone();
+        app.act(cx, |_, cx| {
+            workspace.update(cx, |workspace, cx| {
+                *workspace.session.objects.lock() = vec!["town".into()];
+                workspace.results.lock().clear();
+                *workspace.output.lock() = "no such table: city".into();
+                cx.notify();
+            });
+        })?;
+        app.act(cx, |window, _| {
+            assert_eq!(window.find("result-export").disabled(), Some(true));
+        })?;
+        let tabs = workspace.read_with(cx, |workspace, _| workspace.query_tabs.len());
+        app.click("close-missing-table", cx)?;
+        workspace.read_with(cx, |workspace, _| {
+            assert_eq!(workspace.query_tabs.len(), tabs - 1);
+        });
+        Ok(())
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn test_should_ask_for_the_new_name_of_a_table_at_once(cx: &mut TestAppContext) {
+    with_cities(cx, |app, cx| {
+        app.act(cx, |window, cx| {
+            app.workspace.update(cx, |workspace, cx| {
+                let target = Target::rename(Kind::Table, "city".into());
+                workspace.show_tool_target(Page::Objects, None, Some(target), window, cx);
+            });
+        })?;
+        app.wait("the field for the new name", cx, |window, _| {
+            window.try_find("cancel-object").is_some()
+        })?;
+        app.act(cx, |window, cx| window.input("town", cx))?;
+        app.wait("the statement", cx, |window, _| {
+            window
+                .find_all_by_role(Role::TextInput)
+                .iter()
+                .any(|field| field.value() == Some("town"))
+        })
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn test_should_show_the_current_tool_in_the_list(cx: &mut TestAppContext) {
+    with_cities(cx, |app, cx| {
+        app.act(cx, |window, cx| {
+            app.workspace.update(cx, |workspace, cx| {
+                workspace.show_tool(Page::Maintenance, None, window, cx);
+            });
+        })?;
+        app.wait("the last tool in the list", cx, |window, _| {
+            window
+                .try_find("tool-page-Maintenance")
+                .is_some_and(|tool| tool.visible())
+        })?;
+        app.act(cx, |window, _| {
+            let first = window.find("tool-page-Query");
+            assert!(!first.visible(), "the list did not need to scroll");
+        })
+    })
+    .await;
+}
+
+#[gpui_kit::test]
 async fn test_should_move_a_tool_to_its_own_window_and_beside_the_query(cx: &mut TestAppContext) {
     with_cities(cx, |app, cx| {
         app.open_table("city", cx)?;
@@ -537,6 +729,34 @@ async fn test_should_move_a_tool_to_its_own_window_and_beside_the_query(cx: &mut
         assert_eq!(cx.windows().len(), 2);
         app.wait("the main window without the tool", cx, |window, _| {
             window.try_find("studio-modal").is_none()
+        })
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn test_should_keep_the_tools_beside_the_query_in_one_pane(cx: &mut TestAppContext) {
+    with_cities(cx, |app, cx| {
+        app.open_table("city", cx)?;
+        let mut heights = Vec::new();
+        for page in ["tool-page-Dictionary", "tool-page-Search"] {
+            app.click("studio", cx)?;
+            app.click(page, cx)?;
+            app.click("studio-split", cx)?;
+            app.wait("the tool beside the table", cx, |window, _| {
+                window.try_find("studio-modal").is_some()
+                    && window.try_find("refresh-table").is_some()
+            })?;
+            cx.run_until_parked();
+            app.act(cx, |window, _| {
+                heights.push(window.find("studio-modal").bounds().center().y);
+            })?;
+        }
+        app.act(cx, |window, _| {
+            // Only the front tool of a shared pane is drawn.
+            assert_eq!(window.find_all("studio-modal").len(), 1);
+            // The title row of one tool is as high as the tab strip of two.
+            assert_eq!(heights.first(), heights.last());
         })
     })
     .await;
@@ -572,6 +792,86 @@ async fn test_should_export_rows_and_import_them_again(cx: &mut TestAppContext) 
             move |_, cx| names(workspace.read(cx)).len() == 5
         })?;
         assert_eq!(app.stored()?, ["北京", "上海", "深圳", "广州", "成都"]);
+        let notice = app
+            .workspace
+            .read_with(cx, |workspace, _| workspace.notice.lock().clone());
+        assert!(notice.contains("已导入 2 行"), "{notice}");
+        Ok(())
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn test_should_mark_the_file_option_that_is_wrong(cx: &mut TestAppContext) {
+    with_cities(cx, |app, cx| {
+        let file = app.folder.path().join("more.csv");
+        write(&file, "id,name\n4,广州\n")?;
+        app.open_table("city", cx)?;
+        app.click("import-file", cx)?;
+        cx.simulate_path_prompt_response(move |_| Some(vec![file]));
+        app.wait("the file options", cx, |window, _| {
+            window.try_find("file-continue").is_some()
+        })?;
+        let workspace = app.workspace.clone();
+        let skip = workspace.read_with(cx, |workspace, _| workspace.fields.text_skip.clone());
+        app.act(cx, |window, cx| {
+            skip.update(cx, |field, cx| field.set_value("two", window, cx));
+        })?;
+        app.click("file-continue", cx)?;
+        app.act(cx, |window, cx| {
+            assert_eq!(workspace.read(cx).field_to_mark(), Some(skip.entity_id()));
+            assert!(skip.read(cx).focus_handle(cx).is_focused(window));
+            window.press("secondary-a", cx);
+            window.input("0", cx);
+        })?;
+        let mark = workspace.read_with(cx, |workspace, _| workspace.field_to_mark());
+        assert_eq!(mark, None);
+        Ok(())
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn test_should_keep_saying_that_a_table_changed(cx: &mut TestAppContext) {
+    with_cities(cx, |app, cx| {
+        app.open_table("city", cx)?;
+        let workspace = app.workspace.clone();
+        app.act(cx, |window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.finish_table_change("city".into(), TableChange::Alter, window, cx);
+                assert!(names(workspace).is_empty(), "the table loads again");
+            });
+        })?;
+        app.wait("the rows after the change", cx, {
+            let workspace = workspace.clone();
+            move |_, cx| !names(workspace.read(cx)).is_empty()
+        })?;
+        let notice = workspace.read_with(cx, |workspace, _| workspace.notice.lock().clone());
+        assert_eq!(notice, "已更新表结构 · city");
+        Ok(())
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn test_should_keep_saying_how_a_sql_file_ended(cx: &mut TestAppContext) {
+    with_cities(cx, |app, cx| {
+        let file = app.folder.path().join("cities.sql");
+        write(
+            &file,
+            "INSERT INTO city VALUES (4, '广州'); INSERT INTO nowhere VALUES (1);",
+        )?;
+        app.open_table("city", cx)?;
+        let workspace = app.workspace.clone();
+        app.act(cx, |_, cx| {
+            workspace.update(cx, |workspace, cx| workspace.restore_sql_file(file, cx));
+        })?;
+        app.wait("the inserted row", cx, {
+            let workspace = workspace.clone();
+            move |_, cx| names(workspace.read(cx)).len() == 4
+        })?;
+        let notice = workspace.read_with(cx, |workspace, _| workspace.notice.lock().clone());
+        assert!(notice.contains("nowhere"), "{notice}");
         Ok(())
     })
     .await;
@@ -788,7 +1088,25 @@ async fn test_should_explain_a_crash_until_the_user_dismisses_it(cx: &mut TestAp
         })?;
         // The notice slides in, and the click needs its final position.
         cx.executor().advance_clock(Duration::from_secs(1));
+        app.act(cx, |window, cx| {
+            window.dispatch_action(Box::new(ShowAbout), cx)
+        })?;
+        // The notice slides out.
+        cx.executor().advance_clock(Duration::from_secs(1));
+        app.wait("the page replaces the notice", cx, |window, _| {
+            window.try_find("crash-details").is_none()
+        })?;
+        app.act(cx, |window, cx| {
+            app.workspace
+                .update(cx, |s, cx| s.show_crash(name.clone(), window, cx));
+        })?;
+        cx.executor().advance_clock(Duration::from_secs(1));
         app.click("crash-details", cx)?;
+        // The notice slides out.
+        cx.executor().advance_clock(Duration::from_secs(1));
+        app.wait("the notice is gone", cx, |window, _| {
+            window.try_find("crash-details").is_none()
+        })?;
         app.click("crash-dismiss", cx)?;
         app.wait("the report is marked", cx, |_, _| {
             matches!(crate::diagnostics::unseen_crash(), Ok(None))
@@ -900,6 +1218,28 @@ async fn test_should_reveal_and_collapse_find_and_grid_condition_bars(cx: &mut T
         app.wait("find bar opens", cx, |window, _| {
             window.try_find("find-next").is_some_and(|e| e.visible())
         })?;
+        // Enter in the find field walks through the matches and keeps the focus in the field.
+        app.act(cx, |window, cx| {
+            app.workspace.update(cx, |workspace, cx| {
+                let editor = workspace.input.clone().expect("an open editor");
+                editor.update(cx, |state, cx| {
+                    state.set_value("select a, a from a", window, cx);
+                    state.set_selected_range(0..0, cx);
+                });
+                let find = workspace.fields.find.clone();
+                find.update(cx, |state, cx| state.set_value("a", window, cx));
+            });
+        })?;
+        for start in [7, 10, 17] {
+            app.act(cx, |window, cx| window.press("enter", cx))?;
+            app.act(cx, |window, cx| {
+                let workspace = app.workspace.read(cx);
+                let editor = workspace.input.as_ref().expect("an open editor").read(cx);
+                assert_eq!(editor.selected_range(), start..start + 1);
+                let field = workspace.fields.find.read(cx);
+                assert!(field.presentation().focus_handle().is_focused(window));
+            })?;
+        }
         app.click("close-find", cx)?;
         cx.executor().advance_clock(Duration::from_millis(500));
         app.wait("find bar collapses", cx, |window, _| {
@@ -974,6 +1314,11 @@ async fn test_should_keep_several_connections_open_with_their_own_tabs(cx: &mut 
         app.write_query("SELECT id, name FROM city ORDER BY id", cx)?;
         let shop = app.selected_title(cx);
         app.add_archive(cx)?;
+        app.workspace.read_with(cx, |workspace, cx| {
+            for tab in &workspace.query_tabs {
+                assert!(!tab.panel.read(cx).alone_in_group, "{}", tab.title);
+            }
+        });
         app.write_query("SELECT id, name FROM city ORDER BY id", cx)?;
         let archive = app.selected_title(cx);
         let open = app
@@ -1000,6 +1345,54 @@ async fn test_should_keep_several_connections_open_with_their_own_tabs(cx: &mut 
         app.wait_for_front("shop.db", cx)?;
         assert_eq!(app.selected_title(cx), shop);
         assert_eq!(app.names(cx), ["北京", "上海", "深圳"]);
+        Ok(())
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn test_should_close_the_other_tabs_and_open_a_query_again(cx: &mut TestAppContext) {
+    with_cities(cx, |app, cx| {
+        for sql in ["SELECT 1", "SELECT 2", "SELECT 3"] {
+            app.write_query(sql, cx)?;
+        }
+        let open = |cx: &mut TestAppContext| {
+            app.workspace.read_with(cx, |workspace, cx| {
+                let texts = workspace.query_tabs.iter();
+                texts
+                    .map(|tab| tab.state.read(cx).value().to_string())
+                    .collect::<Vec<_>>()
+            })
+        };
+        let before = open(cx).len();
+        app.act(cx, |window, cx| {
+            app.workspace.update(cx, |workspace, cx| {
+                let kept = workspace
+                    .query_tabs
+                    .iter()
+                    .find(|tab| tab.state.read(cx).value() == "SELECT 2")
+                    .map(|tab| tab.state.entity_id());
+                workspace.close_tabs_except(kept, window, cx);
+            })
+        })?;
+        assert!(before > 2);
+        assert_eq!(open(cx), ["SELECT 2"]);
+
+        app.act(cx, |window, cx| {
+            app.workspace
+                .update(cx, |workspace, cx| workspace.reopen_query(window, cx))
+        })?;
+        assert_eq!(open(cx).len(), 2);
+
+        app.act(cx, |window, cx| {
+            app.workspace.update(cx, |workspace, cx| {
+                workspace.close_tabs_except(None, window, cx)
+            })
+        })?;
+        app.workspace.read_with(cx, |workspace, _| {
+            assert_eq!(workspace.query_tabs.len(), 1);
+            assert!(workspace.query_tabs.iter().all(|tab| tab.is_welcome));
+        });
         Ok(())
     })
     .await;

@@ -2,6 +2,8 @@
 //! to the server's line numbers, including blank lines in dollar quotes.
 use std::ops::Range;
 
+use gpui_kit::component::scroll::ScrollbarAxis;
+
 use super::*;
 use crate::{
     db::sql_tools::{SqlStyle, plpgsql_styles},
@@ -167,12 +169,28 @@ impl Code {
             .py_2()
             .overflow_hidden()
             .child(list)
+            .scrollbar(&self.scroll, ScrollbarAxis::Both)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{Code, SqlStyle};
+
+    #[test]
+    fn test_should_not_color_a_declared_variable_as_a_keyword() {
+        let code = Code::new("DECLARE result numeric; text text;\nBEGIN\n  RETURN result;\nEND");
+        let words = |row: usize| {
+            let line = &code.rows[row];
+            line.styles
+                .iter()
+                .map(|(bytes, _)| &line.text[bytes.clone()])
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(words(0), ["DECLARE", "numeric"]);
+        assert_eq!(words(2), ["RETURN"]);
+    }
+
     #[test]
     fn gutter_matches_source_for_indentation_and_multiline_comments() {
         let body = "\nBEGIN\r\n\t/* 语句\n 注释 */ SELECT '🐬';\nEND";

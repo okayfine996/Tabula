@@ -1,7 +1,7 @@
-use gpui_kit::component::input as input_action;
+use gpui_kit::component::{Side, input as input_action};
 
 use super::{pinned::pinned, preferences::colors::Family, *};
-use crate::i18n::{by_locale, tf, tr};
+use crate::i18n::{by_locale, count_text, tf, tr};
 
 const GUTTER: f32 = 46.;
 
@@ -157,6 +157,57 @@ fn column_widths(
     widths
 }
 
+/// Whether a text starts like 2026-12-25. Some databases have no type for dates.
+fn starts_with_date(text: &str) -> bool {
+    text.as_bytes().get(4) == Some(&b'-')
+        && text.as_bytes().get(7) == Some(&b'-')
+        && text
+            .get(..4)
+            .is_some_and(|year| year.parse::<u16>().is_ok())
+}
+
+/// Lets the pinned parts of a grid row light up together with it.
+const ROW_GROUP: &str = "result-row";
+
+fn is_number(family: Family) -> bool {
+    matches!(family, Family::Integer | Family::Decimal)
+}
+
+/// Whether the first values of a column are decimals of one scale, such as `12.50`. The drivers
+/// pass them on as text, because a float would change them.
+fn holds_decimals(result: &QueryResultSet, index: usize) -> bool {
+    let scale = |text: &str| {
+        let (whole, fraction) = text.strip_prefix('-').unwrap_or(text).split_once('.')?;
+        let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+        (digits(whole) && digits(fraction)).then_some(fraction.len())
+    };
+    let mut scales = result
+        .rows
+        .iter()
+        .take(24)
+        .filter_map(|row| row.get(index))
+        .filter(|value| !matches!(value, DbValue::Null))
+        .map(|value| match value {
+            DbValue::Text(text) => scale(text),
+            _ => None,
+        });
+    let first = scales.next().flatten();
+    first.is_some() && scales.all(|scale| scale == first)
+}
+
+/// Whether the cells of a column show numbers, going by its first values or else its type.
+fn holds_numbers(result: &QueryResultSet, index: usize, declared: Option<Family>) -> bool {
+    result
+        .rows
+        .iter()
+        .take(24)
+        .filter_map(|row| row.get(index))
+        .find(|value| !matches!(value, DbValue::Null))
+        .map(|value| Family::of(value, declared))
+        .or(declared)
+        .is_some_and(is_number)
+}
+
 fn header_icon(result: &QueryResultSet, index: usize) -> I {
     let value = result
         .rows
@@ -172,13 +223,8 @@ fn header_icon(result: &QueryResultSet, index: usize) -> I {
         Some(DbValue::Bytes(_)) => I::Binary,
         // Nothing to tell the type from.
         None => I::Columns2,
-        Some(DbValue::Text(v))
-            if v.as_bytes().get(4) == Some(&b'-')
-                && v.as_bytes().get(7) == Some(&b'-')
-                && v.get(..4).is_some_and(|v| v.parse::<u16>().is_ok()) =>
-        {
-            I::CalendarDays
-        }
+        Some(DbValue::Text(text)) if starts_with_date(text) => I::CalendarDays,
+        _ if holds_decimals(result, index) => I::Hash,
         _ => I::Type,
     }
 }
@@ -194,6 +240,33 @@ pub(super) fn value_kind(value: &DbValue) -> &'static str {
         DbValue::Bytes(_) => tr("二进制"),
         DbValue::DateTime(_) => tr("日期时间"),
     }
+}
+
+/// Adds the commands that order the table by `column`, which now has this direction.
+fn sort_items(
+    menu: PopupMenu,
+    owner: &Entity<Workspace>,
+    column: &str,
+    descending: Option<bool>,
+) -> PopupMenu {
+    let to = |down: bool| {
+        let order = vec![(column.to_owned(), down)];
+        move |s: &mut Workspace, _: &mut Window, cx: &mut Context<Workspace>| {
+            s.order_grid(order.clone(), cx)
+        }
+    };
+    menu.check_side(Side::Right)
+        .item(item(owner, tr("升序排列"), I::ArrowUp, to(false)).checked(descending == Some(false)))
+        .item(item(owner, tr("降序排列"), I::ArrowDown, to(true)).checked(descending == Some(true)))
+        .when(descending.is_some(), |menu| {
+            let column = column.to_owned();
+            menu.item(item(owner, tr("取消排序"), I::X, move |s, _, cx| {
+                let mut order = s.order_by.clone();
+                order.retain(|(name, _)| *name != column);
+                s.order_grid(order, cx)
+            }))
+        })
+        .separator()
 }
 
 fn status_color(value: &str) -> Option<Rgba> {
@@ -373,6 +446,7 @@ impl Workspace {
         let focused = self.input.as_ref() == Some(&tab.state);
         let has_selection = focused && self.selected_grid_range.is_some();
         let busy = self.session.export_cancel.is_some();
+        let fill = selected();
         let selected = tab
             .results
             .lock()
@@ -388,23 +462,58 @@ impl Workspace {
         let forms = owner.clone();
         let has_rows = selected.as_ref().is_some_and(|r| !r.rows.is_empty())
             || self.grid_query && !self.staged_row_inserts.is_empty();
-        let picker = icon_btn("result-columns", I::Columns3Cog, tr("设置可见列和列宽"))
+        let exportable = selected.as_ref().is_some_and(|r| !r.columns.is_empty());
+        let hidden_count = selected.as_ref().map_or(0, |result| {
+            let columns = result.columns.iter();
+            columns.filter(|col| hidden.contains(&col.name)).count()
+        });
+        let hint = if hidden_count == 0 {
+            tr("设置可见列和列宽").to_owned()
+        } else {
+            tf!(
+                "已隐藏 {hidden_count} 列 · 设置可见列和列宽",
+                "Hidden columns: {hidden_count} · set the visible columns and widths"
+            )
+        };
+        let view = &tab.presentation;
+        let customized = if focused {
+            !(self.hidden_columns.is_empty()
+                && self.frozen_columns.is_empty()
+                && self.column_widths.is_empty())
+        } else {
+            !(view.hidden.is_empty() && view.frozen.is_empty() && view.widths.is_empty())
+        };
+        let picker = icon_btn("result-columns", I::Columns3Cog, hint)
+            // A missing column is easy to take for missing data.
+            .when(hidden_count > 0, |button| {
+                button.bg(fill).text_color(accent())
+            })
             .dropdown_menu_with_anchor(Anchor::TopRight, move |mut m, _, _| {
                 m = m
                     .max_h(px(335.))
                     .scrollable(true)
-                    .item(item(
-                        &columns_owner,
-                        tr("重置列布局"),
-                        I::RotateCcw,
-                        |s, _, cx| {
+                    .item(
+                        item(&columns_owner, tr("显示全部列"), I::Eye, |s, _, cx| {
                             s.hidden_columns.clear();
-                            s.frozen_columns.clear();
-                            s.column_widths.clear();
-                            s.grid_horizontal_scroll.set_offset(point(px(0.), px(0.)));
                             cx.notify();
-                        },
-                    ))
+                        })
+                        .disabled(hidden_count == 0),
+                    )
+                    .item(
+                        item(
+                            &columns_owner,
+                            tr("重置列布局"),
+                            I::RotateCcw,
+                            |s, _, cx| {
+                                s.hidden_columns.clear();
+                                s.frozen_columns.clear();
+                                s.column_widths.clear();
+                                s.grid_horizontal_scroll.set_offset(point(px(0.), px(0.)));
+                                cx.notify();
+                            },
+                        )
+                        .disabled(!customized),
+                    )
                     .separator();
                 if let Some(result) = &selected {
                     for col in &result.columns {
@@ -433,7 +542,7 @@ impl Workspace {
         } else {
             icon_btn("result-export", I::Download, tr("导出当前结果"))
         })
-        .disabled(busy)
+        .disabled(busy || !exportable)
         .dropdown_menu_with_anchor(Anchor::TopRight, move |mut m, _, _| {
             m = m.max_h(px(398.)).scrollable(true).item(item(
                 &owner,
@@ -549,7 +658,26 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Steps the order of a column: ascending, descending, none.
     fn sort_grid(&mut self, column: &str, multiple: bool, cx: &mut Context<Self>) {
+        let mut order = self.order_by.clone();
+        let previous = order.iter().position(|(name, _)| name == column);
+        if !multiple && (previous.is_none() || order.len() != 1) {
+            order = vec![(column.to_owned(), false)];
+        } else if let Some(i) = previous {
+            if order[i].1 {
+                order.remove(i);
+            } else {
+                order[i].1 = true;
+            }
+        } else {
+            order.push((column.to_owned(), false));
+        }
+        self.order_grid(order, cx);
+    }
+
+    /// Loads the first page of the table in the order of these columns.
+    fn order_grid(&mut self, order: Vec<(String, bool)>, cx: &mut Context<Self>) {
         if !self.grid_query
             || self.session.is_running
             || self.is_importing
@@ -561,18 +689,7 @@ impl Workspace {
             cx.notify();
             return;
         }
-        let previous = self.order_by.iter().position(|(name, _)| name == column);
-        if !multiple && (previous.is_none() || self.order_by.len() != 1) {
-            self.order_by = vec![(column.to_owned(), false)];
-        } else if let Some(i) = previous {
-            if self.order_by[i].1 {
-                self.order_by.remove(i);
-            } else {
-                self.order_by[i].1 = true;
-            }
-        } else {
-            self.order_by.push((column.to_owned(), false));
-        }
+        self.order_by = order;
         self.page_offset = 0;
         self.apply_filter(cx);
     }
@@ -582,8 +699,7 @@ impl Workspace {
         tab: &QueryTab,
         selected: &QueryResultSet,
         index: usize,
-        width: f32,
-        frozen: bool,
+        (width, frozen, numeric): (f32, bool, bool),
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let name = selected.columns[index].name.clone();
@@ -620,6 +736,8 @@ impl Workspace {
             .iter()
             .enumerate()
             .find(|(_, (field, _))| grid && field == &name);
+        let direction = sort.map(|(_, (_, descending))| *descending);
+        let order_name = name.clone();
         let resize = div()
             .id(("resize-column", index))
             .w(px(7.))
@@ -658,6 +776,8 @@ impl Workspace {
             .w(px(width))
             .pl(px(11.))
             .gap_1()
+            // Over the numbers, which end at the right of the column.
+            .when(numeric, |header| header.justify_end())
             .flex_shrink_0()
             .border_r_1()
             .border_b_1()
@@ -667,7 +787,14 @@ impl Workspace {
             .text_size(px(12.))
             .child(glyph(icon, 13.).text_color(if frozen { accent() } else { soft_icon() }))
             // Not on the row, or the menu below would inherit it.
-            .child(div().flex_1().truncate().font_semibold().child(name))
+            .child(
+                div()
+                    .min_w_0()
+                    .when(!numeric, |name| name.flex_1())
+                    .truncate()
+                    .font_semibold()
+                    .child(name),
+            )
             .when_some(sort, |h, (i, (_, desc))| {
                 h.child(
                     glyph(if *desc { I::ArrowDown } else { I::ArrowUp }, 13.).text_color(accent()),
@@ -683,6 +810,7 @@ impl Workspace {
             })
             .child(resize)
             .context_menu(move |m, _, _| {
+                let m = m.when(grid, |m| sort_items(m, &owner, &order_name, direction));
                 let copy_name = copy_name.clone();
                 let pin = pin_name.clone();
                 let hide = hide_name.clone();
@@ -726,8 +854,42 @@ impl Workspace {
             })
     }
 
+    /// The table that the tab shows, if the loaded catalog of its database does not have it.
+    fn missing_table(&self, tab: &QueryTab) -> Option<String> {
+        let (source, table) = tab.object()?;
+        let active = self.session.active.as_ref()?;
+        if self.session.object_catalog_loading || !source.matches(&active.config) {
+            return None;
+        }
+        let objects = self.session.objects.lock();
+        (!objects.is_empty() && !objects.iter().any(|name| name == table)).then(|| table.to_owned())
+    }
+
+    /// Why a tab cannot show its table, if the table is gone, and the way out.
+    pub(super) fn missing_table_note(
+        &self,
+        tab: &QueryTab,
+        cx: &mut Context<Self>,
+    ) -> Option<(String, Button)> {
+        let table = self.missing_table(tab)?;
+        let id = tab.state.entity_id();
+        let reason = tf!(
+            "对象目录里没有“{table}”，它可能已被改名或删除。",
+            "“{table}” is not in the object catalog. It may have been renamed or dropped."
+        );
+        let close = tool("close-missing-table", I::X, tr("关闭标签")).on_click(cx.listener(
+            move |s, _, w, cx| {
+                if let Some(index) = s.tab_index(id) {
+                    s.close_query_tab(index, w, cx);
+                }
+            },
+        ));
+        Some((reason, close))
+    }
+
     fn result_message(
         &self,
+        tab: &QueryTab,
         icon: I,
         color: Rgba,
         title: &str,
@@ -735,13 +897,21 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Div {
         let copy = text.clone();
+        let missing = (color == danger())
+            .then(|| self.missing_table_note(tab, cx))
+            .flatten();
         let failure = (color == danger()
+            && missing.is_none()
             && self
                 .session
                 .active
                 .as_ref()
                 .is_some_and(|a| studio::Page::Assistant.supported(&a.config.kind)))
         .then(|| text.chars().take(2000).collect::<String>());
+        let (reason, close) = missing.unzip();
+        // A condition the server refuses leaves an empty page, so the way back is next to the
+        // reason.
+        let filtered = color == danger() && tab.grid_context.is_some() && self.has_grid_filters(cx);
         column().flex_1().overflow_hidden().child(
             column()
                 .p_4()
@@ -756,6 +926,14 @@ impl Workspace {
                         // Not on the row, or the buttons would inherit it.
                         .child(div().font_semibold().child(title.to_owned()))
                         .child(div().flex_1())
+                        .when(filtered, |r| {
+                            r.child(
+                                tool("clear-failed-filter", I::X, tr("清除筛选")).on_click(
+                                    cx.listener(|s, _, w, cx| s.clear_grid_filters(w, cx)),
+                                ),
+                            )
+                        })
+                        .when_some(close, |r, close| r.child(close))
                         .when_some(failure, |r, failure| {
                             r.child(
                                 tool("explain-failure", I::Sparkles, tr("用 AI 排查…")).on_click(
@@ -782,11 +960,15 @@ impl Workspace {
                             ))
                         }),
                 )
+                .when_some(reason, |body, reason| {
+                    body.child(div().text_size(px(13.)).child(reason))
+                })
                 .when(!text.is_empty(), |body| {
                     body.child(
                         div()
                             .text_size(px(13.))
-                            .font_family(mono_font())
+                            // The words of the server keep their columns. The others are prose.
+                            .when(color == danger(), |text| text.font_family(mono_font()))
                             .text_color(subtext())
                             .child(text),
                     )
@@ -873,11 +1055,14 @@ impl Workspace {
                 row().h_full().flex_1().overflow_hidden().child(tab_bar)
             };
             top = top.child(strip);
+            // Several results and the list of pinned ones leave less room. The tab names go first;
+            // the execution log shows the time too.
+            let crowded = batch.is_some() && !message && !tab.presentation.pins.is_empty();
             if !empty
                 && (!message || batch.is_some())
                 && !running
                 && !pinned
-                && viewport_width > 642.
+                && viewport_width > if crowded { 732. } else { 642. }
                 && let Some((_, time)) = output.rsplit_once(" · ")
                 && time.ends_with(" ms")
             {
@@ -924,6 +1109,7 @@ impl Workspace {
                     (I::CircleCheck, good(), tr("执行完成"))
                 };
                 self.result_message(
+                    tab,
                     icon,
                     color,
                     title,
@@ -948,6 +1134,7 @@ impl Workspace {
         let Some(result) = current else {
             if grid && !output.is_empty() {
                 return body.child(self.result_message(
+                    tab,
                     I::CircleAlert,
                     danger(),
                     tr("无法读取数据"),
@@ -1002,10 +1189,15 @@ impl Workspace {
         };
         if result.columns.is_empty() {
             return body.child(self.result_message(
+                tab,
                 I::CircleCheck,
                 good(),
                 tr("执行成功"),
-                tf!("影响了 {} 行", "Rows affected: {}", result.affected_rows),
+                tf!(
+                    "影响了 {} 行",
+                    "Rows affected: {}",
+                    count_text(result.affected_rows)
+                ),
                 cx,
             ));
         }
@@ -1021,6 +1213,26 @@ impl Workspace {
                     .child(motion::enter_surface(tab_mode_id, grid_el, window, cx)),
             )
         }
+    }
+
+    /// The declared type of every result column that the open table has.
+    fn declared_families(&self, result: &QueryResultSet) -> Vec<Option<Family>> {
+        let schema = self.schema.lock();
+        let Some(schema) = schema.as_ref() else {
+            return Vec::new();
+        };
+        let mapping = schema
+            .columns
+            .iter()
+            .filter_map(|field| {
+                Family::declared(&field.data_type).map(|family| (field.name.as_str(), family))
+            })
+            .collect::<HashMap<_, _>>();
+        result
+            .columns
+            .iter()
+            .map(|column| mapping.get(column.name.as_str()).copied())
+            .collect()
     }
 
     fn result_grid(
@@ -1062,6 +1274,18 @@ impl Workspace {
                 .filter_map(|c| widths.get(&c.name))
                 .sum::<f32>();
         let cell_formatters = self.plugin_formatters.lock().clone();
+        let grid_query = tab.grid_context.is_some()
+            && (focused && self.grid_query
+                || !focused
+                    && self.selected_table.lock().as_deref()
+                        == tab.grid_context.as_ref().map(|g| g.table.as_str()));
+        let declared = if grid_query {
+            self.declared_families(result)
+        } else {
+            (0..result.columns.len())
+                .map(|index| holds_decimals(result, index).then_some(Family::Decimal))
+                .collect()
+        };
         let mut scrolling = Vec::new();
         let mut frozen_headers = Vec::new();
         let mut frozen_width = gutter;
@@ -1074,7 +1298,8 @@ impl Workspace {
             if !frozen && !visible.contains(&index) {
                 continue;
             }
-            let header = self.result_header(tab, result, index, width, frozen, cx);
+            let numeric = holds_numbers(result, index, declared.get(index).copied().flatten());
+            let header = self.result_header(tab, result, index, (width, frozen, numeric), cx);
             if frozen {
                 let left = px(frozen_width);
                 let header = div().absolute().left(left).top_0().child(header);
@@ -1090,7 +1315,7 @@ impl Workspace {
                 col.name.to_ascii_lowercase().as_str(),
                 "status" | "state" | "状态"
             );
-            rendered_columns.push((index, frozen, width, formatter, status));
+            rendered_columns.push((index, frozen, width, formatter, status, numeric));
         }
         let headers = row()
             .relative()
@@ -1119,11 +1344,6 @@ impl Workspace {
                     .text_xs()
                     .child("#"),
             ));
-        let grid_query = tab.grid_context.is_some()
-            && (focused && self.grid_query
-                || !focused
-                    && self.selected_table.lock().as_deref()
-                        == tab.grid_context.as_ref().map(|g| g.table.as_str()));
         let read_only = self.grid_is_read_only();
         let row_data = result.rows.clone();
         let database_row_count = row_data.len();
@@ -1133,29 +1353,8 @@ impl Workspace {
             vec![]
         };
         let count = database_row_count + staged_row_inserts.len();
+        let filtered = self.has_grid_filters(cx);
         let colors = self.settings_snapshot.cell_colors;
-        let declared = if grid_query {
-            self.schema
-                .lock()
-                .as_ref()
-                .map(|schema| {
-                    let mapping = schema
-                        .columns
-                        .iter()
-                        .filter_map(|field| {
-                            Family::declared(&field.data_type).map(|f| (field.name.as_str(), f))
-                        })
-                        .collect::<HashMap<_, _>>();
-                    result
-                        .columns
-                        .iter()
-                        .map(|column| mapping.get(column.name.as_str()).copied())
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
         let mut hints = HashMap::new();
         if !staged_row_inserts.is_empty()
             && let Some(active) = &self.session.active
@@ -1211,6 +1410,7 @@ impl Workspace {
         };
         let editing_cell = if focused { self.editing_cell } else { None };
         let grid_edit_input = self.fields.grid_edit.clone();
+        let edit_rejected = self.cell_error.is_some();
         let scroll_area = view.horizontal.clone();
         let grid_row_height = self.grid_row_height;
         let tab_id = tab.state.entity_id();
@@ -1275,7 +1475,7 @@ impl Workspace {
                     let mut scrollable_cells = Vec::new();
                     let mut frozen_cells = Vec::new();
                     let row_values = row_selection.values();
-                    for (col_index, is_frozen, column_width, formatter, status) in
+                    for (col_index, is_frozen, column_width, formatter, status, among_numbers) in
                         rendered_columns.iter().copied()
                     {
                         let Some(value) = row_values.get(col_index) else {
@@ -1316,7 +1516,7 @@ impl Workspace {
                             None
                         };
                         let family = Family::of(value, declared.get(col_index).copied().flatten());
-                        let numeric = matches!(family, Family::Integer | Family::Decimal);
+                        let numeric = is_number(family);
                         let tag_color = if status { status_color(&label) } else { None };
                         let color = if hint == Some(tr("必填")) {
                             warning()
@@ -1347,7 +1547,14 @@ impl Workspace {
                             .border_r_1()
                             .border_b_1()
                             .border_color(hairline())
-                            .when(is_frozen, |c| c.bg(base).border_color(line()))
+                            .when(is_frozen, |c| {
+                                c.bg(base)
+                                    .border_color(line())
+                                    // It covers the row, and with it the row's own hover.
+                                    .when(cell_color.is_none(), |c| {
+                                        c.group_hover(ROW_GROUP, |c| c.bg(hover()))
+                                    })
+                            })
                             .when_some(cell_color, |c, bg| c.bg(bg))
                             .when(chosen, |c| {
                                 c.border_1().border_color(tone(0x58ab9f, 0x3b978b))
@@ -1359,7 +1566,11 @@ impl Workspace {
                             .text_size(px(13.))
                             .text_color(color)
                             .whitespace_nowrap()
-                            .when(numeric, |c| c.justify_end())
+                            // A missing number stands where the number would.
+                            .when(
+                                numeric || among_numbers && matches!(value, DbValue::Null),
+                                |c| c.justify_end(),
+                            )
                             .when(!is_editing, |c| {
                                 c.when_some(tag_color, |c, color| c.child(dot(color).mr(px(6.))))
                                     .child(
@@ -1449,6 +1660,7 @@ impl Workspace {
                                 c.bg(paper()).child(
                                     Input::new(&grid_edit_input)
                                         .small()
+                                        .map(|input| rejected(input, edit_rejected))
                                         .aria_label(tr("编辑单元格")),
                                 )
                             });
@@ -1463,6 +1675,7 @@ impl Workspace {
                         .w(px(grid_content_width))
                         .relative()
                         .bg(base)
+                        .group(ROW_GROUP)
                         .hover(|s| s.bg(hover()))
                         .child(div().w(px(frozen_width + leading)).flex_shrink_0())
                         .children(scrollable_cells)
@@ -1501,6 +1714,9 @@ impl Workspace {
                             .font_family(mono_font())
                             .bg(if row_selected { selected() } else { panel() })
                             .text_color(if row_selected { accent() } else { muted() })
+                            .when(!row_selected, |number| {
+                                number.group_hover(ROW_GROUP, |number| number.bg(hover()))
+                            })
                             .border_b_1()
                             .border_r_1()
                             .border_color(line())
@@ -1616,17 +1832,24 @@ impl Workspace {
                         .child(glyph(I::Table2, 16.))
                         .child(if tab.grid_context.is_none() {
                             tr("查询返回了 0 行")
-                        } else if self.visual_conditions.is_empty()
-                            && self.fields.filter.read(cx).value().trim().is_empty()
-                            && self.page_offset == 0
-                        {
+                        } else if !filtered && self.page_offset == 0 {
                             tr("此表暂无数据")
                         } else {
                             tr("没有符合条件的记录")
+                        })
+                        .when(tab.grid_context.is_some() && filtered, |r| {
+                            r.child(
+                                tool("show-all-rows", I::X, tr("清除筛选"))
+                                    .text_color(accent())
+                                    .on_click(
+                                        cx.listener(|s, _, w, cx| s.clear_grid_filters(w, cx)),
+                                    ),
+                            )
                         }),
                 )
             })
-            .context_menu(move |m, _, cx| {
+            .context_menu(move |m, window, cx| {
+                let m = tall_menu(m, 0., window);
                 let fk_jump = entity.read(cx).selected_cell.as_ref().and_then(|pick| {
                     let s = entity.read(cx);
                     if !s.grid_query {
@@ -1675,18 +1898,6 @@ impl Workspace {
                     })
                     .item(item(
                         &entity,
-                        tr("记录表单"),
-                        I::PanelTopOpen,
-                        |s, w, cx| s.show_records(false, w, cx),
-                    ))
-                    .item(item(
-                        &entity,
-                        tr("查找与替换"),
-                        I::Replace,
-                        |s, w, cx| s.show_records(true, w, cx),
-                    ))
-                    .item(item(
-                        &entity,
                         tr("展开单元格"),
                         I::Maximize2,
                         |s, w, cx| s.show_cell_detail(0, w, cx),
@@ -1701,25 +1912,38 @@ impl Workspace {
                             }
                         },
                     ))
+                    .item(item(
+                        &entity,
+                        tr("记录表单"),
+                        I::PanelTopOpen,
+                        |s, w, cx| s.show_records(false, w, cx),
+                    ))
+                    .item(item(
+                        &entity,
+                        tr("查找与替换"),
+                        I::Replace,
+                        |s, w, cx| s.show_records(true, w, cx),
+                    ))
                     .when(grid_query && !read_only, |m| {
-                        m.item(item(
-                            &entity,
-                            tr("粘贴到选区"),
-                            I::ClipboardPaste,
-                            |s, w, cx| s.paste_grid(w, cx),
-                        ))
-                        .item(item(
-                            &entity,
-                            tr("复制为新行"),
-                            I::CopyPlus,
-                            |s, w, cx| s.duplicate_grid_row(w, cx),
-                        ))
-                        .item(
-                            item(&entity, tr("标记删除行"), I::Trash, |s, _, cx| {
-                                s.stage_grid_row_delete(cx)
-                            })
-                            .danger(),
-                        )
+                        m.separator()
+                            .item(item(
+                                &entity,
+                                tr("粘贴到选区"),
+                                I::ClipboardPaste,
+                                |s, w, cx| s.paste_grid(w, cx),
+                            ))
+                            .item(item(
+                                &entity,
+                                tr("复制为新行"),
+                                I::CopyPlus,
+                                |s, w, cx| s.duplicate_grid_row(w, cx),
+                            ))
+                            .item(
+                                item(&entity, tr("标记删除行"), I::Trash, |s, _, cx| {
+                                    s.stage_grid_row_delete(cx)
+                                })
+                                .danger(),
+                            )
                     })
             });
         let handle = view.horizontal.clone();
@@ -1844,6 +2068,7 @@ impl Workspace {
             return;
         }
         self.editing_cell = Some((row, col));
+        self.cell_error = None;
         let input = &self.fields.grid_edit;
         let edit = if self.cell_uses_default(cell) {
             "DEFAULT".into()
@@ -2080,10 +2305,54 @@ mod tests {
     use std::sync::Arc;
 
     use super::{
-        GridRange, column_order, for_display, grid_cell_label, inspector::inspector_value,
-        reveal_column,
+        GridRange, column_order, for_display, grid_cell_label, holds_decimals, holds_numbers,
+        inspector::inspector_value, preferences::colors::Family, reveal_column,
     };
     use crate::db::{Column, QueryResultSet, value::DbValue};
+
+    #[test]
+    fn test_should_put_a_header_over_the_numbers_of_its_column() {
+        let result = QueryResultSet {
+            columns: ["price", "name", "note"]
+                .into_iter()
+                .map(|s| Column { name: s.into() })
+                .collect(),
+            rows: Arc::new(vec![
+                vec![DbValue::Null, DbValue::Text("a".into()), DbValue::Null],
+                vec![DbValue::Int(3), DbValue::Text("b".into()), DbValue::Null],
+            ]),
+            affected_rows: 0,
+        };
+        assert!(holds_numbers(&result, 0, None));
+        assert!(!holds_numbers(&result, 1, None));
+        assert!(!holds_numbers(&result, 2, None));
+        assert!(holds_numbers(&result, 2, Some(Family::Decimal)));
+    }
+
+    #[test]
+    fn test_should_tell_decimals_from_other_texts_with_dots() {
+        let column = |values: &[&str]| QueryResultSet {
+            columns: vec![Column { name: "sum".into() }],
+            rows: Arc::new(
+                [vec![DbValue::Null]]
+                    .into_iter()
+                    .chain(values.iter().map(|v| vec![DbValue::Text((*v).into())]))
+                    .collect(),
+            ),
+            affected_rows: 0,
+        };
+        assert!(holds_decimals(&column(&["896.00", "-0.50"]), 0));
+        for texts in [
+            &["1.10", "1.9"][..],
+            &["1.2.3"],
+            &["a.b"],
+            &["12"],
+            &[".5"],
+            &[],
+        ] {
+            assert!(!holds_decimals(&column(texts), 0), "{texts:?}");
+        }
+    }
 
     #[test]
     fn aliases_use_independent_layout_keys_without_changing_export() {

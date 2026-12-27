@@ -17,7 +17,7 @@ use crate::{
     },
     engine::{
         ColumnDifference, ColumnTarget, DesignRules, DropIndex, ForeignKeyActions, ForeignKeyRules,
-        Identity, TableDesign, Wanted,
+        Identity, TableDesign, TableOption, Wanted,
     },
     i18n::tr,
 };
@@ -29,6 +29,18 @@ static RULES: DesignRules = DesignRules {
     identity: Some(Identity::AfterConstraints("AUTO_INCREMENT")),
     default_first: false,
     inline_comments: true,
+    new_table_options: &[
+        TableOption::Comment,
+        TableOption::Engine("InnoDB"),
+        TableOption::Charset("utf8mb4"),
+        TableOption::Collation("utf8mb4_unicode_ci"),
+    ],
+    table_options: &[
+        TableOption::Comment,
+        TableOption::Engine("InnoDB"),
+        TableOption::Charset("utf8mb4"),
+        TableOption::Collation("utf8mb4_unicode_ci"),
+    ],
     time_defaults: &[],
     add_column: "ADD COLUMN",
     drop_foreign_key: "DROP FOREIGN KEY",
@@ -134,6 +146,10 @@ impl TableDesign for Design {
     fn change_options(&self, table: &str, options: &TableOptions) -> Option<String> {
         let clauses = option_clauses(options);
         (!clauses.is_empty()).then(|| format!("ALTER TABLE {table} {};", clauses.join(" ")))
+    }
+
+    fn copies_keys(&self) -> bool {
+        true
     }
 
     fn duplicate(&self, source: &str, target: &str, with_data: bool) -> String {

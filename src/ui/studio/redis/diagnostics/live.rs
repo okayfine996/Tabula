@@ -129,7 +129,11 @@ impl Studio {
         } else if t.nodes == 0 {
             tr("正在连接…").into()
         } else {
-            tf!("监听中 · {} 个主节点", "Monitoring · {} primaries", t.nodes)
+            tf!(
+                "监听中 · {} 个主节点",
+                "Monitoring · primaries: {}",
+                t.nodes
+            )
         };
         toolbar()
             .child(
@@ -141,12 +145,17 @@ impl Studio {
             )
             .child(cell(0., state).font_medium())
             .child(
-                tool("redis-trace-clear", I::Trash, tr("清空列表"))
-                    .disabled(t.rows.is_empty())
-                    .on_click(cx.listener(|s, _, _, cx| {
-                        s.redis.diagnostics.stream.rows.clear();
-                        cx.notify();
-                    })),
+                compact_tool(
+                    "redis-trace-clear",
+                    I::Trash,
+                    tr("清空列表"),
+                    self.narrow_pane(),
+                )
+                .disabled(t.rows.is_empty())
+                .on_click(cx.listener(|s, _, _, cx| {
+                    s.redis.diagnostics.stream.rows.clear();
+                    cx.notify();
+                })),
             )
             .child(
                 action_btn(
@@ -196,21 +205,43 @@ impl Studio {
             };
             out = out.child(blank(I::Activity, title, tip));
         } else {
-            let source = if compact { 147. } else { 215. };
+            let source = if self.narrow_pane() {
+                118.
+            } else if compact {
+                147.
+            } else {
+                215.
+            };
+            let narrow = self.narrow_pane();
             let head = table_header()
-                .child(cell(154., tr("本地时间")))
-                .child(cell(55., tr("主节点")))
-                .child(cell(51., tr("库")))
+                .when(!narrow, |head| {
+                    head.child(cell(154., tr("本地时间")))
+                        .child(cell(55., tr("主节点")))
+                        .child(cell(51., tr("库")))
+                })
                 .child(cell(0., tr("命令")))
                 .child(cell(source, tr("来源")));
             let body = column().children(rows.iter().map(|item| {
-                table_row()
-                    .h_8()
-                    .child(cell(154., item.at.clone()).text_color(muted()))
-                    .child(cell(55., item.primary.to_string()))
-                    .child(cell(51., item.database.to_string()))
-                    .child(cell(0., item.command.clone()).font_medium())
-                    .child(cell(source, item.source.clone()).text_color(subtext()))
+                let row = if narrow {
+                    let facts = format!(
+                        "{} · {} {} · DB {}",
+                        item.at,
+                        tr("主节点"),
+                        item.primary,
+                        item.database
+                    );
+                    table_row()
+                        .h(STACKED_ROW)
+                        .child(stacked(item.command.clone(), facts))
+                } else {
+                    table_row()
+                        .h_8()
+                        .child(cell(154., item.at.clone()).text_color(muted()))
+                        .child(cell(55., item.primary.to_string()))
+                        .child(cell(51., item.database.to_string()))
+                        .child(cell(0., item.command.clone()).font_medium())
+                };
+                row.child(cell(source, item.source.clone()).text_color(subtext()))
             }));
             out = out.child(head).child(scroll_body(body));
         }

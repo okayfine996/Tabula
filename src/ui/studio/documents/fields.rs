@@ -183,7 +183,7 @@ impl Studio {
             .when(!confirm && f.before.is_some(), |r| {
                 r.child(
                     tool("doc-remove-field", I::Trash, tr("移除…"))
-                        .text_color(danger())
+                        .when(!self.document_locked(), |b| b.text_color(danger()))
                         .disabled(self.document_locked())
                         .on_click(cx.listener(|s, _, w, cx| s.preview_field(true, w, cx))),
                 )

@@ -66,7 +66,7 @@ impl Object {
     pub async fn definition(&self, db: &Source) -> Result<String> {
         let code = match self.kind {
             Kind::Table => db.schema(&self.name).await?.ddl,
-            Kind::View => db.driver.describe_view(&db.namespace, &self.name).await?,
+            Kind::View => db.view_definition(&self.name).await?,
             kind => match objects(&db.kind)?.definition(db, self).await? {
                 Some(code) => code,
                 None if matches!(kind, Kind::Schema | Kind::Database) => {

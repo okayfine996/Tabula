@@ -148,6 +148,8 @@ impl Studio {
         let d = &self.debugger;
         let busy = self.busy.is_some();
         let disabled = !d.ready();
+        let half = self.half_width();
+        let narrow = self.narrow_pane();
         let bar = toolbar();
         if d.live() {
             let status = if d.stopping {
@@ -165,17 +167,17 @@ impl Studio {
                 .child(dot(if disabled { muted() } else { warning() }))
                 .child(div().flex_1().truncate().font_medium().child(status))
                 .child(
-                    tool("dbg-over", I::StepForward, tr("单步跳过"))
+                    compact_tool("dbg-over", I::StepForward, tr("单步跳过"), half)
                         .disabled(disabled)
                         .on_click(cx.listener(|s, _, _, cx| s.debug_send(Command::StepOver, cx))),
                 )
                 .child(
-                    tool("dbg-into", I::CornerRightDown, tr("单步进入"))
+                    compact_tool("dbg-into", I::CornerRightDown, tr("单步进入"), half)
                         .disabled(disabled)
                         .on_click(cx.listener(|s, _, _, cx| s.debug_send(Command::StepInto, cx))),
                 )
                 .child(
-                    tool("dbg-out", I::ArrowUp, tr("跳出"))
+                    compact_tool("dbg-out", I::ArrowUp, tr("跳出"), half)
                         .disabled(disabled)
                         .on_click(cx.listener(|s, _, _, cx| s.debug_send(Command::StepOut, cx))),
                 )
@@ -186,7 +188,7 @@ impl Studio {
                         .on_click(cx.listener(|s, _, _, cx| s.debug_send(Command::Continue, cx))),
                 )
                 .child(
-                    tool("dbg-stop", I::Square, tr("停止"))
+                    compact_tool("dbg-stop", I::Square, tr("停止"), half)
                         .disabled(d.stopping)
                         .on_click(cx.listener(|s, _, _, cx| {
                             s.debugger.stopping = true;
@@ -205,28 +207,39 @@ impl Studio {
             .as_ref()
             .map(|c| c.routines.iter().map(|r| r.signature.clone()).collect())
             .unwrap_or_default();
-        bar.child(choice(
-            "debug-routine",
-            if compact { 302. } else { 421. },
-            selected,
-            options,
-            cx,
-            |s, i, _, cx| s.debug_pick(i, cx),
-        ))
-        .child(
-            icon_btn("dbg-reload", I::RefreshCw, tr("刷新函数列表和源码"))
-                .disabled(busy)
-                .on_click(cx.listener(|s, _, _, cx| s.init_debugger(cx))),
-        )
-        .child(div().flex_1())
-        .when_some(d.catalog.as_ref().filter(|c| c.available), |r, c| {
-            r.child(caption(c.status.clone()).truncate())
-        })
-        .child(
-            action_btn("dbg-start", I::Bug, tr("开始调试"))
-                .disabled(busy || d.plan.is_none() || d.reason(&self.active.config).is_some())
-                .on_click(cx.listener(|s, _, _, cx| s.debug_review(cx))),
-        )
+        self.page_toolbar()
+            .child(choice(
+                "debug-routine",
+                match (half, compact) {
+                    // The signature takes the first line and the command goes below it.
+                    _ if narrow => 340.,
+                    (true, _) => 270.,
+                    (_, true) => 302.,
+                    _ => 421.,
+                },
+                selected,
+                options,
+                cx,
+                |s, i, _, cx| s.debug_pick(i, cx),
+            ))
+            .child(
+                icon_btn("dbg-reload", I::RefreshCw, tr("刷新函数列表和源码"))
+                    .disabled(busy)
+                    .on_click(cx.listener(|s, _, _, cx| s.init_debugger(cx))),
+            )
+            .when(!narrow, |bar| bar.child(div().flex_1()))
+            .when_some(
+                d.catalog
+                    .as_ref()
+                    .filter(|c| c.available && (narrow || !half)),
+                |r, c| r.child(caption(c.status.clone()).truncate()),
+            )
+            .when(narrow, |bar| bar.child(div().flex_1()))
+            .child(
+                action_btn("dbg-start", I::Bug, tr("开始调试"))
+                    .disabled(busy || d.plan.is_none() || d.reason(&self.active.config).is_some())
+                    .on_click(cx.listener(|s, _, _, cx| s.debug_review(cx))),
+            )
     }
 
     fn debug_inputs(&self, cx: &Context<Self>) -> Div {
@@ -351,7 +364,7 @@ impl Studio {
         )
     }
 
-    fn debug_state(&self, p: &debug::Stop, cx: &Context<Self>) -> Div {
+    fn debug_stack(&self, p: &debug::Stop, cx: &Context<Self>) -> Div {
         let mut stack = column()
             .py_2()
             .gap_1()
@@ -382,13 +395,11 @@ impl Studio {
                     }),
             );
         }
-        stack = stack
-            .child(rule().mt_2())
-            .child(self.debug_watches(cx).px_3().py_1());
-        if let Some(list) = self.debug_conditions(cx) {
-            stack = stack.child(rule().mt_2()).child(list.px_3().py_1());
-        }
-        stack = stack.child(rule().mt_2()).child(
+        stack
+    }
+
+    fn debug_variables(&self, p: &debug::Stop, half: bool, cx: &Context<Self>) -> Div {
+        let mut list = column().child(
             heading(
                 I::Braces,
                 tf!("变量 · {}", "Variables · {}", p.variables.len()),
@@ -410,59 +421,88 @@ impl Studio {
             } else {
                 tr("输入参数").to_owned()
             };
-            stack = stack.child(
+            let shown = if value.is_empty() {
+                "''".to_owned()
+            } else {
+                value.clone()
+            };
+            let color = if null { muted() } else { accent() };
+            // A collapsed value fits beside its name when the pane is wide and low.
+            let inline = half && !open;
+            list = list.child(
                 column()
                     .px_3()
                     .gap_1()
                     .py_1()
                     .child(
-                        row()
-                            .id(("dbg-var", index))
-                            .map(pressable)
-                            .cursor_pointer()
-                            .gap_1()
-                            // Room for the focus ring, with the text still in line with the rest.
-                            .mx(px(-4.))
-                            .px_1()
-                            .hover(|b| b.bg(hover()))
-                            .rounded(px(4.))
-                            .h(px(26.))
-                            .child(
-                                glyph(
-                                    if open {
-                                        I::ChevronDown
-                                    } else {
-                                        I::ChevronRight
-                                    },
-                                    12.,
+                        // Room for the focus ring, with the text still in line with the rest.
+                        div().mx(px(-4.)).child(
+                            Button::new(("dbg-var", index))
+                                .ghost()
+                                .small()
+                                .w_full()
+                                .px_1()
+                                .accessibility_label(format!("{} · {shown}", v.name))
+                                .toggled(open)
+                                .child(
+                                    row()
+                                        .w_full()
+                                        .gap_1()
+                                        .child(
+                                            glyph(
+                                                if open {
+                                                    I::ChevronDown
+                                                } else {
+                                                    I::ChevronRight
+                                                },
+                                                12.,
+                                            )
+                                            .text_color(muted()),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_color(ink())
+                                                .font_family(mono_font())
+                                                .child(v.name.clone()),
+                                        )
+                                        .when(inline, |r| {
+                                            r.child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .font_family(mono_font())
+                                                    .text_color(color)
+                                                    .child(shown.clone()),
+                                            )
+                                        })
+                                        .child(
+                                            caption(v.data_type.clone())
+                                                .truncate()
+                                                .when(inline, |c| {
+                                                    c.w(px(110.)).flex_shrink_0().text_right()
+                                                }),
+                                        ),
                                 )
-                                .text_color(muted()),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .truncate()
-                                    .font_family(mono_font())
-                                    .child(v.name.clone()),
-                            )
-                            .child(caption(v.data_type.clone()).truncate())
-                            .on_click(cx.listener(move |s, _, _, cx| {
-                                s.debugger.expanded = (!open).then_some(index);
-                                cx.notify()
-                            })),
+                                .on_click(cx.listener(move |s, _, _, cx| {
+                                    s.debugger.expanded = (!open).then_some(index);
+                                    cx.notify()
+                                })),
+                        ),
                     )
-                    .child(
-                        div()
-                            .ml_4()
-                            .font_family(mono_font())
-                            .text_color(if null { muted() } else { accent() })
-                            .when(!open, |d| d.truncate())
-                            .child(if value.is_empty() {
-                                "''".to_owned()
-                            } else {
-                                value.clone()
-                            }),
-                    )
+                    .when(!inline, |r| {
+                        r.child(
+                            div()
+                                .ml_4()
+                                .font_family(mono_font())
+                                .text_color(color)
+                                .when(!open, |d| d.truncate())
+                                .child(shown),
+                        )
+                    })
                     .when(open, |r| {
                         r.child(
                             row()
@@ -503,7 +543,37 @@ impl Studio {
                     }),
             );
         }
-        scroll_body(stack)
+        list
+    }
+
+    /// What is known while the routine is paused. The low pane beside a query starts with the
+    /// variables, which change at every step.
+    fn debug_state(&self, p: &debug::Stop, cx: &Context<Self>) -> Div {
+        let half = self.half_width();
+        let stack = self.debug_stack(p, cx);
+        let watches = self.debug_watches(cx).px_3().py_1();
+        let variables = self.debug_variables(p, half, cx);
+        let conditions = self.debug_conditions(cx).map(|list| list.px_3().py_1());
+        let parts: Vec<Div> = if half {
+            [variables, watches, stack]
+                .into_iter()
+                .chain(conditions)
+                .collect()
+        } else {
+            [stack, watches]
+                .into_iter()
+                .chain(conditions)
+                .chain([variables])
+                .collect()
+        };
+        scroll_body(
+            column().children(
+                parts
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, part)| column().when(i > 0, |c| c.child(rule().mt_2())).child(part)),
+            ),
+        )
     }
 
     fn debug_confirm(&self, call: &debug::Invocation, cx: &Context<Self>) -> Div {
@@ -547,7 +617,11 @@ impl Studio {
                 row()
                     .gap_2()
                     .child(cell(32., format!("${}", i + 1)).text_color(muted()))
-                    .child(cell(151., format!("{} · {}", arg.name, arg.data_type)))
+                    .child(
+                        stacked(arg.name.clone(), arg.data_type.clone())
+                            .flex_none()
+                            .w(px(151.)),
+                    )
                     .child(div().flex_1().font_family(mono_font()).child(text)),
             );
         }
@@ -656,10 +730,18 @@ impl Studio {
             )
         };
         let count = breaks.len();
+        // Beside a query there is no room for two columns, so the values go below the source.
+        let stacked = self.half_width();
         let code = column()
             .flex_1()
             .min_w_0()
-            .h_full()
+            .map(|c| {
+                if stacked {
+                    c.w_full().min_h_0()
+                } else {
+                    c.h_full()
+                }
+            })
             .overflow_hidden()
             .child(
                 table_header()
@@ -676,11 +758,17 @@ impl Studio {
             )
             .child(d.view.display(breaks, current, d.live() && !d.ready(), cx));
         let inspector = column()
-            .h_full()
-            .w(px(if compact { 241. } else { 300. }))
+            .map(|c| {
+                if stacked {
+                    c.w_full().h(relative(0.48)).border_t_1()
+                } else {
+                    c.h_full()
+                        .w(px(if compact { 241. } else { 300. }))
+                        .border_l_1()
+                }
+            })
             .flex_shrink_0()
             .overflow_hidden()
-            .border_l_1()
             .border_color(line())
             .child(if let Some(p) = &d.stop {
                 self.debug_state(p, cx)
@@ -690,7 +778,7 @@ impl Studio {
                 self.debug_inputs(cx)
             });
         body.child(
-            row()
+            if stacked { column() } else { row() }
                 .flex_1()
                 .min_h_0()
                 .overflow_hidden()

@@ -278,9 +278,16 @@ impl Studio {
                     .child(
                         row()
                             .gap_2()
-                            .child(caption(tr("命令预设")).w_24())
-                            .child(preset("acl-read", tr("字符串只读"), READ))
-                            .child(preset("acl-write", tr("字符串读写"), WRITE)),
+                            .child(caption(tr("命令预设")).w_24().flex_shrink_0())
+                            .child(
+                                row()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex_wrap()
+                                    .gap_1()
+                                    .child(preset("acl-read", tr("字符串只读"), READ))
+                                    .child(preset("acl-write", tr("字符串读写"), WRITE)),
+                            ),
                     )
                     .child(input_row(tr("命令规则"), commands))
                     .child(input_row(tr("键范围"), keys))

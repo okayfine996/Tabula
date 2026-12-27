@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 
 use anyhow::{Result, ensure};
+use chrono::NaiveDate;
 use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 
@@ -26,6 +27,15 @@ pub struct ColumnStats {
     pub top: Vec<(String, usize)>,
     pub numeric: Option<Numeric>,
     pub text: Option<TextStats>,
+    pub dates: Option<Dates>,
+}
+/// The first and the last date of a column in which every value starts with one.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct Dates {
+    pub earliest: String,
+    pub latest: String,
+    /// Whole days from the first date to the last one.
+    pub days: i64,
 }
 #[derive(Serialize)]
 pub struct TextStats {
@@ -124,6 +134,28 @@ fn key(v: &DbValue) -> Option<Key<'_>> {
     }
 }
 
+/// The date a text starts with, such as 2026-12-25 or 2026-12-25 08:30:00.
+fn date(text: &str) -> Option<NaiveDate> {
+    NaiveDate::parse_from_str(text.get(..10)?, "%Y-%m-%d").ok()
+}
+
+impl Dates {
+    /// Texts of this form sort by time.
+    fn of(texts: &[&str]) -> Option<Self> {
+        let (earliest, latest) = (texts.iter().min()?, texts.iter().max()?);
+        if !texts.iter().all(|text| date(text).is_some()) {
+            return None;
+        }
+        Some(Self {
+            days: date(latest)?
+                .signed_duration_since(date(earliest)?)
+                .num_days(),
+            earliest: (*earliest).to_owned(),
+            latest: (*latest).to_owned(),
+        })
+    }
+}
+
 impl Numeric {
     fn percentile(sorted: &[f64], p: f64) -> f64 {
         let n = sorted.len();
@@ -217,12 +249,16 @@ pub fn summarize(sample: &Sample, cancel: &CancellationToken) -> Result<Summary>
         let mut text_max = 0usize;
         let mut text_total = 0usize;
         let mut whitespace_only = 0usize;
+        let mut texts = Vec::new();
         for (row_index, row) in sample.rows().iter().enumerate() {
             let v = row.get(index).unwrap_or(&DbValue::Null);
             let Some(key) = key(v) else {
                 nulls += 1;
                 continue;
             };
+            if let DbValue::Text(s) | DbValue::DateTime(s) = v {
+                texts.push(s.as_str());
+            }
             if let DbValue::Text(s) = v {
                 let len = s.chars().count();
                 text_count += 1;
@@ -257,6 +293,9 @@ pub fn summarize(sample: &Sample, cancel: &CancellationToken) -> Result<Summary>
             avg_len: text_total as f64 / text_count as f64,
             whitespace_only,
         });
+        let dates = (texts.len() == sample.len - nulls)
+            .then(|| Dates::of(&texts))
+            .flatten();
         cols.push(ColumnStats {
             name: c.name.clone(),
             nulls,
@@ -266,6 +305,7 @@ pub fn summarize(sample: &Sample, cancel: &CancellationToken) -> Result<Summary>
             top,
             numeric,
             text,
+            dates,
         });
     }
     check_cancel(cancel)?;
@@ -311,6 +351,20 @@ mod tests {
         token.cancel();
         assert!(summarize(&sample, &token).is_err());
         Ok(())
+    }
+    #[test]
+    fn test_should_find_the_range_of_a_column_of_dates() {
+        assert_eq!(
+            Dates::of(&["2026-03-01 08:00:00", "2026-02-27", "2026-03-01 07:59:59"]),
+            Some(Dates {
+                earliest: "2026-02-27".into(),
+                latest: "2026-03-01 08:00:00".into(),
+                days: 2,
+            })
+        );
+        assert_eq!(Dates::of(&["2026-03-01", "2026-13-01"]), None);
+        assert_eq!(Dates::of(&["2026-03-01", "日期不明的一行"]), None);
+        assert_eq!(Dates::of(&[]), None);
     }
     #[test]
     fn histogram_preserves_extremes_and_constants() {

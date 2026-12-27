@@ -18,9 +18,18 @@ impl Studio {
             .distance
             .map_or_else(|| "—".into(), |d| format!("{d:.3}"));
         table_row()
-            .child(cell(0., r::label(&place.member, 128)))
-            .child(cell(if compact { 92. } else { 132. }, format!("{lon:.6}")))
-            .child(cell(if compact { 92. } else { 132. }, format!("{lat:.6}")))
+            .map(|row| {
+                let member = r::label(&place.member, 128);
+                if self.narrow_pane() {
+                    return row
+                        .h(STACKED_ROW)
+                        .child(stacked(member, format!("{lon:.6}, {lat:.6}")));
+                }
+                let width = if compact { 92. } else { 132. };
+                row.child(cell(0., member))
+                    .child(cell(width, format!("{lon:.6}")))
+                    .child(cell(width, format!("{lat:.6}")))
+            })
             .child(cell(88., distance))
             .child(
                 icon_btn(
@@ -71,8 +80,13 @@ impl Studio {
     ) -> Div {
         let busy = self.busy.is_some();
         let end = start.saturating_add(items.len() as u64);
-        let searchbar = toolbar()
-            .child(field(&self.redis.center, tr("搜索中心经度和纬度"), 0.))
+        let center = field(&self.redis.center, tr("搜索中心经度和纬度"), 0.);
+        let searchbar = if self.narrow_pane() {
+            wrapping_toolbar().child(row().w_full().child(center))
+        } else {
+            toolbar().child(center)
+        };
+        let searchbar = searchbar
             .child(field(&self.redis.radius, tr("搜索半径（公里）"), 75.))
             .child(caption("km"))
             .child(
@@ -90,7 +104,7 @@ impl Studio {
                     })),
             )
             .child(
-                tool("redis-geo-all", I::List, tr("全部"))
+                compact_tool("redis-geo-all", I::List, tr("全部"), self.half_width())
                     .disabled(busy || !search)
                     .on_click(
                         cx.listener(|s, _, w, cx| s.inspect_key(Inspect::Locations(0), w, cx)),
@@ -98,7 +112,7 @@ impl Studio {
             )
             .child(separator())
             .child(
-                tool("redis-geo-add", I::Plus, tr("坐标…"))
+                compact_tool("redis-geo-add", I::Plus, tr("坐标…"), self.half_width())
                     .disabled(self.key_locked())
                     .on_click(
                         cx.listener(|s, _, w, cx| s.edit_redis(Some(Op::GeoAdd), None, w, cx)),
@@ -107,8 +121,11 @@ impl Studio {
         let mut out = column().flex_1().min_h_0().child(searchbar).child(
             table_header()
                 .child(cell(0., tr("成员")))
-                .child(cell(if compact { 92. } else { 132. }, tr("经度")))
-                .child(cell(if compact { 92. } else { 132. }, tr("纬度")))
+                .when(!self.narrow_pane(), |head| {
+                    let width = if compact { 92. } else { 132. };
+                    head.child(cell(width, tr("经度")))
+                        .child(cell(width, tr("纬度")))
+                })
                 .child(cell(88., tr("距离 (km)")))
                 .child(div().w_7())
                 .child(div().w_7()),

@@ -2,7 +2,7 @@
 //! Published result indices contain live results first, followed by pins.
 //! Batch reports and query history always see the live results alone.
 use super::*;
-use crate::i18n::{tf, tr};
+use crate::i18n::{count_text, tf, tr};
 
 pub(super) struct Pin {
     stamp: String,
@@ -113,7 +113,7 @@ impl Workspace {
                     "固定 {} · {} 行 · {}",
                     "Pinned {} · Rows: {} · {}",
                     i + 1,
-                    p.set.rows.len(),
+                    count_text(p.set.rows.len()),
                     p.stamp
                 )
             })

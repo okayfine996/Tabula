@@ -1,5 +1,8 @@
 use super::*;
-use crate::i18n::{reads_as_failure, tr};
+use crate::{
+    engine::DataModel,
+    i18n::{by_locale, reads_as_failure, tr},
+};
 
 type MakeAction = fn() -> Box<dyn Action>;
 
@@ -99,6 +102,16 @@ fn word_starts(text: &str) -> impl Iterator<Item = &str> {
     })
 }
 
+/// The names in the order to offer them. What was typed is the greater part of a shorter name, so
+/// `ord` finds `orders` before `order_details`.
+fn closest_names<'a>(names: &'a [String], query: &str) -> Vec<&'a String> {
+    let mut names = names.iter().collect::<Vec<_>>();
+    if !query.is_empty() {
+        names.sort_by_key(|name| name.chars().count());
+    }
+    names
+}
+
 /// Puts the best answers first. Equal ones keep their order.
 fn best_first(mut choices: Vec<(Relevance, Choice)>) -> Vec<Choice> {
     choices.sort_by_key(|(relevance, _)| *relevance);
@@ -179,6 +192,7 @@ impl Workspace {
         if let Some(form) = &self.file_dialog {
             if !self.is_importing && !form.busy() {
                 self.file_dialog = None;
+                self.overlay_feedback = None;
                 *self.notice.lock() = tr("已关闭文件选项").into();
                 cx.notify();
             }
@@ -239,17 +253,40 @@ impl Workspace {
             return;
         }
         self.palette_open = true;
-        self.palette_index = 0;
         self.palette_connections = connections;
         self.palette_scroll.set_offset(point(px(0.), px(0.)));
+        // Switching starts at the connection in use, so that Enter alone changes nothing.
+        self.palette_index = if connections {
+            self.configs
+                .iter()
+                .position(|config| self.in_use(config))
+                .unwrap_or_default()
+        } else {
+            0
+        };
+        self.palette_scroll.scroll_to_item(self.palette_index);
         {
             let input = &self.fields.palette;
             input.update(cx, |s, cx| {
+                let hint = if connections {
+                    tr("搜索连接")
+                } else {
+                    tr("搜索命令、连接、表或 SQL 片段")
+                };
+                s.set_placeholder(hint, w, cx);
                 s.set_value("", w, cx);
                 w.focus(s.presentation().focus_handle(), cx);
             });
         }
         cx.notify();
+    }
+
+    /// Whether `config` is the connection the workspace is on.
+    fn in_use(&self, config: &ConnectionConfig) -> bool {
+        self.session
+            .active
+            .as_ref()
+            .is_some_and(|active| active.config.id == config.id)
     }
 
     fn choices(&self, cx: &App) -> Vec<Choice> {
@@ -267,7 +304,7 @@ impl Workspace {
                     } else {
                         tr("连接并打开")
                     },
-                    format!("{} · {}", profile.name, database_name(profile)),
+                    format!("{} · {}", profile.name, database_title(profile)),
                 )
             } else {
                 (
@@ -303,19 +340,27 @@ impl Workspace {
                 "new query sql",
             );
         }
-        add(
+        let new_connection = (
             I::DatabasePlus,
-            tr("新建连接").into(),
+            tr("新建连接"),
             self.shortcut_hint("new_connection", cx),
-            Command::Connection,
             "new add connection",
         );
+        if !self.palette_connections {
+            let (icon, name, hint, keywords) = new_connection.clone();
+            add(icon, name.into(), hint, Command::Connection, keywords);
+        }
         for (i, c) in self.configs.iter().enumerate() {
             add(
                 I::Database,
                 c.name.clone(),
                 format!(
-                    "{} · {}",
+                    "{}{} · {}",
+                    if self.palette_connections && self.in_use(c) {
+                        tr("当前 · ")
+                    } else {
+                        ""
+                    },
                     c.kind.info().name,
                     if c.is_demo {
                         tr("内存示例").into()
@@ -332,6 +377,8 @@ impl Workspace {
             );
         }
         if self.palette_connections {
+            let (icon, name, hint, keywords) = new_connection;
+            add(icon, name.into(), hint, Command::Connection, keywords);
             return best_first(choices);
         }
         if !self.closed_queries.is_empty() {
@@ -528,18 +575,24 @@ impl Workspace {
             );
         }
         let views = self.session.object_views.lock();
-        for name in self.session.objects.lock().iter() {
+        let objects = self.session.objects.lock();
+        let model = self.data_model();
+        for name in closest_names(&objects, &q) {
             add(
                 if self.session.collections.saved.data.stars.contains(name) {
                     I::Star
                 } else {
-                    table_icon(views.contains(name))
+                    object_icon(model, views.contains(name))
                 },
                 name.to_owned(),
                 if views.contains(name) {
                     tr("视图")
                 } else {
-                    tr("表")
+                    match model {
+                        Some(DataModel::Document) => by_locale("集合", "Collection"),
+                        Some(DataModel::KeyValue) => by_locale("键", "Key"),
+                        _ => tr("表"),
+                    }
                 }
                 .into(),
                 Command::Table(name.to_owned()),
@@ -558,7 +611,7 @@ impl Workspace {
         for entry in &self.favorite_entries {
             add(
                 I::Star,
-                entry.sql.split_whitespace().collect::<Vec<_>>().join(" "),
+                one_line(&entry.sql),
                 tr("已收藏").into(),
                 Command::OpenSql(entry.sql.clone()),
                 "favorite",
@@ -645,6 +698,16 @@ impl Workspace {
                     .take(300)
                     .map(|(ix, choice)| {
                         let selected_row = ix == selected_index;
+                        // A connection looks as it does in the sidebar.
+                        let connection = match &choice.command {
+                            Command::Connect(index) => self.configs.get(*index),
+                            Command::Demo => self.configs.iter().find(|config| config.is_demo),
+                            _ => None,
+                        };
+                        let icon = connection.map_or_else(
+                            || glyph(choice.icon, 16.),
+                            |config| engine_icon(&config.kind).size(px(16.)),
+                        );
                         row()
                             .id(("command", ix))
                             .relative()
@@ -656,7 +719,7 @@ impl Workspace {
                             .cursor_pointer()
                             .when(selected_row, |r| r.text_color(accent()))
                             .when(!selected_row, |r| r.hover(|s| s.bg(hover())))
-                            .child(glyph(choice.icon, 16.))
+                            .child(icon)
                             .child(div().truncate().flex_1().child(choice.name))
                             .child(
                                 div()
@@ -686,7 +749,12 @@ impl Workspace {
                         .bg(selected()),
                 )
             })
-            .child(list);
+            .child(list)
+            .child(scroll_fade_around(
+                &self.palette_scroll,
+                Some(self.palette_index),
+                paper(),
+            ));
         column()
             .w(px(540.))
             .child(
@@ -945,7 +1013,11 @@ impl Workspace {
             } else if let Some(detail) = self.status_detail.clone() {
                 column()
                     .w(px(540.))
-                    .child(self.modal_header(I::Info, tr("操作详情"), cx))
+                    .child(if reads_as_failure(&detail) {
+                        self.titled_header(I::CircleAlert, danger(), tr("操作详情").into(), cx)
+                    } else {
+                        self.modal_header(I::Info, tr("操作详情"), cx)
+                    })
                     .child(
                         div()
                             .max_h(px(h - 220.))
@@ -1008,6 +1080,22 @@ impl Workspace {
                         self.render_import_preview_dock(h, cx).unwrap_or_else(div),
                     )
                 };
+                // The preview page shows the failure next to the SQL.
+                let failure = self.overlay_feedback.clone().filter(|_| {
+                    self.file_dialog.is_some() || self.ddl_draft_open && self.ddl_section != 5
+                });
+                let message = if self.ddl_draft_open && self.ddl_section == 5 {
+                    // A failed run may have changed something without transactional DDL.
+                    if self.overlay_feedback.is_some() {
+                        tr("按上面的原因调整后，可以再次执行。").to_owned()
+                    } else {
+                        tr("核对 SQL 后再执行，此前数据库不会有变化。").to_owned()
+                    }
+                } else {
+                    self.notice.lock().clone()
+                };
+                let is_failure = failure.is_some() || reads_as_failure(&message);
+                let message = failure.unwrap_or(message);
                 column()
                     .w(px(730.))
                     .child(self.modal_header(I::TableProperties, title, cx))
@@ -1017,19 +1105,16 @@ impl Workspace {
                             .bg(panel())
                             .rounded_b(px(FRAME_RADIUS - 1.))
                             .py_2()
-                            .px_5()
+                            .px_4()
                             .text_xs()
-                            .text_color(if reads_as_failure(&self.notice.lock()) {
-                                danger()
-                            } else {
-                                muted()
-                            })
-                            .child(
-                                div()
-                                    .max_h(px(40.))
-                                    .overflow_y_scrollbar()
-                                    .child(self.notice.lock().clone()),
-                            ),
+                            .text_color(muted())
+                            .child(div().max_h(px(40.)).overflow_y_scrollbar().map(|strip| {
+                                if is_failure {
+                                    strip.child(failure_text(message))
+                                } else {
+                                    strip.child(message)
+                                }
+                            })),
                     )
             };
         let (duration, offset_y) = if key == "palette" {
@@ -1085,7 +1170,17 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
-    use super::Relevance;
+    use super::{Relevance, closest_names};
+
+    #[test]
+    fn test_should_offer_the_shorter_name_first_after_typing() {
+        let names = ["order_details", "orders", "ordres"].map(str::to_owned);
+        assert_eq!(
+            closest_names(&names, "ord"),
+            ["orders", "ordres", "order_details"]
+        );
+        assert_eq!(closest_names(&names, ""), names.each_ref());
+    }
 
     #[test]
     fn test_should_rank_commands_by_how_well_they_match() {

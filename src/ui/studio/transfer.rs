@@ -9,7 +9,7 @@ use super::*;
 use crate::{
     db::carried_name,
     engine,
-    i18n::{tf, tr},
+    i18n::{count_text, tf, tr},
     state::RawQueryLogger,
 };
 
@@ -54,7 +54,7 @@ impl Transfer {
             secret: cx.new(|cx| {
                 InputState::new(w, cx)
                     .masked(true)
-                    .placeholder(tr("目标连接密码"))
+                    .placeholder(tr("目标密码"))
             }),
             target: None,
             tables: vec![],
@@ -89,19 +89,28 @@ impl Transfer {
         self.mapping.clear();
         self.right = None;
     }
+    /// In one connection, a table is no target for its own rows.
+    fn avoid_source(&mut self) {
+        self.existing = likely_target(&self.tables, &self.from, true).unwrap_or_default();
+    }
     fn use_target(&mut self, source: &DatabaseKind, target: Destination, tables: Vec<String>) {
         self.reset_target();
         let from = carried_name(source, &target.db.kind, &self.from);
-        self.existing = tables
-            .iter()
-            .find(|t| **t == from)
-            .or_else(|| tables.first())
-            .cloned()
-            .unwrap_or_default();
+        self.existing = likely_target(&tables, &from, false).unwrap_or_default();
         self.tables = tables;
         self.target = Some(target);
     }
 }
+/// The table that a transfer or a comparison of `from` most likely goes to: the one of that name in
+/// another connection, and any other one in the same connection.
+fn likely_target(tables: &[String], from: &str, same_connection: bool) -> Option<String> {
+    tables
+        .iter()
+        .find(|table| (*table == from) != same_connection)
+        .or_else(|| tables.first())
+        .cloned()
+}
+
 /// A table remembered by `复制表`, to be pasted into this or another connection.
 #[derive(Clone)]
 pub(in crate::ui) struct CopiedTable {
@@ -254,6 +263,7 @@ impl Studio {
                 self.active_destination(),
                 tables,
             );
+            self.transfer.avoid_source();
         }
         self.transfer.config = Some(config);
         self.load_mapping(cx);
@@ -301,14 +311,10 @@ impl Studio {
                     read_only: config.read_only,
                 };
                 let wanted = carried_name(&src.kind, &target.db.kind, &from);
-                let selected = tables
-                    .iter()
-                    .find(|t| **t == wanted)
-                    .or_else(|| tables.first());
-                let pair = if let Some(name) = selected
+                let pair = if let Some(name) = likely_target(&tables, &wanted, false)
                     && !from.is_empty()
                 {
-                    Some((src.schema(&from).await?, target.db.schema(name).await?))
+                    Some((src.schema(&from).await?, target.db.schema(&name).await?))
                 } else {
                     None
                 };
@@ -438,8 +444,10 @@ impl Studio {
                             format!("{label}…")
                         } else {
                             tf!(
-                                "{label}  {done} / {total} 行",
-                                "{label}  {done} / {total} rows"
+                                "{label}  {} / {} 行",
+                                "{label}  {} / {} rows",
+                                count_text(done),
+                                count_text(total)
                             )
                         };
                         cx.notify();
@@ -488,7 +496,15 @@ impl Studio {
                     b.child(caption(tr("目标只读 · 可比较和导出")).text_color(warning()))
                 }),
         );
-        let width = if compact { 278. } else { 360. };
+        let (width, name_width) = if self.narrow_pane() {
+            (186., 140.)
+        } else if self.half_width() {
+            (226., 172.)
+        } else if compact {
+            (278., 211.)
+        } else {
+            (360., 270.)
+        };
         content = content.child(
             row()
                 .gap_2()
@@ -514,7 +530,7 @@ impl Studio {
                 .when(!full, |r| {
                     r.child(choice(
                         "source-name",
-                        if compact { 211. } else { 270. },
+                        name_width,
                         if t.from.is_empty() {
                             tr("选择源表").to_owned()
                         } else {
@@ -527,10 +543,18 @@ impl Studio {
                             s.transfer.name.update(cx, |input, cx| {
                                 input.set_value(format!("{from}_copy"), w, cx)
                             });
-                            if s.transfer.tables.contains(&from) {
+                            let same_connection = s
+                                .transfer
+                                .config
+                                .as_ref()
+                                .is_some_and(|config| config.id == s.active.config.id);
+                            if !same_connection && s.transfer.tables.contains(&from) {
                                 s.transfer.existing = from.clone();
                             }
                             s.transfer.from = from;
+                            if same_connection && s.transfer.existing == s.transfer.from {
+                                s.transfer.avoid_source();
+                            }
                             s.load_mapping(cx);
                         },
                     ))
@@ -556,7 +580,7 @@ impl Studio {
                 }))
             } else if !comparing && t.method == Method::Create {
                 dest.child(
-                    div().w(px(if compact { 211. } else { 270. })).child(
+                    div().w(px(name_width)).child(
                         text_field(&t.name)
                             .aria_label(tr("新建目标表名"))
                             .disabled(self.busy.is_some()),
@@ -565,7 +589,7 @@ impl Studio {
             } else {
                 dest.child(choice(
                     "target-name",
-                    if compact { 211. } else { 270. },
+                    name_width,
                     if t.existing.is_empty() {
                         tr("无可用目标表").into()
                     } else {
@@ -584,7 +608,7 @@ impl Studio {
                 r.child(
                     div()
                         .w(px(160.))
-                        .child(Input::new(&t.secret).aria_label(tr("目标密码")).small()),
+                        .child(text_field(&t.secret).aria_label(tr("目标密码"))),
                 )
             })
             .child(
@@ -598,7 +622,17 @@ impl Studio {
 
     fn mapping_rows(&self, compact: bool, cx: &Context<Self>) -> Div {
         let t = &self.transfer;
-        let source_width = if compact { 222. } else { 304. };
+        let narrow = self.narrow_pane();
+        let type_width = if narrow { 88. } else { 148. };
+        let source_width = if narrow {
+            132.
+        } else if self.half_width() {
+            160.
+        } else if compact {
+            222.
+        } else {
+            304.
+        };
         let mut list = column().child(
             toolbar()
                 .child(heading(I::TableColumnsSplit, tr("字段映射")))
@@ -625,7 +659,7 @@ impl Studio {
                 .child(cell(source_width, tr("来源字段")))
                 .child(cell(22., ""))
                 .child(cell(0., tr("目标字段")))
-                .child(cell(148., tr("目标类型"))),
+                .child(cell(type_width, tr("目标类型"))),
         );
         for (i, m) in t.mapping.iter().enumerate() {
             let Some(field) = right.columns.iter().find(|col| col.name == m.target) else {
@@ -668,7 +702,7 @@ impl Studio {
                             })
                             .child(cell(0., field.name.clone())),
                     )
-                    .child(cell(148., field.data_type.clone()).text_color(subtext())),
+                    .child(cell(type_width, field.data_type.clone()).text_color(subtext())),
             );
         }
         list
@@ -718,11 +752,11 @@ impl Studio {
             let batches = [250, 500, 1000, 2000, 5000];
             modes = modes.child(choice(
                 "transfer-size",
-                130.,
-                tf!("每批 {} 行", "{} rows per batch", t.batch),
+                140.,
+                tf!("每批 {} 行", "{} per batch", count_text(t.batch)),
                 batches
                     .iter()
-                    .map(|n| tf!("每批 {n} 行", "{n} rows per batch"))
+                    .map(|n| tf!("每批 {} 行", "{} per batch", count_text(n)))
                     .collect(),
                 cx,
                 move |s, i, _, _| {
@@ -736,10 +770,10 @@ impl Studio {
             modes = modes.child(choice(
                 "transfer-max",
                 if compact { 146. } else { 156. },
-                tf!("上限 {} 行", "Max {} rows", t.limit),
+                tf!("上限 {} 行", "Max {}", count_text(t.limit)),
                 limits
                     .iter()
-                    .map(|n| tf!("上限 {n} 行", "Max {n} rows"))
+                    .map(|n| tf!("上限 {} 行", "Max {}", count_text(n)))
                     .collect(),
                 cx,
                 move |s, i, _, _| {
@@ -757,7 +791,7 @@ impl Studio {
             && self.busy.is_none();
         let mut body = column().child(self.endpoint_controls(compact, cx));
         if t.method == Method::Sync {
-            let mut options = row().gap_2();
+            let mut options = row().flex_wrap().gap_2();
             for (i, (label, on)) in [
                 (tr("新增缺失行"), t.insert),
                 (tr("更新不同的行"), t.update),
@@ -767,20 +801,23 @@ impl Studio {
             .enumerate()
             {
                 options = options.child(
-                    switch(("sync-option", i), label, on)
-                        .when(i == 2 && on, |c| c.text_color(danger()).bg(faint_danger()))
-                        .on_click(cx.listener(move |s, _, _, cx| {
-                            if s.busy.is_some() {
-                                return;
-                            }
-                            let t = &mut s.transfer;
-                            match i {
-                                0 => t.insert = !t.insert,
-                                1 => t.update = !t.update,
-                                _ => t.delete = !t.delete,
-                            }
-                            cx.notify();
-                        })),
+                    if i == 2 {
+                        danger_switch(("sync-option", i), label, on)
+                    } else {
+                        switch(("sync-option", i), label, on)
+                    }
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        if s.busy.is_some() {
+                            return;
+                        }
+                        let t = &mut s.transfer;
+                        match i {
+                            0 => t.insert = !t.insert,
+                            1 => t.update = !t.update,
+                            _ => t.delete = !t.delete,
+                        }
+                        cx.notify();
+                    })),
                 );
             }
             body = body.child(
@@ -831,5 +868,25 @@ impl Studio {
                         .on_click(cx.listener(|s, _, _, cx| s.prepare_transfer(cx))),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::likely_target;
+
+    #[test]
+    fn test_should_not_offer_a_table_as_its_own_target() {
+        let tables = ["city".to_owned(), "orders".to_owned()];
+        let target = |from, same| likely_target(&tables, from, same);
+        assert_eq!(target("city", true).as_deref(), Some("orders"));
+        assert_eq!(target("orders", true).as_deref(), Some("city"));
+        assert_eq!(target("orders", false).as_deref(), Some("orders"));
+        assert_eq!(target("other", false).as_deref(), Some("city"));
+        assert_eq!(
+            likely_target(&tables[..1], "city", true).as_deref(),
+            Some("city")
+        );
+        assert_eq!(likely_target(&[], "city", true), None);
     }
 }

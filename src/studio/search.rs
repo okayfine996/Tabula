@@ -1,11 +1,12 @@
 //! Search names, DDL and values in a catalog snapshot. Values are counted
 //! server-side. Only a drill-down initiated by the user returns actual rows.
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use tokio_util::sync::CancellationToken;
 
 use super::{Source, builder::Comparison, check_cancel, quote_identifier};
 use crate::{
     db::schema::TableSchema,
+    error_text::error_text,
     i18n::{tf, tr},
 };
 
@@ -28,7 +29,7 @@ pub enum MatchMode {
 }
 
 impl MatchMode {
-    pub const ALL: [Self; 6] = [
+    const ALL: [Self; 6] = [
         Self::Contains,
         Self::Exact,
         Self::StartsWith,
@@ -36,6 +37,21 @@ impl MatchMode {
         Self::WholeWord,
         Self::Regex,
     ];
+    /// The database compares values, and it has no common syntax for whole words and
+    /// regular expressions.
+    const VALUES: [Self; 4] = [
+        Self::Contains,
+        Self::Exact,
+        Self::StartsWith,
+        Self::EndsWith,
+    ];
+    /// The ways to compare that a kind of search supports.
+    pub fn of(mode: Mode) -> &'static [Self] {
+        match mode {
+            Mode::Names | Mode::Definitions => &Self::ALL,
+            Mode::Values => &Self::VALUES,
+        }
+    }
     pub fn label(self) -> &'static str {
         match self {
             Self::Contains => tr("包含"),
@@ -51,6 +67,7 @@ impl MatchMode {
 pub struct Request {
     pub mode: Mode,
     pub match_mode: MatchMode,
+    /// Not supported for values, where the database decides about case.
     pub case_sensitive: bool,
     pub needle: String,
     pub objects: Vec<String>,
@@ -122,6 +139,11 @@ impl Request {
             tr("请输入搜索内容")
         );
         ensure!(!self.objects.is_empty(), tr("没有可搜索的表或视图"));
+        ensure!(
+            MatchMode::of(self.mode).contains(&self.match_mode)
+                && !(self.mode == Mode::Values && self.case_sensitive),
+            tr("搜索数据内容不支持此匹配方式")
+        );
         let matcher = self.compile_matcher()?;
         let mut report = Report::default();
         for table in &self.objects {
@@ -138,7 +160,7 @@ impl Request {
             check_cancel(cancel)?;
             match entries {
                 Ok(entries) => report.hits.extend(entries),
-                Err(e) => report.skipped.push((table.clone(), format!("{e:#}"))),
+                Err(e) => report.skipped.push((table.clone(), error_text(&e))),
             }
             report.inspected += 1;
         }
@@ -220,7 +242,7 @@ impl Request {
             None => vec![],
             Some((index, line)) => vec![Hit {
                 table: schema.name.clone(),
-                item: tf!("第 {} 行", "Row {}", index + 1),
+                item: tf!("第 {} 行", "Line {}", index + 1),
                 detail: line.trim().chars().take(260).collect(),
                 sql: Some(schema.ddl.clone()),
                 matches: lines.len() as u64,
@@ -251,7 +273,10 @@ impl Request {
                     super::text_literal(kind, &format!("%{escaped}"))
                 )
             }
-            _ => Comparison::Contains.sql(kind, &self.needle, false)?,
+            MatchMode::Contains => Comparison::Contains.sql(kind, &self.needle, false)?,
+            MatchMode::WholeWord | MatchMode::Regex => {
+                bail!(tr("搜索数据内容不支持此匹配方式"))
+            }
         };
         let text = &kind.rules().text;
         let (count, target) = (text.count, text.cast_text);
@@ -336,6 +361,27 @@ mod tests {
         let data = source.rows(r.hits[0].sql.as_ref().unwrap()).await?;
         assert_eq!(data.rows.len(), 1);
         assert_eq!(data.rows[0][0].display(), "a%_'!");
+        Ok(())
+    }
+    #[tokio::test]
+    async fn test_should_refuse_a_comparison_that_values_do_not_support() -> Result<()> {
+        let db = crate::studio::demo().await?;
+        let run = async |match_mode, case_sensitive| {
+            let request = Request {
+                mode: Mode::Values,
+                match_mode,
+                case_sensitive,
+                needle: "an".into(),
+                objects: vec!["customers".into()],
+            };
+            request.run(&db, &CancellationToken::new()).await
+        };
+        for &mode in MatchMode::of(Mode::Values) {
+            assert!(run(mode, false).await?.skipped.is_empty());
+        }
+        assert!(run(MatchMode::Regex, false).await.is_err());
+        assert!(run(MatchMode::WholeWord, false).await.is_err());
+        assert!(run(MatchMode::Contains, true).await.is_err());
         Ok(())
     }
     #[tokio::test]

@@ -130,6 +130,7 @@ impl Studio {
     pub(super) fn slicers(&self, page: &DashboardPage, compact: bool, cx: &Context<Self>) -> Div {
         let busy =
             self.busy.is_some() || self.charts.editing_controls() || self.charts.deleting.is_some();
+        let narrow = self.narrow_pane();
         let mut group = column()
             .flex_shrink_0()
             .w_full()
@@ -142,21 +143,23 @@ impl Studio {
             let clear = field.clone();
             let remove = field.clone();
             let selected = slicer.selected.len();
-            let mut entry = row()
-                .w_full()
-                .px_3()
-                .gap_2()
-                .py_1()
-                .flex_shrink_0()
-                .when(n > 0, |r| r.border_t_1().border_color(hairline()))
-                .child(
-                    div()
-                        .w(rems(if compact { 6. } else { 8. }))
-                        .truncate()
-                        .font_medium()
-                        .child(field.clone()),
-                )
-                .child(self.slicer_values(slicer, compact, busy, cx))
+            let name = div().truncate().font_medium().child(field.clone());
+            let values = self.slicer_values(slicer, compact, busy, cx);
+            let mut entry = row().w_full().gap_2().map(|r| {
+                if narrow {
+                    r.child(name.flex_1().min_w_0())
+                } else {
+                    r.child(name.w(rems(if compact { 6. } else { 8. })))
+                }
+            });
+            // Beside a query the values take a line of their own.
+            let below = if narrow {
+                Some(row().w_full().child(values))
+            } else {
+                entry = entry.child(values);
+                None
+            };
+            entry = entry
                 .when(slicer.truncated, |r| {
                     r.child(caption(tf!(
                         "限 {MAX_CHOICES} 项",
@@ -193,7 +196,16 @@ impl Studio {
                         })),
                     );
             }
-            group = group.child(entry);
+            group = group.child(
+                column()
+                    .w_full()
+                    .px_3()
+                    .py_1()
+                    .flex_shrink_0()
+                    .when(n > 0, |r| r.border_t_1().border_color(hairline()))
+                    .child(entry)
+                    .children(below),
+            );
         }
         group
     }
@@ -225,6 +237,14 @@ impl Studio {
         }
         let at_limit = slicer.selected.len() >= MAX_SELECTED;
         let count = if compact { 3 } else { 5 };
+        // The line of its own in a narrow pane fits a whole date and time.
+        let length = if self.narrow_pane() {
+            19
+        } else if compact {
+            10
+        } else {
+            16
+        };
         let mut inline = div()
             .id(SharedString::from(format!("slicer-options-{field}")))
             .flex()
@@ -245,10 +265,7 @@ impl Studio {
                     .small()
                     .ghost()
                     .flex_shrink_0()
-                    .label(format!(
-                        "{}  {n}",
-                        short(&text, if compact { 10 } else { 16 })
-                    ))
+                    .label(format!("{}  {n}", short(&text, length)))
                     .accessibility_label(title.clone())
                     .tooltip(title)
                     .selected(chosen)

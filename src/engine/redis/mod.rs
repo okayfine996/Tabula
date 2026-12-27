@@ -46,6 +46,7 @@ pub struct Redis;
 /// The highlighter only knows SQL.
 static EDITOR: EditorRules = EditorRules {
     language: "sql",
+    quoted_names: false,
     highlights: &[],
     keywords: &[],
     functions: &[],

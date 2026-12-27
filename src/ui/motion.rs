@@ -316,6 +316,25 @@ pub(super) fn enter_surface<E: IntoElement + Styled + 'static>(
     )
 }
 
+/// Lights up a new message for a moment, so that the eye finds it at the edge of the window.
+pub(super) fn notice_glow<E: IntoElement + Styled + 'static>(
+    id: impl Into<ElementId>,
+    glow: Rgba,
+    element: E,
+) -> AnyElement {
+    // Bright for the first half, then gone by the end.
+    let animation = Animation::new(Duration::from_millis(1400))
+        .with_easing(|t| ease_in_cubic(((t - 0.5) * 2.).max(0.)));
+    element
+        .with_animation(id, animation, move |element, faded| {
+            element.bg(Rgba {
+                a: glow.a * (1. - faded),
+                ..glow
+            })
+        })
+        .into_any_element()
+}
+
 /// Crisp entrance for dock panels sliding in from their outer edge.
 pub(super) fn panel_enter<E: IntoElement + Styled + 'static>(
     id: impl Into<ElementId>,

@@ -210,6 +210,7 @@ pub fn defaults(schema: &TableSchema, kind: &DatabaseKind, mask: bool) -> Vec<Se
                 || number
                 || contains(&ty, &["numeric", "decimal", "real", "float", "double"]);
             let foreign = schema.foreign_keys.iter().any(|k| k.column == c.name);
+            let choices = enum_choices(&c.data_type);
             let rule = if mask {
                 if c.primary_key || foreign || import::is_non_importable_column(kind, c) {
                     Rule::Keep
@@ -248,6 +249,8 @@ pub fn defaults(schema: &TableSchema, kind: &DatabaseKind, mask: bool) -> Vec<Se
                 Rule::Uuid
             } else if c.default_value.is_some() {
                 Rule::Omit
+            } else if choices.is_some() {
+                Rule::Choice
             } else if ty.contains("bool") || ty == "bit" || ty.starts_with("tinyint(1)") {
                 Rule::Boolean
             } else if contains(&ty, &["timestamp", "datetime"]) {
@@ -275,6 +278,7 @@ pub fn defaults(schema: &TableSchema, kind: &DatabaseKind, mask: bool) -> Vec<Se
                 Rule::Numbers => "1..100".into(),
                 Rule::Decimal => "10..500".into(),
                 Rule::Word => format!("{}-", c.name),
+                Rule::Choice => choices.unwrap_or_default(),
                 Rule::Date | Rule::DateTime => chrono::Local::now().date_naive().to_string(),
                 _ => String::new(),
             };
@@ -285,6 +289,41 @@ pub fn defaults(schema: &TableSchema, kind: &DatabaseKind, mask: bool) -> Vec<Se
             }
         })
         .collect()
+}
+
+/// The values of a type such as `enum('new','it''s')`, the way [`Rule::Choice`] takes them.
+/// `None` for any other type, and for values that the rule cannot hold.
+fn enum_choices(data_type: &str) -> Option<String> {
+    let head = data_type.get(.."enum(".len())?;
+    if !head.eq_ignore_ascii_case("enum(") {
+        return None;
+    }
+    let mut rest = data_type[head.len()..].strip_suffix(')')?;
+    let mut values = Vec::new();
+    loop {
+        rest = rest.strip_prefix('\'')?;
+        let mut value = String::new();
+        loop {
+            let end = rest.find('\'')?;
+            value.push_str(&rest[..end]);
+            rest = &rest[end + 1..];
+            match rest.strip_prefix('\'') {
+                Some(after) => {
+                    value.push('\'');
+                    rest = after;
+                }
+                None => break,
+            }
+        }
+        if value.is_empty() || value.contains(['|', '\\']) {
+            return None;
+        }
+        values.push(value);
+        if rest.is_empty() {
+            return Some(values.join("|"));
+        }
+        rest = rest.strip_prefix(',')?;
+    }
 }
 
 struct Random(u64);
@@ -893,12 +932,12 @@ pub async fn mask(
         if plan.differences.len() < 200 {
             plan.differences.push(Change {
                 action: if plan.create.is_some() {
-                    tr("新增")
+                    "新增"
                 } else {
-                    tr("更新")
+                    "更新"
                 },
                 key: tf!("第 {} 行", "Row {}", row + 1),
-                before: tr("原值已隐藏").into(),
+                before: String::new(),
                 after: changes
                     .iter()
                     .map(|(i, s)| format!("{}={}", s.field, short_value(&values[*i])))
@@ -979,6 +1018,27 @@ mod tests {
             "Anna"
         );
         Ok(())
+    }
+
+    #[test]
+    fn test_should_read_the_values_of_an_enum_type() {
+        assert_eq!(
+            enum_choices("enum('new','it''s','a,b')").as_deref(),
+            Some("new|it's|a,b")
+        );
+        assert_eq!(enum_choices("ENUM('小')").as_deref(), Some("小"));
+        for other in [
+            "",
+            "varchar(9)",
+            "enum()",
+            "enum('a|b')",
+            "enum('')",
+            "enum('a'",
+            "Enum8('a' = 1)",
+            "枚举类型",
+        ] {
+            assert_eq!(enum_choices(other), None, "{other}");
+        }
     }
 
     #[test]

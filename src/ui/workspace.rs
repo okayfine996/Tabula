@@ -231,6 +231,7 @@ impl Render for Workspace {
                 workspace: workspace.clone(),
                 focus_handle: cx.focus_handle(),
                 object_scroll: UniformListScrollHandle::new(),
+                connections: Default::default(),
                 tree: Default::default(),
             });
             let source = cx.entity();
@@ -242,6 +243,7 @@ impl Render for Workspace {
                 state: self.state.clone(),
                 focus_handle: cx.focus_handle(),
                 watch_started: false,
+                narrow: false,
                 expanded: None,
             });
             self.raw_log_panel = Some(raw_log_panel.clone());
@@ -475,27 +477,72 @@ impl Render for Workspace {
             self.live_inputs.push(cx.subscribe_in(
                 &edit,
                 window,
-                |s, _, event: &InputEvent, w, cx| {
-                    if matches!(event, InputEvent::PressEnter { .. })
-                        && s.editing_cell.is_some()
-                        && !s.has_overlay()
+                |s, _, event: &InputEvent, w, cx| match event {
+                    InputEvent::PressEnter { .. }
+                        if s.editing_cell.is_some() && !s.has_overlay() =>
                     {
                         s.stage_grid_cell_edit(cx);
                         s.focus_grid(w, cx);
                     }
+                    InputEvent::Change if s.cell_error.take().is_some() => {
+                        s.notice.lock().clear();
+                        cx.notify();
+                    }
+                    _ => {}
+                },
+            ));
+            let find = self.fields.find.clone();
+            self.live_inputs.push(cx.subscribe_in(
+                &find,
+                window,
+                |s, _, event: &InputEvent, w, cx| match event {
+                    InputEvent::PressEnter { .. } if s.find_replace_open && !s.has_overlay() => {
+                        s.find_next(false, w, cx)
+                    }
+                    InputEvent::Change | InputEvent::Blur => {
+                        s.clear_found(cx);
+                        cx.notify();
+                    }
+                    _ => {}
                 },
             ));
             let value = self.fields.condition_value.clone();
-            self.live_inputs
-                .push(cx.subscribe(&value, |s, _, event: &InputEvent, cx| {
-                    if matches!(event, InputEvent::PressEnter { .. })
-                        && s.grid_conditions_open
-                        && s.grid_query
-                        && !s.has_overlay()
+            self.live_inputs.push(cx.subscribe_in(
+                &value,
+                window,
+                |s, _, event: &InputEvent, w, cx| match event {
+                    InputEvent::PressEnter { .. }
+                        if s.grid_conditions_open && s.grid_query && !s.has_overlay() =>
                     {
-                        s.add_visual_condition(cx);
+                        s.add_visual_condition(w, cx);
                     }
-                }));
+                    InputEvent::Change if s.condition_incomplete => {
+                        s.condition_incomplete = false;
+                        cx.notify();
+                    }
+                    _ => {}
+                },
+            ));
+            let entries = [
+                &self.fields.text_skip,
+                &self.fields.text_widths,
+                &self.fields.ddl_column,
+                &self.fields.ddl_type,
+                &self.fields.ddl_default,
+                &self.fields.ddl_index,
+            ];
+            for field in entries.into_iter().chain(self.ddl_form.entries()) {
+                self.live_inputs
+                    .push(cx.subscribe(field, |s, _, event: &InputEvent, cx| {
+                        // A failed run stays on the preview page until the next one.
+                        if matches!(event, InputEvent::Change)
+                            && (s.file_dialog.is_some() || s.ddl_draft_open && s.ddl_section != 5)
+                            && s.overlay_feedback.take().is_some()
+                        {
+                            cx.notify();
+                        }
+                    }));
+            }
             for field in [
                 &self.fields.object_filter,
                 &self.fields.history_filter,
@@ -704,9 +751,9 @@ impl Render for Workspace {
         );
         root = root
             .on_action(cx.listener(|this, _: &ExecuteAllQuery, w, cx| this.run_all_query(w, cx)));
-        root = root.on_action(cx.listener(|this, _: &CommitGridChanges, _, cx| {
+        root = root.on_action(cx.listener(|this, _: &CommitGridChanges, window, cx| {
             if this.grid_query && this.editing_cell.is_none() && this.has_grid_drafts() {
-                this.preview_grid_changes(cx);
+                this.review_grid_changes(window, cx);
             } else if this
                 .query_tabs
                 .get(this.active_tab_index)

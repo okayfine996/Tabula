@@ -139,9 +139,7 @@ impl Studio {
             )
         };
         out.child(
-            row()
-                .flex_1()
-                .min_h_0()
+            self.split_panes()
                 .child(self.account_list(compact, cx))
                 .child(detail),
         )

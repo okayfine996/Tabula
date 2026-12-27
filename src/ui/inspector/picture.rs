@@ -11,6 +11,8 @@ pub(in crate::ui) struct Picture {
     pub(super) width: u32,
     pub(super) height: u32,
     pub(super) label: &'static str,
+    /// Whether the file may hold more frames than the one shown.
+    pub(super) animated: bool,
 }
 
 fn supported(bytes: &[u8]) -> Option<(Codec, &'static str)> {
@@ -26,6 +28,18 @@ fn supported(bytes: &[u8]) -> Option<(Codec, &'static str)> {
             _ => return None,
         },
     ))
+}
+
+/// The animation chunk of a PNG or WebP file comes before the pixels, near the start.
+fn animated(format: Codec, bytes: &[u8]) -> bool {
+    let head = &bytes[..bytes.len().min(4096)];
+    let has = |chunk: &[u8; 4]| head.array_windows::<4>().any(|window| window == chunk);
+    match format {
+        Codec::Gif => true,
+        Codec::Png => has(b"acTL"),
+        Codec::WebP => has(b"ANIM"),
+        _ => false,
+    }
 }
 
 pub(super) fn possible(value: &DbValue) -> bool {
@@ -74,6 +88,7 @@ pub(super) fn decode(value: &DbValue, thumbnail: bool) -> Option<Picture> {
         width,
         height,
         label,
+        animated: animated(format, bytes),
     })
 }
 
@@ -125,6 +140,7 @@ mod tests {
         let icon = decode(&logo, true).unwrap();
         assert_eq!((icon.width, icon.height, icon.label), (1024, 1024, "PNG"));
         assert_eq!(icon.data.frame_count(), 1);
+        assert!(!icon.animated);
         assert_eq!(icon.data.as_bytes(0).unwrap().len(), 400 * 400 * 4);
         let bad_header = DbValue::Bytes(b"\x89PNG\r\n\x1a\n".to_vec());
         assert!(possible(&bad_header));

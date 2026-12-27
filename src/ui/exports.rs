@@ -1,6 +1,9 @@
 //! Export results and tables, back up a database and restore a SQL file.
 use super::*;
-use crate::i18n::{tf, tr};
+use crate::{
+    i18n::{tf, tr},
+    restore::Cancelled,
+};
 
 impl Workspace {
     fn begin_export(&mut self) -> Option<tokio_util::sync::CancellationToken> {
@@ -552,7 +555,7 @@ impl Workspace {
             .into_owned();
         *notice.lock() = tf!(
             "正在执行 {filename} · 0 条语句",
-            "Running {filename} · 0 statements"
+            "Running {filename} · Statements: 0"
         );
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -575,8 +578,9 @@ impl Workspace {
             };
             let final_count = *progress_receiver.borrow();
             let status = match result {
-                Ok(Ok(count)) => tf!("已执行 {count} 条 SQL 语句 · {filename}", "Ran {count} SQL statements · {filename}"),
-                Ok(Err(error)) => tf!("执行中止，已完成 {final_count} 条语句 · {error}", "Stopped after {final_count} statements · {error}", error = error_text(&error)),
+                Ok(Ok(count)) => tf!("已执行 {count} 条 SQL 语句 · {filename}", "{filename} finished · Statements run: {count}"),
+                Ok(Err(error)) if error.is::<Cancelled>() => tf!("已停止执行 {filename}，已完成 {final_count} 条语句", "{filename} stopped · Statements run: {final_count}"),
+                Ok(Err(error)) => tf!("执行中止，已完成 {final_count} 条语句 · {error}", "Stopped · Statements run: {final_count} · {error}", error = error_text(&error)),
                 Err(error) => tf!("SQL 文件执行失败 · {error}", "Could not run the SQL file · {error}"),
             };
             let _ = this.update(cx, |state, cx| {
@@ -587,16 +591,10 @@ impl Workspace {
                 if final_count > 0 {
                     state.invalidate_object_cache(true);
                     state.reload_catalog(false, cx);
-                    if state.is_grid_tab() {
-                        state.apply_filter(cx);
-                    } else if state.query_tabs
-                        .get(state.active_tab_index)
-                        .is_some_and(|t| t.structure_context.is_some())
-                    {
-                        state.load_structure(cx);
-                    }
+                    state.refresh_after(status, cx);
+                } else {
+                    *notice.lock() = status;
                 }
-                *notice.lock() = status;
                 cx.notify();
             });
         }).detach();

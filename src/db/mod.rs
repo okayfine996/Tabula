@@ -84,13 +84,20 @@ pub(crate) fn ensure_result_fits(rows: usize, columns: usize) -> Result<(), Resu
 
 pub(crate) fn batch_step<T>(result: Result<T>, index: usize, total: usize) -> Result<T> {
     if total > 1 {
-        result.map_err(|error| {
-            error.context(tf!(
-                "第 {} 条语句执行失败（共 {total} 条），先前的语句可能已生效",
-                "Statement {} failed (of {total}). Earlier statements may have taken effect",
-                index + 1
-            ))
-        })
+        let failed = tf!(
+            "第 {} 条语句执行失败（共 {total} 条）",
+            "Statement {} of {total} failed",
+            index + 1
+        );
+        let context = if index == 0 {
+            failed
+        } else {
+            tf!(
+                "先前的语句可能已生效。{failed}",
+                "Earlier statements may have taken effect. {failed}"
+            )
+        };
+        result.context(context)
     } else {
         result
     }
@@ -236,6 +243,11 @@ pub trait DatabaseDriver: Send + Sync {
     }
     async fn list_tables(&self, database: &str) -> Result<Vec<String>>;
     async fn list_views(&self, _database: &str) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+    /// Views that keep their rows. They are apart from the other views because dumps,
+    /// comparisons and copies cannot treat them alike.
+    async fn list_materialized_views(&self, _database: &str) -> Result<Vec<String>> {
         Ok(Vec::new())
     }
     async fn list_indexes(&self, _database: &str) -> Result<Vec<String>> {
@@ -421,6 +433,9 @@ impl DatabaseDriver for DriverWithTransport {
     }
     async fn list_views(&self, database: &str) -> Result<Vec<String>> {
         self.inner.list_views(database).await
+    }
+    async fn list_materialized_views(&self, database: &str) -> Result<Vec<String>> {
+        self.inner.list_materialized_views(database).await
     }
     async fn list_indexes(&self, database: &str) -> Result<Vec<String>> {
         self.inner.list_indexes(database).await

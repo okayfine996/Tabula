@@ -3,10 +3,14 @@ use crate::engine::EditorRules;
 
 pub(super) static RULES: EditorRules = EditorRules {
     language: "sql-mysql",
+    quoted_names: false,
     highlights: &[
         "AUTO_INCREMENT",
+        "CHARSET",
         "ENGINE",
+        "LOCK",
         "REPLACE",
+        "ROLLUP",
         "SHOW",
         "STRAIGHT_JOIN",
         "UNSIGNED",

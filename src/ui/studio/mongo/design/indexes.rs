@@ -59,22 +59,31 @@ impl Studio {
                     }
                 }))
         };
+        // In a narrow pane the keys take a line of their own.
+        let (name_width, keys_width) = if self.narrow_pane() {
+            (0., 300.)
+        } else {
+            (166., 0.)
+        };
         column()
             .flex_1()
             .min_h_0()
             .child(
-                toolbar()
+                self.page_toolbar()
                     .child(heading(I::Layers, tr("新建索引")))
-                    .child(field(&form.name, tr("索引名称"), 166.))
-                    .child(field(&form.keys, tr("有序索引键"), 0.)),
+                    .child(field(&form.name, tr("索引名称"), name_width).min_w(px(150.)))
+                    .child(field(&form.keys, tr("有序索引键"), 0.).min_w(px(keys_width))),
             )
             .child(
-                toolbar()
+                self.page_toolbar()
                     .child(check("index-unique", tr("唯一"), form.unique, true))
                     .child(check("index-sparse", tr("稀疏"), form.sparse, false))
                     .child(div().flex_1())
-                    .child(caption("TTL"))
-                    .child(field(&form.ttl, tr("过期秒数"), 160.)),
+                    .child(row().gap_2().child(caption("TTL")).child(field(
+                        &form.ttl,
+                        tr("过期秒数"),
+                        232.,
+                    ))),
             )
             .child(table_header().child(cell(
                 0.,
@@ -143,12 +152,7 @@ impl Studio {
                         cx.notify();
                     }))
             }));
-        column()
-            .h_full()
-            .flex_shrink_0()
-            .w(rems(if compact { 12. } else { 15. }))
-            .border_r_1()
-            .border_color(line())
+        self.list_pane(if compact { 192. } else { 240. })
             .child(
                 table_header()
                     .px_2()
@@ -254,7 +258,7 @@ impl Studio {
             return self.draft_index(f, cx);
         }
         let list = self.index_picker(catalog, compact, cx);
-        let mut row = row().flex_1().min_h_0().child(list);
+        let mut row = self.split_panes().child(list);
         if let Some(index) = self.mongo.design.selected() {
             let actions = self.index_actions(index, cx);
             let text = editor_json(&index.spec);
@@ -264,9 +268,9 @@ impl Studio {
             };
             row = row.child(
                 column()
-                    .h_full()
                     .flex_1()
                     .min_w_0()
+                    .min_h_0()
                     .child(actions)
                     .child(body),
             )

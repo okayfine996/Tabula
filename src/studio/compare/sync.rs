@@ -408,8 +408,9 @@ impl Plan {
         Ok(self
             .selection(picked)?
             .into_iter()
-            .map(|s| format!("{};\n\n", s.sql))
-            .collect())
+            .map(|s| format!("{};\n", s.sql))
+            .collect::<Vec<_>>()
+            .join("\n"))
     }
     async fn check(&self, db: &Source, names: &BTreeSet<&str>) -> Result<()> {
         db.driver.ensure_can_reopen()?;

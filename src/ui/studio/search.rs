@@ -1,7 +1,7 @@
 use dbtools::search::{MatchMode, Mode, Report, Request};
 
 use super::*;
-use crate::i18n::{tf, tr};
+use crate::i18n::{by_locale, count_text, tf, tr};
 
 pub(super) struct Search {
     input: Entity<InputState>,
@@ -34,6 +34,15 @@ impl Search {
             result: None,
             last_query: String::new(),
             offset: 0,
+        }
+    }
+    /// The chosen comparison, or the first one if this kind of search does not support it.
+    fn comparison(&self) -> MatchMode {
+        let supported = MatchMode::of(self.mode);
+        if supported.contains(&self.match_mode) {
+            self.match_mode
+        } else {
+            MatchMode::default()
         }
     }
     pub fn focus(&self, w: &mut Window, cx: &mut Context<Studio>) {
@@ -69,8 +78,8 @@ impl Studio {
         search.last_query = needle.clone();
         let req = Request {
             mode: search.mode,
-            match_mode: search.match_mode,
-            case_sensitive: search.case_sensitive,
+            match_mode: search.comparison(),
+            case_sensitive: search.case_sensitive && search.mode != Mode::Values,
             needle,
             objects,
         };
@@ -90,7 +99,7 @@ impl Studio {
     pub(super) fn search_body(&self, compact: bool, cx: &Context<Self>) -> Div {
         let search = &self.search;
         let busy = self.busy.is_some();
-        let mut bar = toolbar();
+        let mut bar = wrapping_toolbar();
         for (i, (mode, label)) in MODES.into_iter().enumerate() {
             bar = bar.child(
                 choice_chip(("search-mode", i), mode == search.mode)
@@ -136,31 +145,39 @@ impl Studio {
                         }),
                     ))
                 });
-        let body = column().flex_1().overflow_hidden().child(bar).child(
-            toolbar()
-                .h(px(60.))
-                .child(
-                    div().flex_1().child(
-                        Input::new(&search.input)
-                            .aria_label(tr("全库搜索关键词"))
-                            .disabled(busy),
-                    ),
-                )
-                .child(choice(
-                    "search-match-mode",
-                    108.,
-                    search.match_mode.label(),
-                    MatchMode::ALL.iter().map(|m| m.label().into()).collect(),
-                    cx,
-                    |s, i, _, cx| {
-                        if s.busy.is_none() {
-                            s.search.match_mode = MatchMode::ALL[i];
-                            s.search.result = None;
-                            cx.notify();
-                        }
-                    },
-                ))
-                .child(
+        let narrow = self.narrow_pane();
+        let start = action_btn("search-db", I::Search, tr("搜索"))
+            .disabled(busy || search.input.read(cx).value().trim().is_empty())
+            .on_click(cx.listener(|s, _, _, cx| s.start_search(cx)));
+        let keyword = div().flex_1().min_w(px(200.)).child(
+            Input::new(&search.input)
+                .aria_label(tr("全库搜索关键词"))
+                .disabled(busy),
+        );
+        let options = row()
+            .gap_2()
+            .flex_shrink_0()
+            .child(choice(
+                "search-match-mode",
+                122.,
+                search.comparison().label(),
+                MatchMode::of(search.mode)
+                    .iter()
+                    .map(|m| m.label().into())
+                    .collect(),
+                cx,
+                |s, i, _, cx| {
+                    if s.busy.is_none()
+                        && let Some(&chosen) = MatchMode::of(s.search.mode).get(i)
+                    {
+                        s.search.match_mode = chosen;
+                        s.search.result = None;
+                        cx.notify();
+                    }
+                },
+            ))
+            .when(search.mode != Mode::Values, |bar| {
+                bar.child(
                     switch("search-case", tr("区分大小写"), search.case_sensitive).on_click(
                         cx.listener(|s, _, _, cx| {
                             if s.busy.is_none() {
@@ -171,18 +188,24 @@ impl Studio {
                         }),
                     ),
                 )
-                .child(
-                    action_btn("search-db", I::Search, tr("搜索"))
-                        .disabled(busy || search.input.read(cx).value().trim().is_empty())
-                        .on_click(cx.listener(|s, _, _, cx| s.start_search(cx))),
-                ),
-        );
+            });
+        // In a narrow pane the options go below, so that the button stays beside the words.
+        let words = if narrow {
+            wrapping_toolbar()
+                .child(keyword)
+                .child(start)
+                .child(options)
+        } else {
+            toolbar()
+                .h(px(60.))
+                .child(keyword)
+                .child(options)
+                .child(start)
+        };
+        let body = column().flex_1().overflow_hidden().child(bar).child(words);
         let Some(result) = &search.result else {
             let (title, detail) = match search.mode {
-                Mode::Names => (
-                    tr("搜索对象名称"),
-                    tr("查找表、视图、字段、索引和外键，忽略大小写。"),
-                ),
+                Mode::Names => (tr("搜索对象名称"), tr("查找表、视图、字段、索引和外键。")),
                 Mode::Definitions => (
                     tr("搜索建表与视图定义"),
                     tr("匹配 DDL 中的文本，在编辑器中查看完整定义。"),
@@ -203,9 +226,37 @@ impl Studio {
             });
         };
         let meta = search.mode == Mode::Definitions;
+        // A name matches once, so a number says something in the other searches only.
+        let counted = search.mode != Mode::Names;
+        let (table_width, item_width) = if narrow {
+            (112., 96.)
+        } else if compact {
+            (135., 125.)
+        } else {
+            (180., 172.)
+        };
+        let half = self.half_width();
+        let open_width = if half { 28. } else { by_locale(96., 130.) };
         let mut list = column();
         if result.hits.is_empty() {
-            list = list.child(div().p_4().child(caption(tr("没有找到匹配项"))));
+            list = list.child(
+                column()
+                    .p_4()
+                    .gap_2()
+                    .items_start()
+                    .child(caption(tr("没有找到匹配项")))
+                    .when(search.mode == Mode::Names, |empty| {
+                        // The words may be in the rows, which this search does not read.
+                        empty.child(
+                            tool("search-values", I::ScanSearch, tr("改为搜索数据内容"))
+                                .disabled(busy)
+                                .on_click(cx.listener(|s, _, _, cx| {
+                                    s.search.mode = Mode::Values;
+                                    s.start_search(cx);
+                                })),
+                        )
+                    }),
+            );
         }
         for (i, hit) in result
             .hits
@@ -217,17 +268,19 @@ impl Studio {
             let sql = hit.sql.clone().unwrap_or_default();
             list = list.child(
                 table_row()
-                    .child(cell(if compact { 135. } else { 180. }, hit.table.clone()).font_medium())
-                    .child(cell(if compact { 125. } else { 172. }, hit.item.clone()))
+                    .child(cell(table_width, hit.table.clone()).font_medium())
+                    .child(cell(item_width, hit.item.clone()))
                     .child(cell(0., hit.detail.clone()).text_color(subtext()))
+                    .when(counted, |line| {
+                        line.child(
+                            cell(55., count_text(hit.matches))
+                                .text_right()
+                                .text_color(accent()),
+                        )
+                    })
                     .child(
-                        cell(55., hit.matches.to_string())
-                            .text_right()
-                            .text_color(accent()),
-                    )
-                    .child(
-                        div().w(px(96.)).child(
-                            tool(
+                        div().w(px(open_width)).flex_shrink_0().child(
+                            compact_tool(
                                 ("open-hit", i),
                                 if meta { I::FileCode } else { I::Table2 },
                                 if meta {
@@ -235,6 +288,7 @@ impl Studio {
                                 } else {
                                     tr("查看数据")
                                 },
+                                half,
                             )
                             .disabled(sql.is_empty())
                             .on_click(cx.listener(
@@ -252,19 +306,21 @@ impl Studio {
                 )));
             }
         }
-        let summary = tf!(
-            "“{}” · 已查 {} 个对象 · {} 项命中 · 跳过 {}",
-            "\"{}\" · {} objects searched · {} hits · {} skipped",
+        let mut summary = tf!(
+            "“{}” · 已查 {} 个对象 · {} 项命中",
+            "\"{}\" · Objects searched: {} · Hits: {}",
             search.last_query,
             result.inspected,
-            result.hits.len(),
-            result.skipped.len()
+            result.hits.len()
         );
+        if !result.skipped.is_empty() {
+            summary += &tf!(" · 跳过 {}", " · Skipped: {}", result.skipped.len());
+        }
         body.child(
             table_header()
-                .child(cell(if compact { 135. } else { 180. }, tr("表 / 视图")))
+                .child(cell(table_width, tr("表 / 视图")))
                 .child(cell(
-                    if compact { 125. } else { 172. },
+                    item_width,
                     if meta {
                         tr("首个匹配")
                     } else {
@@ -272,8 +328,10 @@ impl Studio {
                     },
                 ))
                 .child(cell(0., tr("详情")))
-                .child(cell(55., tr("命中")).text_right())
-                .child(cell(96., "")),
+                .when(counted, |line| {
+                    line.child(cell(55., tr("命中")).text_right())
+                })
+                .child(cell(open_width, "")),
         )
         .child(scroll_body(list))
         .child(

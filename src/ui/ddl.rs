@@ -2,6 +2,7 @@
 use super::*;
 use crate::{
     db::ddl::{NewForeignKey, TableOptions},
+    engine::TableOption,
     i18n::{tf, tr},
 };
 
@@ -62,11 +63,23 @@ impl DdlDesignerForm {
             check_name: mk("chk_amount", w, cx),
             check_expr: mk("amount >= 0", w, cx),
             table_comment: mk(tr("表注释（可选）"), w, cx),
-            table_engine: mk("InnoDB / MergeTree", w, cx),
-            table_charset: mk("utf8mb4", w, cx),
-            table_collation: mk("utf8mb4_unicode_ci", w, cx),
+            table_engine: mk("", w, cx),
+            table_charset: mk("", w, cx),
+            table_collation: mk("", w, cx),
             suggest: Suggest::Idle,
         }
+    }
+
+    /// The fields that say what to add to the draft.
+    pub(super) fn entries(&self) -> [&Entity<InputState>; 6] {
+        [
+            &self.fk_name,
+            &self.fk_col,
+            &self.fk_ref_table,
+            &self.fk_ref_col,
+            &self.check_name,
+            &self.check_expr,
+        ]
     }
 
     pub(super) fn reset(&mut self, w: &mut Window, cx: &mut Context<Workspace>) {
@@ -88,6 +101,24 @@ impl DdlDesignerForm {
             &self.table_collation,
         ] {
             field.update(cx, |i, cx| i.set_value(String::new(), w, cx));
+        }
+    }
+
+    /// Shows the examples of the connected database in the fields of the table options.
+    fn suggest_options(
+        &self,
+        options: &[TableOption],
+        w: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) {
+        for option in options {
+            let (field, example) = match option {
+                TableOption::Comment => continue,
+                TableOption::Engine(example) => (&self.table_engine, *example),
+                TableOption::Charset(example) => (&self.table_charset, *example),
+                TableOption::Collation(example) => (&self.table_collation, *example),
+            };
+            field.update(cx, |input, cx| input.set_placeholder(example, w, cx));
         }
     }
 
@@ -119,13 +150,32 @@ pub(super) fn duplicate_table_sql(
     );
     let src = crate::studio::object_name(kind, namespace, source);
     let dst = crate::studio::object_name(kind, namespace, target);
-    let sql = kind.design()?.duplicate(&src, &dst, with_data);
-    Ok(sql)
+    let design = kind.design()?;
+    let sql = design.duplicate(&src, &dst, with_data);
+    Ok(if design.copies_keys() {
+        sql
+    } else {
+        format!(
+            "-- {}\n{sql}",
+            tr("副本只有字段和数据类型，不含主键、索引和默认值。")
+        )
+    })
 }
 
 /// What the footer of the table designer says while there is nothing else to report.
 pub(super) fn draft_hint() -> &'static str {
     tr("修改仅保存在草稿中，预览 SQL 后可执行。")
+}
+
+/// Empties the fields and goes back to the first one, ready for the next entry.
+pub(super) fn clear_fields(fields: &[Entity<InputState>], w: &mut Window, cx: &mut App) {
+    for field in fields {
+        field.update(cx, |field, cx| field.set_value("", w, cx));
+    }
+    if let Some(first) = fields.first() {
+        let focus = first.read(cx).focus_handle(cx);
+        w.focus(&focus, cx);
+    }
 }
 
 impl Workspace {
@@ -240,6 +290,8 @@ impl Workspace {
             .update(cx, |i, cx| i.set_value("", window, cx));
         *self.notice.lock() = draft_hint().into();
         self.ddl_new_table = new_table;
+        self.ddl_form
+            .suggest_options(self.table_options(), window, cx);
         self.ddl_draft_open = true;
         self.ddl_draft = TableDraft::default();
         {
@@ -383,7 +435,10 @@ impl Workspace {
                 },
             )?;
             self.ddl_form.auto_increment = false;
-            Ok(tf!("已添加字段 {name}", "Column {name} added"))
+            Ok(tf!(
+                "已在草稿中添加字段 {name}",
+                "Column {name} added to the draft"
+            ))
         }
     }
 
@@ -448,7 +503,7 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::duplicate_table_sql;
-    use crate::config::connection::DatabaseKind;
+    use crate::{config::connection::DatabaseKind, i18n::tr};
 
     #[test]
     fn test_should_generate_dialect_duplicate_sql() -> anyhow::Result<()> {
@@ -468,7 +523,15 @@ mod tests {
         );
         assert_eq!(
             duplicate_table_sql(&DatabaseKind::Sqlite, "main", "orders", "orders_bak", false)?,
-            "CREATE TABLE main.\"orders_bak\" AS SELECT * FROM main.\"orders\" WHERE 1 = 0;"
+            format!(
+                "-- {}\nCREATE TABLE main.\"orders_bak\" AS SELECT * FROM main.\"orders\" WHERE 1 \
+                 = 0;",
+                tr("副本只有字段和数据类型，不含主键、索引和默认值。")
+            )
+        );
+        assert_eq!(
+            duplicate_table_sql(&DatabaseKind::Postgres, "public", "a", "b", false)?,
+            "CREATE TABLE \"public\".\"b\" (LIKE \"public\".\"a\" INCLUDING ALL);"
         );
         Ok(())
     }

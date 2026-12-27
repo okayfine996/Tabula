@@ -89,9 +89,10 @@ impl Workspace {
                 row()
                     .items_end()
                     .gap_2()
-                    .child(field(
+                    .child(checked_field(
                         tr("数据源名称（DSN）"),
                         &self.fields.connection_database,
+                        self.field_to_mark(),
                     ))
                     .child(div().w(px(151.)).child(field(
                         tr("默认 Schema（可选）"),

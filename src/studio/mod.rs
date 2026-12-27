@@ -32,11 +32,16 @@ pub mod transfer;
 use crate::{
     config::connection::{ConnectionConfig, DatabaseKind},
     db::{
-        carried_name, listed_name, quote_identifier, sql_splitter, table_identifier, value::DbValue,
+        carried_name, listed_name, quote_identifier,
+        sql_splitter::{self, FormatProfile, format_sql_with_profile},
+        table_identifier,
+        value::DbValue,
     },
-    i18n::{tf, tr},
+    i18n::{count_text, tf, tr},
 };
 
+/// The longest definition of a view that is easy to read on one line, in bytes.
+const MAX_LINE: usize = 80;
 /// The longest query that Tabula saves with a chart, in bytes.
 const MAX_QUERY: usize = 65_536;
 
@@ -76,6 +81,19 @@ pub struct Source {
 impl Source {
     pub fn object(&self, name: &str) -> String {
         object_name(&self.kind, &self.namespace, name)
+    }
+
+    /// The statement that creates a view, to read. MySQL keeps it as one long line.
+    pub async fn view_definition(&self, name: &str) -> Result<String> {
+        let sql = self.driver.describe_view(&self.namespace, name).await?;
+        if sql.len() <= MAX_LINE || sql.trim().contains('\n') {
+            return Ok(sql);
+        }
+        Ok(format_sql_with_profile(
+            &sql,
+            Some(&self.kind),
+            &FormatProfile::standard(),
+        ))
     }
 
     pub async fn schema(&self, name: &str) -> Result<TableSchema> {
@@ -219,7 +237,7 @@ impl Sample {
             "{} · {prefix}{} 行 · {} 列",
             "{} · Rows: {prefix}{} · Columns: {}",
             self.label,
-            self.len,
+            count_text(self.len),
             self.set.columns.len()
         )
     }
@@ -234,6 +252,7 @@ pub fn number(v: &DbValue) -> Option<f64> {
     }
     .filter(|n| n.is_finite())
 }
+/// Writes a number for display, with a comma between each three digits of its whole part.
 pub fn decimal(n: f64) -> String {
     if n == 0. {
         "0".into()
@@ -242,10 +261,16 @@ pub fn decimal(n: f64) -> String {
     } else if n.abs() < 0.0001 || n.abs() >= 1e13 {
         format!("{n:.4e}")
     } else {
-        format!("{n:.4}")
-            .trim_end_matches('0')
-            .trim_end_matches('.')
-            .to_string()
+        let text = format!("{n:.4}");
+        let text = text.trim_end_matches('0').trim_end_matches('.');
+        let digits = text.trim_start_matches('-');
+        let whole = digits.split('.').next().unwrap_or(digits);
+        if whole.len() < 4 {
+            return text.to_owned();
+        }
+        let sign = if n < 0. { "-" } else { "" };
+        let fraction = digits.strip_prefix(whole).unwrap_or_default();
+        format!("{sign}{}{fraction}", count_text(whole))
     }
 }
 
@@ -269,3 +294,22 @@ pub fn short_value(v: &DbValue) -> String {
 }
 #[cfg(test)]
 pub(crate) mod checks;
+
+#[cfg(test)]
+mod number_tests {
+    use super::decimal;
+
+    #[test]
+    fn test_should_group_the_digits_of_a_number() {
+        for (number, text) in [
+            (0., "0"),
+            (999.5, "999.5"),
+            (-9999.5, "-9,999.5"),
+            (45_948.5, "45,948.5"),
+            (-1_234_567.25, "-1,234,567.25"),
+            (0.125, "0.125"),
+        ] {
+            assert_eq!(decimal(number), text);
+        }
+    }
+}

@@ -4,13 +4,22 @@ use gpui_kit::component::{Side, scroll::ScrollbarAxis};
 use super::*;
 use crate::{i18n::tr, shortcuts::TOOL_CONTEXT};
 
+/// The width most tool pages need before they scroll sideways.
+pub(super) const PAGE_WIDTH: f32 = 500.;
+
 impl Studio {
+    /// The connection and database that the tool works on.
+    pub(in crate::ui::studio) fn connection_title(&self) -> String {
+        let config = &self.active.config;
+        format!("{} · {}", config.name, database_title(config))
+    }
+
     pub(in crate::ui::studio) fn frame_size(&self, w: &Window) -> (f32, f32) {
         let view = w.viewport_size();
         let width = f32::from(view.width);
         let height = f32::from(view.height);
         match self.place {
-            Place::Quick => ((width - 48.).min(1140.), (height - 56.).min(782.)),
+            Place::Quick => ((width - 48.).min(1280.), (height - 56.).min(940.)),
             Place::Window => (width, height),
             Place::Tab => {
                 let size = self.pane_size.unwrap_or(view);
@@ -113,6 +122,52 @@ impl Studio {
             .into_any_element()
     }
 
+    /// Whether the tool shares the window with a query and has about half of it.
+    pub(in crate::ui::studio) fn half_width(&self) -> bool {
+        self.place == Place::Tab && self.pane_size.is_some_and(|size| size.width < px(692.))
+    }
+
+    /// A toolbar whose controls continue on a second line in a narrow pane.
+    pub(in crate::ui::studio) fn page_toolbar(&self) -> Div {
+        if self.narrow_pane() {
+            wrapping_toolbar()
+        } else {
+            toolbar()
+        }
+    }
+
+    /// Holds a list and the details of its selected item: beside each other, or the list above
+    /// the details in a narrow pane, where neither could be read beside the other.
+    pub(in crate::ui::studio) fn split_panes(&self) -> Div {
+        div()
+            .flex()
+            .when(self.narrow_pane(), |panes| panes.flex_col())
+            .flex_1()
+            .min_h_0()
+    }
+
+    /// The list in [`Self::split_panes`]. It is `width` wide where it stands beside the details.
+    pub(in crate::ui::studio) fn list_pane(&self, width: f32) -> Div {
+        column()
+            .map(|list| {
+                if self.narrow_pane() {
+                    list.w_full().h(relative(0.38)).border_b_1()
+                } else {
+                    list.h_full().w(px(width)).border_r_1()
+                }
+            })
+            .flex_shrink_0()
+            .border_color(line())
+    }
+
+    /// Whether the pane is too narrow for a toolbar of one line.
+    pub(in crate::ui::studio) fn narrow_pane(&self) -> bool {
+        self.place == Place::Tab
+            && self
+                .pane_size
+                .is_some_and(|size| size.width < px(PAGE_WIDTH))
+    }
+
     pub(in crate::ui::studio) fn fit_page(&self, body: Div) -> Div {
         if self.place != Place::Tab {
             return body;
@@ -121,9 +176,38 @@ impl Studio {
         // Let flex layout reserve that exact height and scroll only when
         // the remaining pane is smaller than the editor can use.
         let min_width = match self.page {
-            Page::Profile => 370.,
+            _ if self.review.is_some() => 370.,
             Page::Access if self.access.showing_login() => 368.,
-            _ => 692.,
+            Page::Query
+            | Page::Dashboard
+            | Page::External
+            | Page::Debugger
+            | Page::Access
+            | Page::Dictionary
+            | Page::Profile
+            | Page::Transfer
+            | Page::Compare
+            | Page::Synthesis
+            | Page::Charts
+            | Page::Objects
+            | Page::Monitor
+            | Page::Maintenance
+            | Page::Model
+            | Page::Bulk
+            | Page::Jobs
+            | Page::Refactor
+            | Page::Groups
+            | Page::Assistant
+            | Page::Redis
+            | Page::RedisDiagnostics
+            | Page::Channels
+            | Page::RedisBackup
+            | Page::Mongo
+            | Page::Documents
+            | Page::MongoDesign
+            | Page::GridFs
+            | Page::MongoBackup
+            | Page::Search => 370.,
         };
         // `overflow_scrollbar` gives its content no definite height, and the pages size their
         // panes in percent. Here the page is laid out against the visible area itself.

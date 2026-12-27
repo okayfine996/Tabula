@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    i18n::{tf, tr},
+    i18n::{count_text, rows_text, tf, tr},
     studio::builder::{Aggregate, Comparison, Condition, Field, JoinKind, Query},
 };
 
@@ -154,11 +154,15 @@ impl Studio {
                     .collect::<Vec<_>>();
                 let labels = left.iter().map(|f| q.label(*f)).collect();
                 let right = table.columns.iter().map(|c| c.name.clone()).collect();
-                let width = if compact { 119. } else { 141. };
+                let width = match (self.half_width(), compact) {
+                    (true, _) => 170.,
+                    (_, true) => 119.,
+                    _ => 141.,
+                };
                 let join_kind = join.kind;
                 let mut join_row = row().gap_1().child(choice(
                     ("kind", source),
-                    96.,
+                    104.,
                     join_kind.label(),
                     JoinKind::ALL.iter().map(|k| k.label().into()).collect(),
                     cx,
@@ -283,7 +287,11 @@ impl Studio {
                     .gap_1()
                     .child(choice(
                         ("where-field", index),
-                        if compact { 106. } else { 128. },
+                        match (self.half_width(), compact) {
+                            (true, _) => 170.,
+                            (_, true) => 106.,
+                            _ => 128.,
+                        },
                         q.label(cond.field),
                         names,
                         cx,
@@ -293,7 +301,7 @@ impl Studio {
                     ))
                     .child(choice(
                         ("op", index),
-                        85.,
+                        108.,
                         cond.op.label(),
                         ops,
                         cx,
@@ -309,12 +317,14 @@ impl Studio {
                             && !matches!(cond.op, Comparison::Contains | Comparison::Starts),
                         |r| {
                             r.child(
-                                icon_btn(
-                                    ("value-type", index),
-                                    if cond.numeric { I::Hash } else { I::Type },
-                                    tr("切换数字或文本"),
+                                switched(
+                                    icon_btn(
+                                        ("value-type", index),
+                                        if cond.numeric { I::Hash } else { I::Type },
+                                        tr("切换数字或文本"),
+                                    ),
+                                    cond.numeric,
                                 )
-                                .when(cond.numeric, |b| b.bg(selected()).text_color(accent()))
                                 .on_click(cx.listener(
                                     move |s, _, _, cx| {
                                         s.change_builder(
@@ -383,7 +393,7 @@ impl Studio {
                     .gap_2()
                     .child(choice(
                         ("aggregate", index),
-                        120.,
+                        132.,
                         op.label(),
                         Aggregate::ALL
                             .iter()
@@ -509,13 +519,11 @@ impl Studio {
             None,
         ];
         let offsets = [None, Some(10), Some(50), Some(100), Some(500), Some(1000)];
-        let label = |limit: Option<u32>| {
-            limit.map_or_else(|| tr("不限制").into(), |n| tf!("{n} 行", "{n} rows"))
-        };
+        let label = |limit: Option<u32>| limit.map_or_else(|| tr("不限制").into(), rows_text);
         let off_label = |offset: Option<u32>| {
             offset.map_or_else(
                 || tr("0（无偏移）").into(),
-                |n| tf!("跳过 {n} 行", "Skip {n} rows"),
+                |n| tf!("跳过 {} 行", "Skip {} rows", count_text(n)),
             )
         };
         body.child(
@@ -629,13 +637,20 @@ impl Studio {
             .child(self.query_filters(q, compact, cx))
             .child(self.query_metrics(q, cx))
             .child(self.query_order(q, cx));
+        let full = builder.showing_sql;
+        // Beside a query there is no room for two columns, so the SQL goes below the form.
+        let stacked = self.half_width();
         let preview = column()
-            .flex_1()
-            .h_full()
             .min_w_0()
             .bg(panel())
-            .border_l_1()
             .border_color(line())
+            .map(|p| {
+                if stacked && !full {
+                    p.w_full().h(relative(0.4)).flex_shrink_0().border_t_1()
+                } else {
+                    p.flex_1().h_full().border_l_1()
+                }
+            })
             .child(
                 row()
                     .flex_shrink_0()
@@ -666,7 +681,6 @@ impl Studio {
                     Err(e) => div().text_color(warning()).child(e.to_string()),
                 }),
             ));
-        let full = builder.showing_sql;
         column()
             .flex_1()
             .overflow_hidden()
@@ -679,7 +693,7 @@ impl Studio {
                     .border_color(line())
                     .flex_shrink_0()
                     .child(
-                        switch("make-view", tr("创建视图"), view).on_click(cx.listener(
+                        leading_switch("make-view", tr("创建视图"), view).on_click(cx.listener(
                             |s, _, _, cx| {
                                 s.builder.as_view = !s.builder.as_view;
                                 if s.builder.as_view
@@ -718,18 +732,19 @@ impl Studio {
                     ),
             )
             .child(
-                row()
+                if stacked { column() } else { row() }
                     .flex_1()
                     .min_h_0()
                     .overflow_hidden()
                     .when(!full, |r| {
-                        r.child(
-                            column()
-                                .w(px(if compact { 410. } else { 485. }))
+                        let form = column().child(scroll_body(body));
+                        r.child(if stacked {
+                            form.w_full().flex_1().min_h_0()
+                        } else {
+                            form.w(px(if compact { 410. } else { 485. }))
                                 .h_full()
                                 .flex_shrink_0()
-                                .child(scroll_body(body)),
-                        )
+                        })
                     })
                     .child(preview),
             )
@@ -741,11 +756,16 @@ impl Studio {
                         tr("执行后保留生成的 SQL。")
                     }))
                     .child(
-                        tool("send-sql", I::SquareTerminal, tr("打开到编辑器"))
-                            .disabled(disabled)
-                            .on_click(cx.listener(move |s, _, w, cx| {
-                                s.to_editor(send.clone(), false, w, cx)
-                            })),
+                        // A view is only created from the editor, so that is its main action.
+                        if view { action_btn } else { tool }(
+                            "send-sql",
+                            I::SquareTerminal,
+                            tr("打开到编辑器"),
+                        )
+                        .disabled(disabled)
+                        .on_click(
+                            cx.listener(move |s, _, w, cx| s.to_editor(send.clone(), false, w, cx)),
+                        ),
                     )
                     .when(!view, |r| {
                         r.child(

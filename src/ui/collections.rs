@@ -1,4 +1,4 @@
-use gpui_kit::component::Side;
+use gpui_kit::component::{Selectable as _, Side};
 
 use super::*;
 use crate::{
@@ -144,6 +144,7 @@ impl Workspace {
         let owner = cx.entity();
         let selected_group = self.session.collections.filter.clone();
         icon_btn("object-groups", I::ListFilter, tr("按收藏或分组筛选"))
+            .selected(selected_group.is_some())
             .when(selected_group.is_some(), |b| {
                 b.bg(selected()).text_color(accent())
             })
@@ -194,12 +195,6 @@ impl Workspace {
         let star = stored.saved.data.stars.contains(name);
         let value = name.to_owned();
         let ready = stored.loaded && !stored.busy;
-        let link = state
-            .session
-            .active
-            .as_ref()
-            .and_then(|a| ObjectLink::new(&a.config, name).ok())
-            .map(|link| link.uri());
         let menu = menu.item(
             item(
                 owner,
@@ -213,7 +208,7 @@ impl Workspace {
             )
             .disabled(!ready),
         );
-        let menu = menu.submenu_with_icon(
+        menu.submenu_with_icon(
             Some(glyph(I::Folder, 15.)),
             tr("加入或移出分组"),
             w,
@@ -243,7 +238,23 @@ impl Workspace {
                     ))
                 }
             },
-        );
+        )
+    }
+
+    /// Copies a link that opens the object from the command palette.
+    pub(super) fn link_item(
+        menu: PopupMenu,
+        owner: &Entity<Self>,
+        name: &str,
+        cx: &App,
+    ) -> PopupMenu {
+        let link = owner
+            .read(cx)
+            .session
+            .active
+            .as_ref()
+            .and_then(|a| ObjectLink::new(&a.config, name).ok())
+            .map(|link| link.uri());
         menu.item(item(
             owner,
             tr("复制对象链接"),

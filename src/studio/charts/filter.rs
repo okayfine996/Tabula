@@ -198,7 +198,11 @@ impl Filter {
         Ok(rule)
     }
     pub(crate) fn summary(&self) -> String {
-        let op = self.operator.label();
+        // The label starts with a capital in the list of operators but not after a field.
+        let mut op = self.operator.label().to_owned();
+        if let Some(first) = op.get_mut(..1) {
+            first.make_ascii_lowercase();
+        }
         let field = &self.field;
         match self.operator.arity() {
             0 => format!("{field} {op}"),

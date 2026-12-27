@@ -6,6 +6,7 @@
 //! Native menus use title case in English, so they have their own keys in [`menu`].
 use std::{
     collections::HashMap,
+    fmt::Display,
     sync::{
         LazyLock,
         atomic::{AtomicU8, Ordering},
@@ -86,6 +87,24 @@ pub fn by_locale<T>(zh: T, en: T) -> T {
         Locale::ZhCn => zh,
         Locale::EnUs => en,
     }
+}
+
+/// Writes a whole count with a comma between each three digits, which both languages use.
+pub fn count_text(count: impl Display) -> String {
+    let digits = count.to_string();
+    let mut text = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            text.push(',');
+        }
+        text.push(digit);
+    }
+    text
+}
+
+/// A number of rows, as the choices of a row limit show it.
+pub fn rows_text(count: impl Display) -> String {
+    tf!("{} 行", "{} rows", count_text(count))
 }
 
 /// The text between the items of a list inside a sentence.
@@ -359,6 +378,20 @@ mod tests {
         }
         assert!(missing.is_empty(), "{missing:#?}");
         Ok(())
+    }
+
+    #[test]
+    fn test_should_group_the_digits_of_a_count() {
+        for (count, text) in [
+            (0_u64, "0"),
+            (999, "999"),
+            (1_000, "1,000"),
+            (10_050, "10,050"),
+            (100_000, "100,000"),
+            (1_234_567, "1,234,567"),
+        ] {
+            assert_eq!(count_text(count), text);
+        }
     }
 
     #[test]
