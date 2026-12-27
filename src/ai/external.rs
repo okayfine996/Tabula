@@ -550,6 +550,7 @@ fn usage(end: &PromptResponse) -> Usage {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use anyhow::Context;
 
     use super::{process::inherited, *};

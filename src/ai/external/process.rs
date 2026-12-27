@@ -318,11 +318,17 @@ impl Drop for Running {
 }
 
 /// A temporary folder that other users of the computer cannot read.
+#[cfg(unix)]
 fn private_folder() -> io::Result<TempDir> {
-    let mut builder = tempfile::Builder::new();
-    #[cfg(unix)]
-    builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
-    builder.tempdir()
+    tempfile::Builder::new()
+        .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+        .tempdir()
+}
+
+/// A temporary folder. On Windows it is in the profile of the user, which others cannot read.
+#[cfg(windows)]
+fn private_folder() -> io::Result<TempDir> {
+    tempfile::tempdir()
 }
 
 /// Runs a short command to its end and returns what it wrote, up to `limit` bytes.
