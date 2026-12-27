@@ -577,10 +577,9 @@ mod tests {
         use std::os::unix::fs::PermissionsExt as _;
 
         let program = folder.join("claude-agent-acp");
-        let text = format!(
-            "#!/bin/sh\nread -r line\nid=$(printf '%s' \"$line\" | sed \
-             's/.*\"id\":\\(\"[^\"]*\"\\|[0-9]*\\).*/\\1/')\n{answer}\n"
-        );
+        // The `sed` of macOS only knows alternatives with `-E`.
+        let read = r#"id=$(printf '%s' "$line" | sed -E 's/.*"id":("[^"]*"|[0-9]+).*/\1/')"#;
+        let text = format!("#!/bin/sh\nread -r line\n{read}\n{answer}\n");
         tokio::fs::write(&program, text).await?;
         let mode = std::fs::Permissions::from_mode(0o755);
         tokio::fs::set_permissions(&program, mode).await?;
