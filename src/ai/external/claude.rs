@@ -20,9 +20,6 @@ use crate::{
 
 pub(super) const PACKAGE: (&str, &str) = ("@agentclientprotocol/claude-agent-acp", "0.119.2");
 pub(super) const PROGRAM: &str = "claude-agent-acp";
-/// Refuses a conversation that a personal subscription would pay for. The terms do not say that
-/// another app may use one.
-pub(super) const ARGUMENTS: [&str; 1] = ["--hide-claude-auth"];
 pub(super) const INHERITED: [&str; 5] = [
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
@@ -30,13 +27,15 @@ pub(super) const INHERITED: [&str; 5] = [
     "ANTHROPIC_MODEL",
     "CLAUDE_CONFIG_DIR",
 ];
-pub(super) const VARIABLES: [(&str, &str); 7] = [
+pub(super) const VARIABLES: [(&str, &str); 8] = [
     // The program replaces `@path` in a prompt with the file. A prompt also has rows, so anybody
     // who can write into the database could read files with it.
     ("CLAUDE_CODE_DISABLE_FILE_MENTIONS", "1"),
     ("CLAUDE_CODE_DISABLE_ATTACHMENTS", "1"),
     ("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1"),
     ("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1"),
+    // A subscription brings the connectors of its account along, such as mail.
+    ("ENABLE_CLAUDEAI_MCP_SERVERS", "false"),
     ("MCP_TOOL_TIMEOUT", TOOL_WAIT),
     ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
     ("CLAUDE_CODE_MAX_RETRIES", "3"),

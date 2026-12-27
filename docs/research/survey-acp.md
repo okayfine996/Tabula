@@ -49,7 +49,7 @@ Anthropic 的[法律与合规页](https://code.claude.com/docs/en/legal-and-comp
 - 同一页也说，这不妨碍最终用户用自己的订阅登录未经修改的 Claude Code。
 - 产品和功能名称不能使用“Claude Code”，但可以用文字说明“运行 Claude Code”。
 
-页面没有提到“桌面应用通过 ACP 驱动用户本机已登录的 Claude Code”这种情况，因此**订阅能否使用尚不明确**，需要向 Anthropic 确认。使用用户自己的 API 密钥没有这个问题。没有查到 OpenAI 对应的条款，本文不作结论。
+页面没有提到“桌面应用通过 ACP 驱动用户本机已登录的 Claude Code”这种情况，因此**订阅能否使用尚不明确**。2026-12-27 复查：[帮助文章](https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan)说第三方应用的使用计入订阅的额度，但没有说这是许可。产品的决定见 PRD 的 Q6。使用用户自己的 API 密钥没有这个问题。没有查到 OpenAI 对应的条款，本文不作结论。
 
 ## 实施规则
 

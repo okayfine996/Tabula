@@ -209,10 +209,11 @@ impl AiPanel {
 
 fn kind_terms(kind: Kind) -> &'static str {
     match kind {
-        Kind::Claude => tr("需要 Node.js 22 或更高版本，以及你自己的 Anthropic API \
-                            密钥。不能使用 Free、Pro、Max 或 Team \
-                            订阅。它会另外请求一次模型来生成对话标题，内容包含这次对话。\
-                            安装或更新请运行："),
+        Kind::Claude => tr(
+            "需要 Node.js 22 或更高版本。使用你在 Claude Code 中的登录，或 \
+             ANTHROPIC_API_KEY。用订阅登录时会消耗订阅的额度，能否这样使用以 Anthropic \
+             的条款为准。它会另外请求一次模型来生成对话标题，内容包含这次对话。安装或更新请运行：",
+        ),
         Kind::Codex => tr(
             "需要 Node.js 22 或更高版本，并用 codex-acp login 登录或设置 OPENAI_API_KEY。Tabula \
              只沿用你在 Codex 中设置的模型和服务。安装或更新请运行：",
