@@ -67,7 +67,7 @@ impl Shop {
 }
 
 fn uri(folder: &Path) -> String {
-    format!("sqlite://{}?mode=rwc", folder.join("shop.db").display())
+    format!("sqlite://{}", folder.join("shop.db").display())
 }
 
 const TABLES: &str = "CREATE TABLE customers(id INTEGER PRIMARY KEY, name TEXT NOT NULL DEFAULT \
