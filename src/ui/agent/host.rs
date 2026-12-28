@@ -119,6 +119,11 @@ impl Workspace {
                 }
             }
             Ask::OpenSettings => self.preferences(3, w, cx),
+            Ask::SetUp(kind) => {
+                self.preferences(3, w, cx);
+                self.ai_panel
+                    .update(cx, |panel, cx| panel.set_up(*kind, w, cx));
+            }
             Ask::Saved(settings) => self.keep_ai_settings(settings, cx),
             Ask::OpenSql(sql) => {
                 if self.go_to_target(agent, cx) {

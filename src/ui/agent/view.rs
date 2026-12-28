@@ -5,7 +5,7 @@
 use gpui_kit::component::message_scroller::MessageScroller;
 
 use super::{
-    super::ai_parts::{caption_text, full_text, model_menu, status},
+    super::ai_parts::{Choices, caption_text, full_text, model_menu, status},
     *,
 };
 
@@ -735,20 +735,17 @@ impl Agent {
 
     fn composer(&self, cx: &Context<Self>) -> Div {
         let owner = cx.entity();
-        let settings = owner.clone();
-        let receiver = model_menu(
-            "agent",
-            self.receiver().as_ref(),
-            self.models.profiles(),
-            &self.models.external().keys().copied().collect::<Vec<_>>(),
-            move |receiver, cx| {
-                owner.update(cx, |s, cx| {
-                    s.chosen = Some(receiver);
-                    cx.notify();
-                });
-            },
-            move |cx| settings.update(cx, |_, cx| cx.emit(Ask::OpenSettings)),
-        );
+        let is_on = |kind: &Kind| self.models.external().contains_key(kind);
+        let (agents, offers) = Kind::ALL.into_iter().partition(is_on);
+        let choices = Choices {
+            profiles: self.models.profiles(),
+            agents,
+            offers,
+        };
+        let current = self.receiver();
+        let receiver = model_menu("agent", current.as_ref(), choices, move |pick, cx| {
+            owner.update(cx, |s, cx| s.pick(pick, cx));
+        });
         let working = match &self.phase {
             Phase::Working(work) => Some(work.status.clone()),
             _ => None,

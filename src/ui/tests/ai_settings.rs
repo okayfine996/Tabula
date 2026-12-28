@@ -1,12 +1,16 @@
 //! The AI settings, against a local service.
+use anyhow::Context as _;
 use gpui_kit::{
-    TestAppContext,
+    ScrollDelta, TestAppContext, point, px,
     test::{TestQueryExt as _, TestWindowExt as _},
 };
 
 use super::{App, with_cities};
 use crate::{
-    ai::testing::{Step, reply, serve},
+    ai::{
+        external::{Kind, managed},
+        testing::{Step, reply, serve},
+    },
     config::{dirs::skills_dir, settings},
     studio::{agent::skill::testing::install, assistant::Actions, library::Library},
 };
@@ -140,6 +144,28 @@ async fn test_should_manage_models_with_the_keyboard(cx: &mut TestAppContext) {
     .await;
 }
 
+#[gpui_kit::test]
+async fn test_should_start_a_new_model_with_the_address_of_ollama(cx: &mut TestAppContext) {
+    with_cities(cx, |app, cx| {
+        app.act(cx, |window, cx| {
+            app.workspace
+                .update(cx, |s, cx| s.preferences(3, window, cx));
+        })?;
+        app.press_control("ai-add", cx)?;
+        app.press_control("ai-service-Anthropic", cx)?;
+        app.press_control("ai-service-Ollama", cx)?;
+        app.enter("模型", "gemma4", cx)?;
+        app.press_control("ai-save", cx)?;
+        app.wait_for("Ollama · gemma4", cx)?;
+        let saved = settings::load().ai;
+        let profile = saved.default_profile().context("no model")?;
+        assert_eq!(profile.endpoint, "http://localhost:11434/v1");
+        assert!(profile.keyless);
+        Ok(())
+    })
+    .await;
+}
+
 /// The actions of the user, as they are on disk.
 fn saved_actions() -> anyhow::Result<Actions> {
     Ok(Library::local("ai-actions.json")?.load::<Actions>()?.data)
@@ -220,6 +246,48 @@ async fn test_should_turn_a_skill_on_for_the_text_that_the_user_saw(cx: &mut Tes
         app.wait("the warning", cx, |w, _| {
             w.try_find("ai-skill-changed-orders").is_some()
         })
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn test_should_offer_to_install_an_agent_and_to_remove_it(cx: &mut TestAppContext) {
+    with_cities(cx, |app, cx| {
+        let runtime = app.workspace.read_with(cx, |s, _| s.runtime.clone());
+        // The open list is longer than the page.
+        let to_end = |cx: &mut TestAppContext| {
+            app.act(cx, |window, cx| {
+                let down = ScrollDelta::Pixels(point(px(0.), px(-2000.)));
+                window.scroll("ai-external-show", down, cx);
+            })
+        };
+        app.act(cx, |window, cx| {
+            app.workspace
+                .update(cx, |s, cx| s.preferences(3, window, cx));
+        })?;
+        app.press_control("ai-external-show", cx)?;
+        to_end(cx)?;
+        app.wait_for("安装 Codex", cx)?;
+        app.act(cx, |window, _| {
+            assert!(!shows(window, "登录 Codex"));
+            assert!(!shows(window, "卸载 Codex"));
+        })?;
+
+        runtime.block_on(managed::testing::pretend(Kind::Codex))?;
+        // Opening the list looks again.
+        app.press_control("ai-external-show", cx)?;
+        app.press_control("ai-external-show", cx)?;
+        to_end(cx)?;
+        app.wait_for("卸载 Codex", cx)?;
+        app.act(cx, |window, _| {
+            assert!(shows(window, "登录 Codex"));
+            assert!(!shows(window, "安装 Codex"));
+        })?;
+
+        app.press_control("ai-external-remove-codex-acp", cx)?;
+        app.wait_for("安装 Codex", cx)?;
+        assert!(!managed::is_installed(Kind::Codex));
+        Ok(())
     })
     .await;
 }

@@ -13,7 +13,7 @@ pub(super) fn adapter() -> Result<Adapter> {
     let program = PathBuf::from(std::env::var("TABULA_TEST_AGENT")?);
     let is_codex = program.ends_with("codex-acp");
     let kind = if is_codex { Kind::Codex } else { Kind::Claude };
-    Ok(Adapter { kind, program })
+    Ok(Adapter::new(kind, program))
 }
 
 fn setting(shop: &Shop, level: Level) -> Result<Setting> {

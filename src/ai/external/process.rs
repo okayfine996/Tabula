@@ -28,7 +28,7 @@ use tokio::{
     time::{sleep, timeout},
 };
 
-use super::{Adapter, Kind, NoLogin, STOP_WAIT};
+use super::{Adapter, Kind, NoLogin, STOP_WAIT, managed};
 use crate::{
     ai::outbound::contains_credential,
     i18n::{tf, tr},
@@ -80,6 +80,11 @@ const INHERITED: [&str; 29] = [
 impl Adapter {
     /// Finds the adapter where `chosen` says, or in the usual folders. This blocks.
     pub fn find(kind: Kind, chosen: Option<&Path>) -> Option<Self> {
+        if chosen.is_none()
+            && let Some(own) = managed::find(kind)
+        {
+            return Some(own);
+        }
         let program = match chosen {
             Some(chosen) => chosen.is_file().then(|| chosen.to_owned()),
             None => folders().into_iter().find_map(|folder| {
@@ -95,7 +100,7 @@ impl Adapter {
                 files.into_iter().find(|file| file.is_file())
             }),
         }?;
-        Some(Self { kind, program })
+        Some(Self::new(kind, program))
     }
 
     /// What the records and the agreements call it.
@@ -104,7 +109,28 @@ impl Adapter {
     }
 
     pub(super) fn command(&self, folder: &Path) -> Command {
-        let mut command = Command::new(&self.program);
+        let mut command = self.start(&self.program, folder);
+        if let Some(bundle) = &self.bundle {
+            command
+                .arg(&bundle.script)
+                .env(self.kind.vendor_variable(), &bundle.program);
+        }
+        command
+    }
+
+    /// Runs the program of the vendor itself.
+    pub(super) fn vendor_command(&self, folder: &Path) -> Command {
+        if let Some(bundle) = &self.bundle {
+            // On Windows, the adapter would pass it to a shell, which splits a path with a space.
+            return self.start(&bundle.program, folder);
+        }
+        let mut command = self.command(folder);
+        command.arg("cli");
+        command
+    }
+
+    fn start(&self, program: &Path, folder: &Path) -> Command {
+        let mut command = Command::new(program);
         command
             .current_dir(folder)
             .env_clear()
@@ -318,7 +344,7 @@ impl Drop for Running {
 
 /// A temporary folder that other users of the computer cannot read.
 #[cfg(unix)]
-fn private_folder() -> io::Result<TempDir> {
+pub(super) fn private_folder() -> io::Result<TempDir> {
     tempfile::Builder::new()
         .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
         .tempdir()
@@ -326,7 +352,7 @@ fn private_folder() -> io::Result<TempDir> {
 
 /// A temporary folder. On Windows it is in the profile of the user, which others cannot read.
 #[cfg(windows)]
-fn private_folder() -> io::Result<TempDir> {
+pub(super) fn private_folder() -> io::Result<TempDir> {
     tempfile::tempdir()
 }
 

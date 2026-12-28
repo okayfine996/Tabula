@@ -721,11 +721,7 @@ async fn test_should_hand_a_question_to_an_external_agent(cx: &mut TestAppContex
             w.try_find("agent-external-terms").is_some()
         })?;
         app.click("agent-agree", cx)?;
-        app.wait_for(
-            "没有找到程序。请在终端中运行：npm install -g \
-             @agentclientprotocol/claude-agent-acp@0.119.2",
-            cx,
-        )?;
+        app.wait_for("没有找到程序。请在“设置 → AI 助手 → 外部 Agent”中安装", cx)?;
         assert_eq!(app.agent_input(cx)?, "有哪些城市？");
         // It cannot be used with a preview, because Tabula does not see the requests.
         app.act(cx, |_, cx| {
@@ -739,6 +735,33 @@ async fn test_should_hand_a_question_to_an_external_agent(cx: &mut TestAppContex
             "外部 Agent 会自己多次请求模型，无法逐次预览。请关闭“每次发送前预览”，或使用模型配置",
             cx,
         )
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn test_should_set_an_agent_up_where_it_is_needed(cx: &mut TestAppContext) {
+    with_cities(cx, |app, cx| {
+        app.agent_answers(Vec::new(), "local", cx, agreed)?;
+        app.keys(&["secondary-shift-a"], cx)?;
+        let agent = app.agent(cx)?;
+        app.act(cx, |_, cx| {
+            agent.update(cx, |s, cx| s.add_agent(Kind::Codex, cx));
+        })?;
+        app.wait_for("返回 AI 设置", cx)?;
+        app.wait_for("安装 Codex", cx)?;
+        app.act(cx, |_, cx| {
+            assert!(!agent.read(cx).answers_with(Kind::Codex));
+            let models = ai::set_external(Kind::Codex, Some(ExternalAgent::default()));
+            app.workspace.update(cx, |s, cx| {
+                s.settings_snapshot.ai = models?;
+                cx.notify();
+                Ok::<_, anyhow::Error>(())
+            })
+        })??;
+        app.wait("the agent", cx, |_, cx| {
+            agent.read(cx).answers_with(Kind::Codex)
+        })
     })
     .await;
 }

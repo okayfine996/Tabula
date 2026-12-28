@@ -3,7 +3,7 @@ use dbtools::assistant::review::Verdict;
 use gpui_kit::component::tooltip::Tooltip;
 
 use super::*;
-use crate::ui::ai_parts::Recipient;
+use crate::ui::ai_parts::{Choices, Pick, Recipient};
 
 impl Focusable for Inline {
     fn focus_handle(&self, _: &App) -> FocusHandle {
@@ -20,25 +20,26 @@ impl Inline {
     /// The model that gets the request, and a choice if there are several.
     fn receiver(&self, cx: &Context<Self>) -> AnyElement {
         let owner = cx.entity();
-        let settings = owner.clone();
-        model_menu(
-            "inline",
-            self.profile()
-                .map(|profile| Recipient::Profile(profile.id.clone()))
-                .as_ref(),
-            self.models.profiles(),
+        let current = self
+            .profile()
+            .map(|profile| Recipient::Profile(profile.id.clone()));
+        let choices = Choices {
+            profiles: self.models.profiles(),
             // The assistant only writes SQL and has no steps, which is no work for an agent.
-            &[],
-            move |receiver, cx| {
-                owner.update(cx, |s, cx| {
-                    if let Recipient::Profile(id) = receiver {
-                        s.model = Some(id);
-                    }
+            agents: Vec::new(),
+            offers: Vec::new(),
+        };
+        model_menu("inline", current.as_ref(), choices, move |pick, cx| {
+            owner.update(cx, |s, cx| match pick {
+                Pick::Use(Recipient::Profile(id)) => {
+                    s.model = Some(id);
                     cx.notify();
-                });
-            },
-            move |cx| settings.update(cx, |_, cx| cx.emit(Ask::OpenSettings)),
-        )
+                }
+                Pick::Use(Recipient::External(_)) | Pick::SetUp(_) | Pick::OpenSettings => {
+                    cx.emit(Ask::OpenSettings);
+                }
+            });
+        })
     }
 
     /// The actions that come with the app and those of the user, the pinned ones first.

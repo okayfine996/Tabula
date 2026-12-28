@@ -1,4 +1,5 @@
-//! Agents of other vendors that the user has installed, such as the one of Claude.
+//! Agents of other vendors on this computer, such as the one of Claude. The user installs them, or
+//! Tabula does it, see [`managed`].
 //!
 //! ```text
 //!  Tabula ──starts──▶ adapter ──▶ the program of the vendor ──▶ its own AI service
@@ -17,6 +18,7 @@
 //! inherits the variables in [`INHERITED`].
 mod claude;
 mod codex;
+pub mod managed;
 mod policy;
 mod process;
 mod tools;
@@ -57,6 +59,7 @@ use tokio_util::{
 };
 
 use self::{
+    managed::Bundle,
     process::{Running, clean},
     tools::{Meter, Tools},
 };
@@ -71,6 +74,8 @@ const SERVER: &str = "tabula";
 const START_WAIT: Duration = Duration::from_secs(60);
 /// How long the agent has to end after the user has stopped it.
 const STOP_WAIT: Duration = Duration::from_secs(5);
+/// How long the user has for the login in the browser.
+const LOGIN_WAIT: Duration = Duration::from_secs(10 * 60);
 /// The longest wait for the user, for the clock of the agent.
 const TOOL_WAIT: &str = "900000";
 
@@ -98,6 +103,14 @@ impl Kind {
         }
     }
 
+    /// The name of the product, for a command.
+    pub fn vendor(self) -> &'static str {
+        match self {
+            Self::Claude => "Claude",
+            Self::Codex => "Codex",
+        }
+    }
+
     /// The package of the adapter, and the only version that was tested.
     pub fn package(self) -> (&'static str, &'static str) {
         match self {
@@ -119,6 +132,44 @@ impl Kind {
     pub fn install(self) -> String {
         let (package, version) = self.package();
         format!("npm install -g {package}@{version}")
+    }
+
+    /// What helps when the program is missing or is not the tested one.
+    fn remedy(self) -> String {
+        if managed::size(self).is_some() {
+            return tr("请在“设置 → AI 助手 → 外部 Agent”中安装").to_owned();
+        }
+        tf!(
+            "请在终端中运行：{}",
+            "Run this in a terminal: {}",
+            self.install()
+        )
+    }
+
+    /// Says that there is no program, and what helps.
+    pub fn missing(self) -> String {
+        tf!(
+            "没有找到程序。{}",
+            "The program was not found. {}",
+            self.remedy()
+        )
+    }
+
+    /// Tells the adapter which program of the vendor to start.
+    fn vendor_variable(self) -> &'static str {
+        match self {
+            Self::Claude => "CLAUDE_CODE_EXECUTABLE",
+            Self::Codex => "CODEX_PATH",
+        }
+    }
+
+    /// Whether Tabula can start the login of the vendor.
+    pub fn offers_login(self) -> bool {
+        match self {
+            // Anthropic does not allow other apps to offer its login.
+            Self::Claude => false,
+            Self::Codex => true,
+        }
     }
 
     fn program(self) -> &'static str {
@@ -203,9 +254,11 @@ impl Kind {
     fn no_login(self) -> &'static str {
         match self {
             Self::Claude => tr(
-                "Claude 没有登录，或登录被拒绝。请在终端中运行：claude-agent-acp --cli auth login",
+                "Claude 没有登录，或登录被拒绝。请在“设置 → AI 助手 → 外部 Agent”中查看登录命令"
             ),
-            Self::Codex => tr("Codex 没有登录，或登录被拒绝。请在终端中运行：codex-acp login"),
+            Self::Codex => {
+                tr("Codex 没有登录，或登录被拒绝。请在“设置 → AI 助手 → 外部 Agent”中登录")
+            }
         }
     }
 }
@@ -215,6 +268,19 @@ impl Kind {
 pub struct Adapter {
     pub kind: Kind,
     pub program: PathBuf,
+    /// What the program runs, if Tabula has installed it. Then the program is Node.js.
+    bundle: Option<Bundle>,
+}
+
+impl Adapter {
+    /// An adapter that is a program of its own.
+    pub fn new(kind: Kind, program: PathBuf) -> Self {
+        Self {
+            kind,
+            program,
+            bundle: None,
+        }
+    }
 }
 
 /// What the agent does while it works on a question.
@@ -257,13 +323,13 @@ fn check_version(kind: Kind, started: &InitializeResponse) -> Result<()> {
     ensure!(
         found == Some((package, version)),
         tf!(
-            "只支持 {package} {version}，找到的是 {}。请运行：{}",
-            "Only {package} {version} is supported, but this is {}. Run: {}",
+            "只支持 {package} {version}，找到的是 {}。{}",
+            "Only {package} {version} is supported, but this is {}. {}",
             found.map_or_else(
                 || tr("未知版本").to_owned(),
                 |(name, version)| clean(&format!("{name} {version}"))
             ),
-            kind.install()
+            kind.remedy()
         )
     );
     let has_tools = &started.agent_capabilities.mcp_capabilities;
@@ -286,6 +352,46 @@ pub async fn check(adapter: &Adapter) -> Result<()> {
     talk(adapter, nothing, events, &CancellationToken::new(), None)
         .await
         .map(|_| ())
+}
+
+/// Lets the vendor log the user in, with its own page in the browser. Tabula sees neither the page
+/// nor the login.
+///
+/// # Errors
+/// Returns an error if there is no login afterwards.
+pub async fn login(adapter: &Adapter, stop: &CancellationToken) -> Result<()> {
+    let work = async {
+        match adapter.kind {
+            Kind::Claude => bail!(adapter.kind.no_login()),
+            Kind::Codex => codex::login(adapter).await,
+        }
+    };
+    tokio::select! {
+        biased;
+        () = stop.cancelled() => bail!(tr("已取消登录")),
+        result = work => result,
+    }
+}
+
+/// The command for a terminal that logs the user in with the program that Tabula has installed, if
+/// Tabula cannot start the login itself. This blocks shortly.
+pub fn login_command(kind: Kind) -> Option<String> {
+    if kind.offers_login() {
+        return None;
+    }
+    let program = managed::vendor_program(kind)?;
+    // PowerShell takes a path in quotes for a text, unless it is called.
+    let call = if cfg!(windows) { "& " } else { "" };
+    Some(format!("{call}\"{}\" auth login", program.display()))
+}
+
+/// Whether the agent seems to have a login. It can still be refused. This blocks shortly.
+pub fn has_login(kind: Kind) -> bool {
+    match kind {
+        // Its login can be in the credential store of the system.
+        Kind::Claude => true,
+        Kind::Codex => codex::has_login(),
+    }
 }
 
 /// What the agent has to do.

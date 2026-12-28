@@ -48,10 +48,7 @@ async fn perform(shop: &Shop, script: &str, refuses: bool) -> Result<Played> {
     tokio::fs::set_permissions(&program, Permissions::from_mode(0o755)).await?;
     let setting = Setting {
         access: shop.access(),
-        brain: Brain::External(Adapter {
-            kind: Kind::Claude,
-            program,
-        }),
+        brain: Brain::External(Adapter::new(Kind::Claude, program)),
         level: Dial::new(Level::Write),
         rules: AgentRules::default(),
         preview: false,

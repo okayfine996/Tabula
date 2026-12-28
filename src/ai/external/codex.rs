@@ -22,8 +22,8 @@ use tokio::fs;
 use toml::{Table, toml};
 
 use super::{
-    Adapter, SERVER, START_WAIT, policy,
-    process::{clean, output as run},
+    Adapter, LOGIN_WAIT, SERVER, START_WAIT, policy,
+    process::{clean, output as run, private_folder},
 };
 use crate::i18n::{tf, tr};
 
@@ -38,12 +38,14 @@ pub(super) const INHERITED: [&str; 4] = [
 pub(super) const VARIABLES: [(&str, &str); 1] = [("INITIAL_AGENT_MODE", "read-only")];
 
 /// The adapter accepts several versions of the program. This one was tested.
-const VERSION: &str = "codex-cli 0.180.0";
+pub(super) const VERSION: &str = "0.180.0";
 const WHO: &str = "Codex";
 /// The folder of its settings in the folder of the session.
 const HOME: &str = "codex";
 const CLOUD: &str = "cloud-config-bundle-cache.json";
+const LOGIN: &str = "auth.json";
 const MAX_CATALOG: u64 = 16 * 1024 * 1024;
+const MAX_LOGIN_OUTPUT: u64 = 1024 * 1024;
 
 /// What can run or read something, change the tools, or act beside the conversation. Codex does not
 /// let go of `unified_exec`, which has no tool without `shell_tool`, and of `daemon_updates`, which
@@ -238,12 +240,12 @@ pub(super) async fn prepare(
     let version = output(adapter, &home, &["-V"]).await?;
     let version = version.trim();
     ensure!(
-        version == VERSION,
+        version.strip_prefix("codex-cli ") == Some(VERSION),
         tf!(
-            "只支持 {VERSION}，找到的是 {}。请运行：{}",
-            "Only {VERSION} is supported, but this is {}. Run: {}",
+            "只支持 Codex {VERSION}，找到的是 {}。{}",
+            "Only Codex {VERSION} is supported, but this is {}. {}",
             clean(version),
-            adapter.kind.install()
+            adapter.kind.remedy()
         )
     );
     let catalog = without_tools(&output(adapter, &home, &["debug", "models"]).await?)?;
@@ -256,9 +258,9 @@ pub(super) async fn prepare(
     fs::write(home.join("config.toml"), text)
         .await
         .with_context(unwritable)?;
-    let login = own.join("auth.json");
+    let login = own.join(LOGIN);
     if fs::try_exists(&login).await? {
-        link(&login, &home.join("auth.json"))
+        link(&login, &home.join(LOGIN))
             .await
             .context(tr("无法链接 Codex 的登录，因此不能使用"))?;
     }
@@ -271,6 +273,35 @@ pub(super) async fn prepare(
     let mut variables = variables(&home)?;
     variables.push(("CODEX_CONFIG", session_config(config)?.into()));
     Ok(variables)
+}
+
+/// Whether there is a login that [`prepare`] can pass on.
+pub(super) fn has_login() -> bool {
+    let has_key = INHERITED
+        .iter()
+        .filter(|name| **name != "OPENAI_BASE_URL")
+        .any(|name| env::var_os(name).is_some_and(|key| !key.is_empty()));
+    has_key || home().is_ok_and(|home| home.join(LOGIN).is_file())
+}
+
+/// Runs the login of Codex, which opens the browser. It works in the real folder of the user, so
+/// that Codex in a terminal has the same login. The login of the adapter is no help here, because
+/// it keeps one that was refused.
+pub(super) async fn login(adapter: &Adapter) -> Result<()> {
+    let folder = private_folder().context(tr("无法创建临时目录"))?;
+    let mut command = adapter.vendor_command(folder.path());
+    if env::var_os("CODEX_HOME").is_some_and(|own| !own.is_empty()) {
+        command.env("CODEX_HOME", home()?);
+    }
+    command.arg("login");
+    run(command, LOGIN_WAIT, MAX_LOGIN_OUTPUT)
+        .await
+        .context(tr("Codex 的登录没有完成，请重试"))?;
+    ensure!(
+        fs::try_exists(home()?.join(LOGIN)).await?,
+        tr("Codex 把登录保存在系统密钥库中，Tabula 不能使用")
+    );
+    Ok(())
 }
 
 /// Whether each feature that must be off is off.
@@ -311,8 +342,8 @@ async fn link(file: &Path, link: &Path) -> std::io::Result<()> {
 
 /// Asks the program that the adapter would start.
 async fn output(adapter: &Adapter, home: &Path, arguments: &[&str]) -> Result<String> {
-    let mut command = adapter.command(home);
-    command.envs(variables(home)?).arg("cli").args(arguments);
+    let mut command = adapter.vendor_command(home);
+    command.envs(variables(home)?).args(arguments);
     run(command, START_WAIT, MAX_CATALOG)
         .await
         .context(tr("无法读取 Codex 的版本或模型列表"))

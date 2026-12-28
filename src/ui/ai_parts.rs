@@ -81,16 +81,34 @@ pub(super) enum Recipient {
     External(Kind),
 }
 
+/// What a [`model_menu`] offers.
+pub(super) struct Choices<'a> {
+    pub(super) profiles: &'a [Profile],
+    pub(super) agents: Vec<Kind>,
+    /// Agents that are not set up yet.
+    pub(super) offers: Vec<Kind>,
+}
+
+/// What the user wants from a [`model_menu`].
+pub(super) enum Pick {
+    Use(Recipient),
+    SetUp(Kind),
+    OpenSettings,
+}
+
 /// The model or the agent that gets the content. It offers a choice if there are several, and the
 /// settings if there is none to choose.
 pub(super) fn model_menu(
     area: &'static str,
     current: Option<&Recipient>,
-    profiles: &[Profile],
-    agents: &[Kind],
-    choose: impl Fn(Recipient, &mut App) + Clone + 'static,
-    open_settings: impl Fn(&mut App) + 'static,
+    choices: Choices<'_>,
+    pick: impl Fn(Pick, &mut App) + Clone + 'static,
 ) -> AnyElement {
+    let Choices {
+        profiles,
+        agents,
+        offers,
+    } = choices;
     let title = |profile: &Profile| format!("{} · {}", profile.name, profile.host());
     let models = profiles
         .iter()
@@ -99,31 +117,58 @@ pub(super) fn model_menu(
         .iter()
         .map(|kind| (Recipient::External(*kind), kind.name().to_owned()));
     let choices = models.chain(agents).collect::<Vec<_>>();
-    let current = choices.iter().find(|(own, _)| Some(own) == current);
-    let Some((current, label)) = current.cloned() else {
-        let id = SharedString::from(format!("{area}-add-model"));
-        return tool(id, I::Plus, tr("添加模型配置"))
-            .on_click(move |_, _, cx| open_settings(cx))
-            .into_any_element();
+    let current = choices
+        .iter()
+        .find(|(own, _)| Some(own) == current)
+        .cloned();
+    let is_simple = choices.len() < 2 && offers.is_empty();
+    let button = match &current {
+        None => {
+            let id = SharedString::from(format!("{area}-add-model"));
+            let label = if is_simple {
+                tr("添加模型配置")
+            } else {
+                tr("选择模型或 Agent")
+            };
+            tool(id, I::Plus, label)
+        }
+        Some((_, label)) => Button::new(SharedString::from(format!("{area}-model")))
+            .ghost()
+            .small()
+            .text_size(px(12.))
+            .label(label.clone())
+            .tooltip(tr("接收内容的模型")),
     };
-    let button = Button::new(SharedString::from(format!("{area}-model")))
-        .ghost()
-        .small()
-        .text_size(px(12.))
-        .label(label)
-        .tooltip(tr("接收内容的模型"));
-    if choices.len() < 2 {
+    if is_simple {
         return button
-            .on_click(move |_, _, cx| open_settings(cx))
+            .on_click(move |_, _, cx| pick(Pick::OpenSettings, cx))
             .into_any_element();
     }
+    let current = current.map(|(own, _)| own);
     button
         .dropdown_menu(move |menu, _, _| {
-            choices.iter().cloned().fold(menu, |menu, (own, title)| {
-                let choose = choose.clone();
-                let item = PopupMenuItem::new(title).checked(own == current);
-                menu.item(item.on_click(move |_, _, cx| choose(own.clone(), cx)))
-            })
+            let menu = choices.iter().cloned().fold(menu, |menu, (own, title)| {
+                let pick = pick.clone();
+                let item = PopupMenuItem::new(title).checked(Some(&own) == current.as_ref());
+                menu.item(item.on_click(move |_, _, cx| pick(Pick::Use(own.clone()), cx)))
+            });
+            if offers.is_empty() {
+                return menu;
+            }
+            let menu = if choices.is_empty() {
+                menu
+            } else {
+                menu.separator()
+            };
+            let menu = offers.iter().copied().fold(menu, |menu, kind| {
+                let pick = pick.clone();
+                let title = tf!("添加 {}…", "Add {}…", kind.name());
+                let item = PopupMenuItem::new(title);
+                menu.item(item.on_click(move |_, _, cx| pick(Pick::SetUp(kind), cx)))
+            });
+            let pick = pick.clone();
+            let item = PopupMenuItem::new(tr("添加模型配置…"));
+            menu.item(item.on_click(move |_, _, cx| pick(Pick::OpenSettings, cx)))
         })
         .into_any_element()
 }

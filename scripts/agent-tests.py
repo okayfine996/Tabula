@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Tests the external agents with their real adapters and a fake model service.
 
-make test-agents                               installs the supported adapters with npm, tests them
+make test-agents                               installs the supported adapters with npm, tests them,
+                                               and lets Tabula install them itself
 python3 scripts/agent-tests.py codex           only tests one of them
 python3 scripts/agent-tests.py --binary PATH   uses this test binary instead of building one
 
@@ -58,7 +59,8 @@ def build():
 
 def install(agent, folder):
     package, version, name = supported(agent)
-    cached = Path(os.environ.get("TABULA_AGENT_CACHE", folder)) / f"{agent}-{version}"
+    root = Path(os.environ.get("TABULA_AGENT_CACHE", folder)).resolve()
+    cached = root / f"{agent}-{version}"
     program = cached / "node_modules/.bin" / name
     if not program.exists():
         cached.mkdir(parents=True, exist_ok=True)
@@ -238,7 +240,7 @@ def test(agent, model, program, binary, folder):
         project(folder, marks)
         env = {
             **{name: os.environ[name] for name in ("PATH", "LANG") if name in os.environ},
-            "HOME": str(home), "TMPDIR": str(folder), "NO_PROXY": "*", **own,
+            "HOME": str(home), "TMPDIR": str(folder), "NO_PROXY": "127.0.0.1,localhost", **own,
             "TABULA_TEST_AGENT": str(relay(program, folder)),
             # The adapter must not get these.
             "NODE_OPTIONS": "--no-warnings", "TABULA_SECRET": "x",
@@ -276,6 +278,16 @@ def test(agent, model, program, binary, folder):
     return not problems
 
 
+def test_managed(binary, folder):
+    """Lets Tabula download, start and remove the agents. The home folder is empty, so nobody is
+    logged in."""
+    print("\n== installed by Tabula", flush=True)
+    kept = {name: value for name, value in os.environ.items()
+            if name in ("PATH", "LANG") or name.lower().endswith("_proxy")}
+    return subprocess.run([binary, "live_managed_agent", "--ignored"], cwd=ROOT,
+                          env={**kept, "HOME": str(folder), "TMPDIR": str(folder)}).returncode == 0
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("agent", nargs="?", choices=("claude", "codex"))
@@ -290,6 +302,9 @@ def main():
             program = install(agent, Path(packages))
             with tempfile.TemporaryDirectory() as folder:
                 passed &= test(agent, model, program, binary, Path(folder))
+    if options.agent is None:
+        with tempfile.TemporaryDirectory() as folder:
+            passed &= test_managed(binary, Path(folder))
     sys.exit(not passed)
 
 

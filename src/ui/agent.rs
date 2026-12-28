@@ -37,7 +37,7 @@ use guard::Guard;
 pub(super) use guard::{Asking, is_agent_asking};
 
 use super::{
-    ai_parts::{Recipient, reader},
+    ai_parts::{Pick, Recipient, reader},
     *,
 };
 use crate::{
@@ -65,6 +65,8 @@ const TITLE_CHARS: usize = 24;
 pub(super) enum Ask {
     Close,
     OpenSettings,
+    /// Install or turn on an agent of another vendor.
+    SetUp(Kind),
     OpenSql(String),
     OpenChart(ChartQuery),
     /// The user agreed to send content, which is part of the settings.
@@ -184,6 +186,8 @@ pub(super) struct Agent {
     plugins: Shelf,
     /// What the user has chosen for this conversation.
     chosen: Option<Recipient>,
+    /// The agent that gets the questions as soon as it is set up.
+    wanted: Option<Kind>,
     runtime: Arc<AppRuntime>,
     input: Entity<TextareaState>,
     mentions: mention::Mentions,
@@ -241,13 +245,7 @@ impl Goal {
             Self::External(kind, agent) => {
                 let find = move || Adapter::find(kind, agent.path.as_deref());
                 let adapter = tokio::task::spawn_blocking(find).await?;
-                adapter.map(Brain::External).with_context(|| {
-                    tf!(
-                        "没有找到程序。请在终端中运行：{}",
-                        "The program was not found. Run this in a terminal: {}",
-                        kind.install()
-                    )
-                })
+                adapter.map(Brain::External).with_context(|| kind.missing())
             }
         }
     }
@@ -327,6 +325,7 @@ impl Agent {
             models: AiSettings::default(),
             plugins: Shelf::default(),
             chosen: None,
+            wanted: None,
             runtime,
             input,
             mentions: mention::Mentions::default(),
@@ -408,6 +407,10 @@ impl Agent {
             self.models = workspace.settings_snapshot.ai.clone();
             changed = true;
             self.drop_choice(cx);
+            let is_ready = |kind: &mut Kind| self.models.external().contains_key(kind);
+            if let Some(kind) = self.wanted.take_if(is_ready) {
+                self.chosen = Some(Recipient::External(kind));
+            }
         }
         if changed {
             cx.notify();
@@ -465,6 +468,19 @@ impl Agent {
                 self.push(Entry::Notice(text.into()), cx);
             }
         }
+    }
+
+    fn pick(&mut self, pick: Pick, cx: &mut Context<Self>) {
+        self.wanted = None;
+        match pick {
+            Pick::Use(receiver) => self.chosen = Some(receiver),
+            Pick::SetUp(kind) => {
+                self.wanted = Some(kind);
+                cx.emit(Ask::SetUp(kind));
+            }
+            Pick::OpenSettings => cx.emit(Ask::OpenSettings),
+        }
+        cx.notify();
     }
 
     /// What gets the next question.
@@ -992,6 +1008,14 @@ impl Agent {
     pub(super) fn choose_first_model(&mut self) {
         let first = self.models.profiles().first();
         self.chosen = first.map(|profile| Recipient::Profile(profile.id.clone()));
+    }
+
+    pub(super) fn add_agent(&mut self, kind: Kind, cx: &mut Context<Self>) {
+        self.pick(Pick::SetUp(kind), cx);
+    }
+
+    pub(super) fn answers_with(&self, kind: Kind) -> bool {
+        self.receiver() == Some(Recipient::External(kind))
     }
 
     pub(super) fn marks(&self, cx: &App) -> Vec<String> {

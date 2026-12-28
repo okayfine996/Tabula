@@ -30,7 +30,14 @@ use external::ExternalAgents;
 use plugins::Plugins;
 use skills::Skills;
 
-const NEW_ENDPOINT: &str = "https://api.openai.com/v1";
+/// The services that the form offers, with their names. The first is the one that a new
+/// configuration starts with, because it needs no account.
+const SERVICES: [(&str, &str); 3] = [
+    ("Ollama", "http://localhost:11434/v1"),
+    ("OpenAI", "https://api.openai.com/v1"),
+    ("Anthropic", "https://api.anthropic.com"),
+];
+const NEW_ENDPOINT: &str = SERVICES[0].1;
 /// A longer list is narrowed by typing.
 const SHOWN_MODELS: usize = 50;
 const SHOWN_RECORDS: usize = 100;
@@ -105,7 +112,7 @@ impl AiPanel {
         let mut input = |hint: &'static str, masked: bool| {
             cx.new(|cx| InputState::new(w, cx).placeholder(hint).masked(masked))
         };
-        let name = input(tr("例如 公司网关"), false);
+        let name = input(tr("可以留空，例如 公司网关"), false);
         let endpoint = input(NEW_ENDPOINT, false);
         let key = input(tr("留空则沿用此地址已保存的密钥，本机服务可以不填"), true);
         let model = input(tr("服务商支持的模型名称"), false);
@@ -156,8 +163,10 @@ impl AiPanel {
     /// Starts at the lists, each time that the settings open.
     pub(super) fn begin(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.show_list(w, cx);
+        self.leave_agent_page();
         self.actions.update(cx, |actions, cx| actions.reload(cx));
         self.load_skills(cx);
+        self.look_at_agents(cx);
     }
 
     /// Takes over settings that were saved elsewhere.
@@ -294,7 +303,7 @@ impl AiPanel {
             .is_none_or(|target| target.endpoint != address);
         let profile = Profile {
             id,
-            name: self.text(&self.name, cx),
+            name: self.name_or_usual(&address, cx),
             endpoint: self.text(&self.endpoint, cx),
             model,
             keyless: address.is_local() && (was_keyless || moved),
@@ -302,6 +311,18 @@ impl AiPanel {
         };
         let key = zeroize::Zeroizing::new(self.key.read(cx).value().to_string());
         self.write(move || ai::save(profile, &key), w, cx);
+    }
+
+    /// The name in the form, or that of the service if there is none.
+    fn name_or_usual(&self, address: &Endpoint, cx: &App) -> String {
+        let name = self.text(&self.name, cx);
+        if !name.is_empty() {
+            return name;
+        }
+        let known = SERVICES
+            .iter()
+            .find(|(_, own)| Endpoint::try_from(*own).is_ok_and(|own| own == *address));
+        known.map_or_else(|| address.label(), |(name, _)| (*name).to_owned())
     }
 
     fn remove(&mut self, w: &mut Window, cx: &mut Context<Self>) {
@@ -697,6 +718,19 @@ impl AiPanel {
             )))
             .child(field(tr("配置名称"), &self.name).flex_none())
             .child(field(tr("服务地址"), &self.endpoint).flex_none())
+            .child(tool_row().children(SERVICES.map(|(name, address)| {
+                tool(
+                    SharedString::from(format!("ai-service-{name}")),
+                    I::Server,
+                    name,
+                )
+                .selected(self.text(&self.endpoint, cx) == address)
+                .on_click(cx.listener(move |s, _, w, cx| {
+                    s.endpoint
+                        .update(cx, |input, cx| input.set_value(address, w, cx));
+                    cx.notify();
+                }))
+            })))
             .children(self.problem_at(Spot::Endpoint))
             .child(field(tr("API 密钥"), &self.key).flex_none())
             .child(
@@ -761,6 +795,7 @@ impl Render for AiPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let page = match &self.form {
             Some(form) => self.form(form, cx),
+            None if let Some(page) = self.agent_page(cx) => page,
             None if self.actions.read(cx).is_editing() => column().child(self.actions.clone()),
             None => self.profiles(cx),
         };

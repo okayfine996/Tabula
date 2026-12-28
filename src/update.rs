@@ -62,6 +62,10 @@ async fn check_at(address: &str, current: &str) -> Result<Finding> {
         .redirect(Policy::limited(3))
         .user_agent("Tabula")
         .build()?;
+    check_with_client(&client, address, current).await
+}
+
+async fn check_with_client(client: &Client, address: &str, current: &str) -> Result<Finding> {
     let mut response = client
         .get(address)
         .header("accept", "application/vnd.github+json")
@@ -149,7 +153,17 @@ mod tests {
             request.truncate(length);
             Ok::<_, anyhow::Error>(String::from_utf8(request)?)
         });
-        Ok((check_at(&address, "0.9.0").await, served.await??))
+        let client = Client::builder()
+            .no_proxy()
+            .connect_timeout(CONNECT_LIMIT)
+            .timeout(REPLY_LIMIT)
+            .redirect(Policy::limited(3))
+            .user_agent("Tabula")
+            .build()?;
+        Ok((
+            check_with_client(&client, &address, "0.9.0").await,
+            served.await??,
+        ))
     }
 
     #[tokio::test]
