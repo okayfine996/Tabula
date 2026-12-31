@@ -760,10 +760,7 @@ impl Workspace {
         }
         if let Some(engine_name) = self
             .in_connection(id, |s| {
-                s.session
-                    .active
-                    .as_ref()
-                    .map(|a| a.config.kind.info().name)
+                s.session.active.as_ref().map(|a| a.config.kind.info().name)
             })
             .flatten()
         {
