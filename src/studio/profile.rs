@@ -1,6 +1,6 @@
 //! Inspect a bounded result on the runtime, using typed values for distinct
 //! counts so NULL, empty text, bytes and their display labels remain different.
-use std::collections::HashMap;
+use std::{collections::HashMap, num::NonZeroUsize};
 
 use anyhow::{Result, ensure};
 use chrono::NaiveDate;
@@ -287,10 +287,10 @@ pub fn summarize(sample: &Sample, cancel: &CancellationToken) -> Result<Summary>
             .collect();
         let numeric = (!values.is_empty() && values.len() == sample.len - nulls)
             .then(|| Numeric::calculate(values));
-        let text = (text_count > 0).then(|| TextStats {
+        let text = NonZeroUsize::new(text_count).map(|count| TextStats {
             min_len: text_min,
             max_len: text_max,
-            avg_len: text_total as f64 / text_count as f64,
+            avg_len: text_total as f64 / count.get() as f64,
             whitespace_only,
         });
         let dates = (texts.len() == sample.len - nulls)

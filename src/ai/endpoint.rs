@@ -1,5 +1,5 @@
 //! Service addresses and model names, checked once when they are read.
-use std::fmt;
+use std::{fmt, str::FromStr};
 
 use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
@@ -69,6 +69,14 @@ impl TryFrom<&str> for Endpoint {
     type Error = anyhow::Error;
 
     fn try_from(base_url: &str) -> Result<Self> {
+        base_url.parse()
+    }
+}
+
+impl FromStr for Endpoint {
+    type Err = anyhow::Error;
+
+    fn from_str(base_url: &str) -> Result<Self> {
         ensure!(
             base_url.len() <= MAX_ENDPOINT_BYTES,
             "AI endpoint URL is too long"
@@ -133,6 +141,14 @@ impl TryFrom<&str> for ModelName {
     type Error = anyhow::Error;
 
     fn try_from(name: &str) -> Result<Self> {
+        name.parse()
+    }
+}
+
+impl FromStr for ModelName {
+    type Err = anyhow::Error;
+
+    fn from_str(name: &str) -> Result<Self> {
         let name = name.trim();
         ensure!(
             !name.is_empty()

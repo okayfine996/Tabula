@@ -59,10 +59,6 @@ impl ActionsPanel {
         }
     }
 
-    pub(super) fn is_editing(&self) -> bool {
-        self.form.is_some()
-    }
-
     /// Goes back to the list and reads the file again, because another window can change it.
     pub(super) fn reload(&mut self, cx: &mut Context<Self>) {
         self.form = None;
@@ -92,7 +88,7 @@ impl ActionsPanel {
         cx.notify();
     }
 
-    fn show_list(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn show_list(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.form = None;
         self.problem = None;
         self.confirm_remove = false;
@@ -275,7 +271,6 @@ impl ActionsPanel {
         };
         column()
             .gap_1()
-            .child(div().font_medium().child(tr("助手操作")))
             .child(div().text_xs().text_color(muted()).child(tr(
                 "在编辑器的 AI 栏中点“选择操作”使用。置顶的操作排在前面。",
             )))
@@ -302,25 +297,42 @@ impl ActionsPanel {
             .children(lines)
     }
 
-    fn form(&self, form: &Form, cx: &Context<Self>) -> Div {
-        let title = match &form.saved {
+    pub(super) fn detail_title(&self) -> Option<String> {
+        self.form.as_ref().map(|form| match &form.saved {
             Some(name) => tf!("编辑“{name}”", "Edit “{name}”"),
             None => tr("新建操作").to_owned(),
-        };
+        })
+    }
+
+    pub(super) fn form_commands(owner: &Entity<Self>, window: &Window, cx: &App) -> Option<Div> {
+        let panel = owner.read(cx);
+        let form = panel.form.as_ref()?;
         let remove = form.saved.as_ref().map(|name| {
-            let label = if self.confirm_remove {
+            let label = if panel.confirm_remove {
                 tf!("确认删除“{name}”", "Delete “{name}”")
             } else {
                 tr("删除操作").to_owned()
             };
-            tool("ai-action-remove", I::Trash, label)
-                .disabled(self.writing)
-                .when(self.confirm_remove, |b| b.text_color(danger()))
-                .on_click(cx.listener(|s, _, w, cx| s.remove(w, cx)))
+            tool("ai-action-remove", I::Trash, label.clone())
+                .when(panel.confirm_remove, |button| button.tooltip(label))
+                .disabled(panel.writing)
+                .when(panel.confirm_remove, |b| b.text_color(danger()))
+                .on_click(window.listener_for(owner, |s, _, w, cx| s.remove(w, cx)))
         });
+        Some(preferences::form_footer(
+            remove,
+            tool("ai-action-cancel", I::ArrowLeft, tr("取消"))
+                .disabled(panel.writing)
+                .on_click(window.listener_for(owner, |s, _, w, cx| s.show_list(w, cx))),
+            action_btn("ai-action-save", I::Check, tr("保存操作"))
+                .disabled(panel.writing)
+                .on_click(window.listener_for(owner, |s, _, w, cx| s.save(w, cx))),
+        ))
+    }
+
+    fn form(&self) -> Div {
         column()
             .gap_3()
-            .child(div().font_semibold().child(title))
             .child(field(tr("操作名称"), &self.name).flex_none())
             .child(
                 column()
@@ -342,29 +354,13 @@ impl ActionsPanel {
                 "指令保存在本机，每次会和你填写的要求一起发送。请勿保存密钥或密码。",
             )))
             .children(self.problem.clone().map(problem))
-            .child(
-                row()
-                    .gap_2()
-                    .children(remove)
-                    .child(div().flex_1())
-                    .child(
-                        tool("ai-action-cancel", I::ArrowLeft, tr("取消"))
-                            .disabled(self.writing)
-                            .on_click(cx.listener(|s, _, w, cx| s.show_list(w, cx))),
-                    )
-                    .child(
-                        action_btn("ai-action-save", I::Check, tr("保存操作"))
-                            .disabled(self.writing)
-                            .on_click(cx.listener(|s, _, w, cx| s.save(w, cx))),
-                    ),
-            )
     }
 }
 
 impl Render for ActionsPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let page = match &self.form {
-            Some(form) => self.form(form, cx),
+            Some(_) => self.form(),
             None => self.list(cx),
         };
         page.track_focus(&self.focus)

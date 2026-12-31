@@ -6,7 +6,7 @@ use gpui_kit::{
 use tokio::sync::oneshot;
 
 use super::{
-    super::{QueryTab, inline::LastRun},
+    super::{QueryTab, inline::LastRun, preferences::Page},
     App,
     ai_settings::shows,
     with_cities,
@@ -408,8 +408,10 @@ async fn test_should_list_what_was_sent_in_the_settings(cx: &mut TestAppContext)
         app.edit("只记录这一次", cx)?;
         app.wait_for("列名写错了。", cx)?;
         app.act(cx, |w, cx| {
-            app.workspace.update(cx, |s, cx| s.preferences(3, w, cx));
+            app.workspace
+                .update(cx, |s, cx| s.preferences(Page::Ai, w, cx));
         })?;
+        app.press_control("ai-journal-show", cx)?;
         app.wait_for("model · 完成", cx)?;
         let record = app.act(cx, |w, _| shows(w, "表 city"))?;
         assert!(record);

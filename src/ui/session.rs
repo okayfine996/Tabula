@@ -175,6 +175,7 @@ impl Default for GridTabSession {
     fn default() -> Self {
         Self {
             page_size: 200,
+            awaiting_refresh: false,
             loaded: false,
             page_offset: 0,
             grid_total_rows: None,

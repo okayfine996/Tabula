@@ -135,8 +135,24 @@ fn run_cli(runtime: &runtime::AppRuntime, args: &[String]) -> Option<anyhow::Res
 
 /// Shortcuts that belong to one part of the window and cannot be changed by the user.
 fn bind_workspace_keys(cx: &mut App) {
+    ui::bind_agent_keys(cx);
     cx.bind_keys([
         KeyBinding::new("ctrl-space", ShowCompletions, None),
+        KeyBinding::new(
+            "f12",
+            input::GoToDefinition,
+            Some(shortcuts::WORKSPACE_CONTEXT),
+        ),
+        KeyBinding::new(
+            "ctrl-tab",
+            ui::NextDocument,
+            Some(shortcuts::WORKSPACE_CONTEXT),
+        ),
+        KeyBinding::new(
+            "ctrl-shift-tab",
+            ui::PreviousDocument,
+            Some(shortcuts::WORKSPACE_CONTEXT),
+        ),
         KeyBinding::new("tab", ui::EditNextCell, Some("TabulaCellInput")),
         KeyBinding::new("shift-tab", ui::EditPreviousCell, Some("TabulaCellInput")),
         KeyBinding::new("escape", ui::CancelGridEdit, Some("TabulaCellInput")),

@@ -70,7 +70,7 @@ impl Files {
 }
 
 impl Agent {
-    fn choose_files(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn choose_files(&mut self, cx: &mut Context<Self>) {
         let receiver = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -211,12 +211,6 @@ impl Agent {
                 s.attach_paths(paths.paths().to_vec(), cx);
             }))
             .capture_action(cx.listener(|s, _: &Paste, _, cx| s.paste_files(cx)))
-    }
-
-    pub(super) fn file_button(&self, cx: &Context<Self>) -> Button {
-        tool("agent-attach", I::Paperclip, tr("附件"))
-            .tooltip(tr("附加文本、CSV、JSON、SQL 文件或图片，也可以拖入或粘贴"))
-            .on_click(cx.listener(|s, _, _, cx| s.choose_files(cx)))
     }
 
     /// The files of the next question, with what is sent of each.

@@ -7,6 +7,7 @@ use crate::i18n::{count_text, tf, tr};
 pub(super) struct Pin {
     stamp: String,
     set: QueryResultSet,
+    source: Option<sql_completion::Source>,
 }
 
 impl TabPresentation {
@@ -48,6 +49,7 @@ impl Workspace {
             tab.presentation.pins.push(Pin {
                 stamp: chrono::Local::now().format("%H:%M:%S").to_string(),
                 set: result.clone(),
+                source: tab.presentation.source.clone(),
             });
             results.push(result);
             results.len() - 1
@@ -88,6 +90,68 @@ impl Workspace {
         }
     }
 
+    fn compare_pin(
+        &mut self,
+        editor: EntityId,
+        pin_index: usize,
+        result_index: usize,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self
+            .query_tabs
+            .get_mut(self.active_tab_index)
+            .filter(|tab| {
+                tab.is_sql()
+                    && tab.state.entity_id() == editor
+                    && self.session.running_editor != Some(editor)
+            })
+        else {
+            return;
+        };
+        let Some(pin) = tab.presentation.pins.get(pin_index) else {
+            return;
+        };
+        let results = tab.results.lock();
+        let live = results.len().saturating_sub(tab.presentation.pins.len());
+        let Some(current) = results
+            .get(result_index)
+            .filter(|r| !r.columns.is_empty() && result_index < live)
+        else {
+            return;
+        };
+        let keys = pin
+            .source
+            .as_ref()
+            .zip(tab.presentation.source.as_ref())
+            .and_then(|(before, after)| before.common_key(&pin.set, after, current))
+            .unwrap_or_default();
+        let data = match comparison::Data::new(pin.set.clone(), current.clone()) {
+            Ok(data) => Arc::new(data),
+            Err(e) => {
+                *self.notice.lock() = e.to_string();
+                cx.notify();
+                return;
+            }
+        };
+        drop(results);
+        let label = tf!(
+            "固定 {} · {}",
+            "Pinned {} · {}",
+            pin_index.saturating_add(1),
+            pin.stamp
+        );
+        let owner = cx.weak_entity();
+        let runtime = self.runtime.clone();
+        let view =
+            cx.new(|cx| comparison::View::new(owner, editor, runtime, data, keys, label, cx));
+        w.focus(&view.focus_handle(cx), cx);
+        tab.presentation.comparison = Some(view);
+        tab.presentation.results_mode = ResultsMode::Expanded;
+        self.clear_grid_inspector_selection();
+        cx.notify();
+    }
+
     pub(super) fn pin_menu(
         &self,
         tab: &QueryTab,
@@ -125,6 +189,16 @@ impl Workspace {
             Some(i) => tf!("固定 {}", "Pinned {}", i + 1),
             None => tf!("已固定 {}", "{} pinned", labels.len()),
         };
+        let editor = tab.state.entity_id();
+        let result_index = if !message && selected.is_none() {
+            Some(tab.selected_result)
+        } else {
+            tab.results
+                .lock()
+                .iter()
+                .take(live)
+                .position(|r| !r.columns.is_empty())
+        };
         let owner = cx.entity();
         (if compact {
             icon_btn("pins", I::Pin, title)
@@ -132,7 +206,7 @@ impl Workspace {
             tool("pins", I::Pin, title)
         })
         .when(selected.is_some(), |b| b.primary())
-        .dropdown_caret(true)
+        .dropdown_caret(!compact)
         .disabled(!enabled)
         .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
             if let Some(i) = selected {
@@ -161,6 +235,27 @@ impl Workspace {
                     })
                     .checked(selected == Some(i)),
                 );
+            }
+            if let Some(result) = result_index.filter(|i| *i < live) {
+                menu = menu.separator();
+                for i in 0..labels.len() {
+                    if selected.is_some_and(|p| p != i) {
+                        continue;
+                    }
+                    let title = if live > 1 {
+                        tf!(
+                            "对比固定 {} 与结果 {}",
+                            "Compare pinned {} with result {}",
+                            i + 1,
+                            result + 1
+                        )
+                    } else {
+                        tf!("与固定结果 {} 对比", "Compare with pinned result {}", i + 1)
+                    };
+                    menu = menu.item(item(&owner, title, I::GitCompare, move |s, w, cx| {
+                        s.compare_pin(editor, i, result, w, cx)
+                    }));
+                }
             }
             menu.max_h(px(340.)).scrollable(true)
         })

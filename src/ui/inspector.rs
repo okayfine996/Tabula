@@ -1,15 +1,20 @@
-//! Inspect one cell at a time. A page of binary or long UTF-8 text is rendered
-//! on demand. Copy and Save always read the original value, never the preview.
+//! Follow the active document, from a table definition or result outline to a single cell. A page
+//! of binary or long UTF-8 text is rendered on demand. Copy and Save always read the original
+//! value, never the preview.
 use super::*;
 use crate::{
-    i18n::{count_text, tf, tr},
+    i18n::{count_text, english_unit, tf, tr},
     local_file::write_atomic,
 };
+pub(super) mod columns;
 mod content;
+pub(super) mod context;
 pub(super) mod detail;
 mod files;
 pub(super) mod picture;
+mod schema;
 mod structured;
+pub(super) mod symbols;
 use std::{borrow::Cow, path::Path};
 
 const BYTES_PER_PAGE: usize = 1024;
@@ -59,6 +64,10 @@ impl Workspace {
         let Some(pick) = self.selected_cell.clone() else {
             return;
         };
+        self.save_cell(pick, cx);
+    }
+
+    fn save_cell(&self, pick: GridPick, cx: &mut Context<Self>) {
         let file = match &pick.values.values()[pick.col] {
             DbValue::Json(_) => "value.json",
             DbValue::Bytes(v) if v.starts_with(b"\x89PNG\r\n\x1a\n") => "image.png",
@@ -109,7 +118,22 @@ impl DockPanel for CellInspectorDockPanel {
         Some(tr("检查器").into())
     }
     fn title(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        dock_title(I::PanelRight, tr("单元格检查器"))
+        dock_title(I::PanelRight, tr("检查器")).when_some(self.locked.as_ref(), |bar, lock| {
+            bar.child(
+                div()
+                    .id("inspector-source")
+                    .test_support()
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .text_color(subtext())
+                    .aria_label(lock.source.clone())
+                    .child(lock.source.clone()),
+            )
+        })
+    }
+    fn toolbar_buttons(&mut self, _: &mut Window, cx: &mut Context<Self>) -> Option<Vec<Button>> {
+        Some(self.context_buttons(cx))
     }
     fn title_bar(&self, _: &App) -> bool {
         true
@@ -129,64 +153,71 @@ impl Focusable for CellInspectorDockPanel {
 }
 impl Render for CellInspectorDockPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let pick = self
-            .workspace
-            .read_with(cx, |s, _| {
-                let cell = s.selected_cell.as_ref()?;
-                let field = cell.columns.get(cell.col)?;
-                let editable = s.grid_query
-                    && !s.grid_is_read_only()
-                    && !s.staged_row_deletions.contains_key(&cell.row)
-                    && !s.is_importing
-                    && !s.session.is_running
-                    && s.editing_cell.is_none()
-                    && s.session.active.as_ref().is_some_and(|active| {
+        let locked = self.locked.is_some();
+        let snapshot = self.current_snapshot(cx);
+        let pick = match snapshot.as_deref() {
+            Some(context::Snapshot::Cell(cell, revision, implicit)) => {
+                Some((cell.clone(), *revision, false, false, *implicit, None))
+            }
+            Some(_) => None,
+            None => self
+                .workspace
+                .read_with(cx, |s, _| {
+                    let cell = s.selected_cell.as_ref()?;
+                    let field = cell.columns.get(cell.col)?;
+                    let editable = s.grid_query
+                        && !s.grid_is_read_only()
+                        && !s.staged_row_deletions.contains_key(&cell.row)
+                        && !s.is_importing
+                        && !s.session.is_running
+                        && s.editing_cell.is_none()
+                        && s.session.active.as_ref().is_some_and(|active| {
+                            s.schema
+                                .lock()
+                                .as_ref()
+                                .and_then(|table| table.columns.iter().find(|c| c.name == *field))
+                                .is_some_and(|col| {
+                                    !import::is_non_importable_column(&active.config.kind, col)
+                                })
+                        });
+                    let format = if editable {
+                        let kind = &s.session.active.as_ref()?.config.kind;
                         s.schema
                             .lock()
-                            .as_ref()
-                            .and_then(|table| table.columns.iter().find(|c| c.name == *field))
-                            .is_some_and(|col| {
-                                !import::is_non_importable_column(&active.config.kind, col)
+                            .as_ref()?
+                            .columns
+                            .iter()
+                            .find(|c| c.name == *field)
+                            .and_then(|col| {
+                                files::Format::detect(
+                                    kind,
+                                    col,
+                                    cell.values.values().get(cell.col)?,
+                                )
                             })
-                    });
-                let format = if editable {
-                    let kind = &s.session.active.as_ref()?.config.kind;
-                    s.schema
-                        .lock()
-                        .as_ref()?
-                        .columns
-                        .iter()
-                        .find(|c| c.name == *field)
-                        .and_then(|col| {
-                            files::Format::detect(kind, col, cell.values.values().get(cell.col)?)
-                        })
-                } else {
-                    None
-                };
-                Some((
-                    cell.clone(),
-                    s.selection_revision,
-                    s.hidden_columns.contains(field),
-                    editable,
-                    s.cell_uses_default(cell),
-                    format,
-                ))
-            })
-            .ok()
-            .flatten();
+                    } else {
+                        None
+                    };
+                    Some((
+                        cell.clone(),
+                        s.selection_revision,
+                        s.hidden_columns.contains(field),
+                        editable,
+                        s.cell_uses_default(cell),
+                        format,
+                    ))
+                })
+                .ok()
+                .flatten(),
+        };
         let Some((cell, revision, hidden, editable, implicit, format)) = pick else {
             self.last_cell = None;
             self.change_thumbnail(None, window, cx);
-            let empty = column()
-                .size_full()
-                .p_4()
-                .items_center()
-                .justify_center()
-                .gap_2()
-                .text_color(muted())
-                .child(glyph(I::PanelRight, 24.).text_color(soft_icon()))
-                .child(div().text_sm().child(tr("选择一个单元格")))
-                .child(div().text_xs().child(tr("在这里查看完整内容")));
+            let empty = snapshot
+                .as_deref()
+                .and_then(|snapshot| self.snapshot_view(snapshot, window, cx))
+                .or_else(|| self.structure_view(cx))
+                .unwrap_or_else(|| self.outline_view(window, cx));
             return motion::panel_enter(
                 "inspector-panel-enter",
                 column()
@@ -268,6 +299,8 @@ impl Render for CellInspectorDockPanel {
         let save = owner.clone();
         let load = owner.clone();
         let copy = owner.clone();
+        let for_save = cell.clone();
+        let for_copy = cell.clone();
         let value_type = if implicit {
             "DEFAULT"
         } else {
@@ -283,7 +316,10 @@ impl Render for CellInspectorDockPanel {
                     .h(px(44.))
                     .gap_1()
                     .flex_shrink_0()
-                    .child(glyph(I::Columns2, 15.).text_color(soft_icon()))
+                    .when(!locked, |bar| bar.child(self.columns_button()))
+                    .when(locked, |bar| {
+                        bar.child(glyph(I::Pin, 14.).text_color(accent()))
+                    })
                     .child(
                         div()
                             .flex_1()
@@ -293,14 +329,15 @@ impl Render for CellInspectorDockPanel {
                             .child(name.clone()),
                     )
                     .when(
-                        format.is_some()
-                            || matches!(
-                                value,
-                                DbValue::Bytes(_)
-                                    | DbValue::Json(_)
-                                    | DbValue::Text(_)
-                                    | DbValue::DateTime(_)
-                            ),
+                        !locked
+                            && (format.is_some()
+                                || matches!(
+                                    value,
+                                    DbValue::Bytes(_)
+                                        | DbValue::Json(_)
+                                        | DbValue::Text(_)
+                                        | DbValue::DateTime(_)
+                                )),
                         |bar| {
                             bar.child(
                                 icon_btn("inspector-expand", I::Maximize2, tr("展开查看与编辑"))
@@ -312,25 +349,27 @@ impl Render for CellInspectorDockPanel {
                             )
                         },
                     )
-                    .child(
-                        icon_btn(
-                            "inspector-hidden",
-                            if hidden { I::Eye } else { I::EyeOff },
-                            if hidden {
-                                tr("显示此列")
-                            } else {
-                                tr("隐藏此列")
-                            },
+                    .when(!locked, |bar| {
+                        bar.child(
+                            icon_btn(
+                                "inspector-hidden",
+                                if hidden { I::Eye } else { I::EyeOff },
+                                if hidden {
+                                    tr("显示此列")
+                                } else {
+                                    tr("隐藏此列")
+                                },
+                            )
+                            .on_click(move |_, _, app| {
+                                let _ = right_owner.update(app, |s, cx| s.toggle_column(&name, cx));
+                            }),
                         )
-                        .on_click(move |_, _, app| {
-                            let _ = right_owner.update(app, |s, cx| s.toggle_column(&name, cx));
-                        }),
-                    )
+                    })
                     .child(
                         icon_btn("inspector-save", I::Download, tr("另存完整原值…"))
                             .disabled(implicit)
                             .on_click(move |_, _, app| {
-                                let _ = save.update(app, |s, cx| s.save_selected_cell(cx));
+                                let _ = save.update(app, |s, cx| s.save_cell(for_save.clone(), cx));
                             }),
                     )
                     .child(
@@ -338,10 +377,9 @@ impl Render for CellInspectorDockPanel {
                             .disabled(implicit)
                             .on_click(move |_, _, app| {
                                 let _ = copy.update(app, |s, cx| {
-                                    if let Some(pick) = &s.selected_cell {
-                                        cx.write_to_clipboard(
-                                            pick.values.values()[pick.col].display().into(),
-                                        );
+                                    if let Some(value) = for_copy.values.values().get(for_copy.col)
+                                    {
+                                        cx.write_to_clipboard(value.display().into());
                                         *s.notice.lock() = tr("已复制完整原值").into();
                                         cx.notify();
                                     }
@@ -526,6 +564,7 @@ impl Render for CellInspectorDockPanel {
                                                 return;
                                             };
                                             s.editing_cell = Some((pick.row, pick.col));
+                                            s.keep_current_table();
                                             s.stage_grid_value(&value, cx);
                                             s.editing_cell = None;
                                         });

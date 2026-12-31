@@ -1,7 +1,19 @@
 //! Where Tabula keeps its files.
 use std::path::PathBuf;
+#[cfg(test)]
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use directories::ProjectDirs;
+
+#[cfg(test)]
+static WORKSPACE: AtomicU64 = AtomicU64::new(0);
+
+/// Serialized UI tests need fresh connections and drafts even when Cargo
+/// runs them in one process. Background tasks see the same path as the UI.
+#[cfg(test)]
+pub(crate) fn start_test_workspace() {
+    WORKSPACE.fetch_add(1, Ordering::Relaxed);
+}
 
 /// The directories of the application, or `None` if the system does not name a home directory.
 #[cfg(not(test))]
@@ -16,7 +28,10 @@ pub(crate) fn project_dirs() -> Option<ProjectDirs> {
 
     static ROOT: OnceLock<Option<tempfile::TempDir>> = OnceLock::new();
     let root = ROOT.get_or_init(|| tempfile::tempdir().ok()).as_ref()?;
-    ProjectDirs::from_path(root.path().to_owned())
+    ProjectDirs::from_path(
+        root.path()
+            .join(WORKSPACE.load(Ordering::Relaxed).to_string()),
+    )
 }
 
 /// Where agents on this computer share their skills.

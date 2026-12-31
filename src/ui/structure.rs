@@ -1,3 +1,5 @@
+use gpui_kit::component::tooltip::Tooltip;
+
 use super::*;
 use crate::{
     engine::CatalogScope,
@@ -56,20 +58,22 @@ fn label(width: f32, value: &str) -> Div {
             .child(if empty { "—" } else { value }.to_owned()),
     )
 }
-fn record(index: usize) -> Div {
+fn record(index: usize, chosen: bool) -> Div {
     row()
-        .h(px(39.))
+        .h(rems(2.125))
         .w_full()
         .flex_shrink_0()
         .text_size(px(13.))
-        .bg(if index.is_multiple_of(2) {
+        .bg(if chosen {
+            selected()
+        } else if index.is_multiple_of(2) {
             paper()
         } else {
             stripe()
         })
         .border_b_1()
         .border_color(hairline())
-        .hover(|s| s.bg(hover()))
+        .when(!chosen, |r| r.hover(|s| s.bg(hover())))
 }
 fn fields(columns: &[(&str, f32)]) -> Div {
     row()
@@ -118,33 +122,15 @@ fn foreign_key_widths(total: f32) -> [f32; 6] {
     [144. + spare, 132. + spare, 140. + spare, 108., 108., name]
 }
 
-fn blank(icon: I, title: &str, detail: &str) -> Div {
-    column()
-        .size_full()
-        .justify_center()
-        .items_center()
-        .p_5()
-        .gap_2()
-        .child(glyph(icon, 25.).text_color(soft_icon()))
-        .child(
-            div()
-                .font_medium()
-                .text_sm()
-                .text_color(ink())
-                .child(title.to_owned()),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(muted())
-                .max_w(px(440.))
-                .text_center()
-                .child(detail.to_owned()),
-        )
-}
-
 impl Workspace {
-    fn columns_grid(&self, schema: &TableSchema, width: f32) -> Div {
+    fn columns_grid(
+        &self,
+        schema: &TableSchema,
+        width: f32,
+        tab: Option<&QueryTab>,
+        cx: &Context<Self>,
+    ) -> Div {
+        let selected_field = tab.and_then(|t| t.presentation.inspected_field.as_deref());
         let total = width.max(861.);
         let remarks = total - 756.;
         let columns = &[
@@ -195,7 +181,21 @@ impl Workspace {
                 let default = col.default_value.as_deref().unwrap_or("");
                 let extra = shown_extra(col);
                 let note = remark(col.comment.as_deref(), &extra);
-                record(i)
+                let chosen = selected_field == Some(col.name.as_str());
+                record(i, chosen)
+                    .id(format!("inspect-field-{name}"))
+                    .test_support()
+                    .when_some(tab, |row, tab| {
+                        let editor = tab.state.entity_id();
+                        let field = name.clone();
+                        row.map(pressable)
+                            .cursor_pointer()
+                            .aria_label(tf!("查看字段 {name}", "Inspect field {name}"))
+                            .aria_selected(chosen)
+                            .on_click(cx.listener(move |s, _, w, cx| {
+                                s.inspect_structure_field(editor, Some(&field), w, cx);
+                            }))
+                    })
                     .child(readable(
                         cell(198.)
                             .child(glyph(field_icon(&col.data_type), 14.).text_color(soft_icon()))
@@ -270,7 +270,7 @@ impl Workspace {
             ]))
             .children(schema.indexes.iter().enumerate().map(|(i, idx)| {
                 let columns = idx.columns.join(", ");
-                record(i)
+                record(i, false)
                     .child(readable(
                         cell(name)
                             .child(glyph(I::ListOrdered, 14.).text_color(soft_icon()))
@@ -337,7 +337,7 @@ impl Workspace {
                 // One key has a row for each of its columns.
                 let id = format!("{}/{}", fk.name, fk.column);
                 let shown = display.clone();
-                record(i)
+                record(i, false)
                     .child(readable(
                         cell(field)
                             .child(glyph(I::Link2, 14.).text_color(info()))
@@ -385,6 +385,7 @@ impl Workspace {
     fn ddl_definition(
         &mut self,
         schema: &TableSchema,
+        width: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -439,8 +440,13 @@ impl Workspace {
                     .child(div().text_xs().text_color(muted()).child(tr("只读定义")))
                     .child(div().flex_1())
                     .child(
-                        tool("ddl-new-query", I::SquareTerminal, tr("在查询中打开"))
-                            .on_click(cx.listener(move |s, _, w, cx| s.open_sql_copy(&sql, w, cx))),
+                        compact_tool(
+                            "ddl-new-query",
+                            I::SquareTerminal,
+                            tr("在查询中打开"),
+                            width < 330.,
+                        )
+                        .on_click(cx.listener(move |s, _, w, cx| s.open_sql_copy(&sql, w, cx))),
                     ),
             )
     }
@@ -514,6 +520,90 @@ impl Workspace {
             }))
     }
 
+    fn structure_toolbar(
+        &self,
+        table: String,
+        schema: Option<&TableSchema>,
+        width: f32,
+        ix: usize,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let view = self.selected_table_is_view;
+        let editable = !view
+            && self.session.active.as_ref().is_some_and(|a| {
+                !a.config.read_only
+                    && a.config
+                        .kind
+                        .engine()
+                        .design()
+                        .is_some_and(|design| !design.rules().changes.is_empty())
+            });
+        let sql = schema.map(|s| s.ddl.clone()).unwrap_or_default();
+        let compact = width < 320.;
+        let name = SharedString::from(table.clone());
+        let design = if compact {
+            icon_btn("edit-structure", I::Pencil, tr("设计表")).primary()
+        } else {
+            action_btn("edit-structure", I::Pencil, tr("设计表"))
+        };
+        row()
+            .h(DOCUMENT_TOOLBAR_HEIGHT)
+            .flex_shrink_0()
+            .map(|bar| {
+                if compact {
+                    bar.px_1().gap_0p5()
+                } else {
+                    bar.px_2().gap_1()
+                }
+            })
+            .overflow_hidden()
+            .when(!compact, |bar| {
+                bar.child(glyph(object_icon(self.data_model(), view), 17.).text_color(accent()))
+            })
+            .child(
+                div()
+                    .id("structure-name")
+                    .min_w_0()
+                    .when(!compact, |label| label.ml_1())
+                    .text_size(if compact { rems(0.8125) } else { rems(0.9375) })
+                    .font_semibold()
+                    .truncate()
+                    .child(name.clone())
+                    .tooltip(move |w, cx| Tooltip::new(name.clone()).build(w, cx)),
+            )
+            .child(
+                icon_btn("refresh-structure", I::RefreshCw, tr("刷新结构")).on_click(cx.listener(
+                    move |s, _, _, cx| match ix {
+                        4 => s.generate_er_diagram(cx),
+                        5 => s.compare_table_across_schemas(cx),
+                        _ => s.load_structure(cx),
+                    },
+                )),
+            )
+            .child(div().flex_1())
+            .child(
+                compact_tool("data-from-structure", I::Table2, tr("数据"), width <= 480.)
+                    .tooltip(tr("打开表数据"))
+                    .on_click(cx.listener(move |s, _, w, cx| s.open_sidebar_table(&table, w, cx))),
+            )
+            .child(
+                compact_tool("copy-ddl", I::Copy, tr("复制 DDL"), width <= 515.)
+                    .disabled(sql.is_empty())
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        cx.write_to_clipboard(sql.clone().into());
+                        *s.notice.lock() = tr("已复制定义语句").into();
+                        cx.notify();
+                    })),
+            )
+            .when(editable, |r| {
+                r.when(!compact, |r| r.child(separator())).child(
+                    design
+                        .disabled(schema.is_none())
+                        .on_click(cx.listener(|s, _, w, cx| s.open_ddl_designer(false, w, cx))),
+                )
+            })
+    }
+
     pub(super) fn render_structure_dock(
         &mut self,
         width: f32,
@@ -533,70 +623,8 @@ impl Workspace {
                     Some(CatalogScope::Databases) => self.session.databases.len() > 1,
                     None => false,
                 });
-        let editable = !view
-            && self.session.active.as_ref().is_some_and(|a| {
-                !a.config.read_only
-                    && a.config
-                        .kind
-                        .engine()
-                        .design()
-                        .is_some_and(|design| !design.rules().changes.is_empty())
-            });
-        let sql = schema.as_ref().map(|s| s.ddl.clone()).unwrap_or_default();
         let ix = self.structure_tab.min(if can_compare { 5 } else { 4 });
-        let data = table.clone();
-        let mut bar = row()
-            .h(px(48.))
-            .flex_shrink_0()
-            .px_3()
-            .gap_1()
-            .overflow_hidden()
-            .child(glyph(object_icon(self.data_model(), view), 17.).text_color(accent()))
-            .child(
-                div()
-                    .ml_1()
-                    .text_size(px(15.))
-                    .font_semibold()
-                    .truncate()
-                    .child(table),
-            )
-            .child(
-                icon_btn("refresh-structure", I::RefreshCw, tr("刷新结构")).on_click(cx.listener(
-                    move |s, _, _, cx| match ix {
-                        4 => s.generate_er_diagram(cx),
-                        5 => s.compare_table_across_schemas(cx),
-                        _ => s.load_structure(cx),
-                    },
-                )),
-            )
-            .child(div().flex_1());
-        if width > 480. {
-            bar = bar.child(
-                tool("data-from-structure", I::Table2, tr("数据"))
-                    .on_click(cx.listener(move |s, _, w, cx| s.open_sidebar_table(&data, w, cx))),
-            );
-        }
-        let copy = if width > 515. {
-            tool("copy-ddl", I::Copy, tr("复制 DDL"))
-        } else {
-            icon_btn("copy-ddl", I::Copy, tr("复制 DDL"))
-        };
-        bar = bar
-            .child(
-                copy.disabled(sql.is_empty())
-                    .on_click(cx.listener(move |s, _, _, cx| {
-                        cx.write_to_clipboard(sql.clone().into());
-                        *s.notice.lock() = tr("已复制定义语句").into();
-                        cx.notify();
-                    })),
-            )
-            .when(editable, |r| {
-                r.child(separator()).child(
-                    action_btn("edit-structure", I::Pencil, tr("设计表"))
-                        .disabled(schema.is_none())
-                        .on_click(cx.listener(|s, _, w, cx| s.open_ddl_designer(false, w, cx))),
-                )
-            });
+        let bar = self.structure_toolbar(table, schema.as_ref(), width, ix, cx);
         let has_keys = self.has_foreign_keys();
         let tabs = [
             (0_usize, I::Columns3, by_locale(tr("字段"), "Columns")),
@@ -664,12 +692,17 @@ impl Workspace {
                 .child(self.comparison(cx).overflow_y_scrollbar())
         } else if let Some(schema) = schema {
             if ix == 3 {
-                self.ddl_definition(&schema, window, cx)
+                self.ddl_definition(&schema, width, window, cx)
             } else {
                 let grid = match ix {
                     1 => self.indexes_grid(&schema, width),
                     2 => self.foreign_keys_grid(&schema, width, cx),
-                    _ => self.columns_grid(&schema, width),
+                    _ => self.columns_grid(
+                        &schema,
+                        width,
+                        self.query_tabs.get(self.active_tab_index),
+                        cx,
+                    ),
                 };
                 div().size_full().child(grid.overflow_scrollbar())
             }
@@ -743,7 +776,7 @@ impl Workspace {
         };
         let mut page = column().size_full().overflow_hidden().bg(paper()).child(
             row()
-                .h(px(46.))
+                .h(DOCUMENT_TOOLBAR_HEIGHT)
                 .px_3()
                 .flex_shrink_0()
                 .gap_2()
@@ -786,7 +819,7 @@ impl Workspace {
                 .child(
                     row()
                         .px_3()
-                        .h(px(44.))
+                        .h(DOCUMENT_TOOLBAR_HEIGHT)
                         .flex_shrink_0()
                         .border_b_1()
                         .border_color(line())
@@ -807,12 +840,12 @@ impl Workspace {
                         .flex_1()
                         .min_h_0()
                         .overflow_hidden()
-                        .child(self.render_results(tab, width, window, cx)),
+                        .child(self.render_results(false, tab, width, window, cx)),
                 )
                 .child(
                     row()
                         .px_3()
-                        .h(px(39.))
+                        .h(GRID_FOOTER_HEIGHT)
                         .flex_shrink_0()
                         .text_xs()
                         .text_color(muted())
@@ -843,7 +876,7 @@ impl Workspace {
                     .font_family(mono_font())
                     .child(schema.ddl.clone()),
                 4 => self.relationships(width, cx),
-                _ => self.columns_grid(schema, width),
+                _ => self.columns_grid(schema, width, None, cx),
             };
             // The diagram fills its pane and scrolls by itself.
             let content = if section == 4 {

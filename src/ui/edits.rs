@@ -4,6 +4,7 @@ use crate::{
     i18n::{count_text, tf, tr},
     state::QueryOutcome,
 };
+mod changes;
 pub(super) mod conflict;
 pub(super) mod preview;
 use crate::db::schema::TableColumn;
@@ -240,6 +241,7 @@ impl Workspace {
         }
     }
     fn record_grid_undo(&mut self) {
+        self.keep_current_table();
         let current = self.grid_snapshot();
         self.query_tabs[self.active_tab_index]
             .edit_history

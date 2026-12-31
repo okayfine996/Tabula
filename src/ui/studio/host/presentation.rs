@@ -7,11 +7,74 @@ use crate::{i18n::tr, shortcuts::TOOL_CONTEXT};
 /// The width most tool pages need before they scroll sideways.
 pub(super) const PAGE_WIDTH: f32 = 500.;
 
+/// Shared by the workspace launcher and the tool switcher in a docked tab.
+pub(in crate::ui) fn tool_menu(
+    mut menu: PopupMenu,
+    w: &mut Window,
+    cx: &mut Context<PopupMenu>,
+    scope: &ToolScope,
+    current: Option<Page>,
+    choose: impl Fn(Page, &mut Window, &mut App) + Clone + 'static,
+) -> PopupMenu {
+    let entry = move |page: Page| {
+        let (name, icon, _) = page.info();
+        let choose = choose.clone();
+        PopupMenuItem::new(name)
+            .icon(icon)
+            .checked(current == Some(page))
+            .on_click(move |_, w, cx| choose(page, w, cx))
+    };
+    if current.is_none() {
+        menu = tall_menu(menu, 44., w);
+        let mut has_items = false;
+        for page in Page::PRIMARY.into_iter().filter(|page| scope.allows(*page)) {
+            menu = menu.item(entry(page));
+            has_items = true;
+        }
+        for section in scope.utilities() {
+            if has_items {
+                menu = menu.separator();
+            }
+            has_items = true;
+            for page in section {
+                menu = menu.item(entry(page));
+            }
+        }
+        let other: Vec<_> = scope.contextual().collect();
+        return match other.as_slice() {
+            [] => menu,
+            [page] => menu.separator().item(entry(*page)),
+            _ => menu
+                .separator()
+                .submenu(tr("查询与对象"), w, cx, move |sub, _, _| {
+                    other.iter().fold(sub, |sub, page| sub.item(entry(*page)))
+                }),
+        };
+    }
+    for group in Group::ALL {
+        let pages: Vec<_> = group.pages(scope).collect();
+        if pages.is_empty() {
+            continue;
+        }
+        let entry = entry.clone();
+        menu = menu.submenu(group.name(), w, cx, move |sub, _, _| {
+            pages.iter().fold(sub.check_side(Side::Right), |sub, page| {
+                sub.item(entry(*page))
+            })
+        });
+    }
+    menu
+}
+
 impl Studio {
     /// The connection and database that the tool works on.
     pub(in crate::ui::studio) fn connection_title(&self) -> String {
         let config = &self.active.config;
-        format!("{} · {}", config.name, database_title(config))
+        if self.scope.connected {
+            format!("{} · {}", config.name, database_title(config))
+        } else {
+            format!("{} · {}", config.name, tr("未连接"))
+        }
     }
 
     pub(in crate::ui::studio) fn frame_size(&self, w: &Window) -> (f32, f32) {
@@ -39,7 +102,7 @@ impl Studio {
     ) -> Div {
         let moving = self.busy.is_some();
         let mut bar = bar;
-        if self.place != Place::Tab {
+        if self.scope.connected && self.place != Place::Tab {
             bar = bar.child(
                 icon_btn("studio-pin", I::Pin, tr("固定到工作区标签"))
                     .disabled(moving)
@@ -60,7 +123,7 @@ impl Studio {
                     .on_click(cx.listener(|s, _, _, cx| s.relocate(Destination::Quick, cx))),
             );
         }
-        if self.place != Place::Window {
+        if self.scope.connected && self.place != Place::Window {
             bar = bar.child(
                 icon_btn("studio-detach", I::ArrowUpRight, tr("移到独立窗口"))
                     .disabled(moving)
@@ -88,7 +151,7 @@ impl Studio {
         cx: &Context<Self>,
     ) -> AnyElement {
         let current = self.page;
-        let kind = self.kind().clone();
+        let scope = self.scope.clone();
         let owner = cx.weak_entity();
         let (name, icon, _) = current.info();
         let button = if narrow {
@@ -100,24 +163,11 @@ impl Studio {
             .dropdown_caret(!narrow)
             .accessibility_label(tr("切换工具"))
             .disabled(self.busy.is_some())
-            .dropdown_menu(move |mut menu, w, _| {
-                menu = menu
-                    .max_h(w.rem_size() * 24.)
-                    .scrollable(true)
-                    .check_side(Side::Right);
-                for page in Page::ALL.iter().copied().filter(|p| p.supported(&kind)) {
-                    let (name, icon, _) = page.info();
-                    let owner = owner.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(name)
-                            .icon(icon)
-                            .checked(current == page)
-                            .on_click(move |_, w, cx| {
-                                let _ = owner.update(cx, |s, cx| s.change_page(page, w, cx));
-                            }),
-                    );
-                }
-                menu
+            .dropdown_menu(move |menu, w, cx| {
+                let owner = owner.clone();
+                tool_menu(menu, w, cx, &scope, Some(current), move |page, w, cx| {
+                    let _ = owner.update(cx, |s, cx| s.change_page(page, w, cx));
+                })
             })
             .into_any_element()
     }

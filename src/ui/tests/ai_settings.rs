@@ -11,8 +11,13 @@ use crate::{
         external::{Kind, managed},
         testing::{Step, reply, serve},
     },
-    config::{dirs::skills_dir, settings},
+    config::{
+        ai::{self, testing::local},
+        dirs::skills_dir,
+        settings,
+    },
     studio::{agent::skill::testing::install, assistant::Actions, library::Library},
+    ui::ai_settings::Section,
 };
 
 impl App {
@@ -43,7 +48,7 @@ impl App {
     }
 
     /// Moves the focus with Tab until the control has it, then presses Enter.
-    fn press_control(&self, id: &str, cx: &mut TestAppContext) -> anyhow::Result<()> {
+    pub(super) fn press_control(&self, id: &str, cx: &mut TestAppContext) -> anyhow::Result<()> {
         let id = id.to_owned();
         for _ in 0..60 {
             let name = id.clone();
@@ -88,7 +93,7 @@ async fn test_should_manage_models_with_the_keyboard(cx: &mut TestAppContext) {
         let address = app.service(vec![reply("200 OK", list), reply("404 Not Found", "")], cx)?;
         app.act(cx, |window, cx| {
             app.workspace
-                .update(cx, |s, cx| s.preferences(3, window, cx));
+                .update(cx, |s, cx| s.ai_preferences(Section::Providers, window, cx));
         })?;
         app.press_control("ai-add", cx)?;
         app.act(cx, |window, cx| {
@@ -145,11 +150,59 @@ async fn test_should_manage_models_with_the_keyboard(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+async fn test_should_apply_send_keys_immediately_and_change_the_model_only_for_new_threads(
+    cx: &mut TestAppContext,
+) {
+    with_cities(cx, |app, cx| {
+        let address = app.service(Vec::new(), cx)?;
+        let alternate = local("备用", &address, "large");
+        let menu_label = format!("备用 · large · {}", alternate.host());
+        ai::save(local("本机", &address, "small"), "")?;
+        let saved = ai::save(alternate, "")?;
+        app.act(cx, |_, cx| {
+            app.workspace
+                .update(cx, |s, cx| s.keep_ai_settings(&saved, cx));
+        })?;
+        app.keys(&["secondary-shift-a", "secondary-alt-c"], cx)?;
+        app.click("ai-default-model", cx)?;
+        app.point_at(&menu_label, cx, super::click_position)?;
+        app.wait("the model for new threads", cx, |_, _| {
+            settings::load()
+                .ai
+                .default_profile()
+                .is_some_and(|p| p.model == "large")
+        })?;
+        app.click("ai-send-modifier", cx)?;
+        app.wait("the send shortcut", cx, |_, cx| {
+            app.workspace
+                .read(cx)
+                .settings_snapshot
+                .ai
+                .use_modifier_to_send()
+        })?;
+        app.keys(&["escape"], cx)?;
+        app.wait_for("本机 · small", cx)?;
+        app.act(cx, |w, cx| w.input("第一行", cx))?;
+        app.keys(&["enter"], cx)?;
+        app.act(cx, |w, cx| w.input("第二行", cx))?;
+        app.wait_for("第一行\n第二行", cx)?;
+        app.keys(&["secondary-enter"], cx)?;
+        app.click("agent-refuse", cx)?;
+        app.keys(&["secondary-n"], cx)?;
+        app.wait_for("备用 · large", cx)?;
+        app.act(cx, |w, cx| w.input("/model", cx))?;
+        app.keys(&["enter"], cx)?;
+        app.wait_for("搜索模型或提供商", cx)
+    })
+    .await;
+}
+
+#[gpui_kit::test]
 async fn test_should_start_a_new_model_with_the_address_of_ollama(cx: &mut TestAppContext) {
     with_cities(cx, |app, cx| {
         app.act(cx, |window, cx| {
             app.workspace
-                .update(cx, |s, cx| s.preferences(3, window, cx));
+                .update(cx, |s, cx| s.ai_preferences(Section::Providers, window, cx));
         })?;
         app.press_control("ai-add", cx)?;
         app.press_control("ai-service-Anthropic", cx)?;
@@ -226,7 +279,8 @@ async fn test_should_turn_a_skill_on_for_the_text_that_the_user_saw(cx: &mut Tes
         })?;
         app.click("inline-actions", cx)?;
         app.point_at("管理操作…", cx, super::click_position)?;
-        app.click("ai-skills-show", cx)?;
+        app.click("settings-back", cx)?;
+        app.press_control("ai-skills-show", cx)?;
         app.wait("the skill", cx, |w, _| {
             w.try_find("ai-skill-orders").is_some()
         })?;
@@ -258,12 +312,12 @@ async fn test_should_offer_to_install_an_agent_and_to_remove_it(cx: &mut TestApp
         let to_end = |cx: &mut TestAppContext| {
             app.act(cx, |window, cx| {
                 let down = ScrollDelta::Pixels(point(px(0.), px(-2000.)));
-                window.scroll("ai-external-show", down, cx);
+                window.scroll("settings-content", down, cx);
             })
         };
         app.act(cx, |window, cx| {
             app.workspace
-                .update(cx, |s, cx| s.preferences(3, window, cx));
+                .update(cx, |s, cx| s.ai_preferences(Section::General, window, cx));
         })?;
         app.press_control("ai-external-show", cx)?;
         to_end(cx)?;
@@ -275,7 +329,7 @@ async fn test_should_offer_to_install_an_agent_and_to_remove_it(cx: &mut TestApp
 
         runtime.block_on(managed::testing::pretend(Kind::Codex))?;
         // Opening the list looks again.
-        app.press_control("ai-external-show", cx)?;
+        app.press_control("settings-back", cx)?;
         app.press_control("ai-external-show", cx)?;
         to_end(cx)?;
         app.wait_for("卸载 Codex", cx)?;
@@ -287,6 +341,29 @@ async fn test_should_offer_to_install_an_agent_and_to_remove_it(cx: &mut TestApp
         app.press_control("ai-external-remove-codex-acp", cx)?;
         app.wait_for("安装 Codex", cx)?;
         assert!(!managed::is_installed(Kind::Codex));
+        Ok(())
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn test_should_discard_an_unsaved_model_key_when_leaving_settings_pages(
+    cx: &mut TestAppContext,
+) {
+    with_cities(cx, |app, cx| {
+        app.click("preferences", cx)?;
+        app.click("settings-ai", cx)?;
+        app.click("ai-providers-show", cx)?;
+        app.click("ai-add", cx)?;
+        app.enter("API 密钥", "temporary-input", cx)?;
+        app.act(cx, |_, cx| {
+            assert!(app.workspace.read(cx).ai_panel.read(cx).has_pending_key(cx));
+        })?;
+        app.click("settings-appearance", cx)?;
+        app.act(cx, |_, cx| {
+            assert!(!app.workspace.read(cx).ai_panel.read(cx).has_pending_key(cx));
+        })?;
+        assert!(settings::load().ai.profiles().is_empty());
         Ok(())
     })
     .await;

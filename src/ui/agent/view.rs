@@ -2,10 +2,15 @@
 //!
 //! The text of the model is shown as text: links do not open and images do not load, because both
 //! could carry data out.
-use gpui_kit::component::message_scroller::MessageScroller;
+use gpui_kit::{
+    base::{POPUP_PRIORITY, layer_priority},
+    component::{ThemeStyled as _, message_scroller::MessageScroller},
+};
 
 use super::{
-    super::ai_parts::{Choices, caption_text, full_text, model_menu, status},
+    super::ai_parts::{caption_text, full_text, status, status_icon},
+    external::Discovery,
+    picker::Menu,
     *,
 };
 
@@ -13,7 +18,7 @@ use super::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Segment<'a> {
     Prose(&'a str),
-    Code(&'a str),
+    Code { start: usize, sql: &'a str },
 }
 
 /// Splits a reply at the lines with three backticks. A block that has not ended yet goes on to the
@@ -34,9 +39,10 @@ fn segments(text: &str) -> Vec<Segment<'_>> {
     found
         .into_iter()
         .filter_map(|(code, range)| {
+            let start = range.start;
             let part = text.get(range)?.trim_matches('\n').trim_end();
             (!part.trim().is_empty()).then_some(if code {
-                Segment::Code(part)
+                Segment::Code { start, sql: part }
             } else {
                 Segment::Prose(part)
             })
@@ -52,7 +58,7 @@ pub(super) fn lines(text: &str) -> Div {
 
 fn state_look(state: &StepState) -> (I, Rgba, &'static str) {
     match state {
-        StepState::Running => (I::Loader, muted(), tr("正在执行")),
+        StepState::Running => (I::LoaderCircle, muted(), tr("正在执行")),
         StepState::Asking => (I::CircleQuestionMark, warning(), tr("等待确认")),
         StepState::Done => (I::CircleCheck, good(), tr("完成")),
         StepState::Failed => (I::TriangleAlert, danger(), tr("失败")),
@@ -78,8 +84,97 @@ pub(super) fn in_view(details: Div, actions: Div) -> Div {
 }
 
 impl Agent {
-    /// The target of the conversation. It is always visible.
     fn header(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let zoomed = self.owner.upgrade().is_some_and(|owner| {
+            owner
+                .read(cx)
+                .dock_area
+                .as_ref()
+                .is_some_and(|area| area.read(cx).is_zoomed())
+        });
+        let title = self.thread_name();
+        let zoom = if zoomed {
+            (I::Minimize2, tr("还原面板"))
+        } else {
+            (I::Maximize2, tr("展开面板"))
+        };
+        row()
+            .gap_0p5()
+            .flex_shrink_0()
+            .px_2()
+            .py_1()
+            .border_b_1()
+            .border_color(line())
+            .child(self.menu(
+                Menu::Threads,
+                icon_btn("agent-threads", I::ClockArrowLeft, tr("切换对话")),
+                cx,
+            ))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .px_1()
+                    .truncate()
+                    .font_medium()
+                    .text_size(rems(0.88))
+                    .id("agent-thread-title")
+                    .test_support()
+                    .role(Role::Heading)
+                    .aria_label(title.clone())
+                    .cursor_pointer()
+                    .child(title)
+                    .on_click(cx.listener(|s, click: &ClickEvent, w, cx| {
+                        if click.click_count() == 2 {
+                            s.rename(w, cx);
+                        }
+                    })),
+            )
+            .when(!self.entries.is_empty(), |bar| {
+                let current = self.kept.is_some() && !self.unsaved;
+                let name = if current {
+                    tr("对话已保存")
+                } else {
+                    tr("保存对话")
+                };
+                bar.child(
+                    icon_btn("agent-keep", if current { I::Check } else { I::Save }, name)
+                        .disabled(current || !matches!(self.phase, Phase::Idle))
+                        .on_click(cx.listener(|s, _, w, cx| s.keep(w, cx))),
+                )
+            })
+            .when_some(self.kept, |bar, id| {
+                let saved = SavedTitle {
+                    id,
+                    title: Self::title(self).to_string(),
+                    saved_at: String::new(),
+                };
+                bar.child(
+                    icon_btn("agent-forget", I::Trash, tr("删除已保存的对话"))
+                        .disabled(!matches!(self.phase, Phase::Idle))
+                        .on_click(
+                            cx.listener(move |s, _, w, cx| s.ask_to_forget(saved.clone(), w, cx)),
+                        ),
+                )
+            })
+            .child(self.menu(
+                Menu::New,
+                icon_btn("agent-new", I::Plus, tr("选择 Agent 新建对话")),
+                cx,
+            ))
+            .child(
+                icon_btn("agent-zoom", zoom.0, zoom.1)
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(Ask::Zoom))),
+            )
+            .child(self.menu(
+                Menu::More,
+                icon_btn("agent-more", I::Ellipsis, tr("更多对话操作")),
+                cx,
+            ))
+    }
+
+    /// The database stays visible even as other tabs and connections change.
+    fn target_label(&self) -> impl IntoElement + use<> {
         let config = self.access.config();
         let environment = match config.environment.trim() {
             "" => tr("未设置环境").into(),
@@ -100,168 +195,92 @@ impl Agent {
             .test_support()
             .role(Role::Group)
             .aria_label(label)
-            .flex_wrap()
-            .flex_shrink_0()
-            .gap_2()
-            .px_4()
-            .py_2()
-            .border_b_1()
-            .border_color(line())
-            .text_size(px(12.))
+            .gap_1()
+            .min_w_0()
+            .text_xs()
             .text_color(muted())
             .child(engine_icon(&config.kind))
             .child(
                 div()
-                    .text_size(px(13.))
-                    .font_medium()
-                    .text_color(ink())
-                    .child(config.name.clone()),
+                    .min_w_0()
+                    .truncate()
+                    .child(format!("{} · {database}", config.name)),
             )
-            .child(database)
-            .child(
-                row()
-                    .gap_1()
-                    .child(dot(environment_color(&config.environment)))
-                    .child(environment),
-            )
-            .children(mode.map(|mode| row().gap_1().child(glyph(I::Lock, 12.)).child(mode)))
+            .child(dot(environment_color(&config.environment)))
+            .child(div().max_w(rems(7.)).truncate().child(environment))
+            .when(mode.is_some(), |bar| bar.child(glyph(I::Lock, 12.)))
             .when(!self.known, |bar| {
                 bar.child(div().text_color(danger()).child(tr("连接已删除")))
             })
-            .child(div().flex_1())
-            .when(!self.entries.is_empty(), |bar| {
-                let current = self.kept.is_some() && !self.unsaved;
-                let name = if current {
-                    tr("对话已保存")
-                } else {
-                    tr("保存对话")
-                };
-                bar.child(
-                    icon_btn("agent-keep", I::Save, name)
-                        .disabled(current || !matches!(self.phase, Phase::Idle))
-                        .on_click(cx.listener(|s, _, w, cx| s.keep(w, cx))),
-                )
-            })
-            .when_some(self.kept, |bar, id| {
-                let saved = SavedTitle {
-                    id,
-                    title: Self::title(self).to_string(),
-                    saved_at: String::new(),
-                };
-                bar.child(
-                    icon_btn("agent-forget", I::Trash, tr("删除已保存的对话"))
-                        .disabled(!matches!(self.phase, Phase::Idle))
-                        .on_click(
-                            cx.listener(move |s, _, w, cx| s.ask_to_forget(saved.clone(), w, cx)),
-                        ),
-                )
-            })
     }
 
-    fn empty(&self, cx: &Context<Self>) -> Div {
-        let (intro, examples) = words::start(self.model(), self.level.get());
-        column()
-            .flex_1()
-            .items_center()
-            .justify_center()
-            .gap_2()
-            .p_4()
-            .child(glyph(I::Bot, 26.).text_color(accent()))
-            .child(
-                div()
-                    .text_size(px(15.))
-                    .font_semibold()
-                    .child(tr("了解这个数据库")),
-            )
-            .child(caption_text("agent-intro", intro))
-            .children(examples.map(|(id, text)| {
-                tool(id, I::MessageSquare, text)
-                    .on_click(cx.listener(move |s, _, w, cx| s.prefill(text, w, cx)))
-            }))
-            .children(self.closed_plugins())
-            .when(!self.saved.is_empty(), |page| {
-                page.child(self.saved_list(cx))
-            })
-    }
-
-    fn saved_list(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
-        let rows = self.saved.iter().map(|saved| {
-            let (id, copy) = (saved.id, saved.clone());
-            let open = tf!("继续对话“{}”", "Go on with “{}”", saved.title);
-            row()
-                .w_full()
+    fn welcome(&self, cx: &Context<Self>) -> Option<Div> {
+        if !self.entries.is_empty() || self.receiver().is_some() || self.thread.welcome_closed {
+            return None;
+        }
+        let (intro, _) = words::start(self.model(), self.level.get());
+        Some(
+            column()
                 .gap_2()
+                .mx_3()
+                .mt_3()
+                .p_3()
+                .rounded_md()
+                .bg(panel())
                 .child(
-                    chip(("agent-saved", id.unsigned_abs()))
-                        .test_support()
-                        .role(Role::Button)
-                        .aria_label(open)
-                        .flex_1()
-                        .min_w_0()
-                        .child(glyph(I::MessagesSquare, 14.))
+                    row()
+                        .gap_2()
+                        .child(glyph(I::Bot, 16.).text_color(accent()))
                         .child(
                             div()
                                 .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .child(saved.title.clone()),
+                                .font_semibold()
+                                .child(tr("开始使用 Tabula Agent")),
                         )
                         .child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(muted())
-                                .child(saved.saved_at.clone()),
-                        )
-                        .on_click(cx.listener(move |s, _, w, cx| s.open_saved(id, w, cx))),
+                            icon_btn("agent-dismiss-welcome", I::X, tr("关闭引导")).on_click(
+                                cx.listener(|s, _, w, cx| {
+                                    s.thread.welcome_closed = true;
+                                    s.focus_editor(w, cx);
+                                    cx.notify();
+                                }),
+                            ),
+                        ),
                 )
+                .child(caption_text("agent-intro", intro))
                 .child(
-                    icon_btn(
-                        ("agent-forget", id.unsigned_abs()),
-                        I::Trash,
-                        tr("删除已保存的对话"),
-                    )
-                    .on_click(cx.listener(move |s, _, w, cx| s.ask_to_forget(copy.clone(), w, cx))),
-                )
-        });
-        column()
-            .id("agent-saved-list")
-            .w_full()
-            .max_w(rems(32.))
-            .max_h(rems(14.))
-            .mt_3()
-            .gap_1()
-            .overflow_y_scroll()
-            .child(caption_text("agent-saved-title", tr("已保存的对话")))
-            .children(rows)
+                    row()
+                        .gap_2()
+                        .flex_wrap()
+                        .child(
+                            action_btn("agent-setup-provider", I::Server, tr("配置提供商"))
+                                .on_click(cx.listener(|_, _, _, cx| {
+                                    cx.emit(Ask::OpenSettings(Section::Providers))
+                                })),
+                        )
+                        .child(
+                            tool("agent-setup-external", I::Plus, tr("添加外部 Agent")).on_click(
+                                cx.listener(|_, _, _, cx| {
+                                    cx.emit(Ask::OpenSettings(Section::External))
+                                }),
+                            ),
+                        ),
+                ),
+        )
     }
 
     fn row(&self, index: usize, cx: &Context<Self>) -> AnyElement {
         match self.entries.get(index) {
-            None => div().into_any_element(),
-            Some(Entry::Question(text)) => row()
-                .justify_end()
-                .child(
-                    div()
-                        .id(("agent-question", index))
-                        .test_support()
-                        .role(Role::Paragraph)
-                        .aria_label(text.clone())
-                        .max_w(relative(0.85))
-                        .px_3()
-                        .py_2()
-                        .rounded(px(8.))
-                        .bg(selected())
-                        .child(lines(text)),
-                )
-                .into_any_element(),
-            Some(Entry::Text(text)) => self.answer(index, text, cx),
+            None => div().children(self.progress(cx)).into_any_element(),
+            Some(Entry::Question(prompt)) => self.sent_prompt(prompt, cx),
+            Some(Entry::Text { id, text }) => self.answer(index, *id, text, cx),
             Some(Entry::Step {
                 step,
                 opened,
                 shows_data,
             }) => self.step(step, opened.as_ref(), *shows_data, cx),
-            Some(Entry::Notice(text)) => row()
-                .id(("agent-notice", index))
+            Some(Entry::Notice { id, text }) => row()
+                .id(("agent-notice", *id))
                 .test_support()
                 .role(Role::Status)
                 .aria_label(text.clone())
@@ -274,16 +293,59 @@ impl Agent {
         }
     }
 
-    fn answer(&self, index: usize, text: &str, cx: &Context<Self>) -> AnyElement {
+    fn sent_prompt(&self, prompt: &SentPrompt, cx: &Context<Self>) -> AnyElement {
+        let owner = cx.weak_entity();
+        let id = prompt.id;
+        let editable = self.can_revise(cx);
+        let hint = if self.has_draft(cx) {
+            tr("请先处理输入框里的草稿和附件")
+        } else if prompt.original.is_some() {
+            tr("编辑为追问。文件需重新附加")
+        } else {
+            tr("编辑为追问。已保存的对话只保留文字，请重新添加引用和文件")
+        };
+        row()
+            .justify_end()
+            .gap_1()
+            .child(
+                icon_btn(("agent-revise", id), I::Pencil, hint)
+                    .accessibility_label(tr("编辑为追问"))
+                    .disabled(!editable)
+                    .on_click(cx.listener(move |s, _, w, cx| s.revise(id, w, cx))),
+            )
+            .child(
+                div()
+                    .id(("agent-question", id))
+                    .test_support()
+                    .role(Role::Paragraph)
+                    .aria_label(prompt.shown.clone())
+                    .max_w(relative(0.85))
+                    .px_3()
+                    .py_2()
+                    .rounded(px(8.))
+                    .bg(selected())
+                    .when(editable, |bubble| {
+                        bubble
+                            .cursor_pointer()
+                            .hover(|s| s.bg(hover()))
+                            .on_click(cx.listener(move |s, _, w, cx| s.revise(id, w, cx)))
+                    })
+                    .child(lines(&prompt.shown)),
+            )
+            .context_menu(move |menu, _, cx| Self::message_menu(&owner, id, menu, cx))
+            .into_any_element()
+    }
+
+    fn answer(&self, index: usize, id: u64, text: &str, cx: &Context<Self>) -> AnyElement {
         let arriving = self.is_working() && index + 1 == self.entries.len();
         // A remark before a step is not an answer.
         let leads_on = matches!(self.entries.get(index + 1), Some(Entry::Step { .. }));
-        let parts = segments(text).into_iter().enumerate().map(|(part, found)| {
-            let sql = match found {
+        let parts = segments(text).into_iter().map(|found| {
+            let (start, sql) = match found {
                 Segment::Prose(text) => return lines(text).into_any_element(),
-                Segment::Code(sql) => sql,
+                Segment::Code { start, sql } => (start, sql),
             };
-            let name = |what: &str| SharedString::from(format!("agent-{what}-{index}-{part}"));
+            let name = |what: &str| SharedString::from(format!("agent-{what}-{id}-{start}"));
             let (copied, opened) = (sql.to_owned(), sql.to_owned());
             column()
                 .rounded(px(6.))
@@ -322,8 +384,9 @@ impl Agent {
                 .into_any_element()
         });
         let whole = text.to_owned();
+        let owner = cx.weak_entity();
         column()
-            .id(("agent-answer", index))
+            .id(("agent-answer", id))
             .test_support()
             .role(Role::Paragraph)
             .aria_label(whole.clone())
@@ -332,11 +395,12 @@ impl Agent {
             .when(!arriving && !leads_on, |answer| {
                 answer.child(
                     row().child(
-                        icon_btn(("agent-copy-answer", index), I::Copy, tr("复制回复"))
+                        icon_btn(("agent-copy-answer", id), I::Copy, tr("复制回复"))
                             .on_click(move |_, _, cx| cx.write_to_clipboard(whole.clone().into())),
                     ),
                 )
             })
+            .context_menu(move |menu, _, cx| Self::message_menu(&owner, id, menu, cx))
             .into_any_element()
     }
 
@@ -358,7 +422,7 @@ impl Agent {
             .aria_expanded(opened.is_some())
             .w_full()
             .min_w_0()
-            .child(glyph(icon, 14.).text_color(color))
+            .child(status_icon(icon, 14., color))
             .child(
                 div()
                     .flex_1()
@@ -488,6 +552,17 @@ impl Agent {
         let details = column()
             .gap_2()
             .child(status("agent-consent", I::ShieldCheck, ink(), title))
+            .when(self.changes_service(consent), |details| {
+                details.child(status(
+                    "agent-history-transfer",
+                    I::TriangleAlert,
+                    warning(),
+                    tr(
+                        "此服务将收到对话历史，其中可能包含之前的提问、回复和查询结果。\
+                         若只想发送新问题，请新建对话。",
+                    ),
+                ))
+            })
             .child(caption_text("agent-terms", words::terms(self.model())))
             .children(
                 matches!(self.receiver(), Some(Recipient::External(_))).then(|| {
@@ -704,154 +779,290 @@ impl Agent {
         )
     }
 
-    fn level_menu(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
-        let owner = cx.entity();
-        let current = self.level.get();
-        let blocked = Level::ALL.map(|level| (level, self.access.blocked(level)));
-        Button::new("agent-level")
-            .ghost()
-            .small()
-            .text_size(px(12.))
-            .icon(glyph(I::ShieldCheck, 14.))
-            .label(current.name())
-            .accessibility_label(tf!("权限：{}", "Permission: {}", current.name()))
-            .tooltip(tf!("权限：{}", "Permission: {}", current.explanation()))
-            .dropdown_menu(move |menu, _, _| {
-                blocked.into_iter().fold(menu, |menu, (level, missing)| {
-                    let owner = owner.clone();
-                    let detail = missing.unwrap_or_else(|| level.explanation());
-                    let item = PopupMenuItem::new(format!("{} — {detail}", level.name()))
-                        .checked(level == current)
-                        .disabled(missing.is_some());
-                    menu.item(item.on_click(move |_, _, cx| {
-                        owner.update(cx, |s, cx| {
-                            s.set_level(level);
-                            cx.notify();
-                        });
-                    }))
-                })
-            })
-    }
-
-    fn composer(&self, cx: &Context<Self>) -> Div {
-        let owner = cx.entity();
-        let is_on = |kind: &Kind| self.models.external().contains_key(kind);
-        let (agents, offers) = Kind::ALL.into_iter().partition(is_on);
-        let choices = Choices {
-            profiles: self.models.profiles(),
-            agents,
-            offers,
+    fn model_button(&self, cx: &Context<Self>) -> AnyElement {
+        let (name, full) = if let Some(kind) = self.external() {
+            let name = self.vendor.label(kind);
+            (name.clone(), name)
+        } else if let Some(Recipient::Profile(id)) = self.receiver()
+            && let Some(p) = self.models.get(&id)
+        {
+            (
+                p.model.clone(),
+                format!("{} · {} · {}", p.name, p.model, p.host()),
+            )
+        } else {
+            (tr("选择模型").to_owned(), tr("选择模型").to_owned())
         };
-        let current = self.receiver();
-        let receiver = model_menu("agent", current.as_ref(), choices, move |pick, cx| {
-            owner.update(cx, |s, cx| s.pick(pick, cx));
-        });
-        let working = match &self.phase {
-            Phase::Working(work) => Some(work.status.clone()),
+        let mut label = name.chars().take(24).collect::<String>();
+        if name.chars().count() > 24 {
+            label.push('…');
+        }
+        let status = match &self.vendor.discovery {
+            Discovery::Loading { .. } => Some((tr("正在读取可用模型…"), I::LoaderCircle, muted())),
+            Discovery::Failed(message) => Some((message.as_str(), I::TriangleAlert, danger())),
             _ => None,
         };
-        let send = match &working {
-            Some(_) => tool("agent-stop", I::Square, tr("停止"))
-                .on_click(cx.listener(|s, _, w, cx| s.stop(w, cx)))
-                .into_any_element(),
-            None => action_btn("agent-send", I::ArrowUp, tr("发送"))
-                .disabled(matches!(self.phase, Phase::Consent(_) | Phase::Saving))
-                .on_click(cx.listener(|s, _, w, cx| s.submit(w, cx)))
-                .into_any_element(),
+        let hint = status.map_or(full.clone(), |(text, _, _)| format!("{full}\n{text}"));
+        let toggle = Button::new("agent-model")
+            .ghost()
+            .small()
+            .text_size(rems(0.8))
+            .when_some(status, |btn, (_, icon, color)| {
+                btn.child(status_icon(icon, 13., color))
+            })
+            .label(label)
+            .tooltip(hint.clone())
+            .accessibility_label(hint)
+            .child(glyph(I::ChevronDown, 12.));
+        self.menu(Menu::Models, toggle, cx).into_any_element()
+    }
+
+    fn send_buttons(&self, cx: &Context<Self>) -> Div {
+        let empty = self.input.read(cx).value().trim().is_empty();
+        let blocked = empty || self.files.is_reading() || !self.known;
+        let send = if let Phase::Working(work) = &self.phase {
+            row()
+                .gap_1()
+                .when(!empty && work.waiting.is_none(), |r| {
+                    r.child(
+                        icon_btn("agent-enqueue", I::ListPlus, tr("加入队列"))
+                            .disabled(blocked || work.stop.is_cancelled())
+                            .on_click(cx.listener(|s, _, w, cx| s.enqueue(w, cx))),
+                    )
+                })
+                .child(
+                    icon_btn("agent-stop", I::Square, tr("停止"))
+                        .disabled(work.stop.is_cancelled())
+                        .on_click(cx.listener(|s, _, w, cx| s.stop(w, cx))),
+                )
+        } else {
+            let can_send = !blocked && matches!(self.phase, Phase::Idle);
+            row().child(
+                icon_btn("agent-send", I::Send, tr("发送"))
+                    .disabled(!can_send)
+                    .when(can_send, |b| b.text_color(accent()))
+                    .on_click(cx.listener(|s, _, w, cx| s.submit(w, cx))),
+            )
         };
-        let composer = column()
+        let mode = self.level.get();
+        let level = tool("agent-level", I::ShieldCheck, mode.name())
+            .text_size(rems(0.8))
+            .child(glyph(I::ChevronDown, 12.))
+            .accessibility_label(tf!("权限：{}", "Permission: {}", mode.name()))
+            .tooltip(tf!("权限：{}", "Permission: {}", mode.explanation()));
+        row()
+            .gap_0p5()
+            .flex_wrap()
+            .justify_end()
+            .child(self.menu(Menu::Modes, level, cx))
+            .when_some(self.vendor.effort(), |bar, name| {
+                let hint = tf!("思考强度：{name}", "Reasoning effort: {name}");
+                let button = Button::new("agent-effort")
+                    .ghost()
+                    .small()
+                    .text_size(rems(0.8))
+                    .label(name.chars().take(14).collect::<String>())
+                    .accessibility_label(hint.clone())
+                    .tooltip(hint)
+                    .child(glyph(I::ChevronDown, 12.));
+                bar.child(self.menu(Menu::Effort, button, cx))
+            })
+            .child(self.model_button(cx))
+            .child(send)
+    }
+
+    fn footer(&self, cx: &Context<Self>) -> Div {
+        let usage = (self.usage != (0, 0)).then(|| {
+            let (input, output) = self.usage;
+            let hint = tf!(
+                "此对话已用：输入 {input} token，输出 {output} token",
+                "Used in this conversation: {input} input and {output} output tokens"
+            );
+            icon_btn("agent-usage", I::ChartPie, hint)
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(Ask::OpenSettings(Section::Journal))))
+        });
+        row()
             .flex_shrink_0()
+            .flex_wrap()
+            .justify_between()
             .gap_1()
-            .px_3()
+            .child(
+                row()
+                    .min_w_0()
+                    .gap_1()
+                    .child(self.menu(
+                        Menu::Context,
+                        icon_btn("agent-context", I::Plus, tr("添加上下文")),
+                        cx,
+                    ))
+                    .child(self.target_label())
+                    .children(usage),
+            )
+            .child(self.send_buttons(cx))
+    }
+
+    /// Textarea completions keep focus in the draft. Resolve the caret after the
+    /// textarea has laid out this frame, including wrapping and scrolling.
+    fn completions(&self, fills: bool, cx: &Context<Self>) -> Option<Deferred> {
+        if self.picker.is_open() || self.input.read(cx).is_composing() {
+            return None;
+        }
+        let list = self
+            .command_list(cx)
+            .or_else(|| self.mention_list(cx))?
+            .test_support()
+            .w(rems(22.))
+            .p_1()
+            .popover_style(cx)
+            .occlude()
+            .capture_any_mouse_down(|_, w, _| w.prevent_default())
+            .on_mouse_down_out(cx.listener(|s, _, _, cx| {
+                s.dismiss_completions(cx);
+            }));
+        let input = self.input.downgrade();
+        let menu = canvas(
+            move |_, w, cx| {
+                let input = input.upgrade()?;
+                if !input.focus_handle(cx).is_focused(w) {
+                    return None;
+                }
+                let geometry = input.read(cx).prepaint_caret_geometry()?;
+                let mut caret = geometry.cursor_bounds();
+                caret.origin.y += geometry.scroll_offset().y;
+                caret.size.height = geometry.line_height();
+                let gap = w.rem_size() * 0.25;
+                // Keep the controls below a compact composer clear. GPUI flips
+                // the menu to the other side if the preferred side is full.
+                let (anchor, edge, dy) = if fills {
+                    (Anchor::TopLeft, Anchor::BottomLeft, gap)
+                } else {
+                    (Anchor::BottomLeft, Anchor::TopLeft, -gap)
+                };
+                let mut popup = anchored()
+                    .anchor(anchor)
+                    .attach(caret, edge)
+                    .offset(point(-gap, dy))
+                    .snap_to_window_with_margin(gap)
+                    .child(list)
+                    .into_any_element();
+                let space = w.viewport_size().map(AvailableSpace::Definite);
+                popup.prepaint_as_root(Point::default(), space, w, cx);
+                Some(popup)
+            },
+            |_, popup, w, cx| {
+                if let Some(mut popup) = popup {
+                    popup.paint(w, cx);
+                }
+            },
+        )
+        .absolute();
+        Some(deferred(menu).with_priority(layer_priority(POPUP_PRIORITY)))
+    }
+
+    fn composer(&self, fills: bool, cx: &Context<Self>) -> Div {
+        let textarea = Textarea::new(&self.input)
+            .appearance(false)
+            .bordered(false)
+            .font_family(mono_font())
+            .text_size(rems(0.88))
+            .aria_label(tr("Agent 问题"))
+            .h(relative(1.));
+        let field = div()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .h_full()
+            .child(textarea)
+            .children(self.completions(fills, cx));
+        let editor = row()
+            .items_start()
+            .min_h_0()
+            .map(|r| if fills { r.flex_1() } else { r.h(rems(4.6)) })
+            .child(self.with_completion_keys(field, cx))
+            .when(!self.entries.is_empty(), |r| {
+                r.child(
+                    icon_btn(
+                        "agent-expand-input",
+                        if fills { I::Minimize2 } else { I::Maximize2 },
+                        self.expand_label(),
+                    )
+                    .on_click(cx.listener(|s, _, w, cx| s.expand_editor(w, cx))),
+                )
+            });
+        column()
+            .gap_1()
+            .px_2()
             .pb_2()
+            .pt_1()
+            .min_h_0()
+            .when(fills, |c| c.flex_1())
+            .when(!self.entries.is_empty(), |c| {
+                c.border_t_1().border_color(line())
+            })
             .children(
                 self.problem
                     .clone()
                     .map(|text| status("agent-problem", I::TriangleAlert, danger(), text)),
             )
-            .children(working.map(|text| status("agent-status", I::Loader, muted(), text)))
-            .children(self.mention_list(cx))
+            .when(fills, |c| c.children(self.progress(cx)))
+            .children(self.pending_messages(cx))
             .children(self.attached(cx))
             .children(self.file_list(cx))
-            .child(Textarea::new(&self.input).aria_label(tr("Agent 问题")))
-            .child(
-                row()
-                    .gap_1()
-                    .flex_wrap()
-                    .child(self.level_menu(cx))
-                    .child(receiver)
-                    .child(self.file_button(cx))
-                    .child(div().flex_1())
-                    .child(send),
-            )
-            .when(self.usage != (0, 0), |body| {
-                let (input, output) = self.usage;
-                body.child(
-                    row()
-                        .gap_2()
-                        .child(caption_text(
-                            "agent-usage",
-                            tf!(
-                                "此对话已用：输入 {input} token，输出 {output} token",
-                                "Used in this conversation: {input} input and {output} output \
-                                 tokens"
-                            ),
-                        ))
-                        .child(
-                            tool("agent-log", I::ScrollText, tr("查看发送记录"))
-                                .text_size(px(12.))
-                                .on_click(cx.listener(|_, _, _, cx| cx.emit(Ask::OpenSettings))),
-                        ),
-                )
-            });
-        self.with_mention_keys(composer, cx)
+            .child(editor)
+            .child(self.footer(cx))
     }
 }
 
 impl Render for Agent {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let card = self.card(cx);
-        let body = if self.entries.is_empty() {
-            // The card needs the room, and the examples have done their work.
-            let empty = column().flex_1();
-            if card.is_some() {
-                empty.into_any_element()
-            } else {
-                empty.child(self.empty(cx)).into_any_element()
-            }
-        } else {
-            let owner = cx.entity();
-            let rows =
-                MessageScroller::new("agent-rows", self.scroller.clone(), move |i, _, cx| {
-                    owner.update(cx, |s, cx| s.row(i, cx))
-                })
-                .with_row_style(StyleRefinement::default().pb_2().px_4())
-                .with_jump_button_label(tr("回到最新内容"));
-            div()
-                .flex_1()
-                .min_h_0()
-                .pt_2()
-                .text_size(px(13.))
-                .line_height(relative(1.6))
-                .child(rows)
-                .into_any_element()
-        };
-        self.with_dropped_files(column(), cx)
+        let empty = self.entries.is_empty();
+        let fills = (empty || self.thread.expanded) && card.is_none();
+        let owner = cx.entity();
+        let body = self
+            .with_dropped_files(column(), cx)
+            .size_full()
+            .overflow_hidden()
+            .bg(paper())
+            .text_color(ink())
+            .child(self.header(cx))
+            .children(self.edit_bar(cx))
+            .when(empty && card.is_none(), |page| {
+                page.children(self.welcome(cx))
+                    .children(self.closed_plugins())
+            })
+            .when(!empty && !fills, |page| {
+                let rows =
+                    MessageScroller::new("agent-rows", self.scroller.clone(), move |i, _, cx| {
+                        owner.update(cx, |s, cx| {
+                            div()
+                                .when(s.matched() == Some(i), |row| {
+                                    row.bg(selected()).rounded_md()
+                                })
+                                .child(s.row(i, cx))
+                        })
+                    })
+                    .with_row_style(StyleRefinement::default().pb_2().px_3())
+                    .with_jump_button_label(tr("回到最新内容"));
+                page.child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .pt_2()
+                        .text_size(rems(0.88))
+                        .line_height(relative(1.6))
+                        .child(rows),
+                )
+            })
+            .when(empty && card.is_some(), |page| page.child(div().flex_1()))
+            .children(card)
+            .child(self.composer(fills, cx));
+        self.with_thread_keys(body, cx)
             .id("agent")
             .test_support()
             .role(Role::Group)
             .aria_label(tr("Agent 对话"))
             .track_focus(&self.focus)
-            .on_action(cx.listener(|s, _: &StopQuery, w, cx| s.stop(w, cx)))
-            .on_action(cx.listener(|s, _: &ExecuteQuery, w, cx| s.submit(w, cx)))
-            .on_action(cx.listener(|_, _: &CloseQueryTab, _, cx| cx.emit(Ask::Close)))
-            .size_full()
-            .bg(paper())
-            .text_color(ink())
-            .child(self.header(cx))
-            .child(body)
-            .children(card)
-            .child(self.composer(cx))
     }
 }
 
@@ -868,11 +1079,23 @@ mod tests {
             segments("看这里：\n```sql\nSELECT 1;\n\nSELECT 2;\n```\n\n完。\n"),
             [
                 Prose("看这里："),
-                Code("SELECT 1;\n\nSELECT 2;"),
+                Code {
+                    start: "看这里：\n```sql\n".len(),
+                    sql: "SELECT 1;\n\nSELECT 2;"
+                },
                 Prose("完。")
             ]
         );
-        assert_eq!(segments("a\n  ```\nSELECT"), [Prose("a"), Code("SELECT")]);
+        assert_eq!(
+            segments("a\n  ```\nSELECT"),
+            [
+                Prose("a"),
+                Code {
+                    start: "a\n  ```\n".len(),
+                    sql: "SELECT"
+                }
+            ]
+        );
         assert_eq!(segments("用 ``` 表示"), [Prose("用 ``` 表示")]);
         assert!(segments("\n```\n").is_empty());
     }

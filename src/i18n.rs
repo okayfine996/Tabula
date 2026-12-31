@@ -89,6 +89,25 @@ pub fn by_locale<T>(zh: T, en: T) -> T {
     }
 }
 
+/// Choose the noun for an English count.
+pub(crate) fn english_unit(count: usize, one: &'static str, many: &'static str) -> &'static str {
+    if count == 1 { one } else { many }
+}
+
+/// Short description shared by SQL hover cards and the structure inspector.
+pub(crate) fn schema_counts(columns: usize, indexes: usize, keys: usize) -> String {
+    let column_unit = english_unit(columns, "column", "columns");
+    let index_unit = english_unit(indexes, "index", "indexes");
+    let key_unit = english_unit(keys, "foreign key", "foreign keys");
+    tf!(
+        "{} 个字段 · {} 个索引 · {} 个外键",
+        "{} {column_unit} · {} {index_unit} · {} {key_unit}",
+        count_text(columns),
+        count_text(indexes),
+        count_text(keys),
+    )
+}
+
 /// Writes a whole count with a comma between each three digits, which both languages use.
 pub fn count_text(count: impl Display) -> String {
     let digits = count.to_string();

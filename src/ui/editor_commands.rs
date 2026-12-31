@@ -1,8 +1,11 @@
 //! Search, replace, format and navigate the active editor.
 use gpui_kit::component::input::{RangeDecoration, RangeDecorationStyle};
+use regex::{NoExpand, Regex, RegexBuilder};
 
 use super::*;
 use crate::i18n::{tf, tr};
+
+pub(super) const MAX_FIND_BYTES: usize = 8192;
 
 /// A mark behind text, light enough to read the text through it.
 fn marked(color: Rgba) -> Hsla {
@@ -10,17 +13,31 @@ fn marked(color: Rgba) -> Hsla {
 }
 
 impl Workspace {
-    pub(super) fn find_pattern(&self, cx: &Context<Self>) -> anyhow::Result<regex::Regex> {
+    pub(super) fn find_pattern(&self, cx: &Context<Self>) -> anyhow::Result<Regex> {
         let query = self.fields.find.read(cx).value().to_string();
         if query.is_empty() {
             anyhow::bail!(tr("请输入查找内容"));
         }
+        anyhow::ensure!(
+            query.len() <= MAX_FIND_BYTES,
+            tf!(
+                "查找内容不能超过 8192 字节",
+                "Search text cannot exceed 8192 bytes"
+            )
+        );
         let pattern = if self.find_regex {
             query
         } else {
             regex::escape(&query)
         };
-        regex::RegexBuilder::new(&pattern)
+        let pattern = if self.find_whole_word {
+            format!(r"\b(?:{pattern})\b")
+        } else {
+            pattern
+        };
+        RegexBuilder::new(&pattern)
+            .size_limit(10 << 20)
+            .dfa_size_limit(2 << 20)
             .case_insensitive(!self.find_case_sensitive)
             .build()
             .map_err(Into::into)
@@ -30,11 +47,12 @@ impl Workspace {
     /// pressed again without typing over the match.
     pub(super) fn find_next(
         &mut self,
+        direction: Direction,
         focus_editor: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(input) = self.input.as_ref().cloned() else {
+        let Some(input) = self.active_find_editor().cloned() else {
             return;
         };
         let pattern = match self.find_pattern(cx) {
@@ -48,16 +66,17 @@ impl Workspace {
         let text_state = input.read(cx);
         let text = text_state.value().to_string();
         let selection = text_state.selected_range();
-        let cursor = if selection.start < selection.end {
-            selection.end
-        } else {
-            text_state.cursor()
-        };
-        let range = pattern
-            .find_iter(&text)
-            .find(|matched| matched.start() >= cursor)
-            .or_else(|| pattern.find(&text))
-            .map(|matched| matched.start()..matched.end());
+        let mut matches = pattern.find_iter(&text);
+        let range = match direction {
+            Direction::Forward => matches
+                .find(|m| m.start() >= selection.end && m.range() != selection)
+                .or_else(|| pattern.find(&text)),
+            Direction::Back => matches
+                .take_while(|m| m.end() <= selection.start && m.range() != selection)
+                .last()
+                .or_else(|| pattern.find_iter(&text).last()),
+        }
+        .map(|m| m.range());
         let Some(range) = range else {
             *self.notice.lock() = tr("没有找到匹配项").into();
             cx.notify();
@@ -90,7 +109,7 @@ impl Workspace {
     }
 
     pub(super) fn select_all_matches(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(input) = self.input.as_ref().cloned() else {
+        let Some(input) = self.active_find_editor().cloned() else {
             return;
         };
         let pattern = match self.find_pattern(cx) {
@@ -129,7 +148,7 @@ impl Workspace {
     }
 
     pub(super) fn replace_current(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(input) = self.input.as_ref().cloned() else {
+        let Some(input) = self.active_find_editor().cloned() else {
             return;
         };
         let pattern = match self.find_pattern(cx) {
@@ -143,19 +162,24 @@ impl Workspace {
         let replacement = self.fields.replace.read(cx).value().to_string();
         let text = input.read(cx).value().to_string();
         let range = input.read(cx).selected_range();
-        let Some(matched) = text
-            .get(range.clone())
-            .filter(|value| pattern.is_match(value))
+        let Some(captures) = pattern
+            .captures_at(&text, range.start)
+            .filter(|captures| captures.get(0).is_some_and(|m| m.range() == range))
         else {
             *self.notice.lock() = tr("请先选中要替换的匹配项").into();
             cx.notify();
             return;
         };
-        let replaced = pattern.replace(matched, replacement.as_str()).into_owned();
-        let updated = format!("{}{}{}", &text[..range.start], replaced, &text[range.end..]);
+        let replaced = if self.find_regex {
+            let mut expanded = String::new();
+            captures.expand(&replacement, &mut expanded);
+            expanded
+        } else {
+            replacement
+        };
         input.update(cx, |editor, cx| {
             let focus = editor.presentation().focus_handle().clone();
-            editor.replace_all(updated, window, cx);
+            editor.replace_ranges([(range, replaced)], window, cx);
             window.focus(&focus, cx);
         });
         *self.notice.lock() = tr("已替换当前匹配项").into();
@@ -163,7 +187,7 @@ impl Workspace {
     }
 
     pub(super) fn replace_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(input) = self.input.as_ref().cloned() else {
+        let Some(input) = self.active_find_editor().cloned() else {
             return;
         };
         let pattern = match self.find_pattern(cx) {
@@ -182,9 +206,12 @@ impl Workspace {
             cx.notify();
             return;
         }
-        let updated = pattern
-            .replace_all(&text, replacement.as_str())
-            .into_owned();
+        let updated = if self.find_regex {
+            pattern.replace_all(&text, replacement.as_str())
+        } else {
+            pattern.replace_all(&text, NoExpand(&replacement))
+        }
+        .into_owned();
         input.update(cx, |editor, cx| {
             let focus = editor.presentation().focus_handle().clone();
             editor.replace_all(updated, window, cx);

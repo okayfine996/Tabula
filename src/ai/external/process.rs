@@ -28,7 +28,7 @@ use tokio::{
     time::{sleep, timeout},
 };
 
-use super::{Adapter, Kind, NoLogin, STOP_WAIT, managed};
+use super::{Adapter, Kind, NoLogin, STOP_WAIT, Selection, managed};
 use crate::{
     ai::outbound::contains_credential,
     i18n::{tf, tr},
@@ -210,7 +210,7 @@ pub(super) struct Running {
 }
 
 impl Running {
-    pub(super) async fn start(adapter: &Adapter) -> Result<Self> {
+    pub(super) async fn start(adapter: &Adapter, preview: Option<&Selection>) -> Result<Self> {
         let folder = private_folder().context(tr("无法创建临时目录"))?;
         let [work, scratch] = ["work", "tmp"].map(|name| folder.path().join(name));
         for folder in [&work, &scratch] {
@@ -221,7 +221,12 @@ impl Running {
         let mut command = adapter.command(&work);
         // What the agent leaves there goes with the session.
         command.envs(["TMPDIR", "TEMP", "TMP"].map(|name| (name, &scratch)));
-        command.envs(adapter.kind.prepare(adapter, folder.path()).await?);
+        command.envs(
+            adapter
+                .kind
+                .prepare(adapter, folder.path(), preview)
+                .await?,
+        );
         let mut child = command.spawn().with_context(|| cannot_start(adapter))?;
         let group = Group::of(&child);
         let complaint = Arc::new(Mutex::new(String::new()));

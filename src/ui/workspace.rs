@@ -1,3 +1,4 @@
+use gpui_kit::base::Placement;
 use tracing::info;
 
 use super::*;
@@ -168,7 +169,7 @@ impl Render for Workspace {
             } else {
                 numbers.last().copied().unwrap_or(0)
             };
-            self.activate_query_tab(0);
+            self.restore_views(cx);
             if demo {
                 self.connect(0, cx);
             }
@@ -242,17 +243,30 @@ impl Render for Workspace {
             });
             self.sidebar_panel = Some(sidebar_panel.clone());
             let raw_log_panel = cx.new(|cx| RawLogDockPanel {
+                workspace: workspace.clone(),
+                buffers: buffers::Buffers::new(self.memory.output(), window, cx),
                 state: self.state.clone(),
                 focus_handle: cx.focus_handle(),
                 watch_started: false,
                 narrow: false,
                 expanded: None,
             });
+            raw_log_panel.update(cx, |_, cx| {
+                cx.observe(&source, |s, _, cx| {
+                    if s.buffers.mode != Output::Log {
+                        cx.notify();
+                    }
+                })
+                .detach();
+            });
             self.raw_log_panel = Some(raw_log_panel.clone());
             let inspector_edit_input = cx.new(|cx| TextareaState::new(window, cx));
             let inspector_panel = cx.new(|cx| CellInspectorDockPanel {
                 workspace: workspace.clone(),
                 edit_input: inspector_edit_input,
+                outline: inspector::columns::Outline::new(window, cx),
+                symbols: inspector::symbols::Symbols::default(),
+                locked: None,
                 focus_handle: cx.focus_handle(),
                 last_cell: None,
                 page: 0,
@@ -268,7 +282,7 @@ impl Render for Workspace {
             let (dock_area, skin) = DockSkin::dock_area("tabula-workspace", Some(2), window, cx);
             skin.set_toggle_button_visible(false, cx);
             skin.set_collapsed_tab_bar_visible(false, cx);
-            skin.set_tab_variant(TabVariant::Underline, cx);
+            skin.set_tab_variant(TabVariant::Tab, cx);
             let sql_panels = self
                 .query_tabs
                 .iter()
@@ -373,57 +387,20 @@ impl Render for Workspace {
                 });
             }
             self.dock_area = Some(dock_area);
+            if self.dock_layout_state.is_some() {
+                self.restore_active_panel(window, cx);
+            }
         }
         if self.dock_layout_subscription.is_none()
             && let Some(area) = self.dock_area.clone()
         {
-            let runtime = self.runtime.clone();
-            let revision = self.dock_layout_revision.clone();
-            let notice = self.notice.clone();
-            self.dock_layout_subscription = Some(cx.subscribe(
-                &area,
-                move |workspace, dock_area, event: &DockEvent, cx| {
+            self.dock_layout_subscription =
+                Some(cx.subscribe(&area, |workspace, _, event: &DockEvent, cx| {
                     cx.notify();
-                    if workspace.perf_scroll_config.is_some()
-                        || !matches!(event, DockEvent::LayoutChanged)
-                    {
-                        return;
+                    if matches!(event, DockEvent::LayoutChanged) {
+                        workspace.schedule_layout_save(cx);
                     }
-                    let layout = workspace.persisted_layout(dock_area.read(cx).dump(cx));
-                    let Ok(layout) = serde_json::to_string(&layout) else {
-                        return;
-                    };
-                    let current_revision = revision.fetch_add(1, Ordering::Relaxed) + 1;
-                    let latest_revision = revision.clone();
-                    let runtime = runtime.clone();
-                    let notice = notice.clone();
-                    cx.spawn(async move |this, cx| {
-                        cx.background_executor()
-                            .timer(std::time::Duration::from_millis(300))
-                            .await;
-                        if latest_revision.load(Ordering::Relaxed) != current_revision {
-                            return;
-                        }
-                        let result = runtime
-                            .run_blocking(move || {
-                                crate::config::settings::save_dock_layout_if_current(
-                                    &layout,
-                                    current_revision,
-                                    &latest_revision,
-                                )
-                            })
-                            .await;
-                        if let Err(error) = result {
-                            *notice.lock() = tf!(
-                                "保存布局失败 · {error}",
-                                "Could not save the layout · {error}"
-                            );
-                            let _ = this.update(cx, |_, cx| cx.notify());
-                        }
-                    })
-                    .detach();
-                },
-            ));
+                }));
         }
         self.start_sync_monitor(cx);
         if self.filter_subscription.is_none() {
@@ -498,8 +475,19 @@ impl Render for Workspace {
                 &find,
                 window,
                 |s, _, event: &InputEvent, w, cx| match event {
-                    InputEvent::PressEnter { .. } if s.find_replace_open && !s.has_overlay() => {
-                        s.find_next(false, w, cx)
+                    InputEvent::PressEnter { shift, .. }
+                        if s.active_find_editor().is_some() && !s.has_overlay() =>
+                    {
+                        s.find_next(
+                            if *shift {
+                                Direction::Back
+                            } else {
+                                Direction::Forward
+                            },
+                            false,
+                            w,
+                            cx,
+                        )
                     }
                     InputEvent::Change | InputEvent::Blur => {
                         s.clear_found(cx);
@@ -584,32 +572,8 @@ impl Render for Workspace {
             }
         }
         self.show_wanted_connection(window, cx);
+        self.deliver_tool(window, cx);
         self.deliver_links(window, cx);
-        if self.draft_subscription.is_none()
-            && let Some(input) = self.input.clone()
-        {
-            self.draft_subscription = Some(cx.subscribe(&input, |s, _, event: &InputEvent, cx| {
-                if !matches!(event, InputEvent::Change) {
-                    return;
-                }
-                // Take a single snapshot after the user pauses, instead of
-                // copying every open script on every key stroke.
-                let revision = s.draft_revision.fetch_add(1, Ordering::Relaxed) + 1;
-                cx.spawn(async move |this, cx| {
-                    cx.background_executor()
-                        .timer(std::time::Duration::from_millis(300))
-                        .await;
-                    let _ = this.update(cx, |s, cx| {
-                        if s.draft_revision.load(Ordering::Relaxed) == revision {
-                            s.persist_query_drafts(cx);
-                            s.analyze_editor(cx);
-                        }
-                    });
-                })
-                .detach();
-            }));
-            self.analyze_editor(cx);
-        }
         let history_filter = self.fields.history_filter.read(cx).value().to_string();
         let requested = Some((history_filter.clone(), self.state.history_revision()));
         if self.requested_history != requested {
@@ -660,7 +624,7 @@ impl Render for Workspace {
             || self.overlay_was_open
                 && !overlay
                 && !self.has_tool_focus(window, cx)
-                && !self.has_agent_focus(window, cx)
+                && self.focused_agent_input(window, cx).is_none()
         {
             window.focus(&focus, cx);
             if !overlay && self.editing_cell.is_some() {
@@ -688,7 +652,14 @@ impl Render for Workspace {
             .desktop(window, cx)
             .track_focus(&focus)
             .key_context(WORKSPACE_CONTEXT)
-            .capture_key_down(cx.listener(Self::overlay_key));
+            .capture_key_down(cx.listener(Self::overlay_key))
+            .on_action(
+                cx.listener(|s, _: &NextDocument, w, cx| s.switch_document(false, true, w, cx)),
+            )
+            .on_action(
+                cx.listener(|s, _: &PreviousDocument, w, cx| s.switch_document(true, true, w, cx)),
+            )
+            .on_modifiers_changed(cx.listener(Self::switch_on_release));
         #[cfg(target_os = "macos")]
         {
             root = root
@@ -711,18 +682,28 @@ impl Render for Workspace {
         crate::startup_trace::render_tree_ready();
         if self.has_overlay() {
             return root
-                .on_action(cx.listener(|this, _: &StopQuery, w, cx| this.dismiss_overlay(w, cx)));
+                .on_action(cx.listener(|this, _: &StopQuery, w, cx| this.cancel_overlay(w, cx)));
         }
-        root =
-            root.on_action(cx.listener(|s, _: &OpenPreferences, w, cx| s.preferences(0, w, cx)))
-                .on_action(cx.listener(|s, _: &ShowAbout, w, cx| {
-                    s.preferences(preferences::about::PAGE, w, cx)
-                }))
-                .on_action(cx.listener(|s, _: &CheckForUpdates, w, cx| s.check_for_updates(w, cx)))
-                .on_action(cx.listener(|s, _: &NewConnection, w, cx| s.new_connection(w, cx)))
-                .on_action(cx.listener(|s, _: &ToggleQueryLog, w, cx| {
-                    s.toggle_panel(DockPlacement::Bottom, w, cx)
-                }));
+        #[cfg(target_os = "macos")]
+        {
+            root = root.on_action(cx.listener(|s, action: &crate::app_menu::OpenTool, w, cx| {
+                s.launch_tool(action.0, w, cx);
+            }));
+        }
+        root = root
+            .on_action(cx.listener(|s, _: &OpenPreferences, w, cx| {
+                s.preferences(preferences::Page::Appearance, w, cx)
+            }))
+            .on_action(
+                cx.listener(|s, _: &ShowAbout, w, cx| {
+                    s.preferences(preferences::Page::About, w, cx)
+                }),
+            )
+            .on_action(cx.listener(|s, _: &CheckForUpdates, w, cx| s.check_for_updates(w, cx)))
+            .on_action(cx.listener(|s, _: &NewConnection, w, cx| s.new_connection(w, cx)))
+            .on_action(cx.listener(|s, _: &ToggleQueryLog, w, cx| {
+                s.toggle_view(WorkspacePanel::Log, w, cx)
+            }));
         root = root.on_action(
             cx.listener(|this, _: &OpenScript, window, cx| this.open_script(window, cx)),
         );
@@ -735,27 +716,37 @@ impl Render for Workspace {
             this.close_query_tab(this.active_tab_index, window, cx);
         }));
         root = root.on_action(cx.listener(|s, _: &ToggleFocus, w, cx| s.toggle_focus(w, cx)));
-        root = root.on_action(cx.listener(|this, _: &ToggleSidebar, window, cx| {
-            if let Some(area) = this.dock_area.clone() {
-                area.update(cx, |area, cx| {
-                    area.toggle_dock(DockPlacement::Left, window, cx);
-                });
-            }
-            cx.notify();
-        }));
-        root = root.on_action(cx.listener(|this, _: &ToggleInspector, window, cx| {
-            if let Some(area) = this.dock_area.clone() {
-                area.update(cx, |area, cx| {
-                    area.toggle_dock(DockPlacement::Right, window, cx);
-                });
-            }
-            cx.notify();
-        }));
+        root = root
+            .on_action(cx.listener(|s, _: &ToggleSidebar, w, cx| {
+                s.toggle_view(WorkspacePanel::Objects, w, cx)
+            }))
+            .on_action(cx.listener(|s, _: &ToggleHistory, w, cx| {
+                s.toggle_view(WorkspacePanel::History, w, cx)
+            }))
+            .on_action(cx.listener(|s, _: &ShowOutline, w, cx| s.show_sql_outline(w, cx)))
+            .on_action(
+                cx.listener(|s, _: &SearchQueries, w, cx| s.show_output(Output::Search, w, cx)),
+            )
+            .on_action(
+                cx.listener(|s, _: &ShowProblems, w, cx| s.show_output(Output::Problems, w, cx)),
+            )
+            .on_action(cx.listener(|s, _: &ToggleInspector, w, cx| {
+                s.toggle_view(WorkspacePanel::Inspector, w, cx)
+            }))
+            .on_action(cx.listener(|s, _: &NavigateBack, w, cx| s.navigate(Direction::Back, w, cx)))
+            .on_action(
+                cx.listener(|s, _: &NavigateForward, w, cx| s.navigate(Direction::Forward, w, cx)),
+            )
+            .on_action(
+                cx.listener(|s, _: &SplitQuery, w, cx| s.split_query(Placement::Right, w, cx)),
+            );
         root = root.on_action(
             cx.listener(|this, _: &ExecuteQuery, window, cx| this.run_current_query(window, cx)),
         );
         root = root
             .on_action(cx.listener(|s, _: &EditWithAi, w, cx| s.edit_with_ai(w, cx)))
+            .on_action(cx.listener(|s, _: &AddSqlToAgent, w, cx| s.quote_sql_in_agent(w, cx)))
+            .on_action(cx.listener(|s, _: &ToggleAgentFocus, w, cx| s.toggle_agent_focus(w, cx)))
             .on_action(cx.listener(|s, _: &NewAgent, w, cx| s.open_agent(None, w, cx)));
         root = root
             .on_action(cx.listener(|this, _: &ExecuteAllQuery, w, cx| this.run_all_query(w, cx)));
@@ -789,7 +780,7 @@ impl Render for Workspace {
         }));
         root = root.on_action(cx.listener(|this, _: &StopQuery, window, cx| {
             if this.has_overlay() {
-                this.dismiss_overlay(window, cx);
+                this.cancel_overlay(window, cx);
             } else if this.session.query_cancel.is_none()
                 && this.session.export_cancel.is_none()
                 && this.restore_cancel.is_none()
@@ -808,9 +799,8 @@ impl Render for Workspace {
             } else if this.editing_cell.is_some() {
                 this.cancel_grid_cell_edit(cx);
                 this.focus_grid(window, cx);
-            } else if this.find_replace_open {
-                this.find_replace_open = false;
-                cx.notify();
+            } else if this.active_find_editor().is_some() {
+                this.set_find_open(false, window, cx);
             } else {
                 this.cancel_query();
             }
@@ -825,22 +815,10 @@ fn should_start_demo(
     objects: &[(String, Option<GridTabContext>, Option<ObjectTabContext>)],
     has_layout: bool,
 ) -> bool {
-    let [config] = configs else {
-        return false;
-    };
-    if !config.is_demo {
-        return false;
-    }
-    let sample_only = !objects.is_empty()
-        && objects.iter().all(|(_, grid, structure)| {
-            grid.as_ref()
-                .map(|g| &g.source.connection_id)
-                .or_else(|| structure.as_ref().map(|s| &s.source.connection_id))
-                == Some(&config.id)
-        });
-    sample_only
-        || (objects.is_empty()
-            && ((drafts.is_empty() && !has_layout) || drafts.iter().any(|sql| is_starter_sql(sql))))
+    matches!(configs, [config] if config.is_demo)
+        && drafts.is_empty()
+        && objects.is_empty()
+        && !has_layout
 }
 
 // Drafts are saved in creation order. Dock traversal order changes when a
@@ -919,6 +897,12 @@ mod tests {
         assert!(!should_start_demo(
             std::slice::from_ref(&demo),
             &[format!("{starter} DELETE FROM orders;")],
+            &[],
+            true
+        ));
+        assert!(!should_start_demo(
+            std::slice::from_ref(&demo),
+            std::slice::from_ref(&starter),
             &[],
             true
         ));

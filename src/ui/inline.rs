@@ -23,7 +23,7 @@ mod view;
 pub(super) use host::{LastRun, Slot};
 
 use super::{
-    ai_parts::{caption_text, full_text, model_menu, reader, status},
+    ai_parts::{caption_text, full_text, reader, status},
     *,
 };
 use crate::{
@@ -55,7 +55,7 @@ pub(super) enum Ask {
     },
     /// Read the part again, because the text has changed.
     Renew,
-    OpenSettings,
+    OpenSettings(ai_settings::Section),
     /// The user agreed to send content, which is part of the settings.
     Saved(AiSettings),
 }

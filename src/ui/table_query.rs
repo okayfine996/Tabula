@@ -564,7 +564,11 @@ impl Workspace {
         if let Some(tab) = self.query_tabs.get_mut(self.active_tab_index) {
             // A new result page invalidates absolute row indices and all old values.
             tab.edit_history.clear();
+            if let Some(grid) = &mut tab.grid_context {
+                grid.session.awaiting_refresh = false;
+            }
         }
+        self.schedule_layout_save(cx);
         self.grid_query = false;
         self.clear_cell_selection();
         let results = self.results.clone();

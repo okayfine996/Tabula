@@ -164,61 +164,115 @@ const PLATFORMS: [Platform; 6] = [
         os: "macos",
         arch: "aarch64",
         node_name: "darwin-arm64.tar.gz",
-        node: sha256(53_188_409, "a729e07b7a04780eaf657544ab0a6d6c25a64a06f835cbc4caf50d9fe4126e14"),
+        node: sha256(
+            53_188_409,
+            "a729e07b7a04780eaf657544ab0a6d6c25a64a06f835cbc4caf50d9fe4126e14",
+        ),
         npm_name: "darwin-arm64",
         triple: "aarch64-apple-darwin",
-        codex: sha512(147_801_584, "19IG8fNGmwNPqdkP9EusfDJKCP1iexr+WqpgUMSBD5fSstK25p4G+g4w43G1Mlu286PI+nFEDWyA1bjVSTxAJA=="),
-        claude: sha512(160_521_651, "QSh2J//lY2glxWW7OZrlDVuOgD1uoZkofdz8qsmFEMGHgyuJzR/ulPp9qngD43EotkRbdiPqywRLHqZmBvtGjA=="),
+        codex: sha512(
+            147_801_584,
+            "19IG8fNGmwNPqdkP9EusfDJKCP1iexr+WqpgUMSBD5fSstK25p4G+g4w43G1Mlu286PI+nFEDWyA1bjVSTxAJA==",
+        ),
+        claude: sha512(
+            160_521_651,
+            "QSh2J//lY2glxWW7OZrlDVuOgD1uoZkofdz8qsmFEMGHgyuJzR/ulPp9qngD43EotkRbdiPqywRLHqZmBvtGjA==",
+        ),
     },
     Platform {
         os: "macos",
         arch: "x86_64",
         node_name: "darwin-x64.tar.gz",
-        node: sha256(54_598_457, "584e8ea7a28ae61bd74d550c23883026b6febf7c0def35588a0ff62128875272"),
+        node: sha256(
+            54_598_457,
+            "584e8ea7a28ae61bd74d550c23883026b6febf7c0def35588a0ff62128875272",
+        ),
         npm_name: "darwin-x64",
         triple: "x86_64-apple-darwin",
-        codex: sha512(159_255_419, "ActayWiZ1sOVQCZkZEMFzRB5eEYi8Baiesav+QLZSkwjH8ZTPMRVVM/9mRkHRXv0LYdsjYrEr8okKSPNiqmHCA=="),
-        claude: sha512(159_626_953, "rqrXcJsK7VEICMDGyyafbJzHvpYgY/NQn6y1ZwOBLZiVZdZUyPHOMPCS/nTQCNrnLRvhukvHzfN5Fs09exhRrQ=="),
+        codex: sha512(
+            159_255_419,
+            "ActayWiZ1sOVQCZkZEMFzRB5eEYi8Baiesav+QLZSkwjH8ZTPMRVVM/9mRkHRXv0LYdsjYrEr8okKSPNiqmHCA==",
+        ),
+        claude: sha512(
+            159_626_953,
+            "rqrXcJsK7VEICMDGyyafbJzHvpYgY/NQn6y1ZwOBLZiVZdZUyPHOMPCS/nTQCNrnLRvhukvHzfN5Fs09exhRrQ==",
+        ),
     },
     Platform {
         os: "linux",
         arch: "x86_64",
         node_name: "linux-x64.tar.gz",
-        node: sha256(58_536_341, "dde10a3a9dc4b3a942ecd0aef322dd9ed3ad869eebe7988cfba8101efd6ea937"),
+        node: sha256(
+            58_536_341,
+            "dde10a3a9dc4b3a942ecd0aef322dd9ed3ad869eebe7988cfba8101efd6ea937",
+        ),
         npm_name: "linux-x64",
         triple: "x86_64-unknown-linux-musl",
-        codex: sha512(163_489_578, "J4NDVus5omTCK+onN+a8KFUcXmP2ddc3FB/FPikrGQfIU5eJyMZ/5gu5bvp49+9pbbvx2YwO6VDMqmT+arcyQg=="),
-        claude: sha512(165_695_752, "BAY9OFThLVV2U+m1PLFkYsOiifrV83pM5zBfANZ8GPKkTyyKGG0gOb1tJLhJvYdosL0AlkjwQ8zkmdLvk8YAEg=="),
+        codex: sha512(
+            163_489_578,
+            "J4NDVus5omTCK+onN+a8KFUcXmP2ddc3FB/FPikrGQfIU5eJyMZ/5gu5bvp49+9pbbvx2YwO6VDMqmT+arcyQg==",
+        ),
+        claude: sha512(
+            165_695_752,
+            "BAY9OFThLVV2U+m1PLFkYsOiifrV83pM5zBfANZ8GPKkTyyKGG0gOb1tJLhJvYdosL0AlkjwQ8zkmdLvk8YAEg==",
+        ),
     },
     Platform {
         os: "linux",
         arch: "aarch64",
         node_name: "linux-arm64.tar.gz",
-        node: sha256(58_151_492, "b6f6681e3560e4d61ffbcd6686e25640624276f4b6b28015647bbeee0fb9a5a8"),
+        node: sha256(
+            58_151_492,
+            "b6f6681e3560e4d61ffbcd6686e25640624276f4b6b28015647bbeee0fb9a5a8",
+        ),
         npm_name: "linux-arm64",
         triple: "aarch64-unknown-linux-musl",
-        codex: sha512(165_824_016, "8biBqj5XLrjfB1PKB5/WlZjKUGhQ8koRBVi5CIRwg97ZXlcd039vizJ3gOfr/3z/0sUaI+9Rx8GVEtS+fsQ5sA=="),
-        claude: sha512(170_239_466, "jWqtzC2hGof1E0xSt5j8t0lpjmApx5vLRuRxDKcqvlb0cdoF8v25Zy6Cp4AAk8Y5USHQHj7VmbWOuso4vH6K/g=="),
+        codex: sha512(
+            165_824_016,
+            "8biBqj5XLrjfB1PKB5/WlZjKUGhQ8koRBVi5CIRwg97ZXlcd039vizJ3gOfr/3z/0sUaI+9Rx8GVEtS+fsQ5sA==",
+        ),
+        claude: sha512(
+            170_239_466,
+            "jWqtzC2hGof1E0xSt5j8t0lpjmApx5vLRuRxDKcqvlb0cdoF8v25Zy6Cp4AAk8Y5USHQHj7VmbWOuso4vH6K/g==",
+        ),
     },
     Platform {
         os: "windows",
         arch: "x86_64",
         node_name: "win-x64.zip",
-        node: sha256(37_858_374, "97cde0e6f2bfc44422cdb37ea507ca06f257b8bd70852ee532d44684e46561fc"),
+        node: sha256(
+            37_858_374,
+            "97cde0e6f2bfc44422cdb37ea507ca06f257b8bd70852ee532d44684e46561fc",
+        ),
         npm_name: "win32-x64",
         triple: "x86_64-pc-windows-msvc",
-        codex: sha512(173_135_347, "d2lvL89PG2IqUOoF66EeGOUP9swhXcXDrjcEUqf0oEwa6jUWbGGpi6pnZWugr4UsqsHNcPgMlA5JnHINRH6g0Q=="),
-        claude: sha512(168_588_640, "RIW7S1ifY32aJZrgc3uDxj4PCCidfs7naI7x+EEMN/4FDnySTpqhi7UirKVYIc3ePND7o1oouZ1WwAAsynkR7w=="),
+        codex: sha512(
+            173_135_347,
+            "d2lvL89PG2IqUOoF66EeGOUP9swhXcXDrjcEUqf0oEwa6jUWbGGpi6pnZWugr4UsqsHNcPgMlA5JnHINRH6g0Q==",
+        ),
+        claude: sha512(
+            168_588_640,
+            "RIW7S1ifY32aJZrgc3uDxj4PCCidfs7naI7x+EEMN/4FDnySTpqhi7UirKVYIc3ePND7o1oouZ1WwAAsynkR7w==",
+        ),
     },
     Platform {
         os: "windows",
         arch: "aarch64",
         node_name: "win-arm64.zip",
-        node: sha256(33_985_219, "e182bd1026a6811c5ef22d8380dcc0bbb78006f752ee911f830f9b418e0da22f"),
+        node: sha256(
+            33_985_219,
+            "e182bd1026a6811c5ef22d8380dcc0bbb78006f752ee911f830f9b418e0da22f",
+        ),
         npm_name: "win32-arm64",
         triple: "aarch64-pc-windows-msvc",
-        codex: sha512(160_998_024, "Xgm/yL/aXoyP3AGMPKCGf7n0MK6svAjEr9KZCjodbGnhESTLEpxgw13Qotc4swycbqmRVLOTMvArq/jrVOFbcw=="),
-        claude: sha512(169_688_738, "EkXDRKLvsR9q+FtChqSSADFUsx9yjlWstl0Yq8e+7ZnzxemZ/GS+jjx1MG5rTHeyYAY4j/F61GTzoNYi4jNoiQ=="),
+        codex: sha512(
+            160_998_024,
+            "Xgm/yL/aXoyP3AGMPKCGf7n0MK6svAjEr9KZCjodbGnhESTLEpxgw13Qotc4swycbqmRVLOTMvArq/jrVOFbcw==",
+        ),
+        claude: sha512(
+            169_688_738,
+            "EkXDRKLvsR9q+FtChqSSADFUsx9yjlWstl0Yq8e+7ZnzxemZ/GS+jjx1MG5rTHeyYAY4j/F61GTzoNYi4jNoiQ==",
+        ),
     },
 ];
 
@@ -343,6 +397,7 @@ fn adapter(kind: Kind, folder: &Path, platform: &Platform) -> Option<Adapter> {
         kind,
         program: node,
         bundle: Some(Bundle { script, program }),
+        selection: Default::default(),
     })
 }
 
@@ -554,11 +609,9 @@ pub mod testing {
 mod tests {
     use std::collections::HashMap;
 
-    use tokio::{
-        fs::{metadata, read_to_string},
-        io::AsyncReadExt as _,
-        net::TcpListener,
-    };
+    #[cfg(unix)]
+    use tokio::fs::metadata;
+    use tokio::{fs::read_to_string, io::AsyncReadExt as _, net::TcpListener};
 
     use super::{
         super::check,

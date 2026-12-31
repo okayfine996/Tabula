@@ -39,6 +39,10 @@ impl View {
         }
     }
 
+    pub(super) fn inspection(&self) -> (Arc<Plan>, Option<usize>) {
+        (self.report.clone(), self.selected)
+    }
+
     fn toggle_baseline(&mut self) {
         self.baseline = match self.baseline {
             Some(_) => None,
@@ -489,6 +493,9 @@ impl Workspace {
                         column()
                             .id(("plan-graph-node", i))
                             .map(pressable)
+                            .test_support()
+                            .aria_label(node.title.clone())
+                            .aria_selected(is_selected)
                             .w_full()
                             .p_2()
                             .gap_1()
@@ -498,7 +505,8 @@ impl Workspace {
                             .bg(if is_selected { selected() } else { panel() })
                             .cursor_pointer()
                             .hover(move |r| r.bg(if is_selected { selected() } else { hover() }))
-                            .on_click(cx.listener(move |_, _, _, cx| {
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                s.inspect_results();
                                 if let Some(v) = select.lock().as_mut() {
                                     v.selected = (!is_selected).then_some(i);
                                 }
@@ -654,6 +662,9 @@ impl Workspace {
                 row()
                     .id(("plan-step", i))
                     .map(pressable)
+                    .test_support()
+                    .aria_label(node.title.clone())
+                    .aria_selected(is_selected)
                     .w_full()
                     .px_3()
                     .gap_2()
@@ -665,7 +676,8 @@ impl Workspace {
                     .cursor_pointer()
                     .hover(move |r| r.bg(if is_selected { selected() } else { hover() }))
                     .when(is_selected, |r| r.bg(selected()))
-                    .on_click(cx.listener(move |_, _, _, cx| {
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.inspect_results();
                         if let Some(v) = select.lock().as_mut() {
                             v.selected = (!is_selected).then_some(i);
                         }

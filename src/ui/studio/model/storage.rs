@@ -464,6 +464,7 @@ impl Studio {
             ))
             .child(
                 tool("model-diff", I::ArrowLeftRight, tr("双向同步"))
+                    .disabled(!self.scope.connected && m.compare.is_none())
                     .on_click(cx.listener(|s, _, _, cx| s.diff_model(cx))),
             )
             .child(

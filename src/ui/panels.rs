@@ -38,10 +38,14 @@ impl DockBasePanel for RawLogDockPanel {
 }
 impl DockPanel for RawLogDockPanel {
     fn tab_name(&self, _: &App) -> Option<SharedString> {
-        Some(tr("查询日志").into())
+        Some(self.buffers.mode.control().2.into())
     }
     fn title(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        dock_title(I::SquareTerminal, tr("查询日志"))
+        let (_, icon, label) = self.buffers.mode.control();
+        dock_title(icon, label)
+    }
+    fn toolbar_buttons(&mut self, _: &mut Window, _: &mut Context<Self>) -> Option<Vec<Button>> {
+        Some(self.output_controls())
     }
     fn title_bar(&self, _: &App) -> bool {
         true
@@ -61,30 +65,15 @@ impl Focusable for RawLogDockPanel {
 }
 impl RawLogDockPanel {
     /// Watches the width the dock gives this panel, which can change without a window resize.
-    fn width_probe(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
-        let panel = cx.entity().downgrade();
-        let shown = self.narrow;
-        canvas(
-            move |bounds, window, _| {
-                let narrow = bounds.size.width < px(480.);
-                if narrow != shown {
-                    window.on_next_frame(move |_, cx| {
-                        let _ = panel.update(cx, |s, cx| {
-                            s.narrow = narrow;
-                            cx.notify();
-                        });
-                    });
-                }
-            },
-            |_, (), _, _| {},
-        )
-        .w_full()
-        .h_0()
-        .flex_shrink_0()
+    pub(super) fn width_probe(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        width_probe(cx, self.narrow, rems(30.), |s, narrow| s.narrow = narrow)
     }
 }
 impl Render for RawLogDockPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.buffers.mode != Output::Log {
+            return self.buffer_view(cx);
+        }
         let narrow = self.narrow;
         let entries = self.state.recent_raw_log(200);
         let rows = entries

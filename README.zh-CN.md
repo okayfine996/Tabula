@@ -116,7 +116,7 @@ SQLite 直接读取连接的自动提交状态。PostgreSQL 和 MySQL 系列根�
 
 ## 构建和验证
 
-项目使用 `rust-toolchain.toml` 锁定的 Rust 1.100.1 和 2024 edition。只有格式化需要 nightly 的 rustfmt。请保留仓库中的 `.cargo/config.toml`、`vendor/` 和 `Cargo.lock`。Linux 的构建依赖见 [打包工作流](.github/workflows/package.yml)。
+项目使用 [`rust-toolchain.toml`](rust-toolchain.toml) 锁定的 Rust 工具链和 2024 edition。只有格式化需要 nightly 的 rustfmt。请保留仓库中的 `.cargo/config.toml`、`vendor/` 和 `Cargo.lock`。Linux 的构建依赖见 [打包工作流](.github/workflows/package.yml)。
 
 ```sh
 cargo run --locked

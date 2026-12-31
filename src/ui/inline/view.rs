@@ -3,7 +3,6 @@ use dbtools::assistant::review::Verdict;
 use gpui_kit::component::tooltip::Tooltip;
 
 use super::*;
-use crate::ui::ai_parts::{Choices, Pick, Recipient};
 
 impl Focusable for Inline {
     fn focus_handle(&self, _: &App) -> FocusHandle {
@@ -19,27 +18,31 @@ impl Inline {
 
     /// The model that gets the request, and a choice if there are several.
     fn receiver(&self, cx: &Context<Self>) -> AnyElement {
-        let owner = cx.entity();
-        let current = self
-            .profile()
-            .map(|profile| Recipient::Profile(profile.id.clone()));
-        let choices = Choices {
-            profiles: self.models.profiles(),
-            // The assistant only writes SQL and has no steps, which is no work for an agent.
-            agents: Vec::new(),
-            offers: Vec::new(),
+        let Some(current) = self.profile() else {
+            return tool("inline-add-model", I::Plus, tr("添加模型配置"))
+                .on_click(cx.listener(|_, _, _, cx| {
+                    cx.emit(Ask::OpenSettings(ai_settings::Section::Providers))
+                }))
+                .into_any_element();
         };
-        model_menu("inline", current.as_ref(), choices, move |pick, cx| {
-            owner.update(cx, |s, cx| match pick {
-                Pick::Use(Recipient::Profile(id)) => {
-                    s.model = Some(id);
-                    cx.notify();
-                }
-                Pick::Use(Recipient::External(_)) | Pick::SetUp(_) | Pick::OpenSettings => {
-                    cx.emit(Ask::OpenSettings);
-                }
-            });
-        })
+        let label = format!("{} · {}", current.name, current.host());
+        let trigger = Button::new("inline-model")
+            .ghost()
+            .small()
+            .text_size(rems(0.8))
+            .label(label)
+            .tooltip(tr("接收内容的模型"));
+        ai_parts::model_dropdown(
+            trigger,
+            &self.models,
+            &current.id,
+            |s, id, _, cx| {
+                s.model = Some(id);
+                cx.notify();
+            },
+            |_, _, cx| cx.emit(Ask::OpenSettings(ai_settings::Section::Providers)),
+            cx,
+        )
     }
 
     /// The actions that come with the app and those of the user, the pinned ones first.
@@ -80,7 +83,9 @@ impl Inline {
                 menu.separator()
                     .item(
                         PopupMenuItem::new(tr("管理操作…")).on_click(move |_, _, cx| {
-                            owner.update(cx, |_, cx| cx.emit(Ask::OpenSettings));
+                            owner.update(cx, |_, cx| {
+                                cx.emit(Ask::OpenSettings(ai_settings::Section::Actions))
+                            });
                         }),
                     )
             })
@@ -265,7 +270,7 @@ impl Inline {
                     .gap_2()
                     .child(div().flex_1().min_w_0().child(status(
                         "inline-busy",
-                        I::Loader,
+                        I::LoaderCircle,
                         muted(),
                         text,
                     )))

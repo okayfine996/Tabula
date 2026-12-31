@@ -83,6 +83,7 @@ impl Workspace {
                             workspace.session.databases = databases;
                             workspace.session.schemas = schemas;
                             workspace.session.show_tables(tables);
+                            workspace.analyze_editor(cx);
                             *workspace.session.object_indexes.lock() = indexes;
                             *workspace.session.object_functions.lock() = functions;
                             workspace.session.indexes_loaded = true;
@@ -182,6 +183,7 @@ impl Workspace {
                     match result {
                         Ok(Ok(LoadedObjectCategory::Tables(tables))) => {
                             workspace.session.show_tables(tables);
+                            workspace.analyze_editor(cx);
                         }
                         Ok(Ok(LoadedObjectCategory::Indexes(indexes))) => {
                             *workspace.session.object_indexes.lock() = indexes;

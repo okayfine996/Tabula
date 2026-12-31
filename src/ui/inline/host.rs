@@ -292,7 +292,14 @@ impl Workspace {
             .iter()
             .position(|tab| tab.state.entity_id() == editor);
         match ask {
-            Ask::OpenSettings => self.preferences(3, w, cx),
+            Ask::OpenSettings(section) => {
+                self.ai_preferences(*section, w, cx);
+                if let Some(settings) = &mut self.settings_panel
+                    && matches!(panel.read(cx).state, State::Asking)
+                {
+                    settings.return_focus = Some(panel.read(cx).prompt.focus_handle(cx));
+                }
+            }
             Ask::Saved(settings) => self.keep_ai_settings(settings, cx),
             Ask::Close => {
                 if let Some(index) = index {

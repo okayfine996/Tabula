@@ -1,10 +1,80 @@
 //! What the assistant beside an editor and the agent show in the same way.
+use std::time::Duration;
+
 use super::*;
-use crate::{
-    ai::external::Kind,
-    config::ai::{Profile, ProfileId},
-    i18n::tr,
-};
+use crate::config::ai::{AiSettings, Profile, ProfileId};
+
+/// Keep starred models and providers in the same order in all three pickers.
+pub(super) fn ordered_profiles(models: &AiSettings) -> Vec<&Profile> {
+    let mut profiles = models.profiles().iter().collect::<Vec<_>>();
+    profiles.sort_by_cached_key(|p| (!models.favorite(&p.id), p.host()));
+    profiles
+}
+
+/// Compact model menu shared by the default setting and the inline assistant.
+pub(super) fn model_dropdown<V: 'static>(
+    button: Button,
+    models: &AiSettings,
+    chosen: &ProfileId,
+    select: fn(&mut V, ProfileId, &mut Window, &mut Context<V>),
+    configure: fn(&mut V, &mut Window, &mut Context<V>),
+    cx: &Context<V>,
+) -> AnyElement {
+    let choices = ordered_profiles(models)
+        .into_iter()
+        .map(|p| {
+            let label = format!("{} · {} · {}", p.name, p.model, p.host());
+            (p.id.clone(), label, p.target().is_err())
+        })
+        .collect::<Vec<_>>();
+    let chosen = chosen.clone();
+    let owner = cx.weak_entity();
+    button
+        .dropdown_menu(move |menu, _, _| {
+            let menu = choices
+                .iter()
+                .fold(menu.scrollable(true), |menu, (id, label, invalid)| {
+                    let owner = owner.clone();
+                    let id = id.clone();
+                    menu.item(
+                        PopupMenuItem::new(label.clone())
+                            .checked(id == chosen)
+                            .disabled(*invalid)
+                            .on_click(move |_, w, cx| {
+                                let _ = owner.update(cx, |s, cx| select(s, id.clone(), w, cx));
+                            }),
+                    )
+                });
+            let owner = owner.clone();
+            menu.separator()
+                .item(
+                    PopupMenuItem::new(tr("配置提供商…")).on_click(move |_, w, cx| {
+                        let _ = owner.update(cx, |s, cx| configure(s, w, cx));
+                    }),
+                )
+        })
+        .into_any_element()
+}
+
+/// Small loading rings use the scene clock, so fetching a model or running a
+/// tool never has to repaint the entire panel to advance the icon. GPUI keeps
+/// the initial pose under reduced motion.
+pub(super) fn status_icon(icon: I, size: f32, color: Rgba) -> AnyElement {
+    if matches!(icon, I::LoaderCircle) {
+        let rotation =
+            TimedTransformation::rotation(Duration::from_secs(3), Transformation::default())
+                .with_max_fps(30.);
+        svg()
+            .path(icon.path())
+            .size(px(size))
+            .flex_shrink_0()
+            .text_color(color)
+            .with_timed_transformation(rotation)
+            .into_any_element()
+    } else {
+        glyph(icon, size).text_color(color).into_any_element()
+    }
+}
 
 /// A line of small text that a screen reader announces.
 pub(super) fn status(
@@ -22,7 +92,7 @@ pub(super) fn status(
         .gap_2()
         .text_size(px(12.))
         .text_color(color)
-        .child(glyph(icon, 14.))
+        .child(status_icon(icon, 14., color))
         .child(div().flex_1().min_w_0().child(text))
         .into_any_element()
 }
@@ -72,103 +142,4 @@ pub(super) fn reader(
             .default_value(text)
             .searchable(true)
     })
-}
-
-/// What gets the content of a conversation.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum Recipient {
-    Profile(ProfileId),
-    External(Kind),
-}
-
-/// What a [`model_menu`] offers.
-pub(super) struct Choices<'a> {
-    pub(super) profiles: &'a [Profile],
-    pub(super) agents: Vec<Kind>,
-    /// Agents that are not set up yet.
-    pub(super) offers: Vec<Kind>,
-}
-
-/// What the user wants from a [`model_menu`].
-pub(super) enum Pick {
-    Use(Recipient),
-    SetUp(Kind),
-    OpenSettings,
-}
-
-/// The model or the agent that gets the content. It offers a choice if there are several, and the
-/// settings if there is none to choose.
-pub(super) fn model_menu(
-    area: &'static str,
-    current: Option<&Recipient>,
-    choices: Choices<'_>,
-    pick: impl Fn(Pick, &mut App) + Clone + 'static,
-) -> AnyElement {
-    let Choices {
-        profiles,
-        agents,
-        offers,
-    } = choices;
-    let title = |profile: &Profile| format!("{} · {}", profile.name, profile.host());
-    let models = profiles
-        .iter()
-        .map(|profile| (Recipient::Profile(profile.id.clone()), title(profile)));
-    let agents = agents
-        .iter()
-        .map(|kind| (Recipient::External(*kind), kind.name().to_owned()));
-    let choices = models.chain(agents).collect::<Vec<_>>();
-    let current = choices
-        .iter()
-        .find(|(own, _)| Some(own) == current)
-        .cloned();
-    let is_simple = choices.len() < 2 && offers.is_empty();
-    let button = match &current {
-        None => {
-            let id = SharedString::from(format!("{area}-add-model"));
-            let label = if is_simple {
-                tr("添加模型配置")
-            } else {
-                tr("选择模型或 Agent")
-            };
-            tool(id, I::Plus, label)
-        }
-        Some((_, label)) => Button::new(SharedString::from(format!("{area}-model")))
-            .ghost()
-            .small()
-            .text_size(px(12.))
-            .label(label.clone())
-            .tooltip(tr("接收内容的模型")),
-    };
-    if is_simple {
-        return button
-            .on_click(move |_, _, cx| pick(Pick::OpenSettings, cx))
-            .into_any_element();
-    }
-    let current = current.map(|(own, _)| own);
-    button
-        .dropdown_menu(move |menu, _, _| {
-            let menu = choices.iter().cloned().fold(menu, |menu, (own, title)| {
-                let pick = pick.clone();
-                let item = PopupMenuItem::new(title).checked(Some(&own) == current.as_ref());
-                menu.item(item.on_click(move |_, _, cx| pick(Pick::Use(own.clone()), cx)))
-            });
-            if offers.is_empty() {
-                return menu;
-            }
-            let menu = if choices.is_empty() {
-                menu
-            } else {
-                menu.separator()
-            };
-            let menu = offers.iter().copied().fold(menu, |menu, kind| {
-                let pick = pick.clone();
-                let title = tf!("添加 {}…", "Add {}…", kind.name());
-                let item = PopupMenuItem::new(title);
-                menu.item(item.on_click(move |_, _, cx| pick(Pick::SetUp(kind), cx)))
-            });
-            let pick = pick.clone();
-            let item = PopupMenuItem::new(tr("添加模型配置…"));
-            menu.item(item.on_click(move |_, _, cx| pick(Pick::OpenSettings, cx)))
-        })
-        .into_any_element()
 }

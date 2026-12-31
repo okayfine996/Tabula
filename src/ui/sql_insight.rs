@@ -1,39 +1,132 @@
-//! Keep SQL feedback local. Schema reads are limited to tables in the
-//! connected catalog. Parsing a draft never sends its SQL to a database.
-use lsp_types::{Diagnostic, DiagnosticSeverity};
+//! Analyze a draft off the UI thread. Only catalog metadata for listed
+//! relations can leave the editor. Navigation never executes a query.
+use std::{ops::Range, time::Duration};
+
+use gpui_kit::component::input::RopeExt as _;
+use lsp_types::{Diagnostic, DiagnosticSeverity, Range as LspRange};
+use tokio::time::timeout;
 
 use super::*;
 use crate::{
-    db::sql_tools::insight,
+    db::sql_tools::{
+        document::{Document, MAX_BYTES},
+        insight::{self, Issue},
+    },
     engine::mongodb::driver::syntax_warning,
     i18n::{tf, tr},
+    sql_completion::{Navigation, Target},
 };
 
+impl QueryTab {
+    fn clear_analysis(&mut self, cx: &mut Context<Workspace>) {
+        self.presentation.analysis_task = None;
+        if self.presentation.analysis.take().is_none() {
+            return;
+        }
+        self.state.update(cx, |editor, cx| {
+            if let Some(diagnostics) = editor.diagnostics_mut() {
+                diagnostics.clear();
+            }
+            let lsp = editor.lsp_mut();
+            lsp.show_document = None;
+            lsp.definition_provider = None;
+            lsp.hover_provider = None;
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    /// Release the previous catalog even if the next connection takes time
+    /// to open or fails. The text and any pending draft save survive.
+    pub(super) fn detach_catalog(&mut self, cx: &mut Context<Workspace>) {
+        self.clear_analysis(cx);
+        self.state.update(cx, |editor, cx| {
+            editor.dismiss_lsp_overlays(cx);
+            editor.lsp_mut().completion_provider = None;
+            cx.notify();
+        });
+    }
+}
+
 impl Workspace {
-    pub(super) fn analyze_editor(&self, cx: &mut Context<Self>) {
-        let Some(active) = &self.session.active else {
+    pub(super) fn draft_changed(&mut self, editor: EntityId, cx: &mut Context<Self>) {
+        let Some(tab) = self
+            .query_tabs
+            .iter_mut()
+            .find(|t| t.state.entity_id() == editor)
+        else {
             return;
         };
-        let kind = active.config.kind.clone();
-        let documents = active.driver.mongo_database().is_some();
-        if self.perf_scroll_config.is_some()
-            || (!documents && !crate::studio::relational(&kind))
-            || !self
-                .query_tabs
-                .get(self.active_tab_index)
-                .is_some_and(QueryTab::is_sql)
+        tab.clear_analysis(cx);
+        if let Some(panel) = &self.raw_log_panel
+            && panel.read(cx).buffers.mode == Output::Search
         {
-            return;
+            cx.notify();
         }
-        let Some(input) = self.input.clone() else {
+        // Persistence snapshots the entire workspace once. Each editor still
+        // needs its own analysis even if another tab is edited in the meantime.
+        let revision = self
+            .draft_revision
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1);
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(300))
+                .await;
+            let _ = this.update(cx, |s, cx| {
+                if s.draft_revision.load(Ordering::Relaxed) == revision {
+                    s.persist_query_drafts(cx);
+                }
+                if let Some(index) = s.tab_index(editor) {
+                    s.analyze_tab(index, cx);
+                }
+            });
+        });
+        tab.presentation.draft_task = Some(task);
+    }
+
+    pub(super) fn analyze_editor(&mut self, cx: &mut Context<Self>) {
+        self.analyze_tab(self.active_tab_index, cx);
+    }
+
+    /// Restored queries might not have been focused since the connection opened.
+    pub(super) fn analyze_missing_editors(&mut self, cx: &mut Context<Self>) {
+        for index in 0..self.query_tabs.len() {
+            if index != self.active_tab_index
+                && self
+                    .query_tabs
+                    .get(index)
+                    .is_some_and(|tab| tab.is_sql() && tab.presentation.analysis.is_none())
+            {
+                self.analyze_tab(index, cx);
+            }
+        }
+    }
+
+    fn analyze_tab(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(tab) = self.query_tabs.get(index).filter(|tab| tab.is_sql()) else {
             return;
         };
-        let state = input.read(cx);
-        let value = state.value();
-        if value.len() > 64 * 1024 || (!documents && value.is_empty()) {
+        let Some(session) = tab.connection().and_then(|id| self.session_for(id)) else {
+            return;
+        };
+        let Some(active) = session.active.as_ref() else {
+            return;
+        };
+        let kind = active.dialect().clone();
+        let documents = active.driver.mongo_database().is_some();
+        if self.perf_scroll_config.is_some() || (!documents && !kind.is_sql()) {
             return;
         }
-        let sql = value.to_string();
+        let input = tab.state.clone();
+        let state = input.read(cx);
+        if !(1..=MAX_BYTES).contains(&state.text().len()) {
+            if let Some(tab) = self.query_tabs.get_mut(index) {
+                tab.clear_analysis(cx);
+            }
+            return;
+        }
+        let sql = state.text().to_string();
         if documents {
             let language = if sql.lines().any(|l| l.trim_start().starts_with("db.")) {
                 "javascript"
@@ -44,58 +137,62 @@ impl Workspace {
                 input.update(cx, |e, cx| e.set_highlighter(language, cx));
             }
         }
-        let tables = if !documents && active.driver.ensure_can_reopen().is_ok() {
-            self.session.completion_provider.uncached(&sql)
-        } else {
-            vec![]
-        };
         let runtime = self.runtime.clone();
         let driver = active.driver.clone();
+        let revision = session.catalog_revision;
         let namespace = active.config.catalog_namespace().to_string();
-        cx.spawn(async move |this, cx| {
+        let own = namespace.clone();
+        let provider = session.completion_provider.clone();
+        let editor = input.entity_id();
+        let task = cx.spawn(async move |this, cx| {
             let result = runtime
                 .run_blocking(move || {
-                    let diagnostic = if documents {
-                        syntax_warning(&sql).map(|(bytes, message)| Diagnostic {
-                            range: insight::lsp_range(&sql, bytes),
-                            severity: Some(DiagnosticSeverity::WARNING),
-                            source: Some("Tabula MongoDB".into()),
-                            message,
-                            ..Default::default()
+                    if documents {
+                        let issues = syntax_warning(&sql)
+                            .map(|(bytes, message)| Issue {
+                                bytes,
+                                message,
+                                remove: None,
+                            })
+                            .into_iter()
+                            .collect();
+                        Ok(Document {
+                            sql,
+                            issues,
+                            ..Document::default()
                         })
                     } else {
-                        insight::warning(&sql, &kind)
-                    };
-                    Ok((sql, diagnostic))
+                        Ok(Document::analyze(sql, &kind, &own))
+                    }
                 })
                 .await;
-            let Ok((sql, diagnostic)) = result else {
+            let Ok(document) = result else { return };
+            let analysis = Rc::new(Navigation::new(document, &provider, namespace.clone()));
+            let load_metadata = this.update(cx, |s, cx| {
+                let Some(index) = s.tab_index(editor) else {
+                    return false;
+                };
+                let Some(session) = s.open_sessions().find(|session| session.uses(&driver)) else {
+                    return false;
+                };
+                if s.query_tabs.get(index).and_then(QueryTab::connection) != session.id()
+                    || input.read(cx).text() != analysis.document.sql.as_str()
+                {
+                    return false;
+                }
+                let current_catalog = session.catalog_revision == revision;
+                s.install_analysis(index, analysis.clone(), documents, cx);
+                // Diagnostics for background drafts are strictly local.
+                current_catalog && index == s.active_tab_index && s.session.uses(&driver)
+            });
+            if !matches!(load_metadata, Ok(true))
+                || documents
+                || driver.ensure_can_reopen().is_err()
+            {
                 return;
-            };
-            let valid = this
-                .update(cx, |s, cx| {
-                    if s.input.as_ref() != Some(&input)
-                        || s.session
-                            .active
-                            .as_ref()
-                            .is_none_or(|a| !Arc::ptr_eq(&driver, &a.driver))
-                        || input.read(cx).value().as_str() != sql
-                    {
-                        return false;
-                    }
-                    input.update(cx, |editor, cx| {
-                        if let Some(set) = editor.diagnostics_mut() {
-                            set.clear();
-                            if let Some(diagnostic) = diagnostic {
-                                set.push(diagnostic);
-                            }
-                            cx.notify();
-                        }
-                    });
-                    true
-                })
-                .unwrap_or(false);
-            if !valid || tables.is_empty() {
+            }
+            let tables = analysis.uncached();
+            if tables.is_empty() {
                 return;
             }
             let target = driver.clone();
@@ -106,25 +203,213 @@ impl Workspace {
                         if target.ensure_can_reopen().is_err() {
                             break;
                         }
-                        if let Ok(schema) = target.describe_table(&namespace, &name).await {
-                            schemas.push(schema);
+                        match timeout(
+                            Duration::from_secs(5),
+                            target.describe_table(&namespace, &name),
+                        )
+                        .await
+                        {
+                            Ok(Ok(schema)) => schemas.push(schema),
+                            Ok(Err(_)) => continue,
+                            Err(_) => break,
                         }
                     }
                     schemas
                 })
                 .await;
             if let Ok(schemas) = schemas {
-                let _ = this.update(cx, |s, _| {
-                    s.in_session(&driver, |s| {
+                let _ = this.update(cx, |s, cx| {
+                    if s.open_sessions().any(|session| {
+                        session.uses(&driver) && session.catalog_revision == revision
+                    }) {
                         for schema in &schemas {
-                            s.session.completion_provider.cache_schema(schema);
+                            provider.cache_schema(schema);
                         }
-                    });
+                        cx.notify();
+                    }
                 });
             }
-        })
-        .detach();
+        });
+        if let Some(tab) = self.query_tabs.get_mut(index) {
+            tab.presentation.analysis_task = Some(task);
+        }
     }
+
+    fn install_analysis(
+        &mut self,
+        index: usize,
+        analysis: Rc<Navigation>,
+        documents: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.query_tabs.get_mut(index) else {
+            return;
+        };
+        tab.presentation.analysis = Some(analysis.clone());
+        let owner = cx.weak_entity();
+        let id = tab.state.entity_id();
+        tab.state.update(cx, |editor, cx| {
+            let text = editor.text().clone();
+            if let Some(diagnostics) = editor.diagnostics_mut() {
+                diagnostics.clear();
+                let source = if documents {
+                    "Tabula MongoDB"
+                } else {
+                    "Tabula SQL"
+                };
+                diagnostics.extend(analysis.document.issues.iter().map(|issue| Diagnostic {
+                    range: sql_completion::editor_range(&text, issue.bytes.clone()),
+                    severity: Some(DiagnosticSeverity::WARNING),
+                    source: Some(source.into()),
+                    message: if documents {
+                        issue.message.clone()
+                    } else {
+                        tf!(
+                            "本地语法检查 · {}",
+                            "Local syntax check · {}",
+                            issue.message
+                        )
+                    },
+                    ..Default::default()
+                }));
+            }
+            if !documents {
+                let lsp = editor.lsp_mut();
+                lsp.definition_provider = Some(analysis.clone());
+                lsp.hover_provider = Some(analysis.clone());
+                lsp.show_document = Some(Rc::new(move |params, window, cx| {
+                    let catalog = match params.uri.as_str() {
+                        Navigation::CATALOG => true,
+                        Navigation::LOCAL => false,
+                        _ => return false,
+                    };
+                    let Some(range) = params.selection else {
+                        return false;
+                    };
+                    // The editor owns a mutable borrow while dispatching the
+                    // callback. Resolve the link only after that borrow ends.
+                    let owner = owner.clone();
+                    let analysis = analysis.clone();
+                    window.defer(cx, move |w, cx| {
+                        let _ = owner.update(cx, |s, cx| {
+                            s.follow_link(id, &analysis, range, catalog, w, cx)
+                        });
+                    });
+                    true
+                }));
+            }
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    fn follow_link(
+        &mut self,
+        id: EntityId,
+        analysis: &Rc<Navigation>,
+        range: LspRange,
+        catalog: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.query_tabs.get(self.active_tab_index) else {
+            return;
+        };
+        if tab.state.entity_id() != id
+            || self.has_overlay()
+            || tab
+                .presentation
+                .analysis
+                .as_ref()
+                .is_none_or(|a| !Rc::ptr_eq(a, analysis))
+            || !self.analysis_is_current(analysis, cx)
+        {
+            return;
+        }
+        let text = tab.state.read(cx).text();
+        let start = text.position_to_offset(&range.start);
+        if catalog {
+            if let Some(target) = analysis.target(start) {
+                self.open_definition(target, w, cx);
+            }
+        } else {
+            self.jump_to_sql(start..text.position_to_offset(&range.end), w, cx);
+        }
+    }
+
+    pub(super) fn analysis_is_current(&self, analysis: &Navigation, cx: &App) -> bool {
+        self.session.active.as_ref().is_some_and(|a| {
+            analysis.belongs_to(
+                &self.session.completion_provider,
+                a.config.catalog_namespace(),
+            )
+        }) && self.tab_is_on_session()
+            && self
+                .input
+                .as_ref()
+                .is_some_and(|e| e.read(cx).text() == analysis.document.sql.as_str())
+    }
+
+    pub(super) fn jump_to_sql(
+        &mut self,
+        range: Range<usize>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(input) = self.input.clone() else {
+            return;
+        };
+        self.begin_jump(cx);
+        input.update(cx, |editor, cx| {
+            editor.set_selected_range(range, cx);
+            w.focus(editor.presentation().focus_handle(), cx);
+        });
+        cx.notify();
+    }
+
+    pub(super) fn go_to_definition(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self
+            .query_tabs
+            .get(self.active_tab_index)
+            .filter(|t| t.is_sql())
+        else {
+            return;
+        };
+        if let Some(analysis) = tab.presentation.analysis.as_ref()
+            && self.analysis_is_current(analysis, cx)
+            && let Some(target) = analysis.target(tab.state.read(cx).cursor())
+        {
+            self.open_definition(target, w, cx);
+        } else {
+            self.select_usages(true, w, cx);
+        }
+    }
+
+    pub(super) fn open_definition(
+        &mut self,
+        target: Target,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let view = self.session.object_views.lock().contains(&target.table);
+        self.open_structure_tab(&target.table, view, w, cx);
+        let Some(tab) = self.query_tabs.get(self.active_tab_index) else {
+            return;
+        };
+        if tab.structure_context.as_ref().is_some_and(|ctx| {
+            ctx.table == target.table
+                && self
+                    .session
+                    .active
+                    .as_ref()
+                    .is_some_and(|a| ctx.source.matches(&a.config))
+        }) {
+            let id = tab.state.entity_id();
+            self.structure_tab = 0;
+            self.inspect_structure_field(id, target.field.as_deref(), w, cx);
+        }
+    }
+
     pub(super) fn select_usages(
         &mut self,
         definition: bool,
@@ -136,8 +421,7 @@ impl Workspace {
             return;
         };
         let state = editor.read(cx);
-        let Some(info) = insight::symbol(&state.value(), state.cursor(), &active.config.kind)
-        else {
+        let Some(info) = insight::symbol(&state.value(), state.cursor(), active.dialect()) else {
             *self.notice.lock() = tr("请将光标放在 SELECT 的表别名或限定字段上").into();
             cx.notify();
             return;
@@ -150,6 +434,7 @@ impl Workspace {
         let Some(first) = ranges.first() else {
             return;
         };
+        self.begin_jump(cx);
         editor.update(cx, |input, cx| {
             input.set_selected_range(first.clone(), cx);
             for extra in ranges.iter().skip(1) {

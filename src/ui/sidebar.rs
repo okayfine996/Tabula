@@ -386,26 +386,46 @@ impl Workspace {
                     cx.notify();
                 }))
         };
-        let tabs = tab_strip("sidebar-tabs")
-            .pl_4()
-            .pr_2()
-            .bg(panel())
-            .selected_index(usize::from(history))
-            .on_click(cx.listener(|s, ix: &usize, _, cx| {
-                s.sidebar_history_tab = *ix == 1;
-                cx.notify();
+        let tabs = tab_strip_row()
+            .pl_3()
+            .pr_1()
+            .gap_0p5()
+            .child(div().flex_1().font_semibold().truncate().child(if history {
+                tr("查询历史")
+            } else {
+                tr("数据库")
             }))
-            .child(
-                Tab::new()
-                    .prefix(glyph(I::Database, 14.))
-                    .label(tr("数据库")),
-            )
-            .child(
-                Tab::new()
-                    .prefix(glyph(I::ClockArrowLeft, 14.))
-                    .label(tr("历史")),
-            )
-            .suffix(trailing);
+            .child(trailing)
+            .when(!history, |bar| {
+                let owner = cx.entity();
+                bar.child(
+                    icon_btn("new-connection", I::DatabasePlus, tr("新建连接"))
+                        .tooltip(format!(
+                            "{}  {}",
+                            tr("新建连接"),
+                            self.shortcut_hint("new_connection", cx)
+                        ))
+                        .on_click(cx.listener(|s, _, w, cx| s.new_connection(w, cx))),
+                )
+                .child(
+                    icon_btn("connection-tools", I::Ellipsis, tr("管理连接")).dropdown_menu(
+                        move |m, _, _| {
+                            m.item(item(
+                                &owner,
+                                tr("导入、导出与同步"),
+                                I::ArrowLeftRight,
+                                |s, w, cx| s.preferences(preferences::Page::Connections, w, cx),
+                            ))
+                            .item(item(
+                                &owner,
+                                tr("打开示例商店"),
+                                I::Database,
+                                |s, w, cx| s.open_demo(w, cx),
+                            ))
+                        },
+                    ),
+                )
+            });
         let shell = column()
             .size_full()
             .bg(panel())
@@ -424,7 +444,7 @@ impl Workspace {
         }
         let mut sidebar = column().flex_1().min_h_0().overflow_hidden();
         let active = self.session.active.as_ref().map(|a| &a.config);
-        let mut connections = column().gap_1().px_2();
+        let mut connections = column().px_1();
         let entries = connection_tree(&self.configs, &self.collapsed_connection_folders);
         let active_row = active.and_then(|active| {
             entries.iter().position(|entry| {
@@ -496,71 +516,57 @@ impl Workspace {
                             environment_label(&c.environment)
                         )
                     };
+                    let status = if failure.is_some() {
+                        tr("连接失败").to_owned()
+                    } else if self.is_opening(&id)
+                        || session.is_some_and(|session| session.is_running)
+                    {
+                        label.clone()
+                    } else if production(&c.environment) {
+                        environment_label(&c.environment).to_string()
+                    } else {
+                        c.kind.info().name.to_owned()
+                    };
+                    let hint = SharedString::from(format!("{} · {label}", c.name));
                     connections = connections.child(
                         row()
-                            .id(("connection", i))
+                            .id(SharedString::from(format!("connection-{id}")))
                             .test_support()
                             .role(Role::TreeItem)
                             .aria_label(c.name.clone())
                             .aria_selected(current)
                             .map(reachable)
                             .group("connection")
-                            .h(px(52.))
+                            .h(rems(1.875))
                             .flex_shrink_0()
-                            .rounded(px(8.))
-                            .pl(px(7.0 + depth as f32 * 14.0))
-                            .gap_2()
-                            // Always present, so selecting a connection does not move its content.
-                            .border_1()
-                            .border_color(transparent_black())
-                            .when(current, |r| r.bg(paper()).border_color(line()))
+                            .rounded_sm()
+                            .pl(px(8.0 + depth as f32 * 14.0))
+                            .gap_1p5()
+                            .when(current, |r| r.bg(hover()).font_medium())
                             .when(!current, |r| r.hover(|s| s.bg(hover())))
                             .cursor_pointer()
+                            .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
+                            .child(engine_icon(&c.kind))
+                            .child(div().flex_1().min_w_0().truncate().child(c.name.clone()))
+                            .when(session.is_some() || c.color.is_some(), |r| {
+                                r.child(dot(connection_color(c)))
+                            })
                             .child(
-                                row()
-                                    .size(px(29.))
-                                    .flex_shrink_0()
-                                    .justify_center()
-                                    .rounded(px(7.))
-                                    .bg(tone(0xeaf1fd, 0x273750))
-                                    .child(engine_icon(&c.kind)),
-                            )
-                            .child(
-                                column()
-                                    .flex_1()
-                                    .gap(px(1.))
-                                    .overflow_hidden()
-                                    .child(
-                                        row()
-                                            .gap_2()
-                                            .child(readable(
-                                                div()
-                                                    .truncate()
-                                                    .font_semibold()
-                                                    .text_size(px(13.))
-                                                    .child(c.name.clone()),
-                                                ("connection-name", i.to_string()),
-                                                &c.name,
-                                                140.,
-                                            ))
-                                            .when(session.is_some() || c.color.is_some(), |r| {
-                                                r.child(dot(connection_color(c)))
-                                            }),
+                                div()
+                                    .max_w(rems(5.))
+                                    .text_size(rems(0.6875))
+                                    .text_color(
+                                        if failure.is_some() || production(&c.environment) {
+                                            danger()
+                                        } else {
+                                            muted()
+                                        },
                                     )
-                                    .child(
-                                        div()
-                                            .text_size(px(11.))
-                                            .text_color(if failure.is_some() {
-                                                danger()
-                                            } else {
-                                                muted()
-                                            })
-                                            .truncate()
-                                            .child(label),
-                                    ),
+                                    .truncate()
+                                    .child(status),
                             )
                             .child(
-                                icon_btn(("conn-menu", i), I::Ellipsis, tr("连接操作"))
+                                icon_btn(format!("conn-menu-{id}"), I::Ellipsis, tr("连接操作"))
                                     .size(px(26.))
                                     .dropdown_menu(move |m, _, cx| {
                                         Self::connection_menu(&menu_owner, i, m, cx)
@@ -593,15 +599,15 @@ impl Workspace {
         }
         let height = match (active.is_some(), low) {
             (false, _) => px(364.),
-            (_, true) => px(108.),
+            (_, true) => px(90.),
             // A taller window has room for more connections above the object tree.
-            _ => (window_height * 0.26).clamp(px(163.), px(300.)),
+            _ => (window_height * 0.22).clamp(px(150.), px(270.)),
         };
         sidebar = sidebar.child(
             div()
                 .relative()
                 .flex_shrink_0()
-                .py_2()
+                .py_1()
                 .child(
                     div()
                         .relative()
@@ -686,7 +692,7 @@ impl Workspace {
                 .child(
                     div()
                         .mx_2()
-                        .mb_2()
+                        .mb_1()
                         .capture_key_down(cx.listener(
                             move |s, event: &KeyDownEvent, window, cx| {
                                 let key = &event.keystroke;
@@ -746,11 +752,11 @@ impl Workspace {
                 )
                 .child(
                     row()
-                        .h(px(33.))
+                        .h(rems(1.875))
                         .flex_shrink_0()
-                        .pl(px(16.))
-                        .pr_2()
-                        .gap_2()
+                        .pl_3()
+                        .pr_1()
+                        .gap_1()
                         .child(glyph(I::Database, 15.).text_color(accent()))
                         .child(
                             div()
@@ -802,48 +808,10 @@ impl Workspace {
         } else {
             sidebar.child(div().flex_1())
         };
-        let owner = cx.entity();
-        let body = sidebar.child(
-            row()
-                .flex_shrink_0()
-                .gap_1()
-                .h(px(48.))
-                .border_t_1()
-                .border_color(line())
-                .px_2()
-                .child(
-                    chip("new-connection")
-                        .test_support()
-                        .aria_label(tr("新建连接"))
-                        .flex_1()
-                        .h(px(32.))
-                        .text_color(accent())
-                        .child(glyph(I::DatabasePlus, 16.))
-                        .child(tr("新建连接"))
-                        .on_click(cx.listener(|s, _, w, cx| s.new_connection(w, cx))),
-                )
-                .child(
-                    icon_btn("connection-tools", I::Ellipsis, tr("管理连接"))
-                        .dropdown_menu_with_anchor(Anchor::BottomLeft, move |m, _, _| {
-                            m.item(item(
-                                &owner,
-                                tr("导入、导出与同步"),
-                                I::ArrowLeftRight,
-                                |s, w, cx| s.preferences(2, w, cx),
-                            ))
-                            .item(item(
-                                &owner,
-                                tr("打开示例商店"),
-                                I::Database,
-                                |s, w, cx| s.open_demo(w, cx),
-                            ))
-                        }),
-                ),
-        );
         shell
             .child(motion::enter_surface(
                 ("sidebar-body", 0usize),
-                body,
+                sidebar,
                 window,
                 cx,
             ))
@@ -880,6 +848,17 @@ impl Workspace {
                     }
                 },
             ));
+        }
+        if !active {
+            menu = menu.separator();
+            for page in Self::local_tools(&config) {
+                let target = config.clone();
+                let (label, icon, _) = page.info();
+                menu = menu.item(item(owner, label, icon, move |s, w, cx| {
+                    s.open_local_tool(page, &target, w, cx)
+                }));
+            }
+            menu = menu.separator();
         }
         if config.is_demo {
             return menu.item(item(
@@ -979,11 +958,12 @@ impl Workspace {
                             window,
                             app,
                         );
-                        chip(("object-category", ix))
+                        chip(("object-category", group as usize))
                             .w_full()
-                            .h(px(30.))
-                            .gap(px(7.))
-                            .pl(px(13.))
+                            .h(rems(1.625))
+                            .gap_1p5()
+                            .pl_2()
+                            .rounded_sm()
                             .child(chevron)
                             .child(
                                 glyph(if *open { I::FolderOpen } else { I::Folder }, 15.)
@@ -1115,18 +1095,19 @@ impl Workspace {
                         let menu_name = name.clone();
                         let owner = owner.clone();
                         let menu_owner = owner.clone();
+                        let key = format!("{}-{name}", *group as usize);
                         let row = row()
-                            .id(("db-object", ix))
+                            .id(SharedString::from(format!("db-object-{key}")))
                             .test_support()
                             .role(Role::TreeItem)
                             .aria_label(name.clone())
                             .aria_selected(current)
-                            .h(px(30.))
+                            .h(rems(1.625))
                             .w_full()
-                            .pl(px(37.))
+                            .pl(rems(1.875))
                             .pr_2()
-                            .gap(px(8.))
-                            .rounded(px(6.))
+                            .gap_1p5()
+                            .rounded_sm()
                             .text_size(px(13.))
                             .text_color(if current { accent() } else { subtext() })
                             .when(current, |r| r.bg(selected()).font_medium())
@@ -1148,7 +1129,7 @@ impl Workspace {
                             )
                             .child(readable(
                                 div().truncate().flex_1().child(name.clone()),
-                                ("object-name", ix.to_string()),
+                                ("object-name", key),
                                 &name,
                                 155.,
                             ))
@@ -1206,8 +1187,10 @@ impl Workspace {
                                     s.bg(hover()).text_color(ink())
                                 }
                             })
-                            .on_click(move |_, w, app| {
-                                owner.update(app, |s, cx| s.open_sidebar_table(&name, w, cx))
+                            .on_click(move |click, w, app| {
+                                owner.update(app, |s, cx| {
+                                    s.browse_table(&name, click.click_count() >= 2, w, cx);
+                                });
                             })
                             .context_menu(move |menu, w, app| {
                                 Self::table_menu(
@@ -1222,8 +1205,8 @@ impl Workspace {
                             .into_any_element()
                     }
                     Node::Hint(text) => row()
-                        .h(px(30.))
-                        .pl(px(39.))
+                        .h(rems(1.625))
+                        .pl(rems(2.))
                         .text_xs()
                         .text_color(muted())
                         .child(*text)
@@ -1238,7 +1221,7 @@ impl Workspace {
             .min_h_0()
             .overflow_hidden()
             .relative()
-            .px_2()
+            .px_1()
             .child(list)
             .child(scroll_fade(&scroll.0.borrow().base_handle, panel()))
     }
@@ -1675,6 +1658,118 @@ fn builtin_snippets(kind: Option<&DatabaseKind>) -> &'static [(&'static str, &'s
     kind.map_or(&PLAIN, |kind| kind.engine().editor()).snippets
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ConnectionEntry {
+    Folder {
+        full_path: String,
+        label: String,
+        depth: usize,
+        collapsed: bool,
+    },
+    Item {
+        index: usize,
+        depth: usize,
+    },
+}
+
+fn folder_segments(raw: Option<&str>) -> Vec<&str> {
+    raw.into_iter()
+        .flat_map(|s| s.split('/'))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// The connection that `config` is a profile of. A profile whose connection is missing, for
+/// example after a partial sync, is an ordinary connection.
+pub(super) fn profile_parent<'a>(
+    configs: &'a [ConnectionConfig],
+    config: &ConnectionConfig,
+) -> Option<&'a ConnectionConfig> {
+    let id = config.profile_of.as_deref()?;
+    configs
+        .iter()
+        .find(|c| c.id == id && c.id != config.id && c.profile_of.is_none())
+}
+
+fn connection_tree(
+    configs: &[ConnectionConfig],
+    collapsed_folders: &BTreeSet<String>,
+) -> Vec<ConnectionEntry> {
+    let mut entries = Vec::new();
+    let mut emitted_folders = BTreeSet::new();
+    let mut ordered_folders: Vec<Vec<String>> = Vec::new();
+
+    for config in configs {
+        if profile_parent(configs, config).is_some() {
+            continue;
+        }
+        let segs: Vec<String> = folder_segments(config.folder.as_deref())
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        if !ordered_folders.contains(&segs) {
+            ordered_folders.push(segs);
+        }
+    }
+    ordered_folders.sort();
+
+    for segs in ordered_folders {
+        let mut hidden = false;
+        let mut prefix = String::new();
+        for (depth, seg) in segs.iter().enumerate() {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(seg);
+            if hidden {
+                break;
+            }
+            let collapsed = collapsed_folders.contains(&prefix);
+            if emitted_folders.insert(prefix.clone()) {
+                entries.push(ConnectionEntry::Folder {
+                    full_path: prefix.clone(),
+                    label: seg.clone(),
+                    depth,
+                    collapsed,
+                });
+            }
+            if collapsed {
+                hidden = true;
+            }
+        }
+        if hidden {
+            continue;
+        }
+        let depth = segs.len();
+        for (index, config) in configs.iter().enumerate() {
+            let item_segs: Vec<&str> = folder_segments(config.folder.as_deref());
+            if profile_parent(configs, config).is_none()
+                && item_segs.len() == segs.len()
+                && item_segs
+                    .iter()
+                    .zip(segs.iter())
+                    .all(|(a, b)| *a == b.as_str())
+            {
+                entries.push(ConnectionEntry::Item { index, depth });
+                entries.extend(
+                    configs
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, profile)| {
+                            profile_parent(configs, profile).is_some_and(|p| p.id == config.id)
+                        })
+                        .map(|(index, _)| ConnectionEntry::Item {
+                            index,
+                            depth: depth + 1,
+                        }),
+                );
+            }
+        }
+    }
+    entries
+}
+
 #[cfg(test)]
 mod tests {
     use anyhow::Context as _;
@@ -1876,116 +1971,4 @@ mod tests {
         let hidden = connection_tree(&configs, &collapsed);
         assert_eq!(hidden.len(), 2); // Only "Prod" header + root item "c"
     }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum ConnectionEntry {
-    Folder {
-        full_path: String,
-        label: String,
-        depth: usize,
-        collapsed: bool,
-    },
-    Item {
-        index: usize,
-        depth: usize,
-    },
-}
-
-fn folder_segments(raw: Option<&str>) -> Vec<&str> {
-    raw.into_iter()
-        .flat_map(|s| s.split('/'))
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect()
-}
-
-/// The connection that `config` is a profile of. A profile whose connection is missing, for
-/// example after a partial sync, is an ordinary connection.
-pub(super) fn profile_parent<'a>(
-    configs: &'a [ConnectionConfig],
-    config: &ConnectionConfig,
-) -> Option<&'a ConnectionConfig> {
-    let id = config.profile_of.as_deref()?;
-    configs
-        .iter()
-        .find(|c| c.id == id && c.id != config.id && c.profile_of.is_none())
-}
-
-fn connection_tree(
-    configs: &[ConnectionConfig],
-    collapsed_folders: &BTreeSet<String>,
-) -> Vec<ConnectionEntry> {
-    let mut entries = Vec::new();
-    let mut emitted_folders = BTreeSet::new();
-    let mut ordered_folders: Vec<Vec<String>> = Vec::new();
-
-    for config in configs {
-        if profile_parent(configs, config).is_some() {
-            continue;
-        }
-        let segs: Vec<String> = folder_segments(config.folder.as_deref())
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
-        if !ordered_folders.contains(&segs) {
-            ordered_folders.push(segs);
-        }
-    }
-    ordered_folders.sort();
-
-    for segs in ordered_folders {
-        let mut hidden = false;
-        let mut prefix = String::new();
-        for (depth, seg) in segs.iter().enumerate() {
-            if !prefix.is_empty() {
-                prefix.push('/');
-            }
-            prefix.push_str(seg);
-            if hidden {
-                break;
-            }
-            let collapsed = collapsed_folders.contains(&prefix);
-            if emitted_folders.insert(prefix.clone()) {
-                entries.push(ConnectionEntry::Folder {
-                    full_path: prefix.clone(),
-                    label: seg.clone(),
-                    depth,
-                    collapsed,
-                });
-            }
-            if collapsed {
-                hidden = true;
-            }
-        }
-        if hidden {
-            continue;
-        }
-        let depth = segs.len();
-        for (index, config) in configs.iter().enumerate() {
-            let item_segs: Vec<&str> = folder_segments(config.folder.as_deref());
-            if profile_parent(configs, config).is_none()
-                && item_segs.len() == segs.len()
-                && item_segs
-                    .iter()
-                    .zip(segs.iter())
-                    .all(|(a, b)| *a == b.as_str())
-            {
-                entries.push(ConnectionEntry::Item { index, depth });
-                entries.extend(
-                    configs
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, profile)| {
-                            profile_parent(configs, profile).is_some_and(|p| p.id == config.id)
-                        })
-                        .map(|(index, _)| ConnectionEntry::Item {
-                            index,
-                            depth: depth + 1,
-                        }),
-                );
-            }
-        }
-    }
-    entries
 }

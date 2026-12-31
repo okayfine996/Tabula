@@ -7,9 +7,8 @@ use crate::i18n::{tf, tr};
 
 pub(in crate::ui) mod dock;
 pub(in crate::ui) mod layout;
-mod navigation;
-pub(super) use navigation::SHORT_TOOL;
 mod presentation;
+pub(in crate::ui) use presentation::tool_menu;
 
 const PANEL_NAME: &str = "tabula_studio";
 
@@ -391,7 +390,7 @@ impl Studio {
         let home = self.home;
         let id = cx.entity_id();
         let owner = self.owner.clone();
-        let driver = self.active.driver.clone();
+        let driver = self.scope.connected.then(|| self.active.driver.clone());
         let view = cx.weak_entity();
         cx.defer(move |cx| {
             let result = home.update(cx, |_, w, cx| {
@@ -399,7 +398,9 @@ impl Studio {
                     let quick = ws.quick_tool(id);
                     anyhow::ensure!(quick || ws.tools.contains_key(&id), tr("工具已关闭"));
                     anyhow::ensure!(quick || !ws.has_overlay(), tr("请先关闭主窗口中的对话框"));
-                    ws.show_tool_connection(&driver, cx)?;
+                    if let Some(driver) = &driver {
+                        ws.show_tool_connection(driver, cx)?;
+                    }
                     let modal = if quick { ws.studio.take() } else { None };
                     let done = action(ws, w, cx);
                     ws.follow_selected_tab();

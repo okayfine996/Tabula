@@ -3,6 +3,7 @@ use gpui_kit::component::Side;
 
 use super::*;
 use crate::{
+    config::settings::set_vim_mode_enabled,
     db::sql_splitter::FormatProfile,
     i18n::{tf, tr},
     studio::assistant::inline::Task,
@@ -11,9 +12,7 @@ use crate::{
 /// Which commands the menu of one editor has, and which of them can run now.
 pub(super) struct EditorMenu {
     pub(super) owner: Entity<Workspace>,
-    pub(super) run_all: bool,
     pub(super) explain: bool,
-    pub(super) analyze: bool,
     pub(super) profile: bool,
     pub(super) begin: bool,
     pub(super) format: bool,
@@ -42,14 +41,12 @@ impl EditorMenu {
 
     fn run(&self, menu: PopupMenu) -> PopupMenu {
         let owner = &self.owner;
-        menu.when(self.run_all, |m| {
-            m.item(item(
-                owner,
-                tr("执行全部语句"),
-                I::FilePlay,
-                |s, w, cx| s.run_all_query(w, cx),
-            ))
-        })
+        menu.item(
+            item(owner, tr("执行全部语句"), I::FilePlay, |s, w, cx| {
+                s.run_all_query(w, cx)
+            })
+            .disabled(self.running),
+        )
         .when(self.explain, |m| {
             m.item(
                 item(owner, tr("执行计划"), I::ListTree, |s, w, cx| {
@@ -57,22 +54,26 @@ impl EditorMenu {
                 })
                 .disabled(self.running),
             )
-        })
-        .when(self.analyze, |m| {
-            m.item(item(
-                owner,
-                tr("执行并分析 · EXPLAIN ANALYZE"),
-                I::ChartNoAxesColumn,
-                |s, w, cx| s.run_explain(true, w, cx),
-            ))
+            .item(
+                item(
+                    owner,
+                    tr("执行并分析 · EXPLAIN ANALYZE"),
+                    I::ChartNoAxesColumn,
+                    |s, w, cx| s.run_explain(true, w, cx),
+                )
+                .disabled(self.running),
+            )
         })
         .when(self.profile, |m| {
-            m.item(item(
-                owner,
-                tr("剖析执行阶段 · SHOW PROFILE"),
-                I::Clock,
-                |s, w, cx| s.run_profile(w, cx),
-            ))
+            m.item(
+                item(
+                    owner,
+                    tr("剖析执行阶段 · SHOW PROFILE"),
+                    I::Clock,
+                    |s, w, cx| s.run_profile(w, cx),
+                )
+                .disabled(self.running),
+            )
         })
         .when(self.begin, |m| {
             m.item(
@@ -86,8 +87,22 @@ impl EditorMenu {
 
     fn places(&self, menu: PopupMenu) -> PopupMenu {
         let owner = &self.owner;
-        menu.when(self.tables, |m| {
+        menu.when(self.sql, |m| {
             m.item(item(
+                owner,
+                tf!("SQL 大纲", "SQL outline"),
+                I::ListTree,
+                Workspace::show_sql_outline,
+            ))
+        })
+        .when(self.tables, |m| {
+            m.item(item(
+                owner,
+                tf!("查看定义", "Go to definition"),
+                I::SquareArrowOutUpRight,
+                Workspace::go_to_definition,
+            ))
+            .item(item(
                 owner,
                 tr("跳转到声明"),
                 I::ArrowRight,
@@ -188,7 +203,7 @@ impl EditorMenu {
         let owner = &self.owner;
         menu.item(
             item(owner, tr("Vim 模式"), I::Keyboard, |s, _, cx| {
-                s.toggle_vim(cx)
+                s.set_vim(!s.vim_mode_enabled, cx)
             })
             .checked(self.vim),
         )
@@ -196,7 +211,7 @@ impl EditorMenu {
             owner,
             tr("编辑器设置"),
             I::SlidersHorizontal,
-            |s, w, cx| s.preferences(0, w, cx),
+            |s, w, cx| s.preferences(preferences::Page::Editor, w, cx),
         ))
     }
 }
@@ -223,14 +238,25 @@ impl Workspace {
         self.open_sql_copy(sql, window, cx)
     }
 
-    fn toggle_vim(&mut self, cx: &mut Context<Self>) {
-        self.vim_mode_enabled = !self.vim_mode_enabled;
-        self.vim_insert_mode = false;
-        if let Err(error) = crate::config::settings::set_vim_mode_enabled(self.vim_mode_enabled) {
-            *self.notice.lock() = tf!(
-                "无法保存 Vim 设置 · {error}",
-                "Could not save the Vim setting · {error}"
-            );
+    pub(super) fn set_vim(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        match set_vim_mode_enabled(enabled) {
+            Ok(()) => {
+                self.vim_mode_enabled = enabled;
+                self.settings_snapshot.vim_mode_enabled = enabled;
+                self.vim_insert_mode = false;
+                self.overlay_feedback = None;
+            }
+            Err(error) => {
+                let reason = tf!(
+                    "无法保存 Vim 设置 · {error}",
+                    "Could not save the Vim setting · {error}"
+                );
+                if self.settings_page().is_some() {
+                    self.overlay_feedback = Some(reason);
+                } else {
+                    *self.notice.lock() = reason;
+                }
+            }
         }
         cx.notify();
     }

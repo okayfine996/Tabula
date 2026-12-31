@@ -1,6 +1,4 @@
 //! Conversations that the user keeps on this computer.
-use serde::{Deserialize, Serialize};
-
 use super::*;
 use crate::state::{SavedConversation, SavedTitle};
 
@@ -8,8 +6,12 @@ use crate::state::{SavedConversation, SavedTitle};
 const FORMAT: u32 = 1;
 
 #[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Saved {
     format: u32,
+    /// Older copies did not identify their sender. Ask before sharing those again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source: Option<HistorySource>,
     entries: Vec<Piece>,
 }
 
@@ -26,10 +28,10 @@ enum Piece {
 impl From<&Entry> for Piece {
     fn from(entry: &Entry) -> Self {
         match entry {
-            Entry::Question(text) => Self::Question(text.to_string()),
-            Entry::Text(text) => Self::Text(text.clone()),
+            Entry::Question(prompt) => Self::Question(prompt.shown.to_string()),
+            Entry::Text { text, .. } => Self::Text(text.clone()),
             Entry::Step { step, .. } => Self::Step(step.clone()),
-            Entry::Notice(text) => Self::Notice(text.to_string()),
+            Entry::Notice { text, .. } => Self::Notice(text.to_string()),
         }
     }
 }
@@ -37,27 +39,26 @@ impl From<&Entry> for Piece {
 impl From<Piece> for Entry {
     fn from(piece: Piece) -> Self {
         match piece {
-            Piece::Question(text) => Self::Question(text.into()),
-            Piece::Text(text) => Self::Text(text),
+            Piece::Question(text) => Self::Question(SentPrompt::new(text.into(), None)),
+            Piece::Text(text) => Self::reply(text),
             Piece::Step(step) => Self::Step {
                 step,
                 opened: None,
                 shows_data: false,
             },
-            Piece::Notice(text) => Self::Notice(text.into()),
+            Piece::Notice(text) => Self::notice(text),
         }
     }
 }
 
-fn read(body: &str) -> anyhow::Result<Vec<Piece>> {
-    let saved = serde_json::from_str::<Saved>(body).context(tr("保存的对话已损坏"))?;
+fn read(body: &str) -> anyhow::Result<Saved> {
+    let mut saved = serde_json::from_str::<Saved>(body).context(tr("保存的对话已损坏"))?;
     anyhow::ensure!(
         saved.format <= FORMAT,
         tr("此对话由更新的版本保存，无法打开")
     );
-    let mut entries = saved.entries;
     // The conversation goes on counting after these steps.
-    let steps = entries.iter_mut().filter_map(|entry| match entry {
+    let steps = saved.entries.iter_mut().filter_map(|entry| match entry {
         Piece::Step(step) => Some(step),
         _ => None,
     });
@@ -69,7 +70,7 @@ fn read(body: &str) -> anyhow::Result<Vec<Piece>> {
             .take()
             .filter(|chart| chart.graph.validate().is_ok());
     }
-    Ok(entries)
+    Ok(saved)
 }
 
 impl Agent {
@@ -124,6 +125,7 @@ impl Agent {
         let config = self.access.config();
         let saved = Saved {
             format: FORMAT,
+            source: self.history_source.clone(),
             entries: self.entries.iter().map(Piece::from).collect(),
         };
         let body = match serde_json::to_string(&saved) {
@@ -140,24 +142,35 @@ impl Agent {
             body,
         };
         let (id, count) = (self.kept, self.entries.len());
+        let title = self.thread.title.clone();
         let work = move |state: &AppState| state.save_conversation(id, &conversation);
         self.with_state(work, w, cx, move |s, id, _| {
             s.kept = Some(id);
-            s.unsaved = s.entries.len() > count;
+            s.unsaved = s.entries.len() > count || s.thread.title != title;
         });
     }
 
     /// Goes on with a saved conversation in this tab, which must still be empty.
-    pub(super) fn open_saved(&mut self, id: i64, w: &mut Window, cx: &mut Context<Self>) {
-        self.input.update(cx, |input, cx| input.focus(w, cx));
+    pub(super) fn open_saved(&mut self, saved: SavedTitle, w: &mut Window, cx: &mut Context<Self>) {
+        let id = saved.id;
+        self.focus_editor(w, cx);
         let work = move |state: &AppState| {
             let body = state.conversation(id)?.context(tr("此对话已被删除"))?;
             read(&body)
         };
-        self.with_state(work, w, cx, move |s, pieces, cx| {
+        self.with_state(work, w, cx, move |s, copy, cx| {
             if !s.entries.is_empty() || !matches!(s.phase, Phase::Idle) {
                 return;
             }
+            s.history_source = copy.source;
+            if let Some(source) = &s.history_source
+                && source.recipient.configured(&s.models)
+                && s.chosen.as_ref() != Some(&source.recipient)
+            {
+                s.vendor = external::Controls::default();
+                s.chosen = Some(source.recipient.clone());
+            }
+            let pieces = copy.entries;
             s.conversation.resume(pieces.iter().filter_map(|piece| {
                 Some(match piece {
                     Piece::Question(text) => Kept::Question(text),
@@ -177,6 +190,7 @@ impl Agent {
                 list.scroll_to_end(cx);
             });
             s.kept = Some(id);
+            s.thread.title = Some(saved.title.into());
             s.unsaved = false;
         });
     }
@@ -222,6 +236,6 @@ mod tests {
         assert!(read("{").is_err());
         assert!(read(r#"{"format":2,"entries":[]}"#).is_err());
         let entries = read(r#"{"format":1,"entries":[{"question":"a"},{"text":"b"}]}"#);
-        assert!(entries.is_ok_and(|entries| entries.len() == 2));
+        assert!(entries.is_ok_and(|copy| copy.entries.len() == 2 && copy.source.is_none()));
     }
 }

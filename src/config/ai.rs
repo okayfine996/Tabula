@@ -30,7 +30,7 @@ const MAX_SKILLS: usize = 10;
 const LEGACY_ENDPOINT: &str = "https://api.openai.com/v1";
 
 /// Identifies a configuration while its name changes.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct ProfileId(String);
 
@@ -100,6 +100,16 @@ impl Profile {
     }
 }
 
+/// Which agent starts a new conversation. Automatic preserves the choice in older settings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DefaultAgent {
+    #[default]
+    Automatic,
+    Tabula,
+    External(Kind),
+}
+
 /// The saved models in the order in which they were added.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -107,6 +117,15 @@ pub struct AiSettings {
     #[serde(rename = "default", skip_serializing_if = "Option::is_none")]
     chosen: Option<ProfileId>,
     profiles: Vec<Profile>,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    favorites: BTreeSet<ProfileId>,
+    default_agent: DefaultAgent,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    schema_only: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    use_modifier_to_send: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    open_as_tab: bool,
     /// Whether to show every request before it is sent. It is missing until the user decides.
     #[serde(skip_serializing_if = "Option::is_none")]
     preview: Option<bool>,
@@ -203,10 +222,57 @@ impl AiSettings {
             .or(self.profiles.first())
     }
 
+    pub fn favorite(&self, id: &ProfileId) -> bool {
+        self.favorites.contains(id)
+    }
+
+    pub fn default_agent(&self) -> DefaultAgent {
+        self.default_agent
+    }
+
+    /// Resolve only when creating a thread. Editing a default must not retarget an open thread.
+    pub fn starting_external(&self) -> Option<Kind> {
+        match self.default_agent {
+            DefaultAgent::Automatic if self.profiles.is_empty() => {
+                self.external.keys().next().copied()
+            }
+            DefaultAgent::External(kind) => self.external.contains_key(&kind).then_some(kind),
+            DefaultAgent::Automatic | DefaultAgent::Tabula => None,
+        }
+    }
+
+    pub fn schema_only(&self) -> bool {
+        self.schema_only
+    }
+
+    /// Whether Enter inserts a newline until the user also holds Cmd or Ctrl.
+    pub fn use_modifier_to_send(&self) -> bool {
+        self.use_modifier_to_send
+    }
+
+    /// Whether a new thread should share the query tab bar even on a wide screen.
+    pub fn open_as_tab(&self) -> bool {
+        self.open_as_tab
+    }
+
+    fn mark_favorite(&mut self, id: &ProfileId, favorite: bool) -> Result<()> {
+        ensure!(self.get(id).is_some(), tr("此配置已删除"));
+        if favorite {
+            self.favorites.insert(id.clone());
+        } else {
+            self.favorites.remove(id);
+        }
+        Ok(())
+    }
+
     /// Whether to show every request before it is sent. Versions before this choice always did, so
     /// it stays that way for their users.
     pub fn previews(&self) -> bool {
         self.preview.unwrap_or(!self.profiles.is_empty())
+    }
+
+    pub fn has_consent(&self) -> bool {
+        !self.allowed.is_empty()
     }
 
     pub fn allows(&self, consent: &Consent) -> bool {
@@ -280,6 +346,7 @@ impl AiSettings {
     }
 
     fn remove(&mut self, id: &ProfileId) {
+        self.favorites.remove(id);
         self.profiles.retain(|profile| profile.id != *id);
         if self.chosen.as_ref() == Some(id) {
             self.chosen = None;
@@ -464,6 +531,72 @@ pub fn choose_default(id: &ProfileId) -> Result<AiSettings> {
     settings::update_ai(&mut |ai| ai.choose(id))
 }
 
+/// Updates one model in the favorites shown first by the picker.
+///
+/// # Errors
+/// Returns an error if the profile disappeared or the settings cannot be written.
+pub fn set_favorite(id: &ProfileId, favorite: bool) -> Result<AiSettings> {
+    settings::update_ai(&mut |ai| ai.mark_favorite(id, favorite))
+}
+
+/// Selects an enabled agent for new conversations.
+///
+/// # Errors
+/// Returns an error if the agent was disabled or the settings cannot be written.
+pub fn set_default_agent(agent: DefaultAgent) -> Result<AiSettings> {
+    settings::update_ai(&mut |ai| {
+        if let DefaultAgent::External(kind) = agent {
+            ensure!(ai.external.contains_key(&kind), tr("请先启用此外部 Agent"));
+        }
+        ai.default_agent = agent;
+        Ok(())
+    })
+}
+
+/// Limits new conversations to schema access until the user chooses a higher level.
+///
+/// # Errors
+/// Returns an error if the settings cannot be written.
+pub fn set_schema_only(enabled: bool) -> Result<AiSettings> {
+    settings::update_ai(&mut |ai| {
+        ai.schema_only = enabled;
+        Ok(())
+    })
+}
+
+/// Choose how the Agent composer treats Enter in new and open conversations.
+///
+/// # Errors
+/// Returns an error if the settings cannot be written.
+pub fn set_use_modifier_to_send(enabled: bool) -> Result<AiSettings> {
+    settings::update_ai(&mut |ai| {
+        ai.use_modifier_to_send = enabled;
+        Ok(())
+    })
+}
+
+/// Choose the placement of new Agent threads without moving existing tabs.
+///
+/// # Errors
+/// Returns an error if the settings cannot be written.
+pub fn set_open_as_tab(enabled: bool) -> Result<AiSettings> {
+    settings::update_ai(&mut |ai| {
+        ai.open_as_tab = enabled;
+        Ok(())
+    })
+}
+
+/// Ask again before sending content on subsequent requests.
+///
+/// # Errors
+/// Returns an error if the settings cannot be written.
+pub fn reset_consent() -> Result<AiSettings> {
+    settings::update_ai(&mut |ai| {
+        ai.allowed.clear();
+        Ok(())
+    })
+}
+
 /// Chooses whether to show every request before it is sent. This blocks.
 ///
 /// # Errors
@@ -483,7 +616,12 @@ pub fn set_external(kind: Kind, agent: Option<ExternalAgent>) -> Result<AiSettin
     settings::update_ai(&mut |ai| {
         match agent.clone() {
             Some(agent) => ai.external.insert(kind, agent),
-            None => ai.external.remove(&kind),
+            None => {
+                if ai.default_agent == DefaultAgent::External(kind) {
+                    ai.default_agent = DefaultAgent::Tabula;
+                }
+                ai.external.remove(&kind)
+            }
         };
         Ok(())
     })
@@ -662,6 +800,32 @@ mod tests {
     use anyhow::bail;
 
     use super::{testing::local, *};
+
+    #[test]
+    fn test_should_preserve_old_defaults_and_bind_favorites_to_profile_ids() -> Result<()> {
+        let mut ai: AiSettings = toml::from_str("")?;
+        assert!(!ai.use_modifier_to_send());
+        assert!(!ai.open_as_tab());
+        ai.external.insert(Kind::Codex, ExternalAgent::default());
+        assert_eq!(ai.starting_external(), Some(Kind::Codex));
+        let model = local("local", "http://localhost:11434/v1", "small");
+        let id = model.id.clone();
+        ai.put(model)?;
+        assert_eq!(ai.starting_external(), None);
+        ai.default_agent = DefaultAgent::External(Kind::Codex);
+        ai.use_modifier_to_send = true;
+        ai.open_as_tab = true;
+        ai.mark_favorite(&id, true)?;
+        let mut saved: AiSettings = toml::from_str(&toml::to_string(&ai)?)?;
+        assert_eq!(saved.starting_external(), Some(Kind::Codex));
+        assert!(saved.use_modifier_to_send());
+        assert!(saved.open_as_tab());
+        assert!(saved.favorite(&id));
+        saved.remove(&id);
+        assert!(!saved.favorite(&id));
+        assert!(saved.mark_favorite(&id, true).is_err());
+        Ok(())
+    }
 
     #[derive(Default)]
     struct Keys(RefCell<BTreeMap<String, String>>);

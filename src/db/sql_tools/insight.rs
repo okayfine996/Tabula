@@ -1,13 +1,9 @@
 use std::sync::LazyLock;
 
-use lsp_types::{Diagnostic, DiagnosticSeverity, Position, Range as LspRange};
 use regex::Regex;
 
 use super::{parse::parse, refactor::Query, *};
-use crate::{
-    db::sql_splitter::statement_range,
-    i18n::{tf, tr},
-};
+use crate::{db::sql_splitter::statement_range, i18n::tr};
 
 pub struct Symbol {
     pub origin: Range<usize>,
@@ -78,24 +74,18 @@ pub fn symbol(sql: &str, cursor: usize, kind: &Db) -> Option<Symbol> {
     })
 }
 
-fn position(sql: &str, byte: usize) -> Position {
-    let before = &sql[..byte];
-    let line = before.bytes().filter(|b| *b == b'\n').count();
-    let col = before
-        .rsplit('\n')
-        .next()
-        .unwrap_or("")
-        .encode_utf16()
-        .count();
-    Position::new(line as u32, col as u32)
-}
-pub fn lsp_range(sql: &str, range: Range<usize>) -> LspRange {
-    LspRange::new(position(sql, range.start), position(sql, range.end))
+/// An advisory diagnostic in the original UTF-8 buffer. A suggested deletion
+/// is offered only when the complete, edited statement parses successfully.
+#[derive(Clone, Debug)]
+pub(crate) struct Issue {
+    pub(crate) bytes: Range<usize>,
+    pub(crate) message: String,
+    pub(crate) remove: Option<Range<usize>>,
 }
 
 /// Local parser warnings are advisory. Dialect-specific statements and
 /// completed parameter scripts still go to the normal execution path.
-pub fn warning(sql: &str, kind: &Db) -> Option<Diagnostic> {
+pub(crate) fn warning(sql: &str, kind: &Db) -> Option<Issue> {
     if sql.len() > 64 * 1024 || !kind.is_sql() {
         return None;
     }
@@ -114,11 +104,11 @@ pub fn warning(sql: &str, kind: &Db) -> Option<Diagnostic> {
         }
         // The generic parser sometimes accepts a reserved clause as a
         // bare identifier after a binary operator, e.g. "price + FROM".
-        let mut previous: Option<&Token> = None;
+        let mut previous: Option<&Lexeme> = None;
         for lexeme in tokens.iter().filter(|t| !t.trivia()) {
-            if matches!(
-                previous,
-                Some(
+            if let Some(operator) = previous
+                && matches!(
+                    operator.token,
                     Token::Plus
                         | Token::Minus
                         | Token::Div
@@ -128,11 +118,17 @@ pub fn warning(sql: &str, kind: &Db) -> Option<Diagnostic> {
                         | Token::LtEq
                         | Token::GtEq
                 )
-            ) && matches!(&lexeme.token,Token::Word(w) if w.quote_style.is_none()&&matches!(w.value.to_ascii_uppercase().as_str(),"FROM"|"WHERE"|"HAVING"|"LIMIT"))
+                && matches!(&lexeme.token,Token::Word(w) if w.quote_style.is_none()&&matches!(w.value.to_ascii_uppercase().as_str(),"FROM"|"WHERE"|"HAVING"|"LIMIT"))
             {
-                return diagnostic(sql, lexeme.bytes.clone(), tr("运算符后缺少表达式"));
+                let mut issue = diagnostic(operator.bytes.clone(), tr("运算符后缺少表达式"));
+                let mut corrected = sql.to_owned();
+                corrected.replace_range(operator.bytes.clone(), "");
+                if parse(&corrected, kind.engine().parser(), 64).is_ok() {
+                    issue.remove = Some(operator.bytes.clone());
+                }
+                return Some(issue);
             }
-            previous = Some(&lexeme.token);
+            previous = Some(lexeme);
         }
     }
     let err = parse(sql, kind.engine().parser(), 64).err()?.to_string();
@@ -150,7 +146,7 @@ pub fn warning(sql: &str, kind: &Db) -> Option<Diagnostic> {
             .find(|t| !t.trivia())?
             .bytes
             .clone();
-        return diagnostic(sql, span, tr("语句结尾不完整"));
+        return Some(diagnostic(span, tr("语句结尾不完整")));
     };
     let row = caps
         .get(1)?
@@ -189,27 +185,22 @@ pub fn warning(sql: &str, kind: &Db) -> Option<Diagnostic> {
         .split(" at Line:")
         .next()?
         .trim_start_matches("sql parser error: ");
-    diagnostic(sql, bytes, detail)
+    Some(diagnostic(bytes, detail))
 }
-fn diagnostic(sql: &str, bytes: Range<usize>, detail: &str) -> Option<Diagnostic> {
-    Some(Diagnostic {
-        range: lsp_range(sql, bytes),
-        severity: Some(DiagnosticSeverity::WARNING),
-        source: Some("Tabula SQL".into()),
-        message: tf!(
-            "本地语法检查 · {}",
-            "Local syntax check · {}",
-            detail.chars().take(220).collect::<String>()
-        ),
-        ..Default::default()
-    })
+
+fn diagnostic(bytes: Range<usize>, detail: &str) -> Issue {
+    Issue {
+        bytes,
+        remove: None,
+        message: detail.chars().take(220).collect(),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn utf16_ranges_and_scoped_usages() {
+    fn test_should_scope_usages_in_multibyte_statements() {
         let sql = "SELECT o.id FROM users AS o;\nSELECT '🍵', o.id FROM orders o WHERE o.id > 0;";
         let cursor = sql.rfind("o.id").unwrap();
         let name = symbol(sql, cursor, &Db::Postgres).unwrap();
@@ -219,9 +210,8 @@ mod tests {
         let col = symbol(sql, cursor + 2, &Db::Postgres).unwrap();
         assert_eq!(col.occurrences.len(), 2);
         assert_eq!(col.column.as_deref(), Some("id"));
-        let range = lsp_range(sql, col.occurrences[0].clone());
-        assert_eq!(range.start, Position::new(1, 15));
-        assert_eq!(range.end, Position::new(1, 17));
+        let first = sql.find("o.id FROM orders").unwrap() + 2;
+        assert_eq!(col.occurrences[0], first..first + 2);
         assert!(symbol(sql, sql.find("🍵").unwrap(), &Db::Postgres).is_none());
     }
 

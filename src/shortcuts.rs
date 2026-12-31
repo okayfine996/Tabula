@@ -38,7 +38,9 @@ pub const SHORTCUTS: &[Shortcut] = &[
         "命令面板",
         ToggleCommandPalette,
         "cmd-k",
-        "ctrl-k"
+        "ctrl-k",
+        "cmd-shift-p",
+        "ctrl-shift-p"
     ),
     binding!(
         "preferences",
@@ -55,6 +57,27 @@ pub const SHORTCUTS: &[Shortcut] = &[
         "ctrl-shift-n"
     ),
     binding!(
+        "show_outline",
+        "查看 SQL 大纲",
+        ShowOutline,
+        "cmd-alt-o",
+        "ctrl-alt-o"
+    ),
+    binding!(
+        "show_problems",
+        "查看诊断",
+        ShowProblems,
+        "cmd-shift-m",
+        "ctrl-shift-m"
+    ),
+    binding!(
+        "search_queries",
+        "在打开的查询中查找",
+        SearchQueries,
+        "cmd-alt-f",
+        "ctrl-alt-f"
+    ),
+    binding!(
         "toggle_log",
         "显示或隐藏查询日志",
         ToggleQueryLog,
@@ -69,6 +92,28 @@ pub const SHORTCUTS: &[Shortcut] = &[
         "ctrl-o"
     ),
     binding!("new_query", "新建查询", NewQuery, "cmd-n", "ctrl-n"),
+    binding!(
+        "split_query",
+        "向右新建查询",
+        SplitQuery,
+        "cmd-\\",
+        "ctrl-\\"
+    ),
+    binding!("go_back", "后退", NavigateBack, "ctrl--", "ctrl-alt-left"),
+    binding!(
+        "go_forward",
+        "前进",
+        NavigateForward,
+        "ctrl-shift--",
+        "ctrl-alt-right"
+    ),
+    binding!(
+        "toggle_history",
+        "切换查询历史",
+        ToggleHistory,
+        "cmd-shift-y",
+        "ctrl-shift-y"
+    ),
     binding!("close_tab", "关闭标签", CloseQueryTab, "cmd-w", "ctrl-w"),
     binding!(
         "reopen_query",
@@ -125,6 +170,20 @@ pub const SHORTCUTS: &[Shortcut] = &[
         EditWithAi,
         "cmd-i",
         "ctrl-i"
+    ),
+    binding!(
+        "quote_sql_in_agent",
+        "在 Agent 中引用 SQL",
+        AddSqlToAgent,
+        "cmd->",
+        "ctrl->"
+    ),
+    binding!(
+        "focus_agent",
+        "在工作区和 Agent 之间切换",
+        ToggleAgentFocus,
+        "cmd-?",
+        "ctrl-?"
     ),
     binding!(
         "new_agent",
@@ -324,10 +383,17 @@ mod tests {
         for candidate in [
             "cmd-k",
             "cmd-p",
+            "ctrl-alt-f",
+            "cmd-shift-m",
+            "cmd-alt-o",
             "ctrl-s",
             "f5",
             "ctrl-space",
             "cmd-shift-enter",
+            "cmd-?",
+            "ctrl-?",
+            "cmd->",
+            "ctrl->",
             "cmd-shift-1",
             "ctrl-shift-1",
             "shift-ctrl-i",
@@ -337,7 +403,7 @@ mod tests {
             let map = Overrides::from([("new_query".into(), candidate.into())]);
             assert!(validate(&map).is_err(), "{candidate}");
         }
-        assert_eq!(SHORTCUTS.len(), 19);
+        assert_eq!(SHORTCUTS.len(), 28);
     }
     #[test]
     fn never_capture_plain_typing_or_invalid_bindings() {

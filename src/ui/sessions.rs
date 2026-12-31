@@ -95,6 +95,11 @@ impl Default for Session {
 impl Session {
     /// Replaces the tables and views in the sidebar.
     pub(super) fn show_tables(&mut self, tables: TableNames) {
+        // An external ALTER TABLE can leave the list of names unchanged.
+        // Refresh hover, completion and key suggestions along with the tree.
+        if self.tables_loaded {
+            self.completion_provider.clear_schemas();
+        }
         *self.objects.lock() = tables.all;
         *self.object_views.lock() = tables.views;
         self.materialized_views = tables.materialized;
@@ -131,7 +136,7 @@ impl Session {
     /// The language for the editors of this connection.
     pub(super) fn language(&self) -> &'static str {
         self.active.as_ref().map_or("sql", |active| {
-            crate::sql_highlighting::language_for(&active.config.kind)
+            crate::sql_highlighting::language_for(active.dialect())
         })
     }
 }
@@ -327,11 +332,14 @@ impl Workspace {
             return;
         };
         if tab.connection.as_deref() != Some(id) {
+            tab.detach_catalog(cx);
             if tab.connection.is_some() {
                 *tab.results.lock() = tab.presentation.with_pins(Vec::new());
                 tab.output.lock().clear();
                 *tab.execution_plan.lock() = None;
                 tab.presentation.batch = None;
+                tab.presentation.comparison = None;
+                tab.presentation.source = None;
                 tab.selected_result = 0;
                 if index == self.active_tab_index {
                     self.selected_result = 0;
@@ -347,6 +355,9 @@ impl Workspace {
             });
         }
         self.attach_editor(index, cx);
+        if index == self.active_tab_index {
+            self.analyze_editor(cx);
+        }
     }
 
     /// Moves the selected SQL tab to another connection and opens that one if needed.
@@ -652,7 +663,7 @@ impl Workspace {
         if let Some(active) = &session.active {
             session
                 .completion_provider
-                .set_kind(active.config.kind.clone());
+                .set_kind(active.dialect().clone());
         }
         self.parked.insert(id.clone(), session);
         for index in 0..self.query_tabs.len() {
@@ -795,6 +806,7 @@ impl Workspace {
             .is_some_and(|tab| tab.connection() == Some(id));
         for tab in &mut self.query_tabs {
             if tab.connection() == Some(id) {
+                tab.detach_catalog(cx);
                 tab.forget_results();
             }
         }
@@ -857,6 +869,8 @@ impl QueryTab {
         view.messages = false;
         view.batch = None;
         view.pins.clear();
+        view.comparison = None;
+        view.source = None;
         view.hidden.clear();
         view.widths.clear();
         view.frozen.clear();

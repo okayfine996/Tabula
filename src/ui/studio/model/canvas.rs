@@ -251,23 +251,27 @@ impl Studio {
                     .gap_3()
                     .child(glyph(I::Network, 28.).text_color(soft_icon()))
                     .child(div().font_semibold().child(tr("开始设计模型")))
-                    .child(caption(tr("先添加数据表，或读取当前连接的表结构。")))
+                    .child(caption(if self.scope.connected {
+                        tr("先添加数据表，或读取当前连接的表结构。")
+                    } else {
+                        tr("添加新表或从文件导入模型。连接后可读取表结构。")
+                    }))
                     .child(
                         row()
                             .gap_2()
                             .child(
-                                tool("pull-model", I::Database, tr("从数据库生成")).on_click(
-                                    cx.listener(|s, _, _, cx| {
+                                tool("pull-model", I::Database, tr("从数据库生成"))
+                                    .disabled(!self.scope.connected)
+                                    .on_click(cx.listener(|s, _, _, cx| {
                                         s.model_action(Action::Reverse, 0, cx)
-                                    }),
-                                ),
+                                    })),
                             )
                             .child(
-                                tool("subset-model", I::ListChecks, tr("选表生成")).on_click(
-                                    cx.listener(|s, _, _, cx| {
+                                tool("subset-model", I::ListChecks, tr("选表生成"))
+                                    .disabled(!self.scope.connected)
+                                    .on_click(cx.listener(|s, _, _, cx| {
                                         s.model_action(Action::Subset, 0, cx)
-                                    }),
-                                ),
+                                    })),
                             )
                             .child(tool("import-model", I::FileUp, tr("从文件导入")).on_click(
                                 cx.listener(|s, _, _, cx| s.model_action(Action::Import, 0, cx)),

@@ -1,34 +1,6 @@
 name: Package
 
 on:
-  workflow_dispatch:
-    inputs:
-      target:
-        description: Platform target to package
-        type: choice
-        default: all
-        options:
-          - all
-          - macos-arm64
-          - macos-x64
-          - windows-x64
-          - windows-arm64
-          - linux-x64
-          - linux-arm64
-      skip_validate:
-        description: Skip source validation (clippy, deny, tests) for manual packaging runs
-        type: boolean
-        default: false
-  pull_request:
-    branches:
-      - master
-    paths:
-      - "Packager.toml"
-      - "packaging/**"
-      - "icons/**"
-      - "scripts/third-party-licenses.py"
-      - ".github/workflows/package.yml"
-      - ".github/actions/**"
   push:
     tags:
       - "v*"
@@ -45,82 +17,52 @@ jobs:
     name: Validate source
     runs-on: ubuntu-22.04
     timeout-minutes: 45
-    outputs:
-      matrix: ${{ steps.plan.outputs.matrix }}
     steps:
       - uses: actions/checkout@v7
       - name: Check that the tag and the manifests have the same version
-        run: make check-version TAG="${{ github.ref_type == 'tag' && github.ref_name || '' }}"
-      - name: Select packaging targets
-        id: plan
-        shell: bash
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          TARGET: ${{ inputs.target || 'all' }}
-        run: |
-          python3 - <<'PY'
-          import json
-          import os
-          import sys
-
-          all_targets = [
-              {"os": "macos-15-intel", "artifact": "macos-x64"},
-              {"os": "macos-15", "artifact": "macos-arm64"},
-              {"os": "windows-2022", "artifact": "windows-x64"},
-              {"os": "windows-11-arm", "artifact": "windows-arm64"},
-              {"os": "ubuntu-22.04", "artifact": "linux-x64"},
-              {"os": "ubuntu-22.04-arm", "artifact": "linux-arm64"},
-          ]
-          target = os.environ.get("TARGET", "all")
-          if os.environ.get("EVENT_NAME") == "workflow_dispatch" and target != "all":
-              selected = [item for item in all_targets if item["artifact"] == target]
-              if not selected:
-                  sys.exit(f"Unknown target: {target}")
-          else:
-              selected = all_targets
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
-              fh.write("matrix=" + json.dumps({"include": selected}) + "\n")
-          PY
+        run: make check-version TAG="${{ github.ref_name }}"
       - name: Check agent instructions sync
-        if: github.event_name != 'workflow_dispatch' || !inputs.skip_validate
         run: make check-agent-sync
       - name: Install Linux libraries
-        if: github.event_name != 'workflow_dispatch' || !inputs.skip_validate
         uses: ./.github/actions/linux-libraries
       - name: Install pinned Rust
-        if: github.event_name != 'workflow_dispatch' || !inputs.skip_validate
         run: rustup show active-toolchain
       - name: Install nightly rustfmt
-        if: github.event_name != 'workflow_dispatch' || !inputs.skip_validate
         run: rustup toolchain install nightly --profile minimal --component rustfmt --no-self-update
       - name: Install nextest
-        if: github.event_name != 'workflow_dispatch' || !inputs.skip_validate
         uses: taiki-e/install-action@nextest
       - uses: Swatinem/rust-cache@v2
-        if: github.event_name != 'workflow_dispatch' || !inputs.skip_validate
         with:
           cache-on-failure: true
       - name: Check formatting
-        if: github.event_name != 'workflow_dispatch' || !inputs.skip_validate
         run: cargo +nightly fmt --all -- --check
       - name: Check dependencies (advisories, licenses, bans, sources)
-        if: github.event_name != 'workflow_dispatch' || !inputs.skip_validate
         uses: EmbarkStudios/cargo-deny-action@v2
       - name: Lint rust sources
-        if: github.event_name != 'workflow_dispatch' || !inputs.skip_validate
         run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
       - name: Run acceptance tests
-        if: github.event_name != 'workflow_dispatch' || !inputs.skip_validate
         run: cargo nextest run --locked --workspace --all-features --no-fail-fast
 
   package:
     name: Package ${{ matrix.artifact }} (${{ matrix.os }})
-    if: github.event_name != 'pull_request'
     needs: validate
     timeout-minutes: 90
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.validate.outputs.matrix) }}
+      matrix:
+        include:
+          - os: macos-15-intel
+            artifact: macos-x64
+          - os: macos-15
+            artifact: macos-arm64
+          - os: windows-2022
+            artifact: windows-x64
+          - os: windows-11-arm
+            artifact: windows-arm64
+          - os: ubuntu-22.04
+            artifact: linux-x64
+          - os: ubuntu-22.04-arm
+            artifact: linux-arm64
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
