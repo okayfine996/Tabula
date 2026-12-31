@@ -19,6 +19,7 @@ mod maintenance;
 mod model;
 mod monitor;
 mod object;
+mod offline;
 mod picker;
 mod profile;
 mod review;
@@ -41,7 +42,7 @@ mod synthesis;
 mod transfer;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Page {
+pub(crate) enum Page {
     Query,
     Dictionary,
     Profile,
@@ -73,28 +74,152 @@ pub(super) enum Page {
     Search,
 }
 
-impl Page {
-    fn group(self) -> usize {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Group {
+    Design,
+    Data,
+    Analysis,
+    Admin,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ToolScope {
+    kind: DatabaseKind,
+    pub(crate) connected: bool,
+    editor: bool,
+}
+
+impl ToolScope {
+    #[cfg(target_os = "macos")]
+    pub(crate) fn has_connected_sql_editor(&self) -> bool {
+        self.connected && self.editor && self.kind.is_sql()
+    }
+
+    fn local(config: &ConnectionConfig) -> Self {
+        Self {
+            kind: config.kind.clone(),
+            connected: false,
+            editor: false,
+        }
+    }
+
+    /// A wizard can ask for its own database before the workspace has a session.
+    pub(crate) fn offers(&self, page: Page) -> bool {
+        self.allows(page) || page.source_first()
+    }
+
+    pub(crate) fn utilities(&self) -> impl Iterator<Item = Vec<Page>> + '_ {
+        Page::UTILITIES
+            .iter()
+            .map(|section| {
+                section
+                    .iter()
+                    .copied()
+                    .filter(|p| self.offers(*p))
+                    .collect::<Vec<_>>()
+            })
+            .filter(|section| !section.is_empty())
+    }
+
+    pub(crate) fn contextual(&self) -> impl Iterator<Item = Page> + '_ {
+        Page::ALL.iter().copied().filter(|p| {
+            self.allows(*p)
+                && !Page::PRIMARY.contains(p)
+                && !Page::UTILITIES.iter().any(|section| section.contains(p))
+        })
+    }
+
+    pub(crate) fn allows(&self, page: Page) -> bool {
+        page.supported(&self.kind)
+            && (self.connected
+                || matches!(page, Page::Model | Page::Dashboard | Page::Jobs)
+                || (self.editor && page == Page::Refactor))
+    }
+}
+
+impl Group {
+    pub(crate) const ALL: [Self; 4] = [Self::Design, Self::Data, Self::Analysis, Self::Admin];
+
+    pub(crate) fn name(self) -> &'static str {
         match self {
-            Self::Profile | Self::Charts | Self::Dashboard => 2,
+            Self::Design => tr("查询与设计"),
+            Self::Data => tr("数据处理"),
+            Self::Analysis => tr("分析"),
+            Self::Admin => tr("管理"),
+        }
+    }
+
+    pub(crate) fn pages(self, scope: &ToolScope) -> impl Iterator<Item = Page> + Clone + '_ {
+        Page::ALL
+            .iter()
+            .copied()
+            .filter(move |p| p.group() == self && scope.allows(*p))
+    }
+}
+
+impl Page {
+    pub(crate) const PRIMARY: [Self; 3] = [Self::Jobs, Self::Model, Self::Dashboard];
+
+    const UTILITIES: &'static [&'static [Self]] = &[
+        &[Self::Transfer, Self::Bulk, Self::Compare, Self::External],
+        &[
+            Self::Synthesis,
+            Self::Dictionary,
+            Self::Profile,
+            Self::Search,
+        ],
+        &[Self::Monitor, Self::RedisDiagnostics, Self::Maintenance],
+    ];
+
+    pub(super) fn needs_source(self) -> bool {
+        matches!(self, Self::Transfer | Self::Bulk | Self::Compare)
+    }
+
+    fn source_first(self) -> bool {
+        matches!(
+            self,
+            Self::Transfer
+                | Self::Bulk
+                | Self::Compare
+                | Self::Synthesis
+                | Self::Dictionary
+                | Self::Search
+                | Self::Monitor
+        )
+    }
+
+    pub(super) fn group(self) -> Group {
+        match self {
+            Self::Query
+            | Self::Refactor
+            | Self::Objects
+            | Self::Debugger
+            | Self::Model
+            | Self::Mongo
+            | Self::MongoDesign
+            | Self::Documents
+            | Self::Redis => Group::Design,
+            Self::Profile | Self::Charts | Self::Dashboard | Self::Dictionary | Self::Search => {
+                Group::Analysis
+            }
             Self::Transfer
             | Self::External
             | Self::Bulk
             | Self::Compare
             | Self::Synthesis
             | Self::MongoBackup
-            | Self::RedisBackup => 1,
+            | Self::RedisBackup
+            | Self::GridFs
+            | Self::Channels => Group::Data,
             Self::Monitor
             | Self::RedisDiagnostics
             | Self::Access
             | Self::Maintenance
-            | Self::Jobs => 3,
-            _ => 0,
+            | Self::Jobs
+            | Self::Groups => Group::Admin,
         }
     }
-    pub(super) fn first(kind: &DatabaseKind) -> Option<Self> {
-        Self::ALL.iter().copied().find(|p| p.supported(kind))
-    }
+
     pub(super) const ALL: &'static [Self] = &[
         Self::Redis,
         Self::Channels,
@@ -126,7 +251,7 @@ impl Page {
         Self::Groups,
         Self::Search,
     ];
-    pub(super) fn info(self) -> (&'static str, I, &'static str) {
+    pub(crate) fn info(self) -> (&'static str, I, &'static str) {
         match self {
             Self::Dictionary => (
                 tr("数据字典"),
@@ -270,13 +395,13 @@ impl Page {
                 "database search 查找数据 定义 字段",
             ),
             Self::Query => (
-                tr("查询与视图"),
+                tr("可视化查询生成器"),
                 I::Workflow,
                 "visual query builder create view",
             ),
         }
     }
-    pub(super) fn supported(self, kind: &DatabaseKind) -> bool {
+    pub(crate) fn supported(self, kind: &DatabaseKind) -> bool {
         let model = kind.info().model;
         match self {
             Self::Profile | Self::Groups | Self::Charts | Self::Dashboard | Self::Monitor => true,
@@ -313,10 +438,10 @@ pub(super) struct Studio {
     /// Whether the dock shows a title row for this tool instead of a tab strip.
     alone_in_group: bool,
     page_scroll: ScrollHandle,
-    nav_scroll: ScrollHandle,
     owner: WeakEntity<Workspace>,
     focus: FocusHandle,
     active: Active,
+    scope: ToolScope,
     runtime: Arc<AppRuntime>,
     current: Option<QueryResultSet>,
     configs: Vec<ConnectionConfig>,
@@ -325,7 +450,6 @@ pub(super) struct Studio {
     writing: bool,
     prefer_result: bool,
     page: Page,
-    hidden_groups: BTreeSet<usize>,
     objects: Vec<String>,
     views: BTreeSet<String>,
     table: String,
@@ -362,6 +486,7 @@ pub(super) struct Studio {
 
 /// What a tool starts with.
 enum Preset {
+    Local(Box<ConnectionConfig>),
     Object(Target),
     Chart(Box<ChartQuery>),
 }
@@ -376,6 +501,53 @@ impl Workspace {
             w,
             cx,
         );
+    }
+
+    pub(super) fn launch_tool(&mut self, page: Page, w: &mut Window, cx: &mut Context<Self>) {
+        if self.has_overlay() {
+            return;
+        }
+        let scope = self.tool_scope();
+        if !scope.offers(page) {
+            return;
+        }
+        if !scope.allows(page) || page.needs_source() {
+            self.open_palette(true, w, cx);
+            self.tool_source = Some(page);
+            let selected = self.shown_connection().map(|c| c.id.as_str());
+            self.palette_index = self
+                .configs
+                .iter()
+                .filter(|c| page.supported(&c.kind))
+                .position(|c| Some(c.id.as_str()) == selected)
+                .unwrap_or_default();
+            self.palette_scroll.scroll_to_item(self.palette_index);
+        } else {
+            self.show_tool(page, None, w, cx);
+        }
+    }
+
+    /// Resume only on the selected profile, after authentication and catalog loading.
+    pub(super) fn deliver_tool(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some((page, id)) = &self.pending_tool else {
+            return;
+        };
+        if self.login_request.is_some() || self.wanted_connection.as_ref() == Some(id) {
+            return;
+        }
+        if self.session.id() != Some(id.as_str())
+            || self.has_overlay()
+            || self.wanted_connection.is_some()
+        {
+            self.pending_tool = None;
+            return;
+        }
+        if self.session.object_catalog_loading || self.session.is_running {
+            return;
+        }
+        let page = *page;
+        self.pending_tool = None;
+        self.show_tool(page, None, w, cx);
     }
 
     pub(super) fn show_tool(
@@ -399,6 +571,44 @@ impl Workspace {
         self.open_tool(page, table, preset, w, cx);
     }
 
+    pub(super) fn tool_scope(&self) -> ToolScope {
+        ToolScope {
+            kind: self
+                .shown_connection()
+                .or_else(|| self.configs.iter().find(|c| c.is_demo))
+                .map_or_else(|| ConnectionConfig::demo().kind, |c| c.kind.clone()),
+            connected: self.session.active.is_some(),
+            editor: self
+                .query_tabs
+                .get(self.active_tab_index)
+                .is_some_and(QueryTab::is_sql),
+        }
+    }
+
+    pub(super) fn local_tools(config: &ConnectionConfig) -> impl Iterator<Item = Page> {
+        let scope = ToolScope::local(config);
+        Page::ALL
+            .iter()
+            .copied()
+            .filter(move |page| scope.allows(*page))
+    }
+
+    pub(super) fn open_local_tool(
+        &mut self,
+        page: Page,
+        config: &ConnectionConfig,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_tool(
+            page,
+            None,
+            Some(Preset::Local(Box::new(config.clone()))),
+            w,
+            cx,
+        );
+    }
+
     fn open_tool(
         &mut self,
         page: Page,
@@ -410,25 +620,43 @@ impl Workspace {
         if self.has_overlay() {
             return;
         }
-        let Some(active) = self.session.active.clone() else {
-            self.open_palette(true, w, cx);
-            return;
+        let scope = match &preset {
+            Some(Preset::Local(config)) => ToolScope::local(config),
+            _ => self.tool_scope(),
         };
-        if !page.supported(&active.config.kind) {
+        if !scope.allows(page) {
+            if !scope.connected {
+                self.open_palette(true, w, cx);
+            }
             return;
         }
+        let active = match (&preset, &self.session.active) {
+            (Some(Preset::Local(config)), _) => offline::local(*config.clone()),
+            (_, Some(active)) => active.clone(),
+            (_, None) => offline::local(
+                self.shown_connection()
+                    .cloned()
+                    .unwrap_or_else(ConnectionConfig::demo),
+            ),
+        };
         if self.editing_cell.is_some() || self.grid_locked() {
             *self.notice.lock() = tr("请先完成正在进行的操作").into();
             cx.notify();
             return;
         }
-        let objects = self.session.objects.lock().clone();
-        let views = self.session.object_views.lock().clone();
+        let (objects, views) = if scope.connected {
+            (
+                self.session.objects.lock().clone(),
+                self.session.object_views.lock().clone(),
+            )
+        } else {
+            Default::default()
+        };
         let current = self
             .results
             .lock()
             .get(self.selected_result)
-            .filter(|r| !r.columns.is_empty())
+            .filter(|r| scope.connected && !r.columns.is_empty())
             .cloned();
         let prefer_result = table.is_none() && !self.grid_query && current.is_some();
         let table = table
@@ -456,9 +684,9 @@ impl Workspace {
                 pane_size: None,
                 alone_in_group: false,
                 page_scroll: ScrollHandle::default(),
-                nav_scroll: ScrollHandle::default(),
                 focus: cx.focus_handle(),
                 active,
+                scope,
                 owner,
                 runtime,
                 current,
@@ -468,7 +696,6 @@ impl Workspace {
                 writing: false,
                 prefer_result,
                 page,
-                hidden_groups: BTreeSet::new(),
                 gridfs: mongo::gridfs::Browser::new(&table, w, cx),
                 objects,
                 views,
@@ -512,7 +739,7 @@ impl Workspace {
             match preset {
                 Some(Preset::Object(target)) => panel.object.preselect(target),
                 Some(Preset::Chart(chart)) => panel.charts.start_with(*chart, w, cx),
-                None => {}
+                Some(Preset::Local(_)) | None => {}
             }
             panel.change_page(page, w, cx);
             panel
@@ -588,7 +815,7 @@ impl Studio {
             cx.notify();
             return;
         }
-        if self.busy.is_some() || !page.supported(self.kind()) {
+        if self.busy.is_some() || !self.scope.allows(page) {
             return;
         }
         if self.page == Page::Access && self.page != page {
@@ -618,9 +845,8 @@ impl Studio {
         if self.page == Page::Compare && page != self.page {
             self.compare.reset();
         }
-        self.hidden_groups.remove(&page.group());
+
         self.page = page;
-        self.reveal_in_navigation();
         if self.place == host::Place::Window {
             w.set_window_title(&self.window_title());
         }
@@ -917,7 +1143,6 @@ impl Render for Studio {
         let compact = width < if tab { 795. } else { 965. };
         let narrow = tab && width < 398.;
         let title = self.page.info();
-        let short = height < host::SHORT_TOOL;
         let body = if let Some(review) = &self.review {
             self.review_body(review, compact, cx)
         } else {
@@ -972,14 +1197,14 @@ impl Render for Studio {
             .border_color(line())
             .flex_shrink_0()
             .when(!tab, |r| {
-                r.child(div().font_semibold().text_size(px(16.)).child(title.0))
+                r.child(glyph(title.1, 17.).text_color(accent()))
+                    .child(div().font_semibold().text_size(px(16.)).child(title.0))
             })
             .when(tab, |r| {
                 r.child(self.page_button(width < 300. || narrow && self.busy.is_some(), cx))
             })
             .when(
-                ((!tab && short) || (tab && !self.alone_in_group && width >= 565.))
-                    && self.busy.is_none(),
+                (!tab || (!self.alone_in_group && width >= 565.)) && self.busy.is_none(),
                 |r| {
                     r.child(separator()).child(
                         caption(self.connection_title())
@@ -1094,7 +1319,6 @@ impl Render for Studio {
             .text_size(px(13.))
             .text_color(ink())
             .overflow_hidden()
-            .when(!tab, |r| r.child(self.navigation(compact, height, cx)))
             .child(right);
         self.tool_root(root, cx)
     }

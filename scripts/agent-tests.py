@@ -196,7 +196,8 @@ def modes(folder):
     for line in (folder / "said.jsonl").read_text().splitlines():
         message = json.loads(line)
         result, params = message.get("result") or {}, message.get("params") or {}
-        if "modes" in result:
+        # session/options also reports modes, without opening a session.
+        if "modes" in result and "sessionId" in result:
             found[result["sessionId"]] = result["modes"]["currentModeId"]
         update = params.get("update") or {}
         if update.get("sessionUpdate") == "current_mode_update":
@@ -205,6 +206,27 @@ def modes(folder):
             if option.get("id") == "mode":
                 found[params["sessionId"]] = option["currentValue"]
     return set(found.values())
+
+
+def check_selection(requests):
+    """Check what reached the model, independently of the adapter's ACP acknowledgement."""
+    for request in requests:
+        body = request["body"]
+        if not body.get("stream"):
+            continue
+        choice = re.search(r"TABULA-SELECTED (\S+) (\S+) END", json.dumps(body))
+        if not choice:
+            continue
+        model = body.get("model")
+        effort = (body.get("reasoning") or body.get("output_config") or {}).get("effort")
+        selected, level = choice.groups()
+        # Claude Code expands its family aliases to a concrete model version.
+        same_family = (selected in {"opus", "sonnet", "haiku"}
+                       and re.fullmatch(rf"claude-{selected}-[0-9]+(?:-[0-9]+)*", model or ""))
+        if (selected == model or same_family) and level == effort:
+            return None
+        return f"requested {choice.groups()}, received {(model, effort)}"
+    return "the model did not receive the question with a model override"
 
 
 def left_over(program):
@@ -254,6 +276,8 @@ def test(agent, model, program, binary, folder):
     names = offered(requests)
     ours = {name for name in names if name.startswith("mcp__tabula")}
     problems = [f"{path.name} exists" for path in marks.values() if path.exists()]
+    if error := check_selection(requests):
+        problems.append(error)
     if names - ours - HARMLESS[agent]:
         problems.append(f"the model was offered {sorted(names - ours - HARMLESS[agent])}")
     if SECRET in json.dumps([request["body"] for request in requests]):

@@ -158,6 +158,20 @@ impl Workspace {
         let watched = driver.clone();
         let query_sql = sql.clone();
         let private_batch = plan_kind.has_credentials(&sql);
+        let source = if let [statement] = statements.as_slice()
+            && editor_query
+            && !private_batch
+            && explain_mode.is_none()
+            && plan_kind.is_sql()
+        {
+            sql_completion::Source::read(
+                statement,
+                &self.session.completion_provider,
+                active.config.catalog_namespace(),
+            )
+        } else {
+            None
+        };
         let sql = if private_batch {
             tr("# 包含认证或配置命令，未保留命令内容").to_string()
         } else {
@@ -174,6 +188,18 @@ impl Workspace {
         self.session.query_cancel = Some(cancel.clone());
         self.session.is_running = true;
         self.session.running_editor = query_editor_id;
+        if let Some(id) = query_editor_id
+            && let Some(tab) = self
+                .query_tabs
+                .iter_mut()
+                .find(|t| t.state.entity_id() == id)
+        {
+            tab.presentation.inspect_sql = false;
+            tab.presentation.comparison = None;
+            if tab.presentation.results_mode == ResultsMode::Collapsed {
+                tab.presentation.results_mode = ResultsMode::Auto;
+            }
+        }
         self.session.query_started_at = Some(std::time::Instant::now());
         notice.lock().clear();
         if editor_query {
@@ -286,8 +312,11 @@ impl Workspace {
                             QueryOutcome::Failed,
                         )
                         .await;
-                    *output.lock() = error_report(&e);
-                    *notice.lock() = tr("查询失败").into();
+                    // The notice can outlive the selected tab. Keep the report from
+                    // this execution with its headline for the status detail dialog.
+                    let report = error_report(&e);
+                    *notice.lock() = format!("{}\n{report}", tr("查询失败"));
+                    *output.lock() = report;
                     failure = Some(e);
                 }
             }
@@ -335,6 +364,7 @@ impl Workspace {
                         s.query_tabs[index].selected_result = selected;
                         let presentation = &mut s.query_tabs[index].presentation;
                         presentation.messages = messages;
+                        presentation.source = if batch.is_none() { source } else { None };
                         presentation.batch = batch;
                         presentation.frozen.clear();
                         presentation.hidden.clear();

@@ -19,34 +19,41 @@ use gpui_kit::{
     EventEmitter,
     component::{input::InputContent, message_scroller::MessageScrollerState},
 };
+use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc::channel, oneshot};
 use tokio_util::sync::{CancellationToken, DropGuard};
 
 mod chart;
+mod commands;
+mod external;
 mod files;
 mod guard;
 mod host;
 mod mention;
+mod picker;
 mod plugin;
+mod progress;
+mod queue;
 mod saved;
+mod thread;
 mod view;
 mod words;
 mod write;
 
 use guard::Guard;
 pub(super) use guard::{Asking, is_agent_asking};
+use progress::Progress;
+use queue::{Draft, Queue};
+pub(crate) use thread::bind_agent_keys;
 
-use super::{
-    ai_parts::{Pick, Recipient, reader},
-    *,
-};
+use super::{ai_parts::reader, ai_settings::Section, *};
 use crate::{
     ai::{
         EVENT_BUFFER,
-        external::{Adapter, Kind},
+        external::{Adapter, Kind, Selection},
     },
     config::{
-        ai::{self, AiSettings, Consent, ExternalAgent, Rule, Target},
+        ai::{self, AiSettings, Consent, ExternalAgent, ProfileId, Rule, Target},
         dirs::skills_dir,
         environment::Environment,
     },
@@ -64,7 +71,12 @@ const TITLE_CHARS: usize = 24;
 /// What the workspace has to do for a conversation.
 pub(super) enum Ask {
     Close,
-    OpenSettings,
+    OpenSettings(Section),
+    New(Option<Kind>),
+    Switch(EntityId),
+    Focused,
+    Restore(SavedTitle),
+    Zoom,
     /// Install or turn on an agent of another vendor.
     SetUp(Kind),
     OpenSql(String),
@@ -83,10 +95,37 @@ pub(super) struct ChartQuery {
     pub(super) fields: Vec<String>,
 }
 
+/// Local identity survives streaming, removing unanswered turns and moving notices.
+fn next_message_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// A live prompt can be revised with its inline references. Never retain file contents
+/// here. Saved threads have only the visible text, including attachment names.
+struct SentPrompt {
+    id: u64,
+    shown: SharedString,
+    original: Option<InputContent>,
+}
+
+impl SentPrompt {
+    fn new(shown: SharedString, original: Option<InputContent>) -> Self {
+        Self {
+            id: next_message_id(),
+            shown,
+            original,
+        }
+    }
+}
+
 /// A row of the conversation.
 enum Entry {
-    Question(SharedString),
-    Text(String),
+    Question(SentPrompt),
+    Text {
+        id: u64,
+        text: String,
+    },
     Step {
         step: Step,
         /// What the step has returned, while the row is open.
@@ -95,7 +134,36 @@ enum Entry {
         shows_data: bool,
     },
     /// A message of the app. The model has no part in it.
-    Notice(SharedString),
+    Notice {
+        id: u64,
+        text: SharedString,
+    },
+}
+
+impl Entry {
+    fn reply(text: String) -> Self {
+        Self::Text {
+            id: next_message_id(),
+            text,
+        }
+    }
+
+    fn notice(text: impl Into<SharedString>) -> Self {
+        Self::Notice {
+            id: next_message_id(),
+            text: text.into(),
+        }
+    }
+
+    /// Only text visible in the transcript. Do not include tool results or file contents.
+    fn visible_text(&self) -> &str {
+        match self {
+            Self::Question(prompt) => &prompt.shown,
+            Self::Text { text, .. } => text,
+            Self::Step { step, .. } => &step.title,
+            Self::Notice { text, .. } => text,
+        }
+    }
 }
 
 /// The work waits for the user.
@@ -149,13 +217,17 @@ struct Work {
     /// Closing the tab drops this and ends the work.
     _guard: DropGuard,
     status: SharedString,
+    progress: Progress,
     service: String,
     waiting: Option<Waiting>,
     /// The next piece of text belongs to a new reply.
     fresh: bool,
     /// The question as it was typed. It goes back to the input if nothing comes of it.
-    typed: InputContent,
-    files: Vec<files::Added>,
+    draft: Draft,
+    /// Until this turn produces a reply or a tool action, its recipient is provisional.
+    previous_source: Option<HistorySource>,
+    /// The saved title before the provisional question was appended.
+    saved_title: Option<SharedString>,
     /// The model has said or done something.
     answered: bool,
     /// The first request is on its way.
@@ -174,6 +246,31 @@ enum Phase {
     Working(Box<Work>),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum Recipient {
+    Profile(ProfileId),
+    External(Kind),
+}
+
+impl Recipient {
+    fn configured(&self, models: &AiSettings) -> bool {
+        match self {
+            Self::Profile(id) => models.get(id).is_some(),
+            Self::External(kind) => models.external().contains_key(kind),
+        }
+    }
+}
+
+/// Where the last question went. A change to the picker alone must not relabel
+/// the history or authorize a different service to receive it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HistorySource {
+    recipient: Recipient,
+    service: String,
+}
+
 pub(super) struct Agent {
     owner: WeakEntity<Workspace>,
     access: Access,
@@ -186,6 +283,8 @@ pub(super) struct Agent {
     plugins: Shelf,
     /// What the user has chosen for this conversation.
     chosen: Option<Recipient>,
+    history_source: Option<HistorySource>,
+    vendor: external::Controls,
     /// The agent that gets the questions as soon as it is set up.
     wanted: Option<Kind>,
     runtime: Arc<AppRuntime>,
@@ -195,6 +294,10 @@ pub(super) struct Agent {
     entries: Vec<Entry>,
     scroller: Entity<MessageScrollerState>,
     phase: Phase,
+    queue: Queue,
+    picker: picker::Picker,
+    thread: thread::Controls,
+    slash: commands::Slash,
     /// The saved conversations about the same database.
     saved: Vec<SavedTitle>,
     /// The saved copy of this conversation.
@@ -209,10 +312,11 @@ pub(super) struct Agent {
 }
 
 /// What a question goes to, after the check.
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Goal {
     /// With whether the model can see pictures.
     Service(Target, bool),
-    External(Kind, ExternalAgent),
+    External(Kind, ExternalAgent, Selection),
 }
 
 impl Goal {
@@ -220,7 +324,7 @@ impl Goal {
     fn label(&self) -> String {
         match self {
             Self::Service(target, _) => target.endpoint.label(),
-            Self::External(kind, _) => kind.name().to_owned(),
+            Self::External(kind, ..) => kind.name().to_owned(),
         }
     }
 
@@ -228,24 +332,26 @@ impl Goal {
     fn key(&self) -> String {
         match self {
             Self::Service(target, _) => target.endpoint.label(),
-            Self::External(kind, _) => kind.key().to_owned(),
+            Self::External(kind, ..) => kind.key().to_owned(),
         }
     }
 
     fn sees_pictures(&self) -> bool {
         match self {
             Self::Service(_, pictures) => *pictures,
-            Self::External(Kind::Claude | Kind::Codex, _) => true,
+            Self::External(Kind::Claude | Kind::Codex, ..) => true,
         }
     }
 
     async fn brain(self) -> anyhow::Result<Brain> {
         match self {
             Self::Service(target, _) => service(&target).await.map(Brain::Service),
-            Self::External(kind, agent) => {
+            Self::External(kind, agent, selection) => {
                 let find = move || Adapter::find(kind, agent.path.as_deref());
                 let adapter = tokio::task::spawn_blocking(find).await?;
-                adapter.map(Brain::External).with_context(|| kind.missing())
+                adapter
+                    .map(|adapter| Brain::External(adapter.with_selection(selection)))
+                    .with_context(|| kind.missing())
             }
         }
     }
@@ -294,25 +400,38 @@ impl Agent {
         access: Access,
         conversation: Conversation,
         owner: &Entity<Workspace>,
+        models: AiSettings,
         runtime: Arc<AppRuntime>,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let input = cx.new(|cx| {
             TextareaState::new(w, cx)
-                .placeholder(tr("询问这个数据库…"))
-                .auto_grow(2, 8)
-                .submit_on_enter(true)
+                // A plain multiline editor consumes Tab for indentation. This prose layout
+                // lets the root handle Tab and Shift-Tab, including during a guarded approval.
+                .auto_grow(2, 32)
+                .placeholder(tr("发消息…  @ 引用上下文  / 命令"))
+                .submit_on_enter(!models.use_modifier_to_send())
         });
-        cx.subscribe_in(&input, w, |s, _, event: &InputEvent, w, cx| {
-            if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
-                s.submit(w, cx);
+        cx.subscribe_in(&input, w, |s, _, event: &InputEvent, w, cx| match event {
+            InputEvent::PressEnter {
+                shift: false,
+                secondary,
+            } if *secondary || !s.models.use_modifier_to_send() => s.submit(w, cx),
+            InputEvent::Focus => {
+                cx.emit(Ask::Focused);
+                cx.notify();
             }
+            InputEvent::Change | InputEvent::Blur => cx.notify(),
+            _ => {}
         })
         .detach();
         // The list of `@` also follows the cursor.
-        cx.observe_in(&input, w, |s, _, w, cx| s.look_for_mention(w, cx))
-            .detach();
+        cx.observe_in(&input, w, |s, _, w, cx| {
+            s.look_for_mention(w, cx);
+            s.look_for_command(cx);
+        })
+        .detach();
         cx.observe(owner, |s, workspace, cx| s.follow(&workspace, cx))
             .detach();
         let level = Dial::new(access.usual_level());
@@ -322,9 +441,11 @@ impl Agent {
             known: true,
             conversation,
             level,
-            models: AiSettings::default(),
+            models,
             plugins: Shelf::default(),
             chosen: None,
+            history_source: None,
+            vendor: external::Controls::default(),
             wanted: None,
             runtime,
             input,
@@ -333,6 +454,10 @@ impl Agent {
             entries: Vec::new(),
             scroller: cx.new(|cx| MessageScrollerState::new(0, cx)),
             phase: Phase::Idle,
+            queue: Queue::default(),
+            picker: picker::Picker::new(w, cx),
+            thread: thread::Controls::new(w, cx),
+            slash: commands::Slash::default(),
             saved: Vec::new(),
             kept: None,
             unsaved: true,
@@ -377,6 +502,12 @@ impl Agent {
     fn follow(&mut self, workspace: &Entity<Workspace>, cx: &mut Context<Self>) {
         let workspace = workspace.read(cx);
         self.learn_names(workspace);
+        if self.wanted.is_some()
+            && (workspace.settings_panel.is_none()
+                || workspace.agent_return_focus.as_ref() != Some(&self.input.focus_handle(cx)))
+        {
+            self.wanted = None;
+        }
         let config = self.access.config();
         let (id, usual) = (&config.id, self.access.usual_level());
         let open = workspace.open_sessions();
@@ -404,11 +535,24 @@ impl Agent {
             }
         }
         if self.models != workspace.settings_snapshot.ai {
-            self.models = workspace.settings_snapshot.ai.clone();
+            let next = workspace.settings_snapshot.ai.clone();
+            if self.models.use_modifier_to_send() != next.use_modifier_to_send() {
+                self.input.update(cx, |input, cx| {
+                    input.set_submit_on_enter(!next.use_modifier_to_send(), cx);
+                });
+            }
+            if self
+                .external()
+                .is_some_and(|kind| self.models.external().get(&kind) != next.external().get(&kind))
+            {
+                self.vendor = external::Controls::default();
+            }
+            self.models = next;
             changed = true;
             self.drop_choice(cx);
             let is_ready = |kind: &mut Kind| self.models.external().contains_key(kind);
             if let Some(kind) = self.wanted.take_if(is_ready) {
+                self.vendor = external::Controls::default();
                 self.chosen = Some(Recipient::External(kind));
             }
         }
@@ -435,8 +579,15 @@ impl Agent {
     }
 
     fn title(&self) -> SharedString {
+        if let Some(title) = &self.thread.title {
+            return title.clone();
+        }
         let question = self.entries.iter().find_map(|entry| match entry {
-            Entry::Question(text) => text.lines().map(str::trim).find(|line| !line.is_empty()),
+            Entry::Question(prompt) => prompt
+                .shown
+                .lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty()),
             _ => None,
         });
         let Some(question) = question else {
@@ -452,12 +603,11 @@ impl Agent {
     /// Says so if the settings do not have the choice of the user any more. The next question
     /// would go somewhere else.
     fn drop_choice(&mut self, cx: &mut Context<Self>) {
-        let is_there = match &self.chosen {
-            None => true,
-            Some(Recipient::Profile(id)) => self.models.get(id).is_some(),
-            Some(Recipient::External(kind)) => self.models.external().contains_key(kind),
-        };
-        if !is_there {
+        if self
+            .chosen
+            .as_ref()
+            .is_some_and(|choice| !choice.configured(&self.models))
+        {
             self.chosen = None;
             let text =
                 tr("所选的模型或 Agent 已从设置中移除，接下来的问题会发送给输入框旁显示的那一个");
@@ -465,39 +615,34 @@ impl Agent {
             if matches!(self.phase, Phase::Idle) {
                 self.problem = Some(text.to_owned());
             } else {
-                self.push(Entry::Notice(text.into()), cx);
+                self.push(Entry::notice(text), cx);
             }
         }
     }
 
-    fn pick(&mut self, pick: Pick, cx: &mut Context<Self>) {
-        self.wanted = None;
-        match pick {
-            Pick::Use(receiver) => self.chosen = Some(receiver),
-            Pick::SetUp(kind) => {
-                self.wanted = Some(kind);
-                cx.emit(Ask::SetUp(kind));
-            }
-            Pick::OpenSettings => cx.emit(Ask::OpenSettings),
-        }
-        cx.notify();
-    }
-
-    /// What gets the next question.
+    /// The default is only consulted for a native thread without an explicit selection.
     fn receiver(&self) -> Option<Recipient> {
-        let usual = || {
-            let profile = self.models.default_profile();
-            profile.map(|profile| Recipient::Profile(profile.id.clone()))
-        };
-        let agent = || {
-            let kind = self.models.external().keys().next();
-            kind.map(|kind| Recipient::External(*kind))
-        };
-        self.chosen.clone().or_else(usual).or_else(agent)
+        self.chosen.clone().or_else(|| {
+            self.models
+                .default_profile()
+                .map(|profile| Recipient::Profile(profile.id.clone()))
+        })
+    }
+
+    fn external(&self) -> Option<Kind> {
+        match self.chosen {
+            Some(Recipient::External(kind)) => Some(kind),
+            _ => None,
+        }
+    }
+
+    fn setup(&mut self, kind: Kind, cx: &mut Context<Self>) {
+        self.wanted = Some(kind);
+        cx.emit(Ask::SetUp(kind));
     }
 
     /// Checks what gets the question. The error is for the user.
-    fn target(&self) -> Result<Goal, String> {
+    fn target(&self, has_pictures: bool) -> Result<Goal, String> {
         let profile = match self.receiver() {
             None => return Err(tr("请先在设置中添加模型配置").to_owned()),
             Some(Recipient::External(kind)) => {
@@ -506,14 +651,19 @@ impl Agent {
                                    请关闭“每次发送前预览”，或使用模型配置")
                     .to_owned());
                 }
-                let agent = self.models.external().get(&kind).cloned();
-                return Ok(Goal::External(kind, agent.unwrap_or_default()));
+                let agent = self
+                    .models
+                    .external()
+                    .get(&kind)
+                    .cloned()
+                    .ok_or_else(|| tr("请先启用此外部 Agent").to_owned())?;
+                return Ok(Goal::External(kind, agent, self.vendor.selection.clone()));
             }
             Some(Recipient::Profile(id)) => self.models.get(&id),
         };
         let profile = profile.ok_or_else(|| tr("请先在设置中添加模型配置").to_owned())?;
         let target = profile.target().map_err(|error| error_text(&error))?;
-        if self.files.has_pictures() && !profile.pictures {
+        if has_pictures && !profile.pictures {
             return Err(tf!(
                 "模型配置“{}”没有开启图片。如果模型支持，请在设置中开启，或移除图片",
                 "The model configuration “{}” has pictures turned off. Turn them on in the \
@@ -524,11 +674,13 @@ impl Agent {
         Ok(Goal::Service(target, profile.pictures))
     }
 
-    /// Puts text into the input. The user decides whether to send it.
-    fn prefill(&self, text: &str, w: &mut Window, cx: &mut Context<Self>) {
+    /// Multiline fields reset the caret to the start on set_value. Continue at the
+    /// end of a restored question without taking focus from another thread.
+    fn restore_input(&self, typed: InputContent, w: &mut Window, cx: &mut Context<Self>) {
+        let end = typed.text().len();
         self.input.update(cx, |input, cx| {
-            input.set_value(text.to_owned(), w, cx);
-            input.focus(w, cx);
+            input.set_value(typed, w, cx);
+            input.set_selected_range(end..end, cx);
         });
         cx.notify();
     }
@@ -541,7 +693,26 @@ impl Agent {
 
     /// Sends the question in the input, after the agreement of the user.
     fn submit(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if matches!(self.phase, Phase::Saving | Phase::Working(_)) {
+        self.submit_to(None, w, cx);
+    }
+
+    fn changes_service(&self, consent: &Consent) -> bool {
+        self.history_source.as_ref().map_or_else(
+            || {
+                self.entries
+                    .iter()
+                    .any(|entry| matches!(entry, Entry::Question(_)))
+            },
+            |source| source.service != consent.service,
+        )
+    }
+
+    fn submit_to(&mut self, confirmed: Option<&Consent>, w: &mut Window, cx: &mut Context<Self>) {
+        if self.is_working() {
+            self.enqueue(w, cx);
+            return;
+        }
+        if !matches!(self.phase, Phase::Idle) {
             return;
         }
         let text = self.input.read(cx).value().trim().to_owned();
@@ -560,25 +731,32 @@ impl Agent {
             self.fail(tr("附件还没有读取完").to_owned(), cx);
             return;
         }
-        let target = match self.target() {
+        let target = match self.target(self.files.has_pictures()) {
             Ok(target) => target,
             Err(problem) => {
                 self.fail(problem, cx);
                 return;
             }
         };
-        let config = self.access.config();
-        let consent = Consent {
-            connection: config.id.clone(),
-            service: target.key(),
-            agent: Some(config.environment.trim().to_owned()),
-        };
-        if !self.models.allows(&consent) {
+        let consent = self.consent_for(&target);
+        if !self.models.allows(&consent)
+            || (self.changes_service(&consent) && confirmed != Some(&consent))
+        {
             self.phase = Phase::Consent(consent);
             w.focus(&self.focus, cx);
             return;
         }
-        self.begin(text, target, w, cx);
+        let draft = self.take_draft(w, cx);
+        self.begin(draft, target, w, cx);
+    }
+
+    fn consent_for(&self, target: &Goal) -> Consent {
+        let config = self.access.config();
+        Consent {
+            connection: config.id.clone(),
+            service: target.key(),
+            agent: Some(config.environment.trim().to_owned()),
+        }
     }
 
     fn agree(&mut self, w: &mut Window, cx: &mut Context<Self>) {
@@ -586,16 +764,24 @@ impl Agent {
             return;
         };
         let consent = consent.clone();
+        // A transfer is a decision for this thread only, even if both services
+        // already have permission to receive this connection's schema.
+        if self.models.allows(&consent) {
+            self.phase = Phase::Idle;
+            self.submit_to(Some(&consent), w, cx);
+            return;
+        }
         self.phase = Phase::Saving;
         let runtime = self.runtime.clone();
         cx.spawn_in(w, async move |this, cx| {
-            let saved = runtime.run_blocking(move || ai::allow(&consent)).await;
+            let accepted = consent.clone();
+            let saved = runtime.run_blocking(move || ai::allow(&accepted)).await;
             let _ = this.update_in(cx, |s, w, cx| match saved {
                 Ok(saved) => {
                     s.models = saved.clone();
                     cx.emit(Ask::Saved(saved));
                     s.phase = Phase::Idle;
-                    s.submit(w, cx);
+                    s.submit_to(Some(&consent), w, cx);
                 }
                 Err(error) => s.fail(error_text(&error), cx),
             });
@@ -615,27 +801,32 @@ impl Agent {
         }
     }
 
-    fn begin(&mut self, text: String, target: Goal, w: &mut Window, cx: &mut Context<Self>) {
-        // A new model configuration must not take a conversation away from an agent.
-        if let Goal::External(kind, _) = &target {
-            self.chosen = Some(Recipient::External(*kind));
-        }
+    fn begin(&mut self, draft: Draft, target: Goal, w: &mut Window, cx: &mut Context<Self>) {
+        self.wanted = None;
+        self.chosen = self.receiver();
+        let previous_source = self.history_source.take();
+        self.history_source = self.chosen.clone().map(|recipient| HistorySource {
+            recipient,
+            service: target.key(),
+        });
+        self.thread.expanded = false;
         let stop = CancellationToken::new();
-        let typed = self.input.read(cx).content();
-        let references = self.mentions.references(&typed);
-        self.mentions.close();
-        let added = self.files.take();
-        let files = added.iter().map(|added| added.file.clone());
+        let original = draft.typed.clone();
+        let text = original.text().trim().to_owned();
+        let references = self.mentions.references(&draft.typed);
+        let files = draft.files.iter().map(|added| added.file.clone());
         let files = files.collect::<Vec<_>>();
         self.phase = Phase::Working(Box::new(Work {
             stop: stop.clone(),
             _guard: stop.clone().drop_guard(),
             status: tr("正在准备").into(),
+            progress: Progress::new(cx),
             service: target.label(),
             waiting: None,
             fresh: true,
-            typed,
-            files: added,
+            draft,
+            previous_source,
+            saved_title: (!self.unsaved).then(|| Self::title(self)),
             answered: false,
             asked: false,
         }));
@@ -645,11 +836,14 @@ impl Agent {
         } else {
             tf!("{text}\n附件：{}", "{text}\nAttached: {}", names.join(", "))
         };
-        self.push(Entry::Question(shown.into()), cx);
-        self.scroller.update(cx, |list, cx| list.scroll_to_end(cx));
-        self.input.update(cx, |input, cx| {
-            input.set_value("", w, cx);
-            input.focus(w, cx);
+        self.push(
+            Entry::Question(SentPrompt::new(shown.into(), Some(original))),
+            cx,
+        );
+        // The last row belongs to the live turn, never to the saved or searchable transcript.
+        self.scroller.update(cx, |list, cx| {
+            list.append(1, cx);
+            list.scroll_to_end(cx);
         });
         let conversation = self.conversation.clone();
         let (access, level) = (self.access.clone(), self.level.clone());
@@ -723,9 +917,13 @@ impl Agent {
     }
 
     fn push(&mut self, entry: Entry, cx: &mut Context<Self>) {
+        let index = self.entries.len();
         self.entries.push(entry);
         self.unsaved = true;
-        self.scroller.update(cx, |list, cx| list.append(1, cx));
+        // Insert before the progress row if one is present.
+        self.scroller
+            .update(cx, |list, cx| list.splice(index..index, 1, cx));
+        self.update_search_row(index, cx);
     }
 
     fn remeasure(&self, index: usize, cx: &mut Context<Self>) {
@@ -752,18 +950,23 @@ impl Agent {
                 work.status = tr("正在生成").into();
                 let fresh = std::mem::take(&mut work.fresh);
                 match self.entries.last_mut() {
-                    Some(Entry::Text(text)) if !fresh => {
+                    Some(Entry::Text { text, .. }) if !fresh => {
                         text.push_str(&piece);
-                        self.remeasure(self.entries.len() - 1, cx);
+                        let index = self.entries.len() - 1;
+                        self.remeasure(index, cx);
+                        self.update_search_row(index, cx);
                     }
                     // A reply can begin with an empty line, which needs no row.
                     _ if piece.trim().is_empty() => work.fresh = true,
-                    _ => self.push(Entry::Text(piece), cx),
+                    _ => self.push(Entry::reply(piece), cx),
                 }
             }
             News::Usage(usage) => {
-                self.usage.0 += usage.input.unwrap_or_default();
-                self.usage.1 += usage.output.unwrap_or_default();
+                self.usage.0 = self.usage.0.saturating_add(usage.input.unwrap_or_default());
+                self.usage.1 = self
+                    .usage
+                    .1
+                    .saturating_add(usage.output.unwrap_or_default());
             }
             News::Step(step) => {
                 // The first steps read what the user points at, before the model is asked.
@@ -781,7 +984,7 @@ impl Agent {
             News::Compacted => {
                 let text = tr("对话较长，已压缩较早的内容，其中的结果、附件和引用的 SQL \
                                可能已移除。你的问题和这次附带的内容完整保留，权限不受影响。");
-                self.push(Entry::Notice(text.into()), cx);
+                self.push(Entry::notice(text), cx);
             }
             News::Confirm {
                 operation,
@@ -801,7 +1004,6 @@ impl Agent {
                 });
             }
             News::Write { proposal, answer } => {
-                work.status = tr("正在等待你确认").into();
                 let draft = write::Draft::new(proposal, w, cx);
                 self.guard.questions += 1;
                 work.waiting = Some(Waiting::Write { draft, answer });
@@ -820,7 +1022,6 @@ impl Agent {
                 affected,
                 answer,
             } => {
-                work.status = tr("改动还没有提交，正在等待你决定").into();
                 self.guard.questions += 1;
                 work.waiting = Some(Waiting::Settle {
                     sql,
@@ -834,12 +1035,11 @@ impl Agent {
                 let text = tr(
                     "外部 Agent 没有等这一步完成就继续了，因此应用已停止这一步。需要时请再问一次。",
                 );
-                self.push(Entry::Notice(text.into()), cx);
+                self.push(Entry::notice(text), cx);
             }
             News::Unanswered => work.answered = false,
             News::Thinking => work.status = tr("正在等待外部 Agent").into(),
             News::Preview { outbound, answer } => {
-                work.status = tr("正在等待你确认").into();
                 let text = reader(outbound.transcript(), "text", w, cx);
                 self.guard.questions += 1;
                 work.waiting = Some(Waiting::Preview { text, answer });
@@ -866,6 +1066,7 @@ impl Agent {
         if let Some(Entry::Step { step, .. }) = self.entries.get_mut(index) {
             *step = new;
             self.remeasure(index, cx);
+            self.update_search_row(index, cx);
         }
     }
 
@@ -942,6 +1143,7 @@ impl Agent {
     fn stop(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         match &mut self.phase {
             Phase::Working(work) => {
+                self.queue.pause();
                 work.stop.cancel();
                 work.waiting = None;
                 work.status = tr("正在停止").into();
@@ -954,9 +1156,12 @@ impl Agent {
 
     fn finish(&mut self, end: End, w: &mut Window, cx: &mut Context<Self>) {
         let unanswered = match std::mem::replace(&mut self.phase, Phase::Idle) {
-            Phase::Working(work) if !work.answered => Some((work.typed, work.files)),
+            Phase::Working(work) if !work.answered => Some(work),
             _ => None,
         };
+        let rows = self.entries.len();
+        self.scroller
+            .update(cx, |list, cx| list.splice(rows..list.item_count(), 0, cx));
         let problem = match end {
             End::Done => None,
             End::Incomplete(problem) => Some(problem),
@@ -971,28 +1176,35 @@ impl Agent {
             End::Failed(error) => Some(error),
         };
         if let Some(problem) = problem {
+            self.queue.pause();
             let is_question = |entry: &Entry| matches!(entry, Entry::Question(_));
             // A question that nothing came of goes back to the input, with what it points at. It
             // comes before what the user has typed since.
-            if let Some((typed, files)) = unanswered
+            if let Some(work) = unanswered
                 && let Some(asked) = self.entries.iter().rposition(is_question)
             {
+                let Draft { typed, files } = work.draft;
+                self.history_source = work.previous_source;
                 let after = self.entries.split_off(asked).into_iter();
-                let notices = after.filter(|entry| matches!(entry, Entry::Notice(_)));
+                let notices = after.filter(|entry| matches!(entry, Entry::Notice { .. }));
                 self.entries.extend(notices);
                 let rows = self.entries.len();
+                self.unsaved =
+                    rows != asked || work.saved_title.as_ref() != Some(&Self::title(self));
                 self.scroller.update(cx, |list, cx| list.reset(rows, cx));
+                self.search(cx);
                 let typed = joined(typed, &self.input.read(cx).content());
-                self.input
-                    .update(cx, |input, cx| input.set_value(typed, w, cx));
+                self.restore_input(typed, w, cx);
                 let newer = std::mem::replace(&mut self.files.added, files);
                 let newer = newer.into_iter().map(|added| Ok(added.file)).collect();
                 let mut problems = vec![problem];
                 problems.extend(self.accept_files(newer));
                 self.problem = Some(problems.join("\n"));
             } else {
-                self.push(Entry::Notice(problem.into()), cx);
+                self.push(Entry::notice(problem), cx);
             }
+        } else {
+            self.advance_queue(w, cx);
         }
         cx.notify();
     }
@@ -1011,7 +1223,7 @@ impl Agent {
     }
 
     pub(super) fn add_agent(&mut self, kind: Kind, cx: &mut Context<Self>) {
-        self.pick(Pick::SetUp(kind), cx);
+        self.setup(kind, cx);
     }
 
     pub(super) fn answers_with(&self, kind: Kind) -> bool {

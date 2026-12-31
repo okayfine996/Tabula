@@ -1,3 +1,8 @@
+use gpui_kit::{
+    base::Placement,
+    component::input::{Position, RopeExt as _},
+};
+
 use super::*;
 use crate::{
     engine::DataModel,
@@ -13,9 +18,20 @@ pub(super) struct ClosingOverlay {
     is_palette: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Scope {
+    Commands,
+    Connections,
+    LayoutName,
+    RemoveLayout,
+    Recent { held: bool },
+}
+
 #[derive(Clone)]
 enum Command {
+    Recent,
     Connect(usize),
+    ToolSource(studio::Page, String),
     Table(String),
     ObjectLink(crate::studio::collections::ObjectLink),
     OpenSql(String),
@@ -23,13 +39,24 @@ enum Command {
     SaveScript,
     ReopenQuery,
     Query,
+    Document(EntityId),
+    GoTo(EntityId, Position),
     Agent,
     Connection,
     Refresh,
     SearchObjects,
+    Output(Output),
+    Outline,
     NewTable,
     Export,
-    Panel(DockPlacement),
+    Panel(WorkspacePanel),
+    Layout(WorkspaceLayout),
+    NameLayout,
+    SaveLayout(String),
+    ApplyLayout(String),
+    DeleteLayout(String),
+    Navigate(Direction),
+    Split(Placement),
     Focus,
     Theme,
     SystemTheme,
@@ -45,6 +72,23 @@ struct Choice {
     name: String,
     detail: String,
     command: Command,
+}
+
+/// One-based line and optional column. Validate before handing a position
+/// to the editor so a typo cannot jump to an unrelated line.
+fn line_location(text: &str, editor: &EditorState) -> Option<Position> {
+    let digits = |value: &str| {
+        if value.is_empty() || value.len() > 10 || !value.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        value.parse::<u32>().ok()?.checked_sub(1)
+    };
+    let (line, column) = text.split_once(':').unwrap_or((text, "1"));
+    let row = digits(line)?;
+    let col = digits(column)?;
+    let rope = editor.text();
+    ((row as usize) < rope.lines_len() && col as usize <= rope.line_len(row as usize))
+        .then_some(Position::new(row, col))
 }
 
 /// The height of the command palette with a full list.
@@ -128,7 +172,7 @@ impl Workspace {
             || self.cell_detail.is_some()
             || self.palette_open
             || self.connection_form_open
-            || self.workspace_tools_open
+            || self.settings_panel.is_some()
             || self.status_detail.is_some()
             || self.login_request.is_some()
             || self.danger_pending
@@ -139,7 +183,15 @@ impl Workspace {
             || self.import_preview.is_some()
             || self.grid_sql_preview.is_some()
     }
+    pub(super) fn cancel_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.overlay_kind() == Some("settings") && self.cancel_settings_search(window, cx) {
+            return;
+        }
+        self.dismiss_overlay(window, cx);
+    }
+
     pub(super) fn dismiss_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut settings_focus = None;
         if let Some(warning) = self.close_warning.take() {
             if let Some(focus) = warning.previous_focus {
                 // Retain the exact insertion point on return. The ordinary
@@ -186,7 +238,11 @@ impl Workspace {
             cx.notify();
             return;
         }
-        if self.status_detail.take().is_some() {
+        if let Some(detail) = self.status_detail.take() {
+            if *self.notice.lock() == detail {
+                self.overlay_was_open = self.has_overlay();
+                window.focus(&self.status_focus, cx);
+            }
             cx.notify();
             return;
         }
@@ -226,9 +282,13 @@ impl Workspace {
                 self.form_test = None;
             }
             self.palette_open = false;
-            self.workspace_tools_open = false;
+            self.tool_source = None;
+            settings_focus = self
+                .settings_panel
+                .as_mut()
+                .and_then(|panel| panel.return_focus.take());
+            self.close_preferences(window, cx);
             self.connection_form_open = false;
-            self.shortcut_capture = None;
             self.editing_connection_id = None;
             self.overlay_feedback = None;
             self.ddl_draft_open = false;
@@ -238,7 +298,15 @@ impl Workspace {
                 self.import_proposal = None;
             }
         }
-        if let Some(handle) = &self.workspace_focus {
+        if let Some(handle) = self
+            .agent_return_focus
+            .take()
+            .or(settings_focus)
+            .filter(|_| !self.has_overlay())
+        {
+            self.overlay_was_open = false;
+            window.focus(&handle, cx);
+        } else if let Some(handle) = &self.workspace_focus {
             window.focus(handle, cx);
         }
         cx.notify();
@@ -254,7 +322,12 @@ impl Workspace {
             return;
         }
         self.palette_open = true;
-        self.palette_connections = connections;
+        self.tool_source = None;
+        self.palette_scope = if connections {
+            Scope::Connections
+        } else {
+            Scope::Commands
+        };
         self.palette_scroll.set_offset(point(px(0.), px(0.)));
         // Switching starts at the connection in use, so that Enter alone changes nothing.
         self.palette_index = if connections {
@@ -272,7 +345,7 @@ impl Workspace {
                 let hint = if connections {
                     tr("搜索连接")
                 } else {
-                    tr("搜索命令、连接、表或 SQL 片段")
+                    tr("搜索命令、标签、连接、表或 SQL 片段")
                 };
                 s.set_placeholder(hint, w, cx);
                 s.set_value("", w, cx);
@@ -280,6 +353,29 @@ impl Workspace {
             });
         }
         cx.notify();
+    }
+
+    pub(super) fn layout_prompt(&mut self, remove: bool, w: &mut Window, cx: &mut Context<Self>) {
+        if self.has_overlay() {
+            return;
+        }
+        self.open_palette(false, w, cx);
+        self.palette_scope = if remove {
+            Scope::RemoveLayout
+        } else {
+            Scope::LayoutName
+        };
+        self.fields.palette.update(cx, |s, cx| {
+            s.set_placeholder(
+                if remove {
+                    by_locale("搜索要删除的布局", "Find a layout to delete")
+                } else {
+                    by_locale("布局名称，如「数据分析」", "Layout name, e.g. Analysis")
+                },
+                w,
+                cx,
+            );
+        });
     }
 
     /// Whether `config` is the connection the workspace is on.
@@ -290,9 +386,132 @@ impl Workspace {
             .is_some_and(|active| active.config.id == config.id)
     }
 
+    pub(super) fn switch_document(
+        &mut self,
+        backwards: bool,
+        held: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.palette_open {
+            if self.has_overlay() || self.recent_documents().is_empty() {
+                return;
+            }
+            self.open_palette(false, w, cx);
+            self.palette_scope = Scope::Recent { held };
+            self.fields.palette.update(cx, |field, cx| {
+                field.set_placeholder(tf!("搜索最近打开的标签", "Search recent tabs"), w, cx);
+            });
+        } else if !matches!(self.palette_scope, Scope::Recent { .. }) {
+            return;
+        }
+        let count = self.choices(cx).len().min(300);
+        if count > 0 {
+            self.palette_index = if backwards {
+                (self.palette_index + count - 1) % count
+            } else {
+                (self.palette_index + 1) % count
+            };
+            self.palette_scroll.scroll_to_item(self.palette_index);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn switch_on_release(
+        &mut self,
+        event: &ModifiersChangedEvent,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !event.modifiers.control
+            && self.palette_open
+            && matches!(self.palette_scope, Scope::Recent { held: true })
+        {
+            if let Some(choice) = self.choices(cx).get(self.palette_index) {
+                self.execute_command(&choice.command, w, cx);
+            } else {
+                self.dismiss_overlay(w, cx);
+            }
+        }
+    }
+
     fn choices(&self, cx: &App) -> Vec<Choice> {
         let q = self.fields.palette.read(cx).value().trim().to_owned();
-        if let Some(link) = crate::studio::collections::ObjectLink::parse(&q) {
+        if self.palette_scope == Scope::LayoutName {
+            if !self.memory.can_save(&q) {
+                return vec![];
+            }
+            let exists = self.memory.names().any(|name| name == &q);
+            return vec![Choice {
+                icon: I::Save,
+                name: if exists {
+                    tf!("替换布局「{q}」", "Replace layout “{q}”")
+                } else {
+                    tf!("保存布局「{q}」", "Save layout “{q}”")
+                },
+                detail: tf!("分栏、面板和当前标签", "Splits, panels and active tab"),
+                command: Command::SaveLayout(q),
+            }];
+        }
+        if self.palette_scope == Scope::RemoveLayout {
+            return self
+                .memory
+                .names()
+                .filter(|n| fuzzy_match(&q, n))
+                .map(|name| Choice {
+                    icon: I::Trash,
+                    name: tf!("删除布局「{name}」", "Delete layout “{name}”"),
+                    detail: tf!("保留所有打开的标签", "Keep all open tabs"),
+                    command: Command::DeleteLayout(name.clone()),
+                })
+                .collect();
+        }
+        if matches!(self.palette_scope, Scope::Recent { .. }) {
+            return self
+                .recent_documents()
+                .into_iter()
+                .filter_map(|tab| {
+                    let (icon, name) = tab.panel.read(cx).document_label();
+                    let detail = tab
+                        .connection()
+                        .and_then(|id| self.configs.iter().find(|c| c.id == id))
+                        .map_or_else(|| tr("打开的标签").to_owned(), |config| config.name.clone());
+                    Relevance::of(&q, &name, &[&detail])?;
+                    Some(Choice {
+                        icon,
+                        name,
+                        detail,
+                        command: Command::Document(tab.state.entity_id()),
+                    })
+                })
+                .take(300)
+                .collect();
+        }
+        if self.palette_scope == Scope::Commands
+            && let Some(text) = q.strip_prefix(':')
+            && let Some(tab) = self
+                .query_tabs
+                .get(self.active_tab_index)
+                .filter(|t| t.is_sql())
+        {
+            let Some(location) = line_location(text, tab.state.read(cx)) else {
+                return Vec::new();
+            };
+            let row = location.line.saturating_add(1);
+            let col = location.character.saturating_add(1);
+            return vec![Choice {
+                icon: I::CornerDownLeft,
+                name: tf!(
+                    "跳转到第 {row} 行，第 {col} 列",
+                    "Go to line {row}, column {col}"
+                ),
+                detail: tab.panel.read(cx).document_label().1,
+                command: Command::GoTo(tab.state.entity_id(), location),
+            }];
+        }
+        if self.tool_source.is_none()
+            && let Some(link) = crate::studio::collections::ObjectLink::parse(&q)
+        {
             let active = self
                 .session
                 .active
@@ -332,7 +551,7 @@ impl Workspace {
                 choices.push((relevance, choice));
             }
         };
-        if !self.palette_connections {
+        if self.palette_scope == Scope::Commands {
             add(
                 I::SquareTerminal,
                 tr("新建 SQL 查询").into(),
@@ -341,23 +560,38 @@ impl Workspace {
                 "new query sql",
             );
         }
+        if self.palette_scope == Scope::Commands && self.query_tabs.iter().any(|t| !t.is_welcome) {
+            add(
+                I::FolderClock,
+                tf!("切换最近的标签", "Switch recent tabs"),
+                "Ctrl Tab".into(),
+                Command::Recent,
+                "recent tabs switcher",
+            );
+        }
         let new_connection = (
             I::DatabasePlus,
             tr("新建连接"),
             self.shortcut_hint("new_connection", cx),
             "new add connection",
         );
-        if !self.palette_connections {
+        if self.palette_scope == Scope::Commands {
             let (icon, name, hint, keywords) = new_connection.clone();
             add(icon, name.into(), hint, Command::Connection, keywords);
         }
         for (i, c) in self.configs.iter().enumerate() {
+            if self
+                .tool_source
+                .is_some_and(|page| !page.supported(&c.kind))
+            {
+                continue;
+            }
             add(
                 I::Database,
                 c.name.clone(),
                 format!(
                     "{}{} · {}",
-                    if self.palette_connections && self.in_use(c) {
+                    if self.palette_scope == Scope::Connections && self.in_use(c) {
                         tr("当前 · ")
                     } else {
                         ""
@@ -369,7 +603,9 @@ impl Workspace {
                         environment_label(&c.environment)
                     }
                 ),
-                if c.is_demo {
+                if let Some(page) = self.tool_source {
+                    Command::ToolSource(page, c.id.clone())
+                } else if c.is_demo {
                     Command::Demo
                 } else {
                     Command::Connect(i)
@@ -377,10 +613,32 @@ impl Workspace {
                 "connect database",
             );
         }
-        if self.palette_connections {
+        if self.tool_source.is_some() {
+            return best_first(choices);
+        }
+        if self.palette_scope == Scope::Connections {
             let (icon, name, hint, keywords) = new_connection;
             add(icon, name.into(), hint, Command::Connection, keywords);
             return best_first(choices);
+        }
+        if !q.is_empty() {
+            for tab in self.query_tabs.iter().filter(|t| !t.is_welcome) {
+                let (icon, name) = tab.panel.read(cx).document_label();
+                let detail = tab
+                    .connection()
+                    .and_then(|id| self.configs.iter().find(|c| c.id == id))
+                    .map_or_else(
+                        || tr("打开的标签").to_owned(),
+                        |c| format!("{} · {}", tr("打开的标签"), c.name),
+                    );
+                add(
+                    icon,
+                    name,
+                    detail,
+                    Command::Document(tab.state.entity_id()),
+                    "tab switch open document",
+                );
+            }
         }
         if !self.closed_queries.is_empty() {
             add(
@@ -420,19 +678,20 @@ impl Workspace {
                 "new agent ai chat conversation",
             );
         }
-        if let Some(a) = &self.session.active {
-            for &page in studio::Page::ALL {
-                if page.supported(&a.config.kind) {
-                    let (title, icon, keywords) = page.info();
-                    add(
-                        icon,
-                        title.into(),
-                        tr("数据库工具").into(),
-                        Command::Tool(page),
-                        keywords,
-                    );
-                }
+        let scope = self.tool_scope();
+        for &page in studio::Page::ALL {
+            if scope.offers(page) {
+                let (title, icon, keywords) = page.info();
+                add(
+                    icon,
+                    title.into(),
+                    page.group().name().into(),
+                    Command::Tool(page),
+                    keywords,
+                );
             }
+        }
+        if let Some(a) = &self.session.active {
             add(
                 I::Search,
                 tr("搜索数据库对象").into(),
@@ -493,6 +752,43 @@ impl Workspace {
                 "safe mode",
             );
         }
+        for (icon, name, key, direction) in [
+            (I::ArrowLeft, tr("后退"), "go_back", Direction::Back),
+            (I::ArrowRight, tr("前进"), "go_forward", Direction::Forward),
+        ] {
+            if self.destination(direction).is_some() {
+                add(
+                    icon,
+                    name.into(),
+                    self.shortcut_hint(key, cx),
+                    Command::Navigate(direction),
+                    "navigate",
+                );
+            }
+        }
+        add(
+            I::Columns2,
+            tr("向右新建查询").into(),
+            self.shortcut_hint("split_query", cx),
+            Command::Split(Placement::Right),
+            "split right",
+        );
+        add(
+            I::Rows2,
+            tr("向下新建查询").into(),
+            String::new(),
+            Command::Split(Placement::Bottom),
+            "split down",
+        );
+        for layout in WorkspaceLayout::ALL {
+            add(
+                layout.icon(),
+                layout.label().into(),
+                tr("工作区布局").into(),
+                Command::Layout(layout),
+                "workspace layout",
+            );
+        }
         add(
             I::Maximize2,
             if self.focus_layout.is_some() {
@@ -505,22 +801,74 @@ impl Workspace {
             Command::Focus,
             tr("focus mode 专注"),
         );
-        for (icon, name, key, p) in [
-            (I::PanelLeft, tr("切换侧栏"), "sidebar", DockPlacement::Left),
+        for (mode, shortcut, keywords) in [
             (
-                I::PanelRight,
-                tr("切换单元格检查器"),
-                "inspector",
-                DockPlacement::Right,
+                Output::Search,
+                "search_queries",
+                "find search open queries scripts",
             ),
             (
-                I::PanelBottom,
-                tr("切换查询日志"),
-                "query log",
-                DockPlacement::Bottom,
+                Output::Problems,
+                "show_problems",
+                "diagnostics syntax errors warnings fix SQL",
             ),
         ] {
-            add(icon, name.into(), String::new(), Command::Panel(p), key);
+            let (_, icon, name) = mode.control();
+            add(
+                icon,
+                name.into(),
+                self.shortcut_hint(shortcut, cx),
+                Command::Output(mode),
+                keywords,
+            );
+        }
+        if self
+            .query_tabs
+            .get(self.active_tab_index)
+            .is_some_and(QueryTab::is_sql)
+            && self
+                .session
+                .active
+                .as_ref()
+                .is_some_and(|a| a.dialect().is_sql())
+        {
+            add(
+                I::ListTree,
+                tr("查看 SQL 大纲").into(),
+                self.shortcut_hint("show_outline", cx),
+                Command::Outline,
+                "outline references parameters",
+            );
+        }
+        add(
+            I::Save,
+            tf!("保存布局…", "Save layout…"),
+            String::new(),
+            Command::NameLayout,
+            "save workspace layout",
+        );
+        for name in self.memory.names() {
+            add(
+                I::PanelsTopLeft,
+                tf!("应用布局「{name}」", "Apply layout “{name}”"),
+                String::new(),
+                Command::ApplyLayout(name.clone()),
+                "workspace layout",
+            );
+        }
+        for panel in WorkspacePanel::LEFT
+            .into_iter()
+            .chain(WorkspacePanel::RIGHT)
+        {
+            let (_, icon, _, shortcut) = panel.control();
+            let (name, keywords) = panel.command();
+            add(
+                icon,
+                name.into(),
+                self.shortcut_hint(shortcut, cx),
+                Command::Panel(panel),
+                keywords,
+            );
         }
         add(
             I::SunMoon,
@@ -641,6 +989,21 @@ impl Workspace {
                     self.connect(*i, cx)
                 }
             }
+            Command::Recent => self.switch_document(false, false, w, cx),
+            Command::Document(id) => {
+                if let Some(index) = self.tab_index(*id) {
+                    self.select_tab(index, w, cx);
+                }
+            }
+            Command::GoTo(id, position) => {
+                self.begin_jump(cx);
+                if let Some(editor) = self.input.as_ref().filter(|e| e.entity_id() == *id) {
+                    editor.update(cx, |state, cx| {
+                        state.set_cursor_position(*position, w, cx);
+                        w.focus(state.presentation().focus_handle(), cx);
+                    });
+                }
+            }
             Command::Table(name) => self.open_sidebar_table(name, w, cx),
             Command::ObjectLink(link) => self.open_link(link, w, cx),
             Command::ReopenQuery => self.reopen_query(w, cx),
@@ -652,15 +1015,42 @@ impl Workspace {
             Command::Demo => self.open_demo(w, cx),
             Command::Refresh => self.refresh_objects(cx),
             Command::SearchObjects => self.search_objects(w, cx),
-            Command::Tool(page) => self.show_tool(*page, None, w, cx),
+            Command::Tool(page) => self.launch_tool(*page, w, cx),
+            Command::ToolSource(page, id) => {
+                if let Some(index) = self
+                    .configs
+                    .iter()
+                    .position(|c| c.id == *id && page.supported(&c.kind))
+                {
+                    if self.session.id() == Some(id.as_str()) {
+                        self.show_tool(*page, None, w, cx);
+                    } else {
+                        self.connect(index, cx);
+                        if self.wanted_connection.as_ref() == Some(id)
+                            || self.login_request.is_some()
+                        {
+                            self.pending_tool = Some((*page, id.clone()));
+                        }
+                    }
+                }
+            }
             Command::NewTable => self.open_ddl_designer(true, w, cx),
             Command::OpenSql(sql) => self.open_sql_copy(sql, w, cx),
             Command::Export => self.export_current("csv", cx),
-            Command::Panel(p) => self.toggle_panel(*p, w, cx),
+            Command::Output(mode) => self.show_output(*mode, w, cx),
+            Command::Outline => self.show_sql_outline(w, cx),
+            Command::Panel(p) => self.toggle_view(*p, w, cx),
+            Command::NameLayout => self.layout_prompt(false, w, cx),
+            Command::ApplyLayout(name) => self.apply_named_layout(name, w, cx),
+            Command::SaveLayout(name) => self.save_named_layout(name, cx),
+            Command::DeleteLayout(name) => self.delete_named_layout(name, cx),
+            Command::Layout(layout) => self.use_layout(*layout, w, cx),
+            Command::Navigate(direction) => self.navigate(*direction, w, cx),
+            Command::Split(placement) => self.split_query(*placement, w, cx),
             Command::Focus => self.toggle_focus(w, cx),
             Command::Theme => self.toggle_theme(cx),
             Command::SystemTheme => self.use_system_theme(cx),
-            Command::Preferences => self.preferences(0, w, cx),
+            Command::Preferences => self.preferences(preferences::Page::Appearance, w, cx),
             Command::Help(action) => w.dispatch_action(action(), cx),
             Command::ReadOnly => self.set_active_read_only(
                 !self
@@ -700,7 +1090,36 @@ impl Workspace {
             .overflow_y_scroll()
             .track_scroll(&self.palette_scroll)
             .when(count == 0, |list| {
-                list.child(div().p_4().text_color(muted()).child(tr("没有匹配项")))
+                let text = self.fields.palette.read(cx).value();
+                let hint = if self.palette_scope == Scope::LayoutName {
+                    if self.memory.names().count() >= 24 {
+                        tf!(
+                            "已保存 24 个布局。输入已有名称可替换布局。",
+                            "24 layouts saved. Enter an existing name to replace it."
+                        )
+                    } else {
+                        tf!(
+                            "输入布局名称，可用文字、数字、空格、短横线和下划线，最多 96 字节。",
+                            "Use letters, numbers, spaces, hyphens or underscores, up to 96 bytes."
+                        )
+                    }
+                } else if self.palette_scope == Scope::Commands
+                    && text.trim().starts_with(':')
+                    && let Some(tab) = self
+                        .query_tabs
+                        .get(self.active_tab_index)
+                        .filter(|t| t.is_sql())
+                {
+                    let lines = tab.state.read(cx).text().lines_len();
+                    tf!(
+                        "输入行号或行号和列号，例如 :12 或 :12:3。共 {lines} 行。",
+                        "Enter a line or a line and column, such as :12 or :12:3. Lines in this \
+                         editor: {lines}."
+                    )
+                } else {
+                    tr("没有匹配项").to_owned()
+                };
+                list.child(div().p_4().text_color(muted()).child(hint))
             })
             .children(
                 choices
@@ -736,6 +1155,8 @@ impl Workspace {
                                 div()
                                     .text_size(px(12.))
                                     .text_color(muted())
+                                    .max_w(rems(15.))
+                                    .truncate()
                                     .child(choice.detail),
                             )
                             .when(selected_row, |r| r.child(glyph(I::CornerDownLeft, 14.)))
@@ -768,6 +1189,24 @@ impl Workspace {
             ));
         column()
             .w(px(540.))
+            .when_some(self.tool_source, |col, page| {
+                let (name, icon, _) = page.info();
+                col.child(
+                    row()
+                        .px_4()
+                        .pt_3()
+                        .gap_2()
+                        .font_semibold()
+                        .child(glyph(icon, 17.))
+                        .child(name)
+                        .child(separator())
+                        .child(if page.needs_source() {
+                            tr("选择源连接")
+                        } else {
+                            tr("选择连接")
+                        }),
+                )
+            })
             .child(
                 row()
                     .p_3()
@@ -778,7 +1217,15 @@ impl Workspace {
                             Input::new(&self.fields.palette)
                                 .appearance(false)
                                 .bordered(false)
-                                .aria_label(tr("搜索命令")),
+                                .aria_label(if self.palette_scope == Scope::LayoutName {
+                                    by_locale("布局名称", "Layout name")
+                                } else if self.palette_scope == Scope::RemoveLayout {
+                                    by_locale("删除布局", "Delete layout")
+                                } else if self.palette_scope == Scope::Connections {
+                                    tr("搜索连接")
+                                } else {
+                                    tr("搜索命令")
+                                }),
                         ),
                     )
                     .child(
@@ -801,7 +1248,15 @@ impl Workspace {
                     .bg(panel())
                     .rounded_b(px(FRAME_RADIUS - 1.))
                     .gap_2()
-                    .child(if self.palette_connections {
+                    .child(if self.tool_source.is_some() {
+                        tr("连接并打开")
+                    } else if matches!(self.palette_scope, Scope::Recent { .. }) {
+                        by_locale("最近使用的标签", "Recent tabs")
+                    } else if self.palette_scope == Scope::LayoutName {
+                        by_locale("保存当前布局", "Save current layout")
+                    } else if self.palette_scope == Scope::RemoveLayout {
+                        by_locale("删除布局", "Delete layout")
+                    } else if self.palette_scope == Scope::Connections {
                         tr("切换连接")
                     } else {
                         tr("命令面板")
@@ -823,9 +1278,13 @@ impl Workspace {
         if !self.has_overlay() {
             return;
         }
+        if self.overlay_kind() == Some("settings") && self.settings_key(event, w, cx) {
+            cx.stop_propagation();
+            return;
+        }
         let key = event.keystroke.key.as_str();
         if key == "escape" {
-            self.dismiss_overlay(w, cx);
+            self.cancel_overlay(w, cx);
             cx.stop_propagation();
             return;
         }
@@ -918,7 +1377,7 @@ impl Workspace {
             Some("palette")
         } else if self.connection_form_open {
             Some("connection-form")
-        } else if self.workspace_tools_open {
+        } else if self.settings_panel.is_some() {
             Some("settings")
         } else if self.file_dialog.is_some() {
             Some("file-dialog")
@@ -996,7 +1455,10 @@ impl Workspace {
         let h = f32::from(window.viewport_size().height);
         let (est_w, est_h) = match key {
             "palette" => (540., PALETTE_HEIGHT),
-            "settings" => (686., (h - 90.).clamp(395., 510.)),
+            "settings" => {
+                let frame = preferences::frame_size(window);
+                (frame.width.into(), frame.height.into())
+            }
             "confirm" => (510., 260.),
             "status-detail" => (540., 260.),
             "grid-preview" => (680., 440.),
@@ -1062,8 +1524,8 @@ impl Workspace {
                 self.palette(window, cx)
             } else if self.connection_form_open {
                 self.connection_dialog(h, cx)
-            } else if self.workspace_tools_open {
-                self.settings_dialog(h, window, cx)
+            } else if let Some(settings) = &self.settings_panel {
+                self.settings_dialog(settings, window, cx)
             } else {
                 let (title, body) = if let Some(form) = &self.file_dialog {
                     (form.title(), self.file_dialog_body(form, h, cx))

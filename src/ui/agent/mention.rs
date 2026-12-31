@@ -5,7 +5,7 @@ use std::{collections::HashMap, ops::Range, time::Duration};
 
 use dbtools::agent::{MAX_SQL, MAX_TABLES, Reference};
 use gpui_kit::component::{
-    input::{Enter, Escape, IndentInline, InlineToken, InputContent, MoveDown, MoveUp},
+    input::{InlineToken, InputContent},
     tooltip::Tooltip,
 };
 
@@ -53,6 +53,17 @@ enum Choice {
 }
 
 impl Choice {
+    fn key(&self) -> SharedString {
+        match self {
+            Self::Table { schema, name, view } => {
+                format!("agent-object-{schema:?}-{view}-{name}").into()
+            }
+            Self::Schema { name } => format!("agent-schema-{name}").into(),
+            Self::Snippet { name, .. } => format!("agent-snippet-{name}").into(),
+            Self::Editor { .. } => "agent-editor-sql".into(),
+        }
+    }
+
     /// What the user looks for.
     fn name(&self) -> &str {
         match self {
@@ -141,6 +152,7 @@ pub(super) struct Mentions {
     elsewhere: HashMap<String, Elsewhere>,
     snippets: Vec<SqlSnippet>,
     list: Option<List>,
+    scroll: ScrollHandle,
     /// The user has closed the list for the `@` at this place.
     dismissed: Option<usize>,
     /// What the marks in the text stand for.
@@ -219,21 +231,48 @@ impl Mentions {
         }
     }
 
+    pub(super) fn is_open(&self) -> bool {
+        self.list.is_some()
+    }
+
+    pub(super) fn reopen(&mut self) {
+        self.dismissed = None;
+    }
+
     pub(super) fn close(&mut self) {
         self.list = None;
     }
 
-    /// What the marks in the content point at, in their order.
-    pub(super) fn references(&self, content: &InputContent) -> Vec<Reference> {
+    /// Keep the first token for each distinct reference, in reading order.
+    fn marked(&self, content: &InputContent) -> Vec<(&SharedString, &Reference)> {
         let mut found = Vec::new();
         for span in content.tokens() {
-            if let Some(reference) = self.marks.get(span.token().id())
-                && !found.contains(reference)
+            if let Some((id, reference)) = self.marks.get_key_value(span.token().id())
+                && !found.iter().any(|(_, seen)| *seen == reference)
             {
-                found.push(reference.clone());
+                found.push((id, reference));
             }
         }
         found
+    }
+
+    pub(super) fn references(&self, content: &InputContent) -> Vec<Reference> {
+        self.marked(content)
+            .into_iter()
+            .map(|(_, reference)| reference.clone())
+            .collect()
+    }
+}
+
+impl Workspace {
+    /// A snapshot of the selected SQL, or the statement at the cursor.
+    pub(super) fn sql_for_agent(&self, cx: &App) -> Option<String> {
+        if !self.offers_ai() {
+            return None;
+        }
+        let scope = self.current_scope(cx)?;
+        let sql = scope.sql()?.trim();
+        (!sql.is_empty()).then(|| sql.to_owned())
     }
 }
 
@@ -280,6 +319,7 @@ impl Agent {
             hidden: 0,
             chosen: 0,
         });
+        self.mentions.scroll.scroll_to_item(0);
         self.refresh_mentions(cx);
         cx.notify();
     }
@@ -358,12 +398,44 @@ impl Agent {
         }
     }
 
-    fn choices(&self, cx: &App) -> Vec<Choice> {
-        let editor = self.owner.upgrade().and_then(|workspace| {
+    fn editor_sql(&self, cx: &App) -> Option<String> {
+        self.owner.upgrade().and_then(|workspace| {
             let workspace = workspace.read(cx);
-            let sql = workspace.current_scope(cx)?.sql()?.trim().to_owned();
-            (workspace.is_at(self.access.config()) && !sql.is_empty()).then_some(sql)
-        });
+            if !workspace.is_at(self.access.config()) {
+                return None;
+            }
+            workspace.sql_for_agent(cx)
+        })
+    }
+
+    pub(super) fn has_editor_sql(&self, cx: &App) -> bool {
+        self.editor_sql(cx).is_some()
+    }
+
+    pub(super) fn quote_editor(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(sql) = self.editor_sql(cx) {
+            let range = self.input.read(cx).selected_range();
+            self.insert_choice(Choice::Editor { sql }, range, w, cx);
+        } else {
+            self.problem = Some(tr("此连接没有可引用的 SQL，请先在查询中选择语句").to_owned());
+            cx.notify();
+        }
+    }
+
+    /// A selection left in the composer before switching to SQL is still part of
+    /// the draft. Appending here avoids replacing it with the new reference.
+    pub(super) fn append_editor_sql(
+        &mut self,
+        sql: String,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let end = self.input.read(cx).value().len();
+        self.insert_choice(Choice::Editor { sql }, end..end, w, cx);
+    }
+
+    fn choices(&self, cx: &App) -> Vec<Choice> {
+        let editor = self.editor_sql(cx);
         let catalog = &self.mentions.catalog;
         let schemas = catalog.schemas.iter();
         let schemas = schemas.map(|name| Choice::Schema { name: name.clone() });
@@ -384,25 +456,24 @@ impl Agent {
             .collect()
     }
 
-    fn move_choice(&mut self, down: bool, cx: &mut Context<Self>) {
+    pub(super) fn move_choice(&mut self, down: bool, cx: &mut Context<Self>) {
         if let Some(list) = &mut self.mentions.list {
             let count = list.choices.len().max(1);
             list.chosen = (list.chosen + if down { 1 } else { count - 1 }) % count;
+            self.mentions.scroll.scroll_to_item(list.chosen);
             cx.stop_propagation();
             cx.notify();
         }
     }
 
-    fn dismiss_choices(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn dismiss_mentions(&mut self) {
         if let Some(list) = self.mentions.list.take() {
             self.mentions.dismissed = Some(list.typed.range.start);
-            cx.stop_propagation();
-            cx.notify();
         }
     }
 
     /// Takes the choice that is marked. Without one, the key does what it always does.
-    fn accept_choice(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn accept_choice(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let chosen = self.mentions.list.as_ref().map(|list| list.chosen);
         if let Some(index) = chosen
             && self.choose(index, w, cx)
@@ -419,6 +490,16 @@ impl Agent {
             return false;
         };
         let range = list.typed.range.clone();
+        self.insert_choice(choice, range, w, cx)
+    }
+
+    fn insert_choice(
+        &mut self,
+        choice: Choice,
+        range: Range<usize>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         self.mentions.list = None;
         self.problem = None;
         cx.notify();
@@ -501,55 +582,43 @@ impl Agent {
         }
     }
 
-    /// The keys that belong to the list while it is open.
-    pub(super) fn with_mention_keys(&self, composer: Div, cx: &Context<Self>) -> Div {
-        if self.mentions.list.is_none() {
-            return composer;
-        }
-        composer
-            .capture_action(cx.listener(|s, _: &MoveDown, _, cx| s.move_choice(true, cx)))
-            .capture_action(cx.listener(|s, _: &MoveUp, _, cx| s.move_choice(false, cx)))
-            .capture_action(cx.listener(|s, key: &Enter, w, cx| {
-                // With Shift, the key starts a new line.
-                if !key.shift {
-                    s.accept_choice(w, cx);
-                }
-            }))
-            .capture_action(cx.listener(|s, _: &IndentInline, w, cx| s.accept_choice(w, cx)))
-            .capture_action(cx.listener(|s, _: &Escape, _, cx| s.dismiss_choices(cx)))
-            .capture_action(cx.listener(|s, _: &StopQuery, _, cx| s.dismiss_choices(cx)))
-    }
-
-    pub(super) fn mention_list(&self, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
+    pub(super) fn mention_list(&self, cx: &Context<Self>) -> Option<Stateful<Div>> {
         let list = self.mentions.list.as_ref()?;
         let model = self.model();
-        let rows = list.choices.iter().enumerate().map(|(index, choice)| {
-            let is_chosen = index == list.chosen;
-            chip(("agent-mention", index))
-                .test_support()
-                .role(Role::ListBoxOption)
-                .aria_label(format!("{} · {}", choice.name(), choice.kind(model)))
-                .aria_selected(is_chosen)
-                .w_full()
-                .when(is_chosen, |line| line.bg(selected()).text_color(accent()))
-                .child(glyph(choice.icon(model), 14.))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .child(choice.name().to_owned()),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(muted())
-                        .child(choice.kind(model)),
-                )
-                .on_click(cx.listener(move |s, _, w, cx| {
-                    s.choose(index, w, cx);
-                }))
-        });
+        let rows =
+            list.choices.iter().enumerate().map(|(index, choice)| {
+                let is_chosen = index == list.chosen;
+                let key = choice.key();
+                chip(key.clone())
+                    .test_support()
+                    .role(Role::ListBoxOption)
+                    .aria_label(format!("{} · {}", choice.name(), choice.kind(model)))
+                    .aria_selected(is_chosen)
+                    .w_full()
+                    .when(is_chosen, |line| line.bg(selected()).text_color(accent()))
+                    .child(glyph(choice.icon(model), 14.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(choice.name().to_owned()),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted())
+                            .child(choice.kind(model)),
+                    )
+                    .on_click(cx.listener(move |s, _, w, cx| {
+                        // A snippet or schema lookup may have reordered the list since paint.
+                        if let Some(index) = s.mentions.list.as_ref().and_then(|list| {
+                            list.choices.iter().position(|choice| choice.key() == key)
+                        }) {
+                            s.choose(index, w, cx);
+                        }
+                    }))
+            });
         let schema = list.typed.schema.as_ref();
         let names = schema.and_then(|schema| self.mentions.elsewhere.get(schema));
         let note = if matches!(names, Some(Elsewhere::Reading)) {
@@ -568,14 +637,11 @@ impl Agent {
         Some(
             column()
                 .id("agent-mentions")
-                .test_support()
                 .role(Role::ListBox)
                 .aria_label(tr("可以引用的内容"))
-                .p_1()
-                .rounded(px(8.))
-                .border_1()
-                .border_color(line())
-                .bg(panel())
+                .max_h(rems(17.))
+                .overflow_y_scroll()
+                .track_scroll(&self.mentions.scroll)
                 .children(rows)
                 .children(note.map(|note| {
                     div()
@@ -588,26 +654,26 @@ impl Agent {
 
     /// Says what goes with the question, before it is sent.
     pub(super) fn attached(&self, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
-        let references = self.mentions.references(&self.input.read(cx).content());
+        let references = self.mentions.marked(&self.input.read(cx).content());
         if references.is_empty() {
             return None;
         }
-        let items = references.into_iter().enumerate().map(|(index, item)| {
+        let items = references.into_iter().map(|(id, item)| {
             let (label, full) = match item {
                 Reference::Table { schema, name } => {
                     let name = match schema {
                         Some(schema) => format!("{schema}.{name}"),
-                        None => name,
+                        None => name.clone(),
                     };
                     (tf!("{name} 的结构", "The structure of {name}"), None)
                 }
                 Reference::Sql { name, text } => (
                     tf!("{name}（{} 行）", "{name} ({} lines)", text.lines().count()),
-                    Some(text),
+                    Some(text.clone()),
                 ),
             };
             div()
-                .id(("agent-attached", index))
+                .id(SharedString::from(format!("agent-attached-{id}")))
                 .test_support()
                 .role(Role::Paragraph)
                 .aria_label(full.clone().unwrap_or_else(|| label.clone()))

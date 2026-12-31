@@ -55,14 +55,14 @@ impl Workspace {
             .collect()
     }
 
-    fn flush_session(&self, cx: &App) -> anyhow::Result<()> {
+    pub(super) fn flush_session(&self, cx: &App) -> anyhow::Result<()> {
         if self.perf_scroll_config.is_some() || self.query_tabs.is_empty() {
             return Ok(());
         }
         let revision = self.draft_revision.fetch_add(1, Ordering::Relaxed) + 1;
         settings::save_drafts_if_current(&self.sql_drafts(cx), revision, &self.draft_revision)?;
         if let Some(area) = self.dock_area.as_ref() {
-            let layout = serde_json::to_string(&self.persisted_layout(area.read(cx).dump(cx)))?;
+            let layout = self.encode_layout(area.read(cx), cx)?;
             let revision = self.dock_layout_revision.fetch_add(1, Ordering::Relaxed) + 1;
             settings::save_dock_layout_if_current(&layout, revision, &self.dock_layout_revision)?;
         }

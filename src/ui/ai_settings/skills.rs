@@ -10,8 +10,6 @@ use crate::{
 pub(super) struct Skills {
     found: Vec<Installed>,
     problem: Option<String>,
-    /// The list is folded, so that it does not push the log out of view.
-    is_shown: bool,
     /// The skill whose text is open.
     opened: Option<(String, Entity<EditorState>)>,
 }
@@ -28,16 +26,13 @@ impl AiPanel {
                 })
                 .await;
             let _ = this.update(cx, |s, cx| {
-                let is_shown = s.skills.is_shown;
                 s.skills = match found {
                     Ok(found) => Skills {
                         found,
-                        is_shown,
                         ..Skills::default()
                     },
                     Err(error) => Skills {
                         problem: Some(error_text(&error)),
-                        is_shown,
                         ..Skills::default()
                     },
                 };
@@ -93,26 +88,13 @@ impl AiPanel {
                 row()
                     .gap_2()
                     .child(
-                        check_chip(
-                            SharedString::from(format!("ai-skill-{name}")),
-                            name.clone(),
-                            on,
-                        )
-                        .test_support()
-                        .on_click(cx.listener(move |s, _, w, cx| {
-                            let (name, digest) = (toggled.clone(), digest.clone());
-                            let digest = (!on).then_some(digest);
-                            let found = s.skills.found.iter();
-                            let usable = found.filter(|one| one.skill.is_ok());
-                            let usable = usable.map(|one| one.name.clone()).collect();
-                            s.write(
-                                move || ai::set_skill(&name, digest.as_deref(), &usable),
-                                w,
-                                cx,
-                            );
-                        })),
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_medium()
+                            .child(name.clone()),
                     )
-                    .child(div().flex_1())
                     .child(
                         icon_btn(
                             SharedString::from(format!("ai-skill-view-{name}")),
@@ -120,6 +102,22 @@ impl AiPanel {
                             tf!("查看技能“{name}”", "View the skill “{name}”"),
                         )
                         .on_click(cx.listener(move |s, _, w, cx| s.view_skill(&viewed, w, cx))),
+                    )
+                    .child(
+                        preferences::setting_switch(format!("ai-skill-{name}"), name.clone(), on)
+                            .disabled(self.writing)
+                            .on_change(cx.listener(move |s, &enabled: &bool, w, cx| {
+                                let (name, digest) = (toggled.clone(), digest.clone());
+                                let digest = enabled.then_some(digest);
+                                let found = s.skills.found.iter();
+                                let usable = found.filter(|one| one.skill.is_ok());
+                                let usable = usable.map(|one| one.name.clone()).collect();
+                                s.write(
+                                    move || ai::set_skill(&name, digest.as_deref(), &usable),
+                                    w,
+                                    cx,
+                                );
+                            })),
                     ),
             )
             .child(
@@ -145,44 +143,15 @@ impl AiPanel {
     }
 
     pub(super) fn skill_list(&self, cx: &Context<Self>) -> Div {
-        let is_shown = self.skills.is_shown;
-        let is_on = |one: &&Installed| {
-            let skill = one.skill.as_ref().ok();
-            skill.is_some_and(|skill| self.saved.skills().get(&one.name) == Some(&skill.digest))
-        };
-        let on = self.skills.found.iter().filter(is_on).count();
-        let (icon, label) = if is_shown {
-            (I::ChevronUp, tr("收起技能").to_owned())
-        } else {
-            let label = tf!(
-                "显示技能（共 {} 项，已启用 {on} 项）",
-                "Show skills ({} found, {on} on)",
-                self.skills.found.len()
-            );
-            (I::ChevronDown, label)
-        };
-        let switch = tool("ai-skills-show", icon, label).on_click(cx.listener(|s, _, _, cx| {
-            s.skills.is_shown = !s.skills.is_shown;
-            cx.notify();
-        }));
         let list = column()
-            .gap_1()
+            .gap_2()
             .child(
-                row()
-                    .gap_2()
-                    .child(div().font_medium().child(tr("Agent 技能")))
-                    .child(switch)
-                    .when(is_shown, |head| {
-                        head.child(
-                            tool("ai-skills-reload", I::RefreshCw, tr("重新读取技能"))
-                                .on_click(cx.listener(|s, _, _, cx| s.load_skills(cx))),
-                        )
-                    }),
+                tool_row().child(
+                    tool("ai-skills-reload", I::RefreshCw, tr("重新读取技能"))
+                        .on_click(cx.listener(|s, _, _, cx| s.load_skills(cx))),
+                ),
             )
             .children(self.skills.problem.clone().map(problem));
-        if !is_shown {
-            return list;
-        }
         let lines = self.skills.found.iter().map(|one| self.skill_line(one, cx));
         list.child(
             div()

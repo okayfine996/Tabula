@@ -19,6 +19,8 @@
 mod claude;
 mod codex;
 pub mod managed;
+mod options;
+pub use options::{Catalog, OptionValue, Selection, catalog};
 mod policy;
 mod process;
 mod tools;
@@ -38,16 +40,17 @@ use agent_client_protocol::{
         ConnectionTo,
         schema::{
             CancelNotification, ContentBlock, ImageContent, InitializeRequest, InitializeResponse,
-            McpServer, McpServerAcp, MessageMcpRequest, NewSessionRequest, PromptRequest,
+            McpServer, McpServerAcp, MessageMcpRequest, Meta, NewSessionRequest, PromptRequest,
             PromptResponse, RequestPermissionOutcome, RequestPermissionRequest,
-            RequestPermissionResponse, SessionNotification, SessionUpdate, SetSessionModeRequest,
-            StopReason, SystemPrompt, TextContent,
+            RequestPermissionResponse, SessionNotification, SessionOptionsRequest, SessionUpdate,
+            SetSessionModeRequest, StopReason, SystemPrompt, TextContent,
         },
     },
 };
 use anyhow::{Result, anyhow, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use thiserror::Error;
 use tokio::{
     sync::{mpsc, oneshot},
@@ -214,6 +217,7 @@ impl Kind {
         self,
         adapter: &Adapter,
         folder: &Path,
+        preview: Option<&Selection>,
     ) -> Result<Vec<(&'static str, OsString)>> {
         match self {
             // On Linux, it would leave a folder for every question behind.
@@ -222,21 +226,32 @@ impl Kind {
                 variables.push(("XDG_CACHE_HOME", folder.join("cache").into()));
                 Ok(variables)
             }
-            Self::Codex => codex::prepare(adapter, folder).await,
+            Self::Codex => codex::prepare(adapter, folder, preview).await,
         }
     }
 
+    /// Restrict the adapter even for a preview with no session, tools or prompt.
+    fn session_meta(self, system: &str, tools: &[Tool]) -> Result<Meta> {
+        let value = match self {
+            Self::Claude => claude::session(system, tools),
+            Self::Codex => codex::session(),
+        };
+        let Value::Object(meta) = value else {
+            bail!("missing session restrictions for {}", self.vendor());
+        };
+        Ok(meta)
+    }
+
     /// A session in which the agent only has our tools.
-    fn session(self, folder: &Path, system: &str, tools: &[Tool]) -> NewSessionRequest {
+    fn session(self, folder: &Path, system: &str, meta: Meta) -> NewSessionRequest {
         let request = NewSessionRequest::new(folder)
+            .meta(meta)
             .mcp_servers(vec![McpServer::Acp(McpServerAcp::new(SERVER, SERVER))]);
         match self {
-            Self::Claude => request.meta(claude::session(system, tools).as_object().cloned()),
+            Self::Claude => request,
             Self::Codex => {
                 let text = vec![ContentBlock::Text(TextContent::new(system))];
-                request
-                    .system_prompt(SystemPrompt::new(text))
-                    .meta(codex::session().as_object().cloned())
+                request.system_prompt(SystemPrompt::new(text))
             }
         }
     }
@@ -270,6 +285,7 @@ pub struct Adapter {
     pub program: PathBuf,
     /// What the program runs, if Tabula has installed it. Then the program is Node.js.
     bundle: Option<Bundle>,
+    selection: Selection,
 }
 
 impl Adapter {
@@ -279,7 +295,14 @@ impl Adapter {
             kind,
             program,
             bundle: None,
+            selection: Selection::default(),
         }
+    }
+
+    /// Use this explicit choice only for the session started by this handle.
+    pub fn with_selection(mut self, selection: Selection) -> Self {
+        self.selection = selection;
+        self
     }
 }
 
@@ -346,7 +369,7 @@ pub async fn check(adapter: &Adapter) -> Result<()> {
     let nothing = Job {
         kind: adapter.kind,
         system: String::new(),
-        prompt: Vec::new(),
+        request: Request::Check,
         tools: Vec::new(),
     };
     talk(adapter, nothing, events, &CancellationToken::new(), None)
@@ -394,12 +417,17 @@ pub fn has_login(kind: Kind) -> bool {
     }
 }
 
+enum Request {
+    Check,
+    Catalog(oneshot::Sender<Catalog>),
+    Prompt(Vec<ContentBlock>),
+}
+
 /// What the agent has to do.
 struct Job {
     kind: Kind,
     system: String,
-    /// Without one, only the version is checked.
-    prompt: Vec<ContentBlock>,
+    request: Request,
     tools: Vec<Tool>,
 }
 
@@ -438,7 +466,7 @@ fn job(kind: Kind, outbound: &Outbound) -> Result<Job> {
     Ok(Job {
         kind,
         system: outbound.system().to_owned(),
-        prompt: pictures.chain([text]).collect(),
+        request: Request::Prompt(pictures.chain([text]).collect()),
         tools: outbound.tools().to_vec(),
     })
 }
@@ -452,7 +480,8 @@ async fn talk(
 ) -> Result<Ended> {
     let start = async {
         job.kind.check_policy().await?;
-        Running::start(adapter).await
+        let preview = matches!(job.request, Request::Catalog(_)).then_some(&adapter.selection);
+        Running::start(adapter, preview).await
     };
     let mut running = tokio::select! {
         biased;
@@ -515,7 +544,9 @@ async fn talk(
         )
         .connect_with(
             ByteStreams::new(input.compat_write(), output.compat()),
-            async |cx: ConnectionTo<Agent>| session(cx, &job, &place, &meter, stop).await,
+            async |cx: ConnectionTo<Agent>| {
+                session(cx, job, &adapter.selection, &place, &meter, stop).await
+            },
         );
     // An adapter that does not read any more would keep the connection open.
     let overdue = async {
@@ -547,7 +578,8 @@ struct Place {
 /// One session with one question. The outer error is one of the protocol.
 async fn session(
     cx: ConnectionTo<Agent>,
-    job: &Job,
+    job: Job,
+    selection: &Selection,
     place: &Place,
     meter: &Meter,
     stop: &CancellationToken,
@@ -561,21 +593,59 @@ async fn session(
         if let Err(error) = check_version(job.kind, &started) {
             return Ok(Err(error));
         }
-        if job.prompt.is_empty() {
+        if matches!(job.request, Request::Check) {
             return Ok(Ok(None));
         }
-        let request = job.kind.session(&place.work, &job.system, &job.tools);
-        let session = cx.send_request(request).block_task().await?;
-        if let Some(mode) = job.kind.mode() {
-            let request = SetSessionModeRequest::new(session.session_id.clone(), mode);
-            cx.send_request(request).block_task().await?;
+        let querying = matches!(job.request, Request::Catalog(_));
+        let supported = started
+            .agent_capabilities
+            .session_capabilities
+            .options
+            .is_some();
+        if !supported && (querying || !selection.is_empty()) {
+            return Ok(Err(anyhow!(tr("此外部 Agent 不支持选择模型或思考强度"))));
         }
+        // Codex reads model overrides from the private preview folder. Claude needs
+        // a restricted session to compute the effort levels for a different model.
+        let preview = querying && (job.kind == Kind::Codex || selection.is_empty());
+        let meta = match job.kind.session_meta(&job.system, &job.tools) {
+            Ok(meta) => meta,
+            Err(error) => return Ok(Err(error)),
+        };
+        let (id, config) = if preview {
+            let options = SessionOptionsRequest::new(&place.work).meta(meta);
+            let response = cx.send_request(options).block_task().await?;
+            (None, response.config_options)
+        } else {
+            let request = job
+                .kind
+                .session(&place.work, &job.system, meta)
+                .config_options(selection.initial(job.kind));
+            let session = cx.send_request(request).block_task().await?;
+            if let Some(mode) = job.kind.mode() {
+                let request = SetSessionModeRequest::new(session.session_id.clone(), mode);
+                cx.send_request(request).block_task().await?;
+            }
+            (Some(session.session_id), session.config_options)
+        };
         if let Err(error) = job.kind.check_late_policy(&place.folder).await {
             return Ok(Err(error));
         }
-        Ok::<_, ProtocolError>(Ok(Some(session.session_id)))
+        let catalog = Catalog::read(job.kind, config.as_deref().unwrap_or_default());
+        if let Err(error) = selection.check(&catalog) {
+            return Ok(Err(error));
+        }
+        let prompt = match job.request {
+            Request::Check => None,
+            Request::Catalog(reply) => {
+                let _ = reply.send(catalog);
+                None
+            }
+            Request::Prompt(content) => id.map(|id| (id, content)),
+        };
+        Ok::<_, ProtocolError>(Ok(prompt))
     };
-    let id = tokio::select! {
+    let (id, content) = tokio::select! {
         biased;
         () = stop.cancelled() => return Ok(Ok(Ended::from(Finish::Stopped))),
         started = timeout(START_WAIT, start) => match started {
@@ -587,7 +657,7 @@ async fn session(
             },
         },
     };
-    let prompt = PromptRequest::new(id.clone(), job.prompt.clone());
+    let prompt = PromptRequest::new(id.clone(), content);
     let answer = cx.send_request(prompt).block_task();
     tokio::pin!(answer);
     meter.sign_of_life();
@@ -652,6 +722,8 @@ mod tests {
     use anyhow::Context;
 
     use super::{process::inherited, *};
+    #[cfg(unix)]
+    use crate::ai::testing::model_adapter;
 
     #[test]
     fn test_should_only_pass_known_variables_on() {
@@ -682,6 +754,55 @@ mod tests {
         let mode = std::fs::Permissions::from_mode(0o755);
         tokio::fs::set_permissions(&program, mode).await?;
         Adapter::find(Kind::Claude, Some(&program)).context("not found")
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_should_discover_models_without_a_prompt_and_require_the_requested_one()
+    -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let program = model_adapter(folder.path()).await?;
+        let adapter = Adapter::find(Kind::Claude, Some(&program)).context("not found")?;
+        let stop = CancellationToken::new();
+        let found = catalog(&adapter, &stop).await?;
+        assert_eq!(found.models.current().context("default model")?.id(), "a");
+        let mut selection = Selection {
+            model: found.models.current().cloned(),
+            effort: None,
+        };
+        let confirmed = adapter.clone().with_selection(selection.clone());
+        let options = catalog(&confirmed, &stop).await?;
+        assert_eq!(options.models.current(), found.models.current());
+        selection.model = found.models.choices.last().cloned();
+        let rejected = adapter.with_selection(selection);
+        let error = catalog(&rejected, &stop)
+            .await
+            .err()
+            .context("accepted a different model")?;
+        assert!(
+            error.to_string().contains(tr(
+                "外部 Agent 未接受所选模型或思考强度，请刷新模型列表后重选"
+            )),
+            "{error}"
+        );
+        let (events, _received) = mpsc::unbounded_channel();
+        let job = Job {
+            kind: Kind::Claude,
+            system: String::new(),
+            request: Request::Prompt(vec![ContentBlock::Text(TextContent::new(
+                "private question",
+            ))]),
+            tools: Vec::new(),
+        };
+        let error = talk(&rejected, job, events, &stop, None)
+            .await
+            .err()
+            .context("sent a prompt")?;
+        assert!(error.to_string().contains(tr(
+            "外部 Agent 未接受所选模型或思考强度，请刷新模型列表后重选"
+        )));
+        assert!(!program.with_extension("prompt").exists());
+        Ok(())
     }
 
     #[cfg(unix)]

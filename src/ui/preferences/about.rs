@@ -1,7 +1,6 @@
 //! The version, the update check, and what a user needs to report a problem.
 use gpui_kit::component::{
     WindowExt as _,
-    checkbox::Checkbox,
     link::Link,
     notification::{Notification, NotificationType},
 };
@@ -13,9 +12,6 @@ use crate::{
     diagnostics,
     update::{self, Finding, REPOSITORY},
 };
-
-/// The position of the page in the settings.
-pub(in crate::ui) const PAGE: usize = 6;
 
 const LICENSE_FILES: [(&str, &str); 2] = [
     ("MIT", "blob/master/LICENSE-MIT"),
@@ -126,7 +122,7 @@ impl Workspace {
                         .small()
                         .label(tr("查看详情"))
                         .on_click(move |_, w, cx| {
-                            owner.update(cx, |s, cx| s.preferences(PAGE, w, cx));
+                            owner.update(cx, |s, cx| s.preferences(Page::About, w, cx));
                         })
                 }),
             cx,
@@ -177,7 +173,7 @@ impl Workspace {
     }
 
     pub(in crate::ui) fn check_for_updates(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        self.preferences(PAGE, w, cx);
+        self.preferences(Page::About, w, cx);
         if self.about.checking {
             return;
         }
@@ -307,23 +303,28 @@ impl Workspace {
         let finding = self.about.finding.as_ref();
         column()
             .gap_2()
-            .child(div().font_medium().child(tr("版本更新")))
             .child(
-                tool_row()
+                row()
+                    .justify_between()
+                    .child(section_heading(tr("版本更新")))
                     .child(
                         tool("check-updates", I::RefreshCw, tr("检查更新"))
                             .loading(self.about.checking)
                             .disabled(self.about.checking)
                             .on_click(cx.listener(|s, _, w, cx| s.check_for_updates(w, cx))),
-                    )
-                    .child(
-                        Checkbox::new("auto-check-updates")
-                            .label(tr("启动时检查"))
-                            .checked(self.settings_snapshot.check_updates)
-                            .on_click(cx.listener(|s, on: &bool, _, cx| {
-                                s.set_check_updates(*on, cx);
-                            })),
                     ),
+            )
+            .child(
+                row().justify_between().child(tr("启动时检查")).child(
+                    setting_switch(
+                        "auto-check-updates",
+                        tr("启动时检查"),
+                        self.settings_snapshot.check_updates,
+                    )
+                    .on_change(cx.listener(|s, on: &bool, _, cx| {
+                        s.set_check_updates(*on, cx);
+                    })),
+                ),
             )
             .when(self.about.checking, |section| {
                 section.child(description(tr("正在检查更新…")))
@@ -351,7 +352,7 @@ impl Workspace {
     fn help_section(&self, cx: &mut Context<Self>) -> Div {
         column()
             .gap_2()
-            .child(div().font_medium().child(tr("帮助与反馈")))
+            .child(section_heading(tr("帮助与反馈")))
             .child(
                 row()
                     .gap_4()
@@ -389,24 +390,21 @@ impl Workspace {
 }
 
 fn license_section() -> Div {
-    column()
-        .gap_2()
-        .child(div().font_medium().child(tr("许可")))
-        .child(
-            row()
-                .gap_4()
-                .text_size(px(13.))
-                .children(LICENSE_FILES.map(|(name, file)| {
-                    Link::new(name)
-                        .href(format!("{REPOSITORY}/{file}"))
-                        .child(name)
-                }))
-                .child(
-                    Link::new("third-party")
-                        .href(format!("{REPOSITORY}/releases"))
-                        .child(tr("第三方组件许可")),
-                ),
-        )
+    column().gap_2().child(section_heading(tr("许可"))).child(
+        row()
+            .gap_4()
+            .text_size(px(13.))
+            .children(LICENSE_FILES.map(|(name, file)| {
+                Link::new(name)
+                    .href(format!("{REPOSITORY}/{file}"))
+                    .child(name)
+            }))
+            .child(
+                Link::new("third-party")
+                    .href(format!("{REPOSITORY}/releases"))
+                    .child(tr("第三方组件许可")),
+            ),
+    )
 }
 
 fn description(text: impl Into<SharedString>) -> Div {

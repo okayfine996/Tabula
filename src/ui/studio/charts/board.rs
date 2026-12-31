@@ -95,7 +95,6 @@ impl Studio {
                 s.charts.board = Some(board);
                 s.charts.adding = false;
                 s.page = Page::Dashboard;
-                s.reveal_in_navigation();
             },
             cx,
         )
@@ -408,7 +407,11 @@ impl Studio {
         let busy = self.busy.is_some();
         let selected = c.deleting == Some(i);
         let key = g.identity;
-        let picking = g.live() && !busy && !c.editing_controls() && c.deleting.is_none();
+        let picking = self.scope.connected
+            && g.live()
+            && !busy
+            && !c.editing_controls()
+            && c.deleting.is_none();
         let top = row()
             .gap_1()
             .w_full()
@@ -539,7 +542,7 @@ impl Studio {
                 .py_1()
                 .child(caption(g.annotation()).truncate())
                 .child(div().flex_1())
-                .when(g.live(), |row| {
+                .when(self.scope.connected && g.live(), |row| {
                     row.child(
                         tool("chart-use", I::ChartColumn, tr("用作模板"))
                             .disabled(busy)
@@ -574,7 +577,6 @@ impl Studio {
         };
         self.charts.leave_dashboard();
         self.page = Page::Charts;
-        self.reveal_in_navigation();
         let c = &mut self.charts;
         c.picker = picker;
         c.query = None;
@@ -616,7 +618,7 @@ impl Studio {
         let c = &self.charts;
         let busy = self.busy.is_some();
         let add = tool("new-chart", I::Plus, tr("添加图表"))
-            .disabled(busy)
+            .disabled(busy || !self.scope.connected)
             .on_click(cx.listener(|s, _, w, cx| s.change_page(Page::Charts, w, cx)));
         let reload = icon_btn("reload-board", I::FolderOpen, tr("重新载入本地看板"))
             .disabled(busy)
@@ -639,7 +641,7 @@ impl Studio {
                         .gap_2()
                         .child(
                             action_btn("new-chart", I::Plus, tr("添加图表"))
-                                .disabled(busy)
+                                .disabled(busy || !self.scope.connected)
                                 .on_click(
                                     cx.listener(|s, _, w, cx| s.change_page(Page::Charts, w, cx)),
                                 ),
@@ -698,13 +700,13 @@ impl Studio {
             .when(!c.presenting, |r| {
                 r.child(if compact {
                     icon_btn("new-chart", I::Plus, tr("添加图表"))
-                        .disabled(busy)
+                        .disabled(busy || !self.scope.connected)
                         .on_click(cx.listener(|s, _, w, cx| s.change_page(Page::Charts, w, cx)))
                 } else {
                     add
                 })
             })
-            .when(live > 0, |r| {
+            .when(self.scope.connected && live > 0, |r| {
                 r.child(
                     switched(
                         compact_tool("board-filter", I::ListFilter, tr("筛选"), tight),
@@ -725,7 +727,7 @@ impl Studio {
                 )
             })
             .child(div().flex_1())
-            .when(live > 0, |r| {
+            .when(self.scope.connected && live > 0, |r| {
                 r.child(choice(
                     "board-every",
                     112.,
@@ -787,10 +789,10 @@ impl Studio {
         if self.message.is_some() || self.error.is_some() {
             space -= 34.;
         }
-        if !page.filters.is_empty() || c.controls.preview.is_some() {
+        if self.scope.connected && (!page.filters.is_empty() || c.controls.preview.is_some()) {
             space -= 42.;
         }
-        if !page.slicers.is_empty() {
+        if self.scope.connected && !page.slicers.is_empty() {
             space -= 14. + page.slicers.len() as f32 * if narrow { 65. } else { 37. };
         }
         if !page.note.is_empty() && c.zoom.is_none() {
@@ -803,7 +805,7 @@ impl Studio {
         if !page.note.is_empty() && c.zoom.is_none() {
             content = content.child(note::render(&page.note));
         }
-        if !page.slicers.is_empty() {
+        if self.scope.connected && !page.slicers.is_empty() {
             content = content.child(self.slicers(page, compact, cx));
         }
         if let Some((i, graph)) = c.zoom.and_then(|i| page.charts.get(i).map(|g| (i, g))) {
@@ -835,7 +837,9 @@ impl Studio {
             }
         }
         root.child(head)
-            .child(self.filter_controls(page, compact, cx))
+            .when(self.scope.connected, |col| {
+                col.child(self.filter_controls(page, compact, cx))
+            })
             .child(scroll_body(content))
             .when(!c.presenting, |r| {
                 r.child(

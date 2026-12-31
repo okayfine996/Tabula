@@ -105,6 +105,7 @@ impl Studio {
         let selection = editor.selected_range();
         let cursor = editor.cursor();
         let db = self.source();
+        let connected = self.scope.connected;
         self.run(
             tr("正在读取查询和字段"),
             move |cancel| async move {
@@ -129,7 +130,7 @@ impl Studio {
                     .unwrap_or_default();
                 let (expanded, qualified) = async {
                     let mut schemas = BTreeMap::new();
-                    if query.tables.len() <= 64 {
+                    if connected && query.tables.len() <= 64 {
                         for (index, table) in query.tables.iter().enumerate() {
                             dbtools::check_cancel(&cancel)?;
                             if let Ok(name) = table.source(&db.kind, &db.namespace)
@@ -160,7 +161,10 @@ impl Studio {
             },
             |s, (prepared, alias), _| {
                 s.refactor.alias = alias;
-                s.refactor.mode = if prepared.expanded.is_ok() || prepared.alias_indices.is_empty()
+                s.refactor.mode = if !s.scope.connected && prepared.alias_indices.is_empty() {
+                    Mode::ExtractCte
+                } else if s.scope.connected
+                    && (prepared.expanded.is_ok() || prepared.alias_indices.is_empty())
                 {
                     Mode::Expand
                 } else {
@@ -224,7 +228,7 @@ impl Studio {
             return root.child(
                 footer()
                     .child(footer_note(tr("重构只修改编辑器文本")))
-                    .when(self.active.config.is_demo, |r| {
+                    .when(self.scope.connected && self.active.config.is_demo, |r| {
                         r.child(
                             tool("refactor-sample", I::FileCode, tr("打开示例查询"))
                                 .disabled(self.busy.is_some())
@@ -257,6 +261,9 @@ impl Studio {
         .into_iter()
         .enumerate()
         {
+            if !self.scope.connected && matches!(mode, Mode::Expand | Mode::Qualify) {
+                continue;
+            }
             bar = bar.child(
                 choice_chip(("refactor-mode", i), self.refactor.mode == mode)
                     .child(label)

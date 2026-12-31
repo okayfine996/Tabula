@@ -1,6 +1,17 @@
 # 文档索引
 
+## 使用指南
+
+- [中文使用指南](user-guide.zh-CN.md) · [工作区与快捷键](user-guide.zh-CN.md#工作区) · [设置](user-guide.zh-CN.md#设置)
+- [English user guide](user-guide.md) · [Workspace and shortcuts](user-guide.md#workspace) · [Settings](user-guide.md#settings)
+
 ## Research
+
+- [Zed 1.33 的设置窗口与 AI 子页](research/study-zed-settings.md) 追踪统一导航、搜索定位、模型配置与返回焦点。
+- [Zed 的商业变现与 Tabula 商业化方案](research/study-zed-commercialization-and-tabula-plan.md)：分析 Zed 的免费、个人 AI 与企业治理收费，并给出 Tabula 分阶段的个人和团队商业化建议。
+- [Zed 1.33 的工作区](research/study-zed-workspace.md) 研究标题栏、文档导航、分栏、面板和状态栏的分工。
+- [Zed 1.33 的 Agent 面板与配置](research/study-zed-agent.md) 梳理对话、上下文、模型选择、外部 Agent、生成进度和授权。
+- [Navicat Premium 17 for Mac 的工具入口](research/survey-navicat-mac-tools.md) 比较主工具栏、对象操作和任务选库流程。
 
 - [DBX 的多数据库支持与 AI 功能](research/study-dbx-database-and-ai.md)：DBX 如何用协议复用、独立驱动进程和 JDBC 覆盖 113 个连接入口，以及它的 AI 循环、工具、写操作控制和功能清单。
 - [Redis 和 MongoDB 的哪些命令只读取](research/spike-nosql-reading.md)：实测命令的副作用、耗时和服务器端脚本，得出允许列表和上限。

@@ -1,28 +1,33 @@
-use std::{cell::RefCell, collections::BTreeMap, rc::Rc, sync::Arc};
+use std::{cell::RefCell, collections::BTreeMap, ops::Range as Bytes, rc::Rc, sync::Arc};
 
 use anyhow::Result;
 use gpui_kit::{
     App, Task, Window,
-    component::input::{CompletionProvider, DefinitionProvider, EditorState, HoverProvider, Rope},
+    component::input::{CompletionProvider, EditorState, Rope, RopeExt as _},
 };
 use lsp_types::{
     CompletionContext, CompletionItem, CompletionItemKind, CompletionResponse, CompletionTextEdit,
-    Position, Range, TextEdit,
+    Range, TextEdit,
 };
 use parking_lot::Mutex;
 
-use crate::{
-    config::connection::DatabaseKind,
-    db::{
-        schema::{TableColumn, TableSchema},
-        sql_tools::insight,
-    },
-    i18n::{tf, tr},
-};
+use crate::{config::connection::DatabaseKind, db::schema::TableSchema};
+
+mod navigation;
+pub(crate) use navigation::{Navigation, Source, Target};
+
+/// GPUI's in-process providers use rope character columns even for LSP
+/// types. Use its own conversion in both directions, including non-BMP text.
+pub(crate) fn editor_range(rope: &Rope, bytes: Bytes<usize>) -> Range {
+    Range::new(
+        rope.offset_to_position(bytes.start),
+        rope.offset_to_position(bytes.end),
+    )
+}
 
 pub struct SqlCompletionProvider {
     tables: Arc<Mutex<Vec<String>>>,
-    schemas: RefCell<BTreeMap<String, Vec<TableColumn>>>,
+    schemas: RefCell<BTreeMap<String, Rc<TableSchema>>>,
     kind: RefCell<DatabaseKind>,
 }
 
@@ -40,15 +45,21 @@ impl SqlCompletionProvider {
     }
 
     pub fn cache_schema(&self, table: &TableSchema) {
+        // The inspector needs keys and indexes, not a copy of a potentially
+        // very large CREATE statement.
+        let schema = TableSchema {
+            name: table.name.clone(),
+            columns: table.columns.clone(),
+            indexes: table.indexes.clone(),
+            foreign_keys: table.foreign_keys.clone(),
+            ddl: String::new(),
+        };
         self.schemas
             .borrow_mut()
-            .insert(table.name.clone(), table.columns.clone());
+            .insert(table.name.clone(), Rc::new(schema));
     }
     pub fn attach(self: &Rc<Self>, state: &mut EditorState) {
-        let lsp = state.lsp_mut();
-        lsp.completion_provider = Some(self.clone());
-        lsp.hover_provider = Some(self.clone());
-        lsp.definition_provider = Some(self.clone());
+        state.lsp_mut().completion_provider = Some(self.clone());
     }
     pub fn uncached(&self, sql: &str) -> Vec<String> {
         let refs = table_references(&sql_tokens(sql));
@@ -56,12 +67,12 @@ impl SqlCompletionProvider {
         let cached = self.schemas.borrow();
         let mut out = vec![];
         for (_, name) in refs {
-            let short = name.rsplit('.').next().unwrap_or(&name);
-            let table = known
-                .iter()
-                .find(|t| **t == name)
-                .or_else(|| known.iter().find(|t| t.eq_ignore_ascii_case(short)));
-            if let Some(table) = table
+            // Without a parsed reference we cannot verify a namespace or
+            // the dialect's case folding. Only request exact local names.
+            if name.contains('.') {
+                continue;
+            }
+            if let Some(table) = known.iter().find(|t| **t == name)
                 && !cached.contains_key(table)
                 && !out.contains(table)
             {
@@ -168,7 +179,7 @@ impl CompletionProvider for SqlCompletionProvider {
                         .map(|(_, columns)| columns)
                 });
                 if let Some(columns) = columns {
-                    for column in columns {
+                    for column in &columns.columns {
                         choices.insert(column.name.clone(), CompletionItemKind::FIELD);
                         detail.insert(
                             column.name.clone(),
@@ -178,22 +189,7 @@ impl CompletionProvider for SqlCompletionProvider {
                 }
             }
         }
-        let before_completion_start = &text[..statement_start + start];
-        let line = before_completion_start
-            .bytes()
-            .filter(|byte| *byte == b'\n')
-            .count() as u32;
-        let line_start = before_completion_start
-            .rfind('\n')
-            .map_or(0, |index| index + 1);
-        let start_character = before_completion_start[line_start..].encode_utf16().count() as u32;
-        let end_line_start = text[..offset].rfind('\n').map_or(0, |index| index + 1);
-        let end_line = text[..offset].bytes().filter(|byte| *byte == b'\n').count() as u32;
-        let end_character = text[end_line_start..offset].encode_utf16().count() as u32;
-        let range = Range::new(
-            Position::new(line, start_character),
-            Position::new(end_line, end_character),
-        );
+        let range = editor_range(rope, statement_start.saturating_add(start)..offset);
         let mut ranked = choices
             .into_iter()
             .filter_map(|(label, kind)| {
@@ -659,112 +655,6 @@ const FUNCTIONS: &[&str] = &[
     "CURRENT_DATE",
     "CURRENT_TIMESTAMP",
 ];
-
-impl SqlCompletionProvider {
-    fn describe(&self, info: &insight::Symbol) -> String {
-        let schemas = self.schemas.borrow();
-        let schema = schemas.get(&info.table).or_else(|| {
-            schemas
-                .iter()
-                .find(|(t, _)| t.eq_ignore_ascii_case(&info.table))
-                .map(|(_, s)| s)
-        });
-        let field = info.column.as_ref().and_then(|name| {
-            schema.and_then(|c| c.iter().find(|v| v.name.eq_ignore_ascii_case(name)))
-        });
-        if let Some(c) = field {
-            let mut notes = vec![c.data_type.clone()];
-            if c.primary_key {
-                notes.push(tr("主键").into());
-            }
-            notes.push(
-                if c.nullable && !c.primary_key {
-                    tr("可空")
-                } else {
-                    tr("非空")
-                }
-                .into(),
-            );
-            if let Some(comment) = &c.comment {
-                notes.push(comment.chars().take(140).collect());
-            }
-            tf!(
-                "{}.{} · {} · {} 处引用",
-                "{}.{} · {} · {} references",
-                info.table,
-                c.name,
-                notes.join(" · "),
-                info.occurrences.len()
-            )
-        } else {
-            let title = match &info.column {
-                Some(field) => format!("{}.{}", info.table, field),
-                None => info.alias.as_ref().map_or_else(
-                    || info.table.clone(),
-                    |alias| tf!("{}  ·  别名 {alias}", "{}  ·  alias {alias}", info.table),
-                ),
-            };
-            let fields = schema
-                .map(|s| tf!("{} 个字段 · ", "Columns: {} · ", s.len()))
-                .unwrap_or_default();
-            tf!(
-                "{title} · {fields}出现 {} 次",
-                "{title} · {fields}{} occurrences",
-                info.occurrences.len()
-            )
-        }
-    }
-}
-impl HoverProvider for SqlCompletionProvider {
-    fn hover(
-        &self,
-        rope: &Rope,
-        offset: usize,
-        _window: &mut Window,
-        _cx: &mut App,
-    ) -> Task<Result<Option<lsp_types::Hover>>> {
-        if rope.len() > 64 * 1024 {
-            return Task::ready(Ok(None));
-        }
-        let text = rope.to_string();
-        let result =
-            insight::symbol(&text, offset, &self.kind.borrow()).map(|info| lsp_types::Hover {
-                contents: lsp_types::HoverContents::Markup(lsp_types::MarkupContent {
-                    kind: lsp_types::MarkupKind::PlainText,
-                    value: self.describe(&info),
-                }),
-                range: Some(insight::lsp_range(&text, info.origin)),
-            });
-        Task::ready(Ok(result))
-    }
-}
-
-impl DefinitionProvider for SqlCompletionProvider {
-    fn definitions(
-        &self,
-        rope: &Rope,
-        offset: usize,
-        _window: &mut Window,
-        _cx: &mut App,
-    ) -> Task<Result<Vec<lsp_types::LocationLink>>> {
-        if rope.len() > 64 * 1024 {
-            return Task::ready(Ok(vec![]));
-        }
-        let text = rope.to_string();
-        let result = insight::symbol(&text, offset, &self.kind.borrow())
-            .filter(|info| info.origin != info.definition)
-            .and_then(|info| {
-                let definition = insight::lsp_range(&text, info.definition);
-                Some(lsp_types::LocationLink {
-                    origin_selection_range: Some(insight::lsp_range(&text, info.origin)),
-                    target_uri: "tabula://editor/current".parse().ok()?,
-                    target_range: definition,
-                    target_selection_range: definition,
-                })
-            });
-        Task::ready(Ok(result.into_iter().collect()))
-    }
-}
 
 fn fuzzy_score(candidate: &str, query: &str) -> Option<i32> {
     if query.is_empty() {

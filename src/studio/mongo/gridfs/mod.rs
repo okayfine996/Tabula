@@ -1,6 +1,6 @@
 //! Version-specific GridFS browsing. Every operation keeps the bucket and
 //! BSON id together. Filenames are display data, never local paths or ids.
-use std::{future::IntoFuture, time::Duration};
+use std::{future::IntoFuture, str::FromStr, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Local};
@@ -45,7 +45,16 @@ pub(crate) struct Bucket(String);
 
 impl TryFrom<&str> for Bucket {
     type Error = anyhow::Error;
+
     fn try_from(name: &str) -> Result<Self> {
+        name.parse()
+    }
+}
+
+impl FromStr for Bucket {
+    type Err = anyhow::Error;
+
+    fn from_str(name: &str) -> Result<Self> {
         ensure!(
             (1..=120).contains(&name.len())
                 && name.trim() == name

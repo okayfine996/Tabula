@@ -1,5 +1,7 @@
 //! Dock activation, tab lifetimes and per-editor session state.
-use super::*;
+use gpui_kit::{base::Placement, component::dock::PaneRef};
+
+use super::{studio::host::dock, *};
 use crate::i18n::{tf, tr};
 
 /// How many closed queries can be opened again, enough for closing many tabs at once.
@@ -25,6 +27,9 @@ impl Workspace {
             self.clear_grid_inspector_selection();
         }
         self.active_tab_index = index;
+        if let Some(tab) = self.query_tabs.get(index).filter(|tab| !tab.is_welcome) {
+            self.visits.record(tab.state.entity_id());
+        }
         let (state, results, output, execution_plan, selected_result) = {
             let tab = &self.query_tabs[index];
             (
@@ -49,7 +54,6 @@ impl Workspace {
         } else if let Some(current) = self.query_tabs.get_mut(index) {
             current.selected_result = self.selected_result;
         }
-        self.draft_subscription = None;
     }
 
     pub(super) fn clear_grid_inspector_selection(&mut self) {
@@ -75,14 +79,29 @@ impl Workspace {
     ) -> Entity<SqlEditorDockPanel> {
         let source = cx.entity();
         let workspace = source.downgrade();
+        let is_query = grid_context.is_none() && structure_context.is_none() && title != "Welcome";
+        // An editor can change while another document has focus, for example
+        // when an edit is applied from the other side of a split.
+        let draft_changes = is_query.then(|| {
+            cx.subscribe(&editor, |s, input, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    s.draft_changed(input.entity_id(), cx);
+                }
+            })
+        });
         cx.new(|cx| {
             // Dock panels have their own render cache. Invalidate on changes from
             // asynchronous database work as well as local pointer events.
             cx.observe(&source, |_, _, cx| cx.notify()).detach();
+            let cursor_status = is_query
+                .then(|| cx.new(|cx| workbench::CursorStatus::new(workspace.clone(), &editor, cx)));
             SqlEditorDockPanel {
+                cursor_status,
                 panel_size: None,
                 alone_in_group: false,
+                visible_peer: None,
                 _group_changes: None,
+                _draft_changes: draft_changes,
                 script_path: None,
                 connection: None,
                 title,
@@ -144,6 +163,7 @@ impl Workspace {
             return;
         }
         context.session = GridTabSession {
+            awaiting_refresh: context.session.awaiting_refresh,
             page_size: self.page_size,
             loaded: self.grid_query,
             page_offset: self.page_offset,
@@ -167,6 +187,29 @@ impl Workspace {
         };
         if let Some(context) = &mut tab.structure_context {
             context.structure_tab = self.structure_tab;
+        }
+    }
+
+    fn activation_blocker(&self, tab: &QueryTab) -> Option<&'static str> {
+        let leaves_drafts = self.editing_cell.is_some()
+            || (self.has_grid_drafts()
+                && tab.object().is_some_and(|(source, table)| {
+                    self.selected_table.lock().as_deref() != Some(table)
+                        || self
+                            .session
+                            .active
+                            .as_ref()
+                            .is_none_or(|a| !source.matches(&a.config))
+                }));
+        if leaves_drafts {
+            Some(tr("请先处理当前表格的修改，再切换到其他表"))
+        } else if tab
+            .connection()
+            .is_some_and(|id| self.session.id() != Some(id))
+        {
+            self.switch_blocker()
+        } else {
+            None
         }
     }
 
@@ -214,24 +257,7 @@ impl Workspace {
             return;
         }
 
-        let leaves_drafts = self.editing_cell.is_some()
-            || (self.has_grid_drafts()
-                && tab.object().is_some_and(|(source, table)| {
-                    self.selected_table.lock().as_deref() != Some(table)
-                        || self
-                            .session
-                            .active
-                            .as_ref()
-                            .is_none_or(|a| !source.matches(&a.config))
-                }));
-        let blocker = if leaves_drafts {
-            Some(tr("请先处理当前表格的修改，再切换到其他表"))
-        } else if changes_connection {
-            self.switch_blocker()
-        } else {
-            None
-        };
-        if let Some(reason) = blocker {
+        if let Some(reason) = self.activation_blocker(tab) {
             *self.notice.lock() = reason.into();
             if let (Some(area), Some(current)) = (
                 self.dock_area.clone(),
@@ -246,6 +272,7 @@ impl Workspace {
             return;
         }
 
+        self.remember_location(cx);
         self.capture_active_grid_session(cx);
         self.capture_active_structure_tab();
         match &connection {
@@ -284,6 +311,7 @@ impl Workspace {
             window.focus(handle, cx);
         }
         if self.query_tabs[index].is_sql() {
+            self.analyze_editor(cx);
             window.focus(
                 self.query_tabs[index]
                     .state
@@ -366,9 +394,9 @@ impl Workspace {
             *self.schema.lock() = None;
         }
         self.grid_query = session.loaded && self.results.lock().get(self.selected_result).is_some();
-        if !self.grid_query {
+        if !self.grid_query && !session.awaiting_refresh {
             self.apply_filter(cx);
-        } else if self.schema.lock().is_none() {
+        } else if self.grid_query && self.schema.lock().is_none() {
             self.load_structure(cx);
         }
         cx.notify();
@@ -414,6 +442,87 @@ impl Workspace {
         self.render_structure_dock(width, window, cx)
     }
 
+    /// Open beside the current document before retiring the previous preview.
+    /// A refused switch, or following a link to an existing tab, leaves it intact.
+    pub(super) fn browse_table(
+        &mut self,
+        table: &str,
+        keep: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if keep
+            && self
+                .query_tabs
+                .get(self.active_tab_index)
+                .is_some_and(|tab| {
+                    tab.grid_context.as_ref().is_some_and(|grid| {
+                        grid.table == table
+                            && self
+                                .session
+                                .active
+                                .as_ref()
+                                .is_some_and(|a| grid.source.matches(&a.config))
+                    })
+                })
+        {
+            self.keep_current_table();
+            cx.notify();
+            return;
+        }
+        let previous = self.preview_in_group(cx);
+        let last = self.query_tabs.last().map(|tab| tab.state.entity_id());
+        self.open_sidebar_table(table, window, cx);
+        let last_active = self.active_tab_index.saturating_add(1) == self.query_tabs.len();
+        let Some(tab) = self.query_tabs.get_mut(self.active_tab_index) else {
+            return;
+        };
+        if tab
+            .grid_context
+            .as_ref()
+            .is_none_or(|grid| grid.table != table)
+            || self.input.as_ref() != Some(&tab.state)
+        {
+            return;
+        }
+        if keep {
+            tab.presentation.preview = false;
+        } else if Some(tab.state.entity_id()) != last && last_active {
+            tab.presentation.preview = true;
+            if let Some(index) = previous.and_then(|id| self.tab_index(id)) {
+                self.close_query_tab(index, window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn preview_in_group(&self, cx: &App) -> Option<EntityId> {
+        let tree = self
+            .dock_area
+            .as_ref()?
+            .read(cx)
+            .layout(DockPlacement::Center)?;
+        let active = self.query_tabs.get(self.active_tab_index)?;
+        let group = tree.find_panel_node(PanelId::from(active.panel.entity_id()))?;
+        self.query_tabs
+            .iter()
+            .find(|tab| {
+                tab.presentation.preview
+                    && tab.grid_context.is_some()
+                    && tree.find_panel_node(PanelId::from(tab.panel.entity_id())) == Some(group)
+                    && !self
+                        .open_sessions()
+                        .any(|session| session.running_editor == Some(tab.state.entity_id()))
+            })
+            .map(|tab| tab.state.entity_id())
+    }
+
+    pub(super) fn keep_current_table(&mut self) {
+        if let Some(tab) = self.query_tabs.get_mut(self.active_tab_index) {
+            tab.presentation.preview = false;
+        }
+    }
+
     pub(super) fn open_sidebar_table(
         &mut self,
         table: &str,
@@ -430,13 +539,13 @@ impl Workspace {
             cx.notify();
             return;
         }
+        let Some(active) = self.session.active.as_ref() else {
+            *self.notice.lock() = tr("查看表数据前请先连接数据库").into();
+            cx.notify();
+            return;
+        };
         let table = table.to_owned();
-        let kind = self
-            .session
-            .active
-            .as_ref()
-            .map(|active| active.config.kind.clone())
-            .unwrap_or_default();
+        let kind = active.dialect();
         let mut sql = kind.page_statement(&crate::db::PageQueryRequest {
             table: table.clone(),
             schema: None,
@@ -464,7 +573,6 @@ impl Workspace {
             return;
         };
         let is_view = self.session.object_views.lock().contains(table);
-        let kind = active.config.kind.clone();
         let context = self.new_grid_tab_context(&active.config, table.to_owned(), is_view);
         if let Some(index) = self.query_tabs.iter().position(|tab| {
             tab.grid_context.as_ref().is_some_and(|existing| {
@@ -486,7 +594,7 @@ impl Workspace {
         }
 
         let provider = self.session.completion_provider.clone();
-        let language = crate::sql_highlighting::language_for(&kind).to_owned();
+        let language = self.session.language();
         let state = cx.new(|cx| {
             let mut state = EditorState::new(window, cx)
                 .language(language)
@@ -506,31 +614,27 @@ impl Workspace {
         let results = Arc::new(Mutex::new(Vec::new()));
         let output = Arc::new(Mutex::new(String::new()));
         let execution_plan = Arc::new(Mutex::new(None));
-        self.query_tabs.push(QueryTab {
-            presentation: TabPresentation::new(cx),
-            edit_history: Default::default(),
-            title,
-            is_welcome: false,
-            connection: None,
-            grid_context: Some(context.clone()),
-            structure_context: None,
-            state,
-            panel: panel.clone(),
-            results,
-            output,
-            execution_plan,
-            selected_result: 0,
-            ai: Default::default(),
-        });
-        if let Some(area) = self.dock_area.clone() {
-            area.update(cx, |area, cx| {
-                area.add_panel_view(panel_handle(panel), DockPlacement::Center, None, window, cx);
-            });
-        }
-        self.persist_query_drafts(cx);
-        let index = self.query_tabs.len() - 1;
-        self.select_tab(index, window, cx);
-        cx.notify();
+        self.add_document(
+            QueryTab {
+                presentation: TabPresentation::new(cx),
+                edit_history: Default::default(),
+                title,
+                is_welcome: false,
+                connection: None,
+                grid_context: Some(context.clone()),
+                structure_context: None,
+                state,
+                panel,
+                results,
+                output,
+                execution_plan,
+                selected_result: 0,
+                ai: Default::default(),
+            },
+            None,
+            window,
+            cx,
+        );
     }
 
     pub(super) fn open_structure_tab(
@@ -584,13 +688,7 @@ impl Workspace {
             self.input = None;
         }
         let provider = self.session.completion_provider.clone();
-        let kind = self
-            .session
-            .active
-            .as_ref()
-            .map(|active| active.config.kind.clone())
-            .unwrap_or_default();
-        let language = crate::sql_highlighting::language_for(&kind).to_owned();
+        let language = self.session.language();
         let state = cx.new(|cx| {
             let mut state = EditorState::new(window, cx)
                 .language(language)
@@ -607,34 +705,60 @@ impl Workspace {
             Some(context.clone()),
             cx,
         );
-        self.query_tabs.push(QueryTab {
-            presentation: TabPresentation::new(cx),
-            edit_history: Default::default(),
-            title,
-            is_welcome: false,
-            connection: None,
-            grid_context: None,
-            structure_context: Some(context),
-            state,
-            panel: panel.clone(),
-            results: Arc::new(Mutex::new(Vec::new())),
-            output: Arc::new(Mutex::new(String::new())),
-            execution_plan: Arc::new(Mutex::new(None)),
-            selected_result: 0,
-            ai: Default::default(),
-        });
-        if let Some(area) = self.dock_area.clone() {
-            area.update(cx, |area, cx| {
-                area.add_panel_view(panel_handle(panel), DockPlacement::Center, None, window, cx);
-            });
+        self.add_document(
+            QueryTab {
+                presentation: TabPresentation::new(cx),
+                edit_history: Default::default(),
+                title,
+                is_welcome: false,
+                connection: None,
+                grid_context: None,
+                structure_context: Some(context),
+                state,
+                panel,
+                results: Arc::new(Mutex::new(Vec::new())),
+                output: Arc::new(Mutex::new(String::new())),
+                execution_plan: Arc::new(Mutex::new(None)),
+                selected_result: 0,
+                ai: Default::default(),
+            },
+            None,
+            window,
+            cx,
+        );
+    }
+
+    /// Keep tables, structure views and queries in the group that opened them.
+    fn add_document(
+        &mut self,
+        tab: QueryTab,
+        placement: Option<Placement>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let position = placement.map_or(dock::Position::Tab, dock::Position::Split);
+        if let Err(error) = dock::place(self, &tab.panel, position, w, cx) {
+            *self.notice.lock() = error_text(&error);
+            cx.notify();
+            return;
         }
-        let index = self.query_tabs.len() - 1;
-        self.select_tab(index, window, cx);
+        let index = self.query_tabs.len();
+        self.query_tabs.push(tab);
+        self.select_tab(index, w, cx);
         self.persist_query_drafts(cx);
         cx.notify();
     }
 
     pub(super) fn new_query_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.new_query_in(None, window, cx);
+    }
+
+    pub(super) fn new_query_in(
+        &mut self,
+        placement: Option<Placement>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.editing_cell.is_some() {
             *self.notice.lock() = tr("请先完成单元格编辑").into();
             cx.notify();
@@ -670,36 +794,27 @@ impl Workspace {
         let results = Arc::new(Mutex::new(Vec::new()));
         let output = Arc::new(Mutex::new(String::new()));
         let execution_plan = Arc::new(Mutex::new(None));
-        self.query_tabs.push(QueryTab {
-            presentation: TabPresentation::new(cx),
-            edit_history: Default::default(),
-            title,
-            is_welcome: false,
-            connection: connection.clone(),
-            grid_context: None,
-            structure_context: None,
-            state: state.clone(),
-            panel: panel.clone(),
-            results: results.clone(),
-            output: output.clone(),
-            execution_plan: execution_plan.clone(),
-            selected_result: 0,
-            ai: Default::default(),
-        });
-        if let Some(dock_area) = self.dock_area.clone() {
-            dock_area.update(cx, |area, cx| {
-                area.add_panel_view(
-                    panel_handle(panel),
-                    gpui_kit::component::dock::DockPlacement::Center,
-                    None,
-                    window,
-                    cx,
-                );
-            });
-        }
-        self.persist_query_drafts(cx);
-        let index = self.query_tabs.len() - 1;
-        self.select_tab(index, window, cx);
+        self.add_document(
+            QueryTab {
+                presentation: TabPresentation::new(cx),
+                edit_history: Default::default(),
+                title,
+                is_welcome: false,
+                connection: connection.clone(),
+                grid_context: None,
+                structure_context: None,
+                state: state.clone(),
+                panel,
+                results: results.clone(),
+                output: output.clone(),
+                execution_plan: execution_plan.clone(),
+                selected_result: 0,
+                ai: Default::default(),
+            },
+            placement,
+            window,
+            cx,
+        );
         self.palette_open = false;
         self.danger_pending = false;
         self.pending_sql = None;
@@ -774,13 +889,46 @@ impl Workspace {
             .position(|tab| tab.state.entity_id() == id)
     }
 
+    /// Follow the dock's own selection after a close. Creation order is unrelated
+    /// to display order after a split or drag. Simulate the edit on the layout
+    /// alone so a blocked connection switch can still leave the editor in place.
+    fn next_document(&self, closing: &QueryTab, cx: &App) -> Option<&QueryTab> {
+        let mut tree = self
+            .dock_area
+            .as_ref()?
+            .read(cx)
+            .layout(DockPlacement::Center)?
+            .clone();
+        let panel = PanelId::from(closing.panel.entity_id());
+        let group = tree.find_panel_node(panel)?;
+        let groups = tree.node_ids();
+        let origin = groups.iter().position(|id| *id == group)?;
+        let _ = tree.remove_panel(panel);
+        let (earlier, current_and_later) = groups.split_at(origin);
+        current_and_later
+            .iter()
+            .chain(earlier.iter().rev())
+            .find_map(|id| {
+                let PaneRef::Tabs { panels, active_ix } = tree.find_node(*id)?.kind() else {
+                    return None;
+                };
+                let selected = *panels.get(active_ix)?;
+                self.query_tabs
+                    .iter()
+                    .find(|tab| PanelId::from(tab.panel.entity_id()) == selected)
+            })
+    }
+
     pub(super) fn close_query_tab(
         &mut self,
         index: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.query_tabs.get(index).is_some_and(|tab| tab.is_welcome) {
+        let Some(closing) = self.query_tabs.get(index) else {
+            return;
+        };
+        if closing.is_welcome {
             return;
         }
         if (self.has_grid_drafts() || self.editing_cell.is_some())
@@ -801,11 +949,34 @@ impl Workspace {
             cx.notify();
             return;
         }
-        if let Some(editor) = self.query_tabs.get(index).map(|t| t.state.entity_id())
-            && let Some(cancel) = self
-                .open_sessions()
-                .find(|session| session.running_editor == Some(editor))
-                .and_then(|session| session.query_cancel.as_ref())
+        let next = if index == self.active_tab_index && self.query_tabs.len() > 1 {
+            let candidate = self.next_document(closing, cx).or_else(|| {
+                self.query_tabs
+                    .get(index.saturating_add(1))
+                    .or_else(|| self.query_tabs.get(index.saturating_sub(1)))
+            });
+            let Some(candidate) = candidate else {
+                return;
+            };
+            if let Some(reason) = self.activation_blocker(candidate) {
+                *self.notice.lock() = reason.into();
+                cx.notify();
+                return;
+            }
+            Some(candidate.state.entity_id())
+        } else {
+            None
+        };
+        let editor = closing.state.entity_id();
+        self.visits.forget(editor);
+        if self.find_editor == Some(editor) {
+            self.find_editor = None;
+            self.clear_found(cx);
+        }
+        if let Some(cancel) = self
+            .open_sessions()
+            .find(|session| session.running_editor == Some(editor))
+            .and_then(|session| session.query_cancel.as_ref())
         {
             cancel.cancel();
             *self.notice.lock() = tr("正在取消查询…").into();
@@ -864,8 +1035,7 @@ impl Workspace {
                 *tab.output.lock() = String::new();
                 *tab.execution_plan.lock() = None;
                 tab.selected_result = 0;
-                tab.presentation.batch = None;
-                tab.presentation.pins.clear();
+                tab.presentation = TabPresentation::new(cx);
             }
             if cleared_cells >= 200_000 {
                 self.schedule_heap_reclamation();
@@ -873,7 +1043,6 @@ impl Workspace {
             self.selected_result = 0;
             self.grid_query = false;
             self.input = Some(editor);
-            self.draft_subscription = None;
             self.persist_query_drafts(cx);
             cx.notify();
             return;
@@ -892,14 +1061,13 @@ impl Workspace {
             self.schedule_heap_reclamation();
         }
         self.query_tabs.remove(index);
-        // The autosave subscription snapshots the current tab entities. Rebuild
-        // it after any removal so a later edit cannot persist a closed tab.
-        self.draft_subscription = None;
         if index == self.active_tab_index {
             // Neither the removed tab's selection nor its grid session belongs
             // to the tab that just shifted into the same slot.
             self.active_tab_index = self.query_tabs.len();
-            self.activate_dock_tab(index.min(self.query_tabs.len() - 1), window, cx);
+            if let Some(target) = next.and_then(|id| self.tab_index(id)) {
+                self.select_tab(target, window, cx);
+            }
         } else if index < self.active_tab_index {
             self.active_tab_index -= 1;
         }

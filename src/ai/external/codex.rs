@@ -22,7 +22,7 @@ use tokio::fs;
 use toml::{Table, toml};
 
 use super::{
-    Adapter, LOGIN_WAIT, SERVER, START_WAIT, policy,
+    Adapter, LOGIN_WAIT, SERVER, START_WAIT, Selection, policy,
     process::{clean, output as run, private_folder},
 };
 use crate::i18n::{tf, tr};
@@ -232,6 +232,7 @@ fn variables(home: &Path) -> Result<Vec<(&'static str, OsString)>> {
 pub(super) async fn prepare(
     adapter: &Adapter,
     folder: &Path,
+    preview: Option<&Selection>,
 ) -> Result<Vec<(&'static str, OsString)>> {
     let own = home()?;
     let home = folder.join(HOME);
@@ -253,6 +254,18 @@ pub(super) async fn prepare(
     fs::write(&file, catalog).await.with_context(unwritable)?;
     let mut settings = read(&own.join("config.toml")).await?;
     settings.check_service()?;
+    // ACP session/options reads the workspace defaults without starting a
+    // conversation. Override only this disposable copy. A real prompt always
+    // applies the selection against the vendor's own catalog in session/new.
+    if let Some(preview) = preview {
+        if let Some(model) = &preview.model {
+            settings.model = Some(model.id().to_owned());
+            settings.model_reasoning_effort = None;
+        }
+        if let Some(effort) = &preview.effort {
+            settings.model_reasoning_effort = Some(effort.id().to_owned());
+        }
+    }
     let config = config(&settings, &file)?;
     let text = toml::to_string(&config)?;
     fs::write(home.join("config.toml"), text)

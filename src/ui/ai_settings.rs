@@ -2,7 +2,10 @@
 //!
 //! The panel owns its inputs and the saved list. It tells the workspace about each change, so that
 //! an open assistant offers the new models.
-use gpui_kit::{EventEmitter, component::Selectable as _};
+use gpui_kit::{
+    EventEmitter,
+    component::{Selectable as _, checkbox::Checkbox, tooltip::Tooltip},
+};
 
 use super::{connections::field, *};
 use crate::{
@@ -21,18 +24,19 @@ use crate::{
 
 mod actions;
 mod external;
+mod pages;
 mod plugins;
 mod skills;
 
 pub(super) use actions::ActionsChanged;
 use actions::ActionsPanel;
 use external::ExternalAgents;
-use plugins::Plugins;
+pub(super) use pages::Section;
 use skills::Skills;
 
 /// The services that the form offers, with their names. The first is the one that a new
 /// configuration starts with, because it needs no account.
-const SERVICES: [(&str, &str); 3] = [
+pub(super) const SERVICES: [(&str, &str); 3] = [
     ("Ollama", "http://localhost:11434/v1"),
     ("OpenAI", "https://api.openai.com/v1"),
     ("Anthropic", "https://api.anthropic.com"),
@@ -44,6 +48,9 @@ const SHOWN_RECORDS: usize = 100;
 
 /// The saved models changed.
 pub(super) struct Changed(pub(super) AiSettings);
+
+/// Go to the permission editor for the profile named in the visible link.
+pub(super) struct EditRules(pub(super) String);
 
 /// The input that a message belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,17 +89,22 @@ pub(super) struct AiPanel {
     writing: bool,
     confirm_remove: bool,
     focus: FocusHandle,
+    provider_buttons: [FocusHandle; SERVICES.len()],
     /// The record of the log that is open, with its text.
     opened: Option<(u64, Entity<EditorState>)>,
     actions: Entity<ActionsPanel>,
     skills: Skills,
     external: ExternalAgents,
-    plugins: Plugins,
+    plugins: Shelf,
+    section: Section,
+    permission_link: Option<(String, String)>,
     /// The choice in the form.
     pictures: bool,
 }
 
 impl EventEmitter<Changed> for AiPanel {}
+impl EventEmitter<Section> for AiPanel {}
+impl EventEmitter<EditRules> for AiPanel {}
 impl EventEmitter<ActionsChanged> for AiPanel {}
 
 impl Focusable for AiPanel {
@@ -131,7 +143,7 @@ impl AiPanel {
         })
         .detach();
         let actions = cx.new(|cx| ActionsPanel::new(runtime.clone(), w, cx));
-        // Its form takes the whole page.
+        // The shared settings header follows the action editor's list / form transition.
         cx.observe(&actions, |_, _, cx| cx.notify()).detach();
         cx.subscribe(&actions, |_, _, _: &ActionsChanged, cx| {
             cx.emit(ActionsChanged)
@@ -151,22 +163,35 @@ impl AiPanel {
             writing: false,
             confirm_remove: false,
             focus: cx.focus_handle(),
+            provider_buttons: SERVICES.map(|_| cx.focus_handle()),
             opened: None,
             actions,
             skills: Skills::default(),
             external: ExternalAgents::default(),
-            plugins: Plugins::new(shelf),
+            plugins: shelf,
+            section: Section::General,
+            permission_link: None,
             pictures: false,
         }
     }
 
-    /// Starts at the lists, each time that the settings open.
-    pub(super) fn begin(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    /// Change the task without retaining a credential or a stale transcript in the editor.
+    pub(super) fn begin(&mut self, section: Section, w: &mut Window, cx: &mut Context<Self>) {
+        self.dismiss(w, cx);
+        self.section = section;
+        match section {
+            Section::Skills => self.load_skills(cx),
+            Section::External => self.look_at_agents(cx),
+            Section::Actions => self.actions.update(cx, |actions, cx| actions.reload(cx)),
+            Section::Providers | Section::General | Section::Tools | Section::Journal => {}
+        }
+    }
+
+    pub(super) fn dismiss(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.show_list(w, cx);
         self.leave_agent_page();
-        self.actions.update(cx, |actions, cx| actions.reload(cx));
-        self.load_skills(cx);
-        self.look_at_agents(cx);
+        self.permission_link = None;
+        self.opened = None;
     }
 
     /// Takes over settings that were saved elsewhere.
@@ -185,6 +210,11 @@ impl AiPanel {
         self.confirm_remove = false;
         self.forget_models();
         cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_pending_key(&self, cx: &App) -> bool {
+        !self.key.read(cx).value().is_empty()
     }
 
     fn forget_models(&mut self) {
@@ -322,7 +352,21 @@ impl AiPanel {
         let known = SERVICES
             .iter()
             .find(|(_, own)| Endpoint::try_from(*own).is_ok_and(|own| own == *address));
-        known.map_or_else(|| address.label(), |(name, _)| (*name).to_owned())
+        let default = known.map_or_else(|| address.label(), |(name, _)| (*name).to_owned());
+        let current = self.form.as_ref().map(|form| &form.id);
+        if self
+            .saved
+            .profiles()
+            .iter()
+            .any(|p| Some(&p.id) != current && p.name == default)
+        {
+            format!("{default} · {}", self.text(&self.model, cx))
+                .chars()
+                .take(40)
+                .collect()
+        } else {
+            default
+        }
     }
 
     fn remove(&mut self, w: &mut Window, cx: &mut Context<Self>) {
@@ -379,126 +423,152 @@ impl AiPanel {
         (*at == spot).then(|| problem(text.clone()))
     }
 
-    fn profiles(&self, cx: &Context<Self>) -> Div {
-        let default = self.saved.default_profile().map(|p| p.id.clone());
-        let rows = self.saved.profiles().iter().map(|profile| {
-            let current = default.as_ref() == Some(&profile.id);
-            let (edited, chosen) = (profile.clone(), profile.id.clone());
-            row()
-                .id(SharedString::from(format!("ai-profile-{}", profile.id)))
-                .test_support()
-                .role(Role::Group)
-                .aria_label(format!("{} · {}", profile.name, profile.model))
-                .gap_2()
-                .py_2()
-                .border_b_1()
-                .border_color(hairline())
-                .child(
-                    column()
-                        .flex_1()
-                        .child(div().font_medium().truncate().child(profile.name.clone()))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(muted())
-                                .truncate()
-                                .child(format!("{} · {}", profile.host(), profile.model)),
-                        )
-                        .when(profile.target().is_err(), |text| {
-                            text.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(warning())
-                                    .child(tr("未完成，请编辑后再使用")),
-                            )
-                        }),
-                )
-                .map(|line| {
-                    if current {
-                        line.child(
-                            row()
-                                .gap_1()
-                                .text_xs()
-                                .text_color(accent())
-                                .child(glyph(I::Check, 13.))
-                                .child(tr("默认")),
-                        )
-                    } else {
-                        line.child(
-                            tool(
-                                SharedString::from(format!("ai-default-{}", profile.id)),
-                                I::Check,
-                                tr("设为默认"),
-                            )
-                            .disabled(self.writing)
-                            .on_click(cx.listener(
-                                move |s, _, w, cx| {
-                                    let id = chosen.clone();
-                                    s.write(move || ai::choose_default(&id), w, cx);
-                                },
-                            )),
-                        )
-                    }
-                })
-                .child(
-                    tool(
-                        SharedString::from(format!("ai-edit-{}", profile.id)),
-                        I::Pencil,
-                        tr("编辑"),
-                    )
-                    .disabled(self.writing)
-                    .on_click(cx.listener(move |s, _, w, cx| s.open(Some(edited.clone()), w, cx))),
-                )
-        });
-        column()
-            .gap_3()
-            .child(
-                div()
-                    .text_size(px(13.))
-                    .text_color(subtext())
-                    .child(tr("支持本机服务、兼容 OpenAI 的接口和 Anthropic。")),
-            )
-            .when(self.saved.profiles().is_empty(), |page| {
-                page.child(div().text_color(muted()).child(tr("还没有模型配置。")))
-            })
-            .child(column().children(rows))
-            .children(self.problem_at(Spot::Page))
-            .child(
-                row().child(
-                    action_btn("ai-add", I::Plus, tr("添加模型配置"))
-                        .disabled(self.writing)
-                        .on_click(cx.listener(|s, _, w, cx| s.open(None, w, cx))),
-                ),
-            )
-            .child(self.preview_choice(cx))
-            .child(self.actions.clone())
-            // They stay close together, so that the log below is in view.
+    fn profile_row(
+        &self,
+        profile: &Profile,
+        current: bool,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let favorite = self.saved.favorite(&profile.id);
+        let star = profile.id.clone();
+        let details = format!("{} · {}", profile.host(), profile.model);
+        let identity = format!("{} · {details}", profile.name);
+        let (edited, chosen) = (profile.clone(), profile.id.clone());
+        row()
+            .id(SharedString::from(format!("ai-profile-{}", profile.id)))
+            .test_support()
+            .role(Role::Group)
+            .aria_label(format!("{} · {}", profile.name, profile.model))
+            .gap_2()
+            .py_2()
+            .border_b_1()
+            .border_color(hairline())
             .child(
                 column()
-                    .child(self.skill_list(cx))
-                    .child(self.plugin_list(cx))
-                    .child(self.external_list(cx)),
+                    .id(SharedString::from(format!(
+                        "ai-profile-info-{}",
+                        profile.id
+                    )))
+                    .flex_1()
+                    .min_w_0()
+                    .tooltip(move |window, cx| Tooltip::new(identity.clone()).build(window, cx))
+                    .child(div().font_medium().truncate().child(profile.name.clone()))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted())
+                            .truncate()
+                            .child(details),
+                    )
+                    .when(profile.target().is_err(), |text| {
+                        text.child(
+                            div()
+                                .text_xs()
+                                .text_color(warning())
+                                .child(tr("未完成，请编辑后再使用")),
+                        )
+                    }),
             )
-            .child(self.journal(cx))
+            .child(
+                switched(
+                    icon_btn(
+                        SharedString::from(format!("ai-star-{}", profile.id)),
+                        I::Star,
+                        if favorite {
+                            tr("取消收藏模型")
+                        } else {
+                            tr("收藏模型")
+                        },
+                    ),
+                    favorite,
+                )
+                .disabled(self.writing)
+                .on_click(cx.listener(move |s, _, w, cx| {
+                    let id = star.clone();
+                    s.write(move || ai::set_favorite(&id, !favorite), w, cx);
+                })),
+            )
+            .child(
+                row()
+                    .w(rems(7.75))
+                    .flex_none()
+                    .justify_center()
+                    .map(|line| {
+                        if current {
+                            line.child(
+                                row()
+                                    .gap_1()
+                                    .text_xs()
+                                    .text_color(accent())
+                                    .child(glyph(I::Check, 13.))
+                                    .child(tr("默认")),
+                            )
+                        } else {
+                            line.child(
+                                tool(
+                                    SharedString::from(format!("ai-default-{}", profile.id)),
+                                    I::Check,
+                                    tr("设为默认"),
+                                )
+                                .disabled(self.writing)
+                                .on_click(cx.listener(
+                                    move |s, _, w, cx| {
+                                        let id = chosen.clone();
+                                        s.write(move || ai::choose_default(&id), w, cx);
+                                    },
+                                )),
+                            )
+                        }
+                    }),
+            )
+            .child(
+                tool(
+                    SharedString::from(format!("ai-edit-{}", profile.id)),
+                    I::Pencil,
+                    tr("编辑"),
+                )
+                .accessibility_label(tf!("编辑“{}”", "Edit “{}”", profile.name))
+                .disabled(self.writing)
+                .on_click(cx.listener(move |s, _, w, cx| s.open(Some(edited.clone()), w, cx))),
+            )
     }
 
-    fn preview_choice(&self, cx: &Context<Self>) -> Div {
-        let on = self.saved.previews();
+    fn profiles(&self, cx: &Context<Self>) -> Div {
+        let default = self.saved.default_profile().map(|p| &p.id);
+        let mut profiles = self.saved.profiles().iter().collect::<Vec<_>>();
+        profiles.sort_by_cached_key(|p| p.host());
+        let rows = profiles
+            .into_iter()
+            .map(|profile| self.profile_row(profile, default == Some(&profile.id), cx));
         column()
-            .gap_1()
+            .gap_2()
             .child(
-                check_chip("ai-preview", tr("每次发送前预览"), on)
-                    .test_support()
-                    .on_click(cx.listener(move |s, _, w, cx| {
-                        s.write(move || ai::set_preview(!on), w, cx);
-                    })),
+                row()
+                    .justify_between()
+                    .child(preferences::section_heading(tr("模型配置")))
+                    .child(
+                        action_btn("ai-add", I::Plus, tr("添加模型配置"))
+                            .disabled(self.writing)
+                            .on_click(cx.listener(|s, _, w, cx| s.open(None, w, cx))),
+                    ),
             )
+            .when(self.saved.profiles().is_empty(), |page| {
+                page.child(
+                    div()
+                        .text_sm()
+                        .text_color(muted())
+                        .child(tr("还没有模型配置。")),
+                )
+            })
+            .children(rows)
+            .child(rule().my_2())
             .child(
                 div()
                     .text_xs()
                     .text_color(muted())
-                    .child(tr("显示将要发送的全文，确认后才发送。")),
+                    .child(tr("支持本机服务、兼容 OpenAI 的接口和 Anthropic。")),
             )
+            .child(self.provider_catalog(cx))
     }
 
     fn open_record(&mut self, record: &Record, w: &mut Window, cx: &mut Context<Self>) {
@@ -598,7 +668,6 @@ impl AiPanel {
         });
         column()
             .gap_1()
-            .child(div().font_medium().child(tr("发送记录")))
             .child(
                 div()
                     .text_xs()
@@ -627,7 +696,7 @@ impl AiPanel {
                         .gap_2()
                         .text_xs()
                         .text_color(muted())
-                        .child(glyph(I::Loader, 13.))
+                        .child(ai_parts::status_icon(I::LoaderCircle, 13., muted()))
                         .child(tr("正在读取模型列表…"))
                         .into_any_element(),
                 );
@@ -665,7 +734,7 @@ impl AiPanel {
                 "{hidden} more are not shown. Type a name to filter"
             )
         } else {
-            tf!("{} 个模型", "{} models", found.len())
+            model_count(found.len())
         };
         Some(
             column()
@@ -692,11 +761,16 @@ impl AiPanel {
         )
     }
 
-    fn form(&self, form: &Form, cx: &Context<Self>) -> Div {
+    pub(super) fn form_commands(owner: &Entity<Self>, window: &Window, cx: &App) -> Option<Div> {
+        let panel = owner.read(cx);
+        if panel.section == Section::Actions {
+            return ActionsPanel::form_commands(&panel.actions, window, cx);
+        }
+        let form = panel.form.as_ref()?;
         let remove = form.saved.as_ref().map(|saved| {
-            let label = if !self.confirm_remove {
+            let label = if !panel.confirm_remove {
                 tr("删除配置").to_owned()
-            } else if self.saved.is_last_with_key(&saved.id) && !saved.keyless {
+            } else if panel.saved.is_last_with_key(&saved.id) && !saved.keyless {
                 tf!(
                     "确认删除“{}”和它的密钥",
                     "Delete \"{}\" and its key",
@@ -705,17 +779,26 @@ impl AiPanel {
             } else {
                 tf!("确认删除“{}”", "Delete \"{}\"", saved.name)
             };
-            tool("ai-remove", I::Trash, label)
-                .disabled(self.writing)
-                .when(self.confirm_remove, |b| b.text_color(danger()))
-                .on_click(cx.listener(|s, _, w, cx| s.remove(w, cx)))
+            tool("ai-remove", I::Trash, label.clone())
+                .when(panel.confirm_remove, |button| button.tooltip(label))
+                .disabled(panel.writing)
+                .when(panel.confirm_remove, |b| b.text_color(danger()))
+                .on_click(window.listener_for(owner, |s, _, w, cx| s.remove(w, cx)))
         });
+        Some(preferences::form_footer(
+            remove,
+            tool("ai-cancel", I::ArrowLeft, tr("取消"))
+                .disabled(panel.writing)
+                .on_click(window.listener_for(owner, |s, _, w, cx| s.show_list(w, cx))),
+            action_btn("ai-save", I::Check, tr("保存配置"))
+                .disabled(panel.writing)
+                .on_click(window.listener_for(owner, |s, _, w, cx| s.save(w, cx))),
+        ))
+    }
+
+    fn form(&self, cx: &Context<Self>) -> Div {
         column()
-            .gap_3()
-            .child(div().font_semibold().child(form.saved.as_ref().map_or_else(
-                || tr("添加模型配置").to_owned(),
-                |saved| tf!("编辑“{}”", "Edit \"{}\"", saved.name),
-            )))
+            .gap_2p5()
             .child(field(tr("配置名称"), &self.name).flex_none())
             .child(field(tr("服务地址"), &self.endpoint).flex_none())
             .child(tool_row().children(SERVICES.map(|(name, address)| {
@@ -756,10 +839,12 @@ impl AiPanel {
                 column()
                     .gap_1()
                     .child(
-                        check_chip("ai-pictures", tr("此模型可以看图片"), self.pictures)
-                            .test_support()
-                            .on_click(cx.listener(|s, _, _, cx| {
-                                s.pictures = !s.pictures;
+                        Checkbox::new("ai-pictures")
+                            .label(tr("此模型可以看图片"))
+                            .checked(self.pictures)
+                            .disabled(self.writing)
+                            .on_click(cx.listener(|s, &enabled, _, cx| {
+                                s.pictures = enabled;
                                 cx.notify();
                             })),
                     )
@@ -772,34 +857,25 @@ impl AiPanel {
                     ),
             )
             .children(self.problem_at(Spot::Page))
-            .child(
-                row()
-                    .gap_2()
-                    .children(remove)
-                    .child(div().flex_1())
-                    .child(
-                        tool("ai-cancel", I::ArrowLeft, tr("取消"))
-                            .disabled(self.writing)
-                            .on_click(cx.listener(|s, _, w, cx| s.show_list(w, cx))),
-                    )
-                    .child(
-                        action_btn("ai-save", I::Check, tr("保存配置"))
-                            .disabled(self.writing)
-                            .on_click(cx.listener(|s, _, w, cx| s.save(w, cx))),
-                    ),
-            )
     }
 }
 
 impl Render for AiPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let page = match &self.form {
-            Some(form) => self.form(form, cx),
+            Some(_) => self.form(cx),
             None if let Some(page) = self.agent_page(cx) => page,
-            None if self.actions.read(cx).is_editing() => column().child(self.actions.clone()),
-            None => self.profiles(cx),
+            None => self.section_page(cx),
         };
-        page.track_focus(&self.focus)
+        page.track_focus(&self.focus).min_w_0().w_full()
+    }
+}
+
+fn model_count(count: usize) -> String {
+    if count == 1 {
+        tr("1 个模型").to_owned()
+    } else {
+        tf!("{count} 个模型", "{count} models")
     }
 }
 

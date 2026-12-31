@@ -284,14 +284,46 @@ pub(super) fn remark(icon: I, color: Rgba, message: impl IntoElement) -> Div {
         .child(div().pt(px(2.)).flex_shrink_0().child(glyph(icon, 14.)))
         .child(div().flex_1().min_w_0().child(message))
 }
+/// Centered empty state for a document or side panel.
+pub(super) fn blank(icon: I, title: &str, detail: &str) -> Div {
+    column()
+        .size_full()
+        .justify_center()
+        .items_center()
+        .p_5()
+        .gap_2()
+        .child(glyph(icon, 25.).text_color(soft_icon()))
+        .child(
+            div()
+                .font_medium()
+                .text_sm()
+                .text_color(ink())
+                .child(title.to_owned()),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(muted())
+                .max_w(px(440.))
+                .text_center()
+                .child(detail.to_owned()),
+        )
+}
+
 /// Why a command failed.
 pub(super) fn failure_text(message: impl IntoElement) -> Div {
     remark(I::CircleAlert, danger(), message)
 }
 /// The space that a focus ring needs around a field, in pixels.
 pub(super) const FOCUS_RING_ROOM: f32 = 4.;
+/// Shared with the SQL pane's viewport bounds when a window shrinks.
+pub(super) const WINDOW_TITLE_HEIGHT: Pixels = px(38.);
+pub(super) const STATUS_HEIGHT: Pixels = px(28.);
+/// Shared baselines across adjacent query, data and structure panes.
+pub(super) const DOCUMENT_TOOLBAR_HEIGHT: Rems = rems(2.125);
+pub(super) const GRID_FOOTER_HEIGHT: Rems = rems(2.125);
 /// The height of every tab strip, so strips in neighboring panels share one baseline.
-pub(super) const TAB_STRIP_HEIGHT: Pixels = px(36.);
+pub(super) const TAB_STRIP_HEIGHT: Pixels = px(32.);
 /// The height of the selection line, which a tab keeps free below its caption.
 pub(super) const TAB_INDICATOR_HEIGHT: Pixels = px(2.);
 /// The height of the row that the dock draws for a document with no neighbors.
@@ -302,6 +334,7 @@ pub(super) const DOCK_TITLE_HEIGHT: Pixels = px(30.);
 pub(super) fn tab_strip(id: impl Into<ElementId>) -> TabBar {
     TabBar::new(id)
         .underline()
+        .small()
         .h(TAB_STRIP_HEIGHT)
         .flex_shrink_0()
 }
@@ -321,6 +354,35 @@ pub(super) fn in_dock_title<E: Styled>(caption: E) -> E {
         .relative()
         .top((TAB_STRIP_HEIGHT - TAB_INDICATOR_HEIGHT - DOCK_TITLE_HEIGHT) / 2.)
 }
+/// Render at a pane's actual width, including changes from dragging a split.
+/// Notify only when crossing the breakpoint, after layout has finished.
+pub(super) fn width_probe<T: 'static>(
+    cx: &Context<T>,
+    shown: bool,
+    breakpoint: Rems,
+    set: fn(&mut T, bool),
+) -> impl IntoElement + use<T> {
+    let view = cx.weak_entity();
+    canvas(
+        move |bounds, window, cx| {
+            let narrow = bounds.size.width < breakpoint.to_pixels(window.rem_size());
+            if bounds.size.width > px(0.) && narrow != shown {
+                let view = view.clone();
+                window.defer(cx, move |_, cx| {
+                    let _ = view.update(cx, |s, cx| {
+                        set(s, narrow);
+                        cx.notify();
+                    });
+                });
+            }
+        },
+        |_, (), _, _| {},
+    )
+    .w_full()
+    .h_0()
+    .flex_shrink_0()
+}
+
 /// The caption of a dock that holds a single tool.
 pub(super) fn dock_title(icon: I, title: &'static str) -> Div {
     in_dock_title(row())
@@ -715,11 +777,11 @@ pub(super) fn action_btn(
         .icon(glyph(icon, 15.))
         .label(label)
 }
-pub(super) fn item(
-    owner: &Entity<Workspace>,
+pub(super) fn item<T: 'static>(
+    owner: &Entity<T>,
     label: impl Into<SharedString>,
     icon: I,
-    handler: impl Fn(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static,
+    handler: impl Fn(&mut T, &mut Window, &mut Context<T>) + 'static,
 ) -> PopupMenuItem {
     let owner = owner.clone();
     PopupMenuItem::new(label)

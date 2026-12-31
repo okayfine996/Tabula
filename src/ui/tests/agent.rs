@@ -7,9 +7,11 @@ use std::{
 
 use anyhow::Context as _;
 use gpui_kit::{
-    ClipboardEntry, ClipboardItem, Entity, ExternalPaths, InputEvent as _, Modifiers, MouseButton,
-    MouseDownEvent, MouseUpEvent, TestAppContext, Window, component::WindowExt as _,
-    test::TestWindowExt as _,
+    ClipboardEntry, ClipboardItem, Entity, ExternalPaths, Focusable as _, InputEvent as _,
+    Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Role, TestAppContext, WeakEntity, Window,
+    component::WindowExt as _,
+    px, size,
+    test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _},
 };
 use serde_json::json;
 use tokio::sync::oneshot;
@@ -21,6 +23,8 @@ use super::{
     inline::FIXED,
     with_cities,
 };
+#[cfg(unix)]
+use crate::ai::testing::model_adapter;
 use crate::{
     ai::{
         external::Kind,
@@ -30,6 +34,7 @@ use crate::{
     },
     config::{
         ai::{self, AiSettings, ExternalAgent, testing},
+        connection::ConnectionConfig,
         dirs::project_dirs,
     },
     local_file::write_atomic,
@@ -85,7 +90,7 @@ impl App {
 
     fn go_on(&self, question: &str, cx: &mut TestAppContext) -> anyhow::Result<()> {
         let question = question.to_owned();
-        // Enter does nothing while the agent works.
+        // This helper starts a fresh turn. Enter while busy queues a follow-up.
         self.wait("the end of the last question", cx, |w, _| {
             w.try_find("agent-send").is_some()
         })?;
@@ -104,9 +109,727 @@ impl App {
         last.ok_or_else(|| anyhow::anyhow!("no conversation is open"))
     }
 
+    fn wait_for_ai_settings(&self, cx: &mut TestAppContext) -> anyhow::Result<()> {
+        self.wait("AI settings home", cx, |w, _| {
+            w.try_find("settings-ai")
+                .is_some_and(|item| item.selected() == Some(true))
+                && w.try_find("ai-default-model")
+                    .is_some_and(|model| model.visible())
+        })
+    }
+
     fn agent_input(&self, cx: &TestAppContext) -> anyhow::Result<String> {
         Ok(self.agent(cx)?.read_with(cx, |s, cx| s.typed(cx)))
     }
+}
+
+#[gpui_kit::test]
+async fn test_should_go_back_to_the_same_agent_draft_from_sql(cx: &mut TestAppContext) {
+    with_cities(cx, |app, cx| {
+        app.agent_answers(Vec::new(), "dev", cx, agreed)?;
+        app.wait_for("SQL 编辑器", cx)?;
+        for width in [1440., 900.] {
+            cx.simulate_window_resize(app.window, size(px(width), px(700.)));
+            cx.run_until_parked();
+            app.keys(&["secondary-?"], cx)?;
+            app.wait_for("Agent 问题", cx)?;
+            app.act(cx, |w, cx| w.input("未发送的问题", cx))?;
+            let original = app.agent(cx)?;
+            app.keys(&["secondary-n"], cx)?;
+            app.act(cx, |w, cx| w.input("另一个草稿", cx))?;
+            app.keys(&["ctrl-tab"], cx)?;
+            app.wait_for("搜索对话", cx)?;
+            app.act(cx, |w, cx| w.input("未发送", cx))?;
+            app.wait_for("未发送的问题", cx)?;
+            app.keys(&["enter"], cx)?;
+            app.wait("the draft selected from history", cx, |w, _| {
+                w.find_by_label("Agent 问题").value() == Some("未发送的问题")
+            })?;
+            app.keys(&["secondary-?"], cx)?;
+            app.wait("back to the query", cx, |w, cx| {
+                app.workspace
+                    .read(cx)
+                    .input
+                    .as_ref()
+                    .is_some_and(|editor| editor.focus_handle(cx).is_focused(w))
+            })?;
+            app.click("workspace-agent", cx)?;
+            app.wait("the same draft after the shortcut", cx, |w, _| {
+                w.elements().iter().any(|e| {
+                    e.label() == Some("Agent 问题")
+                        && e.value() == Some("未发送的问题")
+                        && e.focused() == Some(true)
+                })
+            })?;
+            app.act(cx, |w, cx| w.input("。", cx))?;
+            assert_eq!(
+                original.read_with(cx, |s, cx| s.typed(cx)),
+                "未发送的问题。"
+            );
+            assert_eq!(
+                app.workspace.read_with(cx, |s, _| s
+                    .agents
+                    .iter()
+                    .filter_map(WeakEntity::upgrade)
+                    .count()),
+                2
+            );
+            drop(original);
+            app.keys(&["secondary-w"], cx)?;
+            app.wait_for("另一个草稿", cx)?;
+            app.click("agent-close", cx)?;
+            app.wait("both conversations closed", cx, |w, _| {
+                w.try_find("agent").is_none()
+            })?;
+        }
+        Ok(())
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn test_should_quote_selected_sql_without_sending_or_replacing_a_draft(
+    cx: &mut TestAppContext,
+) {
+    with_cities(cx, |app, cx| {
+        let mut host = String::new();
+        app.agent_answers(Vec::new(), "dev", cx, |address, id, env| {
+            host = address.trim_end_matches("/v1").to_owned();
+            agreed(address, id, env)
+        })?;
+        // The send log is process-wide, including other tests in a cargo test run.
+        let last_sent = || {
+            journal::records()
+                .into_iter()
+                .find(|record| record.host == host)
+                .map(|record| record.id)
+        };
+        let before = last_sent();
+        let selected = "SELECT name FROM city";
+        let prefix = "SELECT 1;\n";
+        let sql = format!("{prefix}{selected} WHERE id > 1;\nSELECT 3;");
+        app.write(&sql, 3, cx)?;
+        app.keys(&["secondary->"], cx)?;
+        app.wait_for("SELECT 1", cx)?;
+        assert!(has_mark(app, "@编辑器中的 SQL", cx)?);
+        let original = app.agent(cx)?;
+        app.act(cx, |w, cx| w.input("解释这两条语句", cx))?;
+        app.keys(&["secondary-a", "secondary-?"], cx)?;
+        let editor = app
+            .workspace
+            .read_with(cx, |s, _| s.input.clone())
+            .context("SQL editor")?;
+        app.act(cx, |_, cx| {
+            let range = prefix.len()..prefix.len() + selected.len();
+            editor.update(cx, |editor, cx| editor.set_selected_range(range, cx));
+        })?;
+        app.keys(&["secondary->"], cx)?;
+        app.wait("only the selected SQL", cx, |w, _| {
+            w.elements().iter().any(|e| e.label() == Some(selected))
+        })?;
+        assert_eq!(app.agent(cx)?, original);
+        assert_eq!(original.read_with(cx, |s, cx| s.marks(cx)).len(), 2);
+        assert!(app.agent_input(cx)?.contains("解释这两条语句"));
+        assert_eq!(app.sql(cx), sql);
+        assert!(!original.read_with(cx, |s, _| s.is_working()));
+        assert_eq!(last_sent(), before);
+        Ok(())
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn test_should_keep_sql_from_a_different_database_out_of_the_thread(cx: &mut TestAppContext) {
+    with_cities(cx, |app, cx| {
+        app.agent_answers(Vec::new(), "dev", cx, agreed)?;
+        app.write("SELECT name FROM city;", 5, cx)?;
+        app.keys(&["secondary-?"], cx)?;
+        let original = app.agent(cx)?;
+        app.act(cx, |w, cx| {
+            w.input("保留这份草稿", cx);
+            app.workspace.update(cx, |s, cx| {
+                if let Some(active) = s.session.active.as_mut() {
+                    active.config = ConnectionConfig::demo();
+                }
+                cx.notify();
+            });
+        })?;
+        app.keys(&["secondary->"], cx)?;
+        app.wait_for("此连接没有可引用的 SQL", cx)?;
+        assert_eq!(app.agent(cx)?, original);
+        assert_eq!(app.agent_input(cx)?, "保留这份草稿");
+        assert!(!has_mark(app, "@编辑器中的 SQL", cx)?);
+        Ok(())
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn test_should_return_to_the_agent_draft_after_workspace_settings(cx: &mut TestAppContext) {
+    with_cities(cx, |app, cx| {
+        app.keys(&["secondary-shift-a"], cx)?;
+        app.act(cx, |w, cx| w.input("草稿", cx))?;
+        app.keys(&["secondary-,"], cx)?;
+        app.wait("appearance settings", cx, |window, _| {
+            window
+                .try_find("settings-appearance")
+                .is_some_and(|page| page.selected() == Some(true))
+        })?;
+        app.keys(&["escape"], cx)?;
+        app.act(cx, |w, cx| w.input("继续", cx))?;
+        assert_eq!(app.agent_input(cx)?, "草稿继续");
+        app.keys(&["secondary-alt-p"], cx)?;
+        app.wait("the tools page", cx, |w, _| {
+            w.try_find("ai-edit-connection-rules").is_some()
+        })?;
+        app.keys(&["escape"], cx)?;
+        app.act(cx, |w, cx| w.input("。", cx))?;
+        assert_eq!(app.agent_input(cx)?, "草稿继续。");
+        Ok(())
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn test_should_open_rules_for_the_thread_even_when_the_sidebar_moves(
+    cx: &mut TestAppContext,
+) {
+    with_cities(cx, |app, cx| {
+        app.agent_answers(Vec::new(), "dev", cx, agreed)?;
+        app.keys(&["secondary-shift-a"], cx)?;
+        let original = app
+            .agent(cx)?
+            .read_with(cx, |s, _| s.connection().id.clone());
+        app.act(cx, |w, cx| {
+            w.input("这个问题稍后发送", cx);
+            app.workspace.update(cx, |s, cx| {
+                if let Some(active) = s.session.active.as_mut() {
+                    active.config = ConnectionConfig::demo();
+                }
+                cx.notify();
+            });
+        })?;
+        app.click("agent-level", cx)?;
+        app.point_at("工具与权限…", cx, super::click_position)?;
+        app.click("ai-edit-connection-rules", cx)?;
+        app.wait_for("运行只读查询 · 每次询问", cx)?;
+        assert_eq!(
+            app.workspace
+                .read_with(cx, |s, _| s.editing_connection_id.clone()),
+            Some(original)
+        );
+        app.keys(&["escape"], cx)?;
+        app.act(cx, |w, cx| w.input("。", cx))?;
+        assert_eq!(app.agent_input(cx)?, "这个问题稍后发送。");
+        Ok(())
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn test_should_open_agent_in_the_query_tab_bar_when_requested(cx: &mut TestAppContext) {
+    with_cities(cx, |app, cx| {
+        app.wait_for("SQL 编辑器", cx)?;
+        app.keys(&["secondary-shift-a", "secondary-alt-c"], cx)?;
+        app.click("ai-open-in-tab", cx)?;
+        app.wait("the tab preference", cx, |_, cx| {
+            app.workspace.read(cx).settings_snapshot.ai.open_as_tab()
+        })?;
+        app.keys(&["escape"], cx)?;
+        app.wait_for("SQL 编辑器", cx)?;
+        app.keys(&["secondary-w"], cx)?;
+        app.wait("agent closed", cx, |w, _| w.try_find("agent").is_none())?;
+        app.keys(&["secondary-shift-a"], cx)?;
+        app.wait("the new thread next to the query tab", cx, |w, _| {
+            w.try_find("agent").is_some() && !shows(w, "SQL 编辑器")
+        })
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn test_should_share_one_agent_pane_beside_sql_and_use_tabs_in_a_narrow_window(
+    cx: &mut TestAppContext,
+) {
+    with_cities(cx, |app, cx| {
+        app.agent_answers(Vec::new(), "dev", cx, agreed)?;
+        app.wait_for("SQL 编辑器", cx)?;
+        app.keys(&["secondary-shift-a"], cx)?;
+        app.wait("a thread beside the query", cx, |w, _| {
+            w.try_find("agent").is_some() && shows(w, "SQL 编辑器")
+        })?;
+        let first = app.act(cx, |w, _| w.find("agent").bounds())?;
+        app.act(cx, |w, cx| w.input("保留内容", cx))?;
+        app.keys(&["secondary-n"], cx)?;
+        app.act(cx, |w, _| {
+            assert_eq!(w.find_all("agent").len(), 1);
+            assert_eq!(w.find("agent").bounds().size.width, first.size.width);
+            assert!(shows(w, "SQL 编辑器"));
+        })?;
+        app.click("agent-zoom", cx)?;
+        app.wait("expanded panel", cx, |w, _| {
+            !shows(w, "SQL 编辑器") && w.find("agent").bounds().size.width > first.size.width
+        })?;
+        app.click("agent-zoom", cx)?;
+        app.wait_for("SQL 编辑器", cx)?;
+        app.keys(&["secondary-w"], cx)?;
+        app.wait_for("保留内容", cx)?;
+        app.click("agent-close", cx)?;
+        app.wait("the full width query", cx, |w, _| {
+            w.try_find("agent").is_none()
+        })?;
+        cx.simulate_window_resize(app.window, size(px(900.), px(600.)));
+        cx.run_until_parked();
+        app.wait_for("SQL 编辑器", cx)?;
+        app.keys(&["secondary-shift-a"], cx)?;
+        app.wait("a tab in a narrow window", cx, |w, _| {
+            w.try_find("agent").is_some() && !shows(w, "SQL 编辑器")
+        })
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn test_should_keep_completions_next_to_the_caret_without_moving_the_editor(
+    cx: &mut TestAppContext,
+) {
+    with_cities(cx, |app, cx| {
+        app.agent_answers(vec![answer(&["回答"])], "dev", cx, agreed)?;
+        app.keys(&["secondary-shift-a"], cx)?;
+        let editor = app.act(cx, |w, _| w.find_by_label("Agent 问题").bounds())?;
+        app.act(cx, |w, cx| w.input("/", cx))?;
+        app.wait_for("/model", cx)?;
+        app.act(cx, |w, _| {
+            let menu = w.find("agent-commands").bounds();
+            assert_eq!(w.find_by_label("Agent 问题").bounds(), editor);
+            assert!(menu.top() > editor.top() && menu.top() < editor.center().y);
+            assert!(menu.size.width < editor.size.width);
+        })?;
+        app.click("agent-slash-model", cx)?;
+        app.wait_for("搜索模型或提供商", cx)?;
+        app.keys(&["escape"], cx)?;
+        assert!(app.agent_input(cx)?.is_empty());
+        app.go_on("城市", cx)?;
+        app.wait_for("回答", cx)?;
+        app.act(cx, |w, cx| w.input("@ci", cx))?;
+        app.wait_for("city · 表", cx)?;
+        app.act(cx, |w, _| {
+            let menu = w.find("agent-mentions").bounds();
+            let editor = w.find_by_label("Agent 问题").bounds();
+            assert!(menu.bottom() < editor.center().y);
+        })?;
+        app.point_at("city · 表", cx, super::click_position)?;
+        assert!(has_mark(app, "@city", cx)?);
+        Ok(())
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn test_should_recheck_permissions_before_advancing_the_queue(cx: &mut TestAppContext) {
+    with_cities(cx, |app, cx| {
+        let (release, waiting) = oneshot::channel();
+        let delayed = vec![
+            head("200 OK"),
+            text("第一轮"),
+            Step::Wait(waiting),
+            finish("stop"),
+        ];
+        app.agent_answers(vec![delayed, answer(&["第二轮"])], "dev", cx, agreed)?;
+        app.ask_agent("第一题", cx)?;
+        app.wait_for("第一轮", cx)?;
+        app.act(cx, |w, cx| w.input("第二题", cx))?;
+        app.keys(&["enter"], cx)?;
+        app.wait_for("排队中", cx)?;
+        app.click("agent-level", cx)?;
+        app.keys(&["up", "enter"], cx)?;
+        app.wait_for("权限：仅结构", cx)?;
+        release
+            .send(())
+            .map_err(|_| anyhow::anyhow!("server stopped"))?;
+        app.wait_for("模型或权限已更改", cx)?;
+        app.click("agent-resume-queue", cx)?;
+        app.wait_for("队列已暂停", cx)?;
+        app.act(cx, |w, cx| w.click(("agent-edit-queued", 1_u64), cx))?;
+        assert_eq!(app.agent_input(cx)?, "第二题");
+        app.keys(&["enter"], cx)?;
+        app.wait_for("第二轮", cx)
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn test_should_find_an_unnamed_draft_and_reopen_its_completion_at_the_same_prefix(
+    cx: &mut TestAppContext,
+) {
+    with_cities(cx, |app, cx| {
+        app.agent_answers(Vec::new(), "dev", cx, agreed)?;
+        app.keys(&["secondary-shift-a"], cx)?;
+        let original = app.agent(cx)?;
+        app.act(cx, |w, cx| w.input("城市人口 ", cx))?;
+        app.click("agent-context", cx)?;
+        app.click("agent-choice-Quote", cx)?;
+        app.wait_for("city · 表", cx)?;
+        assert_eq!(app.agent_input(cx)?, "城市人口 @");
+        app.keys(&["escape"], cx)?;
+        app.click("agent-context", cx)?;
+        app.click("agent-choice-Quote", cx)?;
+        app.wait_for("city · 表", cx)?;
+        app.keys(&["escape", "secondary-n", "ctrl-tab"], cx)?;
+        app.wait_for("草稿 · 城市人口", cx)?;
+        app.act(cx, |w, cx| w.input("人口", cx))?;
+        app.keys(&["enter"], cx)?;
+        app.act(cx, |w, cx| w.input("ci", cx))?;
+        assert_eq!(original.read_with(cx, |s, cx| s.typed(cx)), "城市人口 @ci");
+        Ok(())
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn test_should_revise_a_message_without_resending_files_or_losing_a_draft(
+    cx: &mut TestAppContext,
+) {
+    with_cities(cx, |app, cx| {
+        app.agent_answers(
+            vec![answer(&["原始回复"]), answer(&["追问回复"])],
+            "dev",
+            cx,
+            agreed,
+        )?;
+        app.keys(&["secondary-shift-a"], cx)?;
+        let path = app.folder.path().join("notes.csv");
+        write_atomic(&path, b"name,value\nfirst,42\n")?;
+        app.agent(cx)?
+            .update(cx, |s, cx| s.attach_paths(vec![path], cx));
+        app.wait("attachment", cx, |w, _| {
+            w.try_find("agent-file-notes.csv").is_some()
+        })?;
+        app.act(cx, |w, cx| w.input("查看 @ci", cx))?;
+        app.wait_for("city · 表", cx)?;
+        app.keys(&["tab"], cx)?;
+        let original = app.agent_input(cx)?;
+        app.keys(&["enter"], cx)?;
+        app.wait_for("原始回复", cx)?;
+        app.wait("editable message", cx, |w, _| {
+            w.try_find("agent-send").is_some()
+        })?;
+        let shown = format!("{}\n附件：notes.csv", original.trim());
+        app.point_at(&shown, cx, super::click_position)?;
+        assert_eq!(app.agent_input(cx)?, original);
+        assert!(has_mark(app, "@city", cx)?);
+        app.act(cx, |w, cx| {
+            assert!(w.try_find("agent-file-notes.csv").is_none());
+            w.input(" 再问一次", cx);
+        })?;
+        let draft = app.agent_input(cx)?;
+        assert_eq!(draft, format!("{original} 再问一次"));
+        app.point_at(&shown, cx, super::click_position)?;
+        assert_eq!(app.agent_input(cx)?, draft);
+        app.click("agent-send", cx)?;
+        app.wait_for("追问回复", cx)?;
+        app.wait_for("原始回复", cx)?;
+        app.wait("the original question remains", cx, |w, _| {
+            w.try_find_by_label(&shown).is_some()
+        })?;
+        Ok(())
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn test_should_copy_one_message_or_the_whole_thread_from_the_context_menu(
+    cx: &mut TestAppContext,
+) {
+    with_cities(cx, |app, cx| {
+        app.agent_answers(vec![answer(&["第一条回复"])], "dev", cx, agreed)?;
+        app.ask_agent("第一条问题", cx)?;
+        app.wait_for("第一条回复", cx)?;
+        for (message, action) in [
+            ("第一条回复", "复制这条回复"),
+            ("第一条问题", "复制这条问题"),
+            ("第一条回复", "复制对话为 Markdown"),
+        ] {
+            app.act(cx, |w, cx| -> anyhow::Result<()> {
+                // The first question can also be the thread heading.
+                let row = w
+                    .find_all_by_role(Role::Paragraph)
+                    .into_iter()
+                    .find(|e| e.label() == Some(message) && e.visible())
+                    .context("missing transcript message")?;
+                let place = row.bounds().center();
+                w.pointer_down(place, MouseButton::Right, cx);
+                w.pointer_up(place, MouseButton::Right, cx);
+                Ok(())
+            })??;
+            app.wait_for("跳到最近的提问", cx)?;
+            app.point_at(action, cx, super::click_position)?;
+            let text = cx
+                .update(|cx| cx.read_from_clipboard().and_then(|item| item.text()))
+                .context("empty clipboard")?;
+            if action == "复制对话为 Markdown" {
+                assert!(text.contains("## 你\n\n第一条问题"));
+                assert!(text.contains("## Agent\n\n第一条回复"));
+            } else {
+                assert_eq!(text, message);
+            }
+            assert!(app.agent_input(cx)?.is_empty());
+        }
+        Ok(())
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn test_should_find_messages_from_an_expanded_composer_and_keep_the_draft(
+    cx: &mut TestAppContext,
+) {
+    with_cities(cx, |app, cx| {
+        app.agent_answers(vec![answer(&["这里有三个城市。"])], "dev", cx, agreed)?;
+        app.ask_agent("有多少城市？", cx)?;
+        app.wait_for("这里有三个城市。", cx)?;
+        app.act(cx, |w, cx| w.input("下一个问题", cx))?;
+        app.click("agent-expand-input", cx)?;
+        app.wait_for("收起输入区", cx)?;
+        app.keys(&["secondary-f"], cx)?;
+        app.wait_for("在对话中查找", cx)?;
+        app.act(cx, |w, cx| w.input("城市", cx))?;
+        app.wait_for("1 / 2", cx)?;
+        app.keys(&["enter"], cx)?;
+        app.wait_for("2 / 2", cx)?;
+        app.keys(&["secondary-shift-g"], cx)?;
+        app.wait_for("1 / 2", cx)?;
+        app.keys(&["secondary-g"], cx)?;
+        app.wait_for("2 / 2", cx)?;
+        app.wait_for("这里有三个城市。", cx)?;
+        app.keys(&["escape"], cx)?;
+        app.act(cx, |w, cx| w.input("。", cx))?;
+        assert_eq!(app.agent_input(cx)?, "下一个问题。");
+        Ok(())
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn test_should_keep_progress_below_the_latest_message_until_the_turn_ends(
+    cx: &mut TestAppContext,
+) {
+    with_cities(cx, |app, cx| {
+        let (start, waiting) = oneshot::channel();
+        let (end, streaming) = oneshot::channel();
+        let delayed = vec![
+            head("200 OK"),
+            Step::Wait(waiting),
+            text("正在统计城市"),
+            Step::Wait(streaming),
+            finish("stop"),
+        ];
+        app.agent_answers(vec![delayed], "dev", cx, agreed)?;
+        app.ask_agent("有多少城市？", cx)?;
+        let check_position = |w: &mut Window, message: &str| {
+            let bottom = w
+                .within("agent-rows")
+                .find_by_label(message)
+                .bounds()
+                .bottom();
+            let status = w.find("agent-status");
+            assert!(status.visible());
+            assert!(status.bounds().top() >= bottom);
+            assert!(status.bounds().top() - bottom < w.rem_size() * 2.);
+            w.find_by_label("Agent 问题").bounds()
+        };
+        app.wait_for("正在等待模型回复 · 第 1 次请求", cx)?;
+        app.act(cx, |_, cx| cx.set_reduce_motion(false))?;
+        let (editor, width) = app.act(cx, |w, _| {
+            (
+                check_position(w, "有多少城市？"),
+                w.find("agent-status").bounds().size.width,
+            )
+        })?;
+        app.act(cx, |_, cx| cx.set_reduce_motion(true))?;
+        app.act(cx, |w, cx| {
+            let status = w.find("agent-status");
+            assert_eq!(status.label(), Some("正在等待模型回复 · 第 1 次请求"));
+            assert!(status.bounds().size.width > width * 2.);
+            assert_eq!(check_position(w, "有多少城市？"), editor);
+            cx.set_reduce_motion(false);
+        })?;
+        start
+            .send(())
+            .map_err(|_| anyhow::anyhow!("server stopped"))?;
+        app.wait_for("正在统计城市", cx)?;
+        app.act(cx, |w, _| {
+            assert_eq!(w.find("agent-status").label(), Some("正在生成"));
+            assert_eq!(w.find("agent-status").bounds().size.width, width);
+            assert_eq!(check_position(w, "正在统计城市"), editor);
+        })?;
+        end.send(())
+            .map_err(|_| anyhow::anyhow!("server stopped"))?;
+        app.wait("the end of the reply", cx, |w, _| {
+            w.try_find("agent-send").is_some()
+        })?;
+        app.act(cx, |w, _| {
+            assert!(w.try_find("agent-status").is_none());
+            assert_eq!(w.find_by_label("Agent 问题").bounds(), editor);
+        })
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn test_should_update_search_while_receiving_a_reply(cx: &mut TestAppContext) {
+    with_cities(cx, |app, cx| {
+        let (release, waiting) = oneshot::channel();
+        let delayed = vec![
+            head("200 OK"),
+            text("正在统计"),
+            Step::Wait(waiting),
+            text("城市，总共三个。"),
+            finish("stop"),
+        ];
+        app.agent_answers(vec![delayed], "dev", cx, agreed)?;
+        app.ask_agent("有多少城市？", cx)?;
+        app.wait_for("正在统计", cx)?;
+        app.keys(&["secondary-f"], cx)?;
+        app.act(cx, |w, cx| w.input("城市", cx))?;
+        app.wait_for("1 / 1", cx)?;
+        release
+            .send(())
+            .map_err(|_| anyhow::anyhow!("server stopped"))?;
+        app.wait_for("总共三个", cx)?;
+        app.wait_for("1 / 2", cx)?;
+        app.keys(&["shift-enter"], cx)?;
+        app.wait_for("2 / 2", cx)
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn test_should_switch_threads_without_losing_the_draft(cx: &mut TestAppContext) {
+    with_cities(cx, |app, cx| {
+        app.agent_answers(Vec::new(), "dev", cx, agreed)?;
+        app.keys(&["secondary-shift-a"], cx)?;
+        let original = app.agent(cx)?;
+        app.act(cx, |w, cx| w.input("/rename", cx))?;
+        app.wait_for("/rename", cx)?;
+        app.keys(&["enter"], cx)?;
+        app.act(cx, |w, cx| w.input("城市统计", cx))?;
+        app.keys(&["enter"], cx)?;
+        app.wait_for("城市统计", cx)?;
+        app.act(cx, |w, cx| w.input("保留的草稿", cx))?;
+        assert_eq!(app.agent_input(cx)?, "保留的草稿");
+        app.keys(&["secondary-n"], cx)?;
+        let new = app.agent(cx)?;
+        assert_ne!(new.entity_id(), original.entity_id());
+        assert!(app.agent_input(cx)?.is_empty());
+        app.keys(&["ctrl-tab"], cx)?;
+        app.wait_for("搜索对话", cx)?;
+        app.act(cx, |w, cx| w.input("统计", cx))?;
+        app.keys(&["enter"], cx)?;
+        app.wait_for("保留的草稿", cx)?;
+        app.act(cx, |w, cx| w.input("。", cx))?;
+        assert_eq!(original.read_with(cx, |s, cx| s.typed(cx)), "保留的草稿。");
+        assert!(new.read_with(cx, |s, cx| s.typed(cx)).is_empty());
+        Ok(())
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn test_should_search_for_a_model_and_return_to_the_editor(cx: &mut TestAppContext) {
+    with_cities(cx, |app, cx| {
+        app.agent_answers(Vec::new(), "dev", cx, |address, _, _| {
+            Ok(testing::quiet(vec![
+                testing::local("甲", address, "small"),
+                testing::local("乙", address, "large"),
+            ]))
+        })?;
+        app.keys(&["secondary-shift-a"], cx)?;
+        app.click("agent-model", cx)?;
+        app.wait_for("搜索模型或提供商", cx)?;
+        app.act(cx, |w, cx| w.input("large", cx))?;
+        app.keys(&["enter"], cx)?;
+        app.wait_for("乙 · large", cx)?;
+        app.act(cx, |w, cx| w.input("保留", cx))?;
+        app.keys(&["secondary-alt-c"], cx)?;
+        app.wait_for_ai_settings(cx)?;
+        app.keys(&["escape"], cx)?;
+        app.act(cx, |w, cx| w.input("上下文", cx))?;
+        assert_eq!(app.agent_input(cx)?, "保留上下文");
+        Ok(())
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn test_should_send_queued_prompts_in_order_and_preserve_unsent_text(
+    cx: &mut TestAppContext,
+) {
+    with_cities(cx, |app, cx| {
+        let (release, waiting) = oneshot::channel();
+        let delayed = vec![
+            head("200 OK"),
+            text("第一轮"),
+            Step::Wait(waiting),
+            finish("stop"),
+        ];
+        app.agent_answers(
+            vec![delayed, answer(&["第二轮"]), answer(&["第三轮"])],
+            "dev",
+            cx,
+            agreed,
+        )?;
+        app.ask_agent("第一题", cx)?;
+        app.wait_for("第一轮", cx)?;
+        for question in ["第二题", "第三题"] {
+            app.act(cx, |w, cx| w.input(question, cx))?;
+            app.keys(&["enter"], cx)?;
+            app.wait_for("排队中", cx)?;
+            assert!(app.agent_input(cx)?.is_empty());
+        }
+        app.act(cx, |w, cx| w.input("暂不发送", cx))?;
+        release
+            .send(())
+            .map_err(|_| anyhow::anyhow!("server stopped"))?;
+        app.wait_for("第三轮", cx)?;
+        app.wait_for("第二轮", cx)?;
+        assert_eq!(app.agent_input(cx)?, "暂不发送");
+        Ok(())
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn test_should_pause_queued_prompts_when_stopped(cx: &mut TestAppContext) {
+    with_cities(cx, |app, cx| {
+        let (ended, _wait) = oneshot::channel();
+        let delayed = vec![head("200 OK"), text("生成第一题"), Step::UntilClosed(ended)];
+        app.agent_answers(vec![delayed], "dev", cx, agreed)?;
+        app.ask_agent("第一题", cx)?;
+        app.wait_for("生成第一题", cx)?;
+        app.act(cx, |w, cx| w.input("第二题", cx))?;
+        app.keys(&["enter"], cx)?;
+        app.wait_for("排队中", cx)?;
+        app.click("agent-stop", cx)?;
+        app.wait_for("继续发送", cx)?;
+        app.act(cx, |w, _| assert!(w.try_find("agent-status").is_none()))?;
+        app.point_at("Agent 问题", cx, super::click_position)?;
+        let edit = if cfg!(target_os = "macos") {
+            "cmd-ctrl-e"
+        } else {
+            "ctrl-alt-e"
+        };
+        app.act(cx, |w, cx| w.input("暂不发送", cx))?;
+        app.keys(&[edit], cx)?;
+        app.wait_for("请先处理输入框里的草稿和附件", cx)?;
+        assert_eq!(app.agent_input(cx)?, "暂不发送");
+        app.keys(&["secondary-a", "backspace", edit], cx)?;
+        assert_eq!(app.agent_input(cx)?, "第二题");
+        app.act(cx, |w, cx| w.input("，继续", cx))?;
+        assert_eq!(app.agent_input(cx)?, "第二题，继续");
+        Ok(())
+    })
+    .await;
 }
 
 #[gpui_kit::test]
@@ -125,6 +848,9 @@ async fn test_should_answer_about_its_own_connection(cx: &mut TestAppContext) {
         app.ask_agent("城市在哪里？", cx)?;
         // The first use names the environment, and nothing was sent before the agreement.
         app.wait_for("环境：开发，按非生产环境处理", cx)?;
+        app.act(cx, |w, _| {
+            assert_eq!(w.find("agent-send").disabled(), Some(true));
+        })?;
         let sent = |cx: &TestAppContext| {
             cx.read(|_| journal::records())
                 .iter()
@@ -191,6 +917,12 @@ async fn test_should_show_each_request_before_it_is_sent(cx: &mut TestAppContext
         })?;
         app.ask_agent("有哪些城市？", cx)?;
         app.wait_for("有哪些城市？", cx)?;
+        app.wait_for("正在等待你确认", cx)?;
+        app.act(cx, |w, _| {
+            let status = w.find("agent-status");
+            assert_eq!(status.label(), Some("正在等待你确认"));
+            assert!(status.bounds().size.width >= w.rem_size() * 8.);
+        })?;
         app.click("agent-allow", cx)?;
         // The second request holds the structure.
         app.wait_for("读取结构：city · 完成", cx)?;
@@ -210,6 +942,8 @@ async fn test_should_give_a_question_back_that_was_not_answered(cx: &mut TestApp
             w.try_find("agent-problem").is_some() && w.try_find("agent-send").is_some()
         })?;
         assert_eq!(app.agent_input(cx)?, "有哪些城市？");
+        app.act(cx, |w, cx| w.input("按名称排序。", cx))?;
+        assert_eq!(app.agent_input(cx)?, "有哪些城市？按名称排序。");
         app.click("agent-send", cx)?;
         app.wait_for("现在可以了。", cx)?;
         assert_eq!(app.agent_input(cx)?, "");
@@ -310,6 +1044,7 @@ async fn test_should_query_rows_after_a_yes_and_keep_the_conversation(cx: &mut T
         // A new conversation offers the saved one, which goes on without its permissions.
         app.keys(&["secondary-w"], cx)?;
         app.keys(&["secondary-shift-a"], cx)?;
+        app.click("agent-threads", cx)?;
         app.wait_for("继续对话“第一个城市？”", cx)?;
         app.point_at("继续对话“第一个城市？”", cx, super::click_position)?;
         app.wait_for("查到了。", cx)?;
@@ -326,6 +1061,67 @@ async fn test_should_query_rows_after_a_yes_and_keep_the_conversation(cx: &mut T
         assert_eq!(entries.len(), 1);
         assert!(entries.iter().all(|entry| entry.by_agent));
         Ok(())
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn test_should_restore_the_source_and_confirm_sharing_history_with_another_service(
+    cx: &mut TestAppContext,
+) {
+    with_cities(cx, |app, cx| {
+        let other = app.service(
+            vec![reply("401 Unauthorized", "{}"), answer(&["新服务回复"])],
+            cx,
+        )?;
+        app.agent_answers(
+            vec![answer(&["原服务回复"])],
+            "dev",
+            cx,
+            |address, id, env| {
+                Ok(testing::quiet(vec![
+                    testing::local("original", address, "first"),
+                    testing::local("alternate", &other, "second"),
+                ])
+                .agreed_agent(id, address.trim_end_matches("/v1"), env)
+                .agreed_agent(id, other.trim_end_matches("/v1"), env))
+            },
+        )?;
+        app.ask_agent("原始提问", cx)?;
+        app.wait_for("原服务回复", cx)?;
+        app.click("agent-model", cx)?;
+        app.click("agent-choice-model-alternate", cx)?;
+        app.click("agent-keep", cx)?;
+        app.click("agent-keep-yes", cx)?;
+        app.wait_for("对话已保存", cx)?;
+        app.keys(&["secondary-w", "secondary-shift-a"], cx)?;
+        app.click("agent-model", cx)?;
+        app.click("agent-choice-model-alternate", cx)?;
+        app.keys(&["ctrl-tab"], cx)?;
+        app.point_at("继续对话“原始提问”", cx, super::click_position)?;
+        app.wait_for("原服务回复", cx)?;
+        app.wait_for("original · first", cx)?;
+        // Connection consent was already granted to both services. Changing
+        // the recipient of a thread with data requires an explicit decision.
+        app.click("agent-model", cx)?;
+        app.click("agent-choice-model-alternate", cx)?;
+        app.go_on("继续了解", cx)?;
+        app.wait_for("此服务将收到对话历史", cx)?;
+        app.click("agent-refuse", cx)?;
+        assert_eq!(app.agent_input(cx)?, "继续了解");
+        app.keys(&["enter"], cx)?;
+        app.click("agent-agree", cx)?;
+        // The transfer failed. The restored draft still belongs to the original
+        // transcript, so retrying with the other service must ask again.
+        app.wait("the rejected transfer", cx, |w, _| {
+            w.try_find("agent-problem").is_some() && w.try_find("agent-send").is_some()
+        })?;
+        assert_eq!(app.agent_input(cx)?, "继续了解");
+        app.wait_for("对话已保存", cx)?;
+        app.click("agent-send", cx)?;
+        app.wait_for("此服务将收到对话历史", cx)?;
+        app.click("agent-agree", cx)?;
+        app.wait_for("新服务回复", cx)
     })
     .await;
 }
@@ -422,6 +1218,7 @@ async fn test_should_write_after_the_user_has_confirmed(cx: &mut TestAppContext)
         app.choose_writing(cx)?;
         app.go_on("改名", cx)?;
         app.wait_for("Agent 的说明：改名", cx)?;
+        app.wait_for("正在等待你确认", cx)?;
         app.wait("the effect", cx, |w, _| {
             w.try_find("agent-write-effect").is_some()
         })?;
@@ -739,6 +1536,51 @@ async fn test_should_hand_a_question_to_an_external_agent(cx: &mut TestAppContex
     .await;
 }
 
+#[cfg(unix)]
+#[gpui_kit::test]
+async fn test_should_retain_model_choices_after_a_rejected_selection(cx: &mut TestAppContext) {
+    with_cities(cx, |app, cx| {
+        let runtime = app.workspace.read_with(cx, |s, _| s.runtime.clone());
+        let program = runtime.block_on(model_adapter(app.folder.path()))?;
+        app.agent_answers(Vec::new(), "local", cx, |_, _, _| {
+            ai::set_external(
+                Kind::Claude,
+                Some(ExternalAgent {
+                    path: Some(program.clone()),
+                }),
+            )
+        })?;
+        app.keys(&["secondary-shift-a"], cx)?;
+        app.wait_for("Claude · 默认模型", cx)?;
+        app.keys(&["secondary-alt-c"], cx)?;
+        app.wait_for_ai_settings(cx)?;
+        app.keys(&["escape"], cx)?;
+        assert!(!program.with_extension("started").exists());
+        app.click("agent-model", cx)?;
+        app.click("agent-choice-external-b", cx)?;
+        app.wait_for("外部 Agent 未接受所选模型或思考强度", cx)?;
+        app.act(cx, |w, _| assert!(w.try_find("agent-effort").is_none()))?;
+        app.click("agent-model", cx)?;
+        app.click("agent-choice-external-a", cx)?;
+        app.click("agent-effort", cx)?;
+        app.click("agent-choice-effort-high", cx)?;
+        app.wait_for("思考强度：High", cx)?;
+        app.keys(&["ctrl-'"], cx)?;
+        app.wait_for("思考强度：Low", cx)?;
+        app.keys(&["ctrl-'"], cx)?;
+        app.wait_for("思考强度：High", cx)?;
+        // Reselecting the same model preserves the explicit effort.
+        app.click("agent-model", cx)?;
+        app.click("agent-choice-external-a", cx)?;
+        app.wait_for("思考强度：High", cx)?;
+        app.act(cx, |w, cx| w.input("草稿", cx))?;
+        assert_eq!(app.agent_input(cx)?, "草稿");
+        assert!(!program.with_extension("prompt").exists());
+        Ok(())
+    })
+    .await;
+}
+
 #[gpui_kit::test]
 async fn test_should_set_an_agent_up_where_it_is_needed(cx: &mut TestAppContext) {
     with_cities(cx, |app, cx| {
@@ -748,7 +1590,9 @@ async fn test_should_set_an_agent_up_where_it_is_needed(cx: &mut TestAppContext)
         app.act(cx, |_, cx| {
             agent.update(cx, |s, cx| s.add_agent(Kind::Codex, cx));
         })?;
-        app.wait_for("返回 AI 设置", cx)?;
+        app.wait("external agent settings", cx, |w, _| {
+            w.try_find("settings-back").is_some() && w.try_find("settings-ai-list").is_some()
+        })?;
         app.wait_for("安装 Codex", cx)?;
         app.act(cx, |_, cx| {
             assert!(!agent.read(cx).answers_with(Kind::Codex));
@@ -878,6 +1722,7 @@ async fn test_should_use_the_tool_of_a_plugin_after_a_yes(cx: &mut TestAppContex
             cx,
         )?;
         app.wait_for("此插件没有申请联网，但仍可以在浏览器中打开网页。", cx)?;
+        app.wait_for("正在等待你确认", cx)?;
         app.act(cx, |w, _| {
             let is_missing = w.try_find("agent-allow-all").is_none();
             anyhow::ensure!(is_missing, "a yes for the whole conversation");

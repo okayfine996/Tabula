@@ -48,7 +48,7 @@ use crate::{
     i18n::{tf, tr},
     import,
     runtime::AppRuntime,
-    sql_completion::SqlCompletionProvider,
+    sql_completion::{self, SqlCompletionProvider},
     state::{AppState, HistoryEntry, SqlSnippet},
     studio::{
         agent::plugin::{Access as PluginAccess, Shelf},
@@ -57,17 +57,22 @@ use crate::{
 };
 
 mod lifecycle;
+mod memory;
 mod session;
 mod sessions;
 mod style;
 use session::TabSource;
 mod agent;
+pub(crate) use agent::bind_agent_keys;
 mod ai_parts;
 mod ai_settings;
 mod batch;
+mod buffers;
+use buffers::Output;
 mod catalog;
 mod chrome;
 mod collections;
+mod comparison;
 mod confirm;
 mod connection_sync;
 pub(crate) mod connections;
@@ -106,8 +111,11 @@ mod scripts;
 mod sidebar;
 mod sql_insight;
 mod sql_text;
+mod status;
 mod structure;
 mod studio;
+#[cfg(target_os = "macos")]
+pub(crate) use studio::{Page as ToolPage, ToolScope};
 mod table_menu;
 mod table_query;
 mod tabs;
@@ -115,10 +123,12 @@ mod tabs;
 mod tests;
 mod transactions;
 mod transfer;
+mod workbench;
 mod workspace;
 use sql_text::SqlText;
 use style::*;
 use transactions::TransactionAction;
+use workbench::{Direction, Layout as WorkspaceLayout, Panel as WorkspacePanel, Visits};
 
 gpui_kit::actions!([
     ToggleCommandPalette,
@@ -130,6 +140,12 @@ gpui_kit::actions!([
     OpenLogs,
     NewConnection,
     ToggleQueryLog,
+    ToggleHistory,
+    NavigateBack,
+    NavigateForward,
+    NextDocument,
+    PreviousDocument,
+    SplitQuery,
     NewQuery,
     OpenScript,
     CloseQueryTab,
@@ -139,10 +155,15 @@ gpui_kit::actions!([
     ToggleFocus,
     ToggleSidebar,
     ToggleInspector,
+    ShowOutline,
+    ShowProblems,
+    SearchQueries,
     ExecuteQuery,
     ExecuteAllQuery,
     EditWithAi,
+    AddSqlToAgent,
     NewAgent,
+    ToggleAgentFocus,
     CommitGridChanges,
     FindInGrid,
     EditNextCell,
@@ -182,9 +203,22 @@ impl QueryIntent {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResultsMode {
+    Auto,
+    Collapsed,
+    Expanded,
+}
+
 /// Presentation state is local to one tab even when two dock groups
 /// remain visible. Row storage is shared with the async query task.
 struct TabPresentation {
+    /// One unmodified object preview may be replaced in each group.
+    preview: bool,
+    analysis: Option<Rc<sql_completion::Navigation>>,
+    draft_task: Option<Task<()>>,
+    analysis_task: Option<Task<()>>,
+    inspect_sql: bool,
     horizontal: ScrollHandle,
     vertical: UniformListScrollHandle,
     focus: FocusHandle,
@@ -192,13 +226,22 @@ struct TabPresentation {
     widths: BTreeMap<String, f32>,
     frozen: BTreeSet<String>,
     messages: bool,
+    results_mode: ResultsMode,
     batch: Option<Rc<batch::BatchReport>>,
     pins: Vec<pins::Pin>,
+    source: Option<sql_completion::Source>,
+    comparison: Option<Entity<comparison::View>>,
     schema: Option<TableSchema>,
+    inspected_field: Option<String>,
 }
 impl TabPresentation {
     fn new(cx: &mut App) -> Self {
         Self {
+            preview: false,
+            analysis: None,
+            draft_task: None,
+            analysis_task: None,
+            inspect_sql: false,
             horizontal: ScrollHandle::new(),
             vertical: UniformListScrollHandle::new(),
             focus: cx.focus_handle(),
@@ -206,9 +249,13 @@ impl TabPresentation {
             widths: BTreeMap::new(),
             frozen: BTreeSet::new(),
             messages: false,
+            results_mode: ResultsMode::Auto,
             batch: None,
             pins: vec![],
+            source: None,
+            comparison: None,
             schema: None,
+            inspected_field: None,
         }
     }
 }
@@ -281,6 +328,7 @@ struct GridTabContext {
 }
 #[derive(Clone)]
 struct GridTabSession {
+    awaiting_refresh: bool,
     loaded: bool,
     page_size: u32,
     page_offset: u64,
@@ -322,13 +370,17 @@ fn invalidate_plugin_rows_cache(
     rows.lock().clear();
 }
 struct SqlEditorDockPanel {
+    cursor_status: Option<Entity<workbench::CursorStatus>>,
     script_path: Option<std::path::PathBuf>,
     /// Saved with the layout, so that a restored query keeps its connection.
     connection: Option<String>,
     panel_size: Option<Size<Pixels>>,
     /// Whether the dock shows a title row for this document instead of a tab strip.
     alone_in_group: bool,
+    /// Only the displayed panel is measured when a split is resized.
+    visible_peer: Option<WeakEntity<Self>>,
     _group_changes: Option<Subscription>,
+    _draft_changes: Option<Subscription>,
     title: String,
     grid_context: Option<GridTabContext>,
     structure_context: Option<ObjectTabContext>,
@@ -586,6 +638,9 @@ impl DockBasePanel for SqlEditorDockPanel {
         }
         let editor_id = self.editor.entity_id();
         let _ = self.workspace.update(cx, |workspace, cx| {
+            if workspace.restoring_layout {
+                return;
+            }
             if let Some(index) = workspace
                 .query_tabs
                 .iter()
@@ -601,14 +656,21 @@ impl DockPanel for SqlEditorDockPanel {
     fn tab_name(&self, _: &App) -> Option<SharedString> {
         None
     }
-    fn title(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.tab_caption(cx)
+    fn title(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.tab_caption(window, cx)
     }
     fn inner_padding(&self, _: &App) -> bool {
         false
     }
+    fn toolbar_buttons(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Vec<Button>> {
+        self.pane_buttons(window, cx)
+    }
     fn zoom_control(&self, _: &App) -> Option<gpui_kit::component::dock::PanelControl> {
-        None
+        Some(gpui_kit::component::dock::PanelControl::Toolbar)
     }
 }
 impl EventEmitter<PanelEvent> for SqlEditorDockPanel {}
@@ -622,7 +684,8 @@ impl Render for SqlEditorDockPanel {
         let viewport = window.viewport_size();
         // Dock bounds update after prepaint. Constrain the previous frame's
         // measurement immediately when resizing down, including compact layouts.
-        let max_height = (viewport.height - px(114.)).max(px(0.));
+        let max_height =
+            (viewport.height - WINDOW_TITLE_HEIGHT - TAB_STRIP_HEIGHT - STATUS_HEIGHT).max(px(0.));
         let mut bounds = self
             .panel_size
             .unwrap_or_else(|| size(viewport.width - px(250.), max_height));
@@ -715,6 +778,8 @@ impl Render for SqlEditorDockPanel {
                 }
             });
         column()
+            .id(("document-pane", editor_id))
+            .test_support()
             .size_full()
             .bg(paper())
             .when(self.alone_in_group, |c| c.child(dock_title_end()))
@@ -722,6 +787,8 @@ impl Render for SqlEditorDockPanel {
     }
 }
 struct RawLogDockPanel {
+    workspace: WeakEntity<Workspace>,
+    buffers: buffers::Buffers,
     state: AppState,
     focus_handle: FocusHandle,
     watch_started: bool,
@@ -731,6 +798,9 @@ struct RawLogDockPanel {
 }
 struct CellInspectorDockPanel {
     workspace: WeakEntity<Workspace>,
+    outline: inspector::columns::Outline,
+    symbols: inspector::symbols::Symbols,
+    locked: Option<inspector::context::Locked>,
     edit_input: Entity<TextareaState>,
     focus_handle: FocusHandle,
     last_cell: Option<u64>,
@@ -1524,7 +1594,7 @@ pub struct Workspace {
     plugin_refreshing: bool,
     plugin_manager_error: Option<String>,
     shortcut_draft: crate::shortcuts::Overrides,
-    shortcut_capture: Option<(usize, Subscription)>,
+    shortcut_capture: Option<(&'static str, Subscription)>,
     vim_mode_enabled: bool,
     vim_insert_mode: bool,
     bracket_decorations: Option<gpui_kit::component::input::RangeDecorationCollection>,
@@ -1537,6 +1607,9 @@ pub struct Workspace {
     raw_log_panel: Option<Entity<RawLogDockPanel>>,
     inspector_panel: Option<Entity<CellInspectorDockPanel>>,
     dock_layout_state: Option<DockAreaState>,
+    memory: memory::Memory,
+    restoring_layout: bool,
+    layout_write: Option<Task<()>>,
     focus_layout: Option<DockAreaState>,
     dock_layout_revision: Arc<AtomicU64>,
     dock_layout_subscription: Option<Subscription>,
@@ -1545,6 +1618,7 @@ pub struct Workspace {
     closed_queries: Vec<tabs::ClosedQuery>,
     close_warning: Option<lifecycle::CloseWarning>,
     active_tab_index: usize,
+    visits: Visits,
     next_tab_number: usize,
     connection_form_open: bool,
     remove_connection_id: Option<String>,
@@ -1566,7 +1640,9 @@ pub struct Workspace {
     login_request: Option<connections::LoginRequest>,
     prompt_password: bool,
     object_cursor: Option<usize>,
-    find_replace_open: bool,
+    /// The single search bar belongs to its document even when another split has focus.
+    find_editor: Option<EntityId>,
+    find_whole_word: bool,
     find_regex: bool,
     find_case_sensitive: bool,
     condition_column: Option<String>,
@@ -1595,6 +1671,7 @@ pub struct Workspace {
     selected_result: usize,
     notice: Arc<Mutex<String>>,
     status_detail: Option<String>,
+    status_focus: FocusHandle,
     state: AppState,
     history_entries: Vec<HistoryEntry>,
     favorite_entries: Vec<HistoryEntry>,
@@ -1637,11 +1714,12 @@ pub struct Workspace {
     structure_tab: usize,
     structure_ddl_editor: Option<(String, String, Entity<EditorState>)>,
     palette_open: bool,
-    workspace_tools_open: bool,
+    settings_panel: Option<preferences::Panel>,
     studio: Option<Entity<studio::Studio>>,
     tools: BTreeMap<EntityId, studio::host::Mounted>,
     /// The open conversations. Their tabs own them.
     agents: Vec<WeakEntity<agent::Agent>>,
+    agent_return_focus: Option<FocusHandle>,
     model_drafts: studio::Drafts,
     param_prompt: Option<parameters::Prompt>,
     records: Option<Entity<records::Records>>,
@@ -1656,7 +1734,6 @@ pub struct Workspace {
     ssh_form: connections::SshForm,
     tunnel_form: connections::TunnelForm,
     form_uri_mode: bool,
-    preferences_page: usize,
     /// The status message from before the settings page opened. Only a newer one belongs to it.
     preferences_notice: String,
     overlay_feedback: Option<String>,
@@ -1665,7 +1742,9 @@ pub struct Workspace {
     live_inputs: Vec<Subscription>,
     palette_index: usize,
     palette_scroll: ScrollHandle,
-    palette_connections: bool,
+    palette_scope: overlays::Scope,
+    tool_source: Option<studio::Page>,
+    pending_tool: Option<(studio::Page, String)>,
     grid_conditions_open: bool,
     /// The condition was added without the value it needs.
     condition_incomplete: bool,
@@ -1696,7 +1775,6 @@ pub struct Workspace {
     connection_persist_revision: Arc<AtomicU64>,
     sync_monitor_started: bool,
     sync_file_stamp: Arc<Mutex<Option<crate::config::sync::FileStamp>>>,
-    draft_subscription: Option<Subscription>,
     filter_subscription: Option<Subscription>,
     restored_drafts: Vec<String>,
 }
@@ -1707,6 +1785,11 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        #[cfg(target_os = "macos")]
+        cx.observe_self(|workspace, cx| {
+            crate::app_menu::sync_connection(workspace.tool_scope(), cx);
+        })
+        .detach();
         // Load small local configuration before the first frame. Deferring this
         // to an async task can leave GPUI parked on the loading view on startup.
         let settings_snapshot = settings.clone();
@@ -1717,11 +1800,35 @@ impl Workspace {
             let (saved, runtime) = (settings.ai.clone(), runtime.clone());
             cx.new(|cx| ai_settings::AiPanel::new(saved, plugins, runtime, window, cx))
         };
+        cx.observe(&ai_panel, |s, _, cx| {
+            if s.settings_page() == Some(preferences::Page::Ai) {
+                cx.notify();
+            }
+        })
+        .detach();
+        cx.subscribe_in(
+            &ai_panel,
+            window,
+            |s, _, section: &ai_settings::Section, w, cx| {
+                if s.settings_page() == Some(preferences::Page::Ai) {
+                    s.ai_preferences(*section, w, cx);
+                }
+            },
+        )
+        .detach();
         cx.subscribe(&ai_panel, |s, _, changed: &ai_settings::Changed, cx| {
             s.settings_snapshot.ai = changed.0.clone();
             s.offer_ai_models(cx);
             cx.notify();
         })
+        .detach();
+        cx.subscribe_in(
+            &ai_panel,
+            window,
+            |s, _, edit: &ai_settings::EditRules, w, cx| {
+                s.edit_agent_rules(&edit.0, w, cx);
+            },
+        )
         .detach();
         cx.subscribe(&ai_panel, |s, _, _: &ai_settings::ActionsChanged, cx| {
             s.offer_ai_actions(cx);
@@ -1731,11 +1838,10 @@ impl Workspace {
 
         let mut configs = connection::load_connections().unwrap_or_default();
         configs.insert(0, ConnectionConfig::demo());
-        let dock_layout_state = if perf_scroll_config.is_some() {
-            None
+        let (dock_layout_state, memory) = if perf_scroll_config.is_some() {
+            (None, memory::Memory::default())
         } else {
-            crate::config::settings::load_dock_layout()
-                .and_then(|layout| serde_json::from_str(&layout).ok())
+            memory::Memory::load()
         };
         let restored_drafts = if perf_scroll_config.is_some() {
             vec!["-- Tabula synthetic scroll benchmark".into()]
@@ -1747,7 +1853,7 @@ impl Workspace {
         } else {
             settings.editor_font_family.clone()
         };
-        Self {
+        let workspace = Self {
             fields: fields::Fields::new(&settings, &editor_font_family, window, cx),
             settings_snapshot,
             ai_panel,
@@ -1783,6 +1889,9 @@ impl Workspace {
             raw_log_panel: None,
             inspector_panel: None,
             dock_layout_state,
+            memory,
+            restoring_layout: false,
+            layout_write: None,
             focus_layout: None,
             dock_layout_revision: Arc::new(AtomicU64::new(0)),
             dock_layout_subscription: None,
@@ -1791,6 +1900,7 @@ impl Workspace {
             closed_queries: Vec::new(),
             close_warning: None,
             active_tab_index: 0,
+            visits: Visits::default(),
             next_tab_number: 0,
             connection_form_open: false,
             remove_connection_id: None,
@@ -1810,7 +1920,8 @@ impl Workspace {
             login_request: None,
             prompt_password: false,
             object_cursor: None,
-            find_replace_open: false,
+            find_editor: None,
+            find_whole_word: false,
             find_regex: false,
             find_case_sensitive: true,
             condition_column: None,
@@ -1839,6 +1950,7 @@ impl Workspace {
             selected_result: 0,
             notice: Arc::new(Mutex::new(tr("未连接").into())),
             status_detail: None,
+            status_focus: cx.focus_handle().tab_stop(true),
             state: AppState::default(),
             history_entries: Vec::new(),
             favorite_entries: Vec::new(),
@@ -1881,10 +1993,11 @@ impl Workspace {
             structure_tab: 0,
             structure_ddl_editor: None,
             palette_open: false,
-            workspace_tools_open: false,
+            settings_panel: None,
             studio: None,
             tools: BTreeMap::new(),
             agents: Vec::new(),
+            agent_return_focus: None,
             model_drafts: Default::default(),
             param_prompt: None,
             records: None,
@@ -1899,14 +2012,15 @@ impl Workspace {
             ssh_form: connections::SshForm::new(None, window, cx),
             tunnel_form: connections::TunnelForm::new(None, window, cx),
             form_uri_mode: false,
-            preferences_page: 0,
             preferences_notice: String::new(),
             overlay_feedback: None,
             invalid_field: None,
             live_inputs: Vec::new(),
             palette_index: 0,
             palette_scroll: ScrollHandle::new(),
-            palette_connections: false,
+            palette_scope: overlays::Scope::Commands,
+            tool_source: None,
+            pending_tool: None,
             grid_conditions_open: false,
             condition_incomplete: false,
             cell_error: None,
@@ -1936,10 +2050,12 @@ impl Workspace {
             connection_persist_revision: Arc::new(AtomicU64::new(0)),
             sync_monitor_started: false,
             sync_file_stamp: Arc::new(Mutex::new(None)),
-            draft_subscription: None,
             filter_subscription: None,
             restored_drafts,
-        }
+        };
+        #[cfg(target_os = "macos")]
+        crate::app_menu::sync_connection(workspace.tool_scope(), cx);
+        workspace
     }
 }
 #[cfg(test)]

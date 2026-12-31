@@ -139,6 +139,86 @@ pub fn resolve(
     resolver.finish(&places)
 }
 
+/// Columns projected directly from one physical table. Used only to suggest
+/// an alignment key for fetched results. Aliases, expressions, joins and
+/// derived tables never establish the identity of a row.
+#[derive(Clone, Debug)]
+pub(crate) struct Projection {
+    pub(crate) table: Name,
+    pub(crate) schema: Option<Name>,
+    fields: Vec<Name>,
+    all: bool,
+}
+
+impl Projection {
+    pub(crate) fn read(sql: &str, kind: &Db) -> Option<Self> {
+        if sql.len() > MAX_BYTES
+            || kind.engine().editor().names.is_none()
+            || (kind.rules().lexical.executable_comments && sql.contains("/*!"))
+        {
+            return None;
+        }
+        let statements = parse(sql, kind.engine().parser(), MAX_DEPTH).ok()?;
+        let [Statement::Query(query)] = statements.as_slice() else {
+            return None;
+        };
+        let SetExpr::Select(select) = query.body.as_ref() else {
+            return None;
+        };
+        let [source] = select.from.as_slice() else {
+            return None;
+        };
+        let TableFactor::Table {
+            name,
+            alias,
+            args: None,
+            ..
+        } = &source.relation
+        else {
+            return None;
+        };
+        if query.with.is_some()
+            || !source.joins.is_empty()
+            || alias.as_ref().is_some_and(|a| !a.columns.is_empty())
+        {
+            return None;
+        }
+        let names = idents(name)?;
+        let (table, schema) = match names.as_slice() {
+            [table] => (Name::new(table), None),
+            [ns, table] => (Name::new(table), Some(Name::new(ns))),
+            _ => return None,
+        };
+        let mut projected = Self {
+            table,
+            schema,
+            fields: vec![],
+            all: false,
+        };
+        for item in &select.projection {
+            match item {
+                SelectItem::Wildcard(extra)
+                | SelectItem::QualifiedWildcard(
+                    SelectItemQualifiedWildcardKind::ObjectName(_),
+                    extra,
+                ) if *extra == Default::default() => projected.all = true,
+                SelectItem::UnnamedExpr(Expr::Identifier(field)) => {
+                    projected.fields.push(Name::new(field))
+                }
+                SelectItem::UnnamedExpr(Expr::CompoundIdentifier(parts)) if parts.len() == 2 => {
+                    projected.fields.push(Name::new(parts.last()?));
+                }
+                _ => {}
+            }
+        }
+        Some(projected)
+    }
+
+    pub(crate) fn includes(&self, field: &str, kind: &Db) -> bool {
+        self.all || self.fields.iter().any(|name| name.means(field, kind))
+    }
+}
+
 /// What is known about the columns of a source.
 #[derive(Clone, Debug)]
 enum Columns {

@@ -436,6 +436,7 @@ impl Studio {
         } else {
             raw
         };
+        let connected = self.scope.connected;
         Button::new("model-menu")
             .small()
             .tooltip(m.doc.name.clone())
@@ -457,18 +458,19 @@ impl Studio {
                     .max_h(px(398.))
                     .scrollable(true)
                     .item(button(tr("新建空白模型").into(), I::Plus, Action::New, 0))
-                    .item(button(
-                        tr("从当前数据库生成").into(),
-                        I::Database,
-                        Action::Reverse,
-                        0,
-                    ))
-                    .item(button(
-                        tr("选择表生成…").into(),
-                        I::ListChecks,
-                        Action::Subset,
-                        0,
-                    ))
+                    .item(
+                        button(
+                            tr("从当前数据库生成").into(),
+                            I::Database,
+                            Action::Reverse,
+                            0,
+                        )
+                        .disabled(!connected),
+                    )
+                    .item(
+                        button(tr("选择表生成…").into(), I::ListChecks, Action::Subset, 0)
+                            .disabled(!connected),
+                    )
                     .item(
                         button(
                             tr("合并最新库结构").into(),
@@ -476,7 +478,7 @@ impl Studio {
                             Action::Refresh,
                             0,
                         )
-                        .disabled(empty),
+                        .disabled(empty || !connected),
                     )
                     .item(
                         button(tr("提升模型层级").into(), I::ArrowUp, Action::Promote, 0)

@@ -1,8 +1,16 @@
 //! A local service that answers each request with a script, for tests.
 use std::{collections::VecDeque, time::Duration};
+#[cfg(unix)]
+use std::{
+    fs::Permissions,
+    os::unix::fs::PermissionsExt as _,
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
+#[cfg(unix)]
+use tokio::fs;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
@@ -10,6 +18,41 @@ use tokio::{
     task::JoinHandle,
     time::timeout,
 };
+
+#[cfg(unix)]
+use super::external::Kind;
+
+/// A version-matched adapter that advertises two models but silently falls back
+/// to the first one. Markers let tests detect an eager launch or a leaked prompt.
+#[cfg(unix)]
+pub(crate) async fn model_adapter(folder: &Path) -> Result<PathBuf> {
+    let (name, version) = Kind::Claude.package();
+    let program = folder.join("claude-agent-acp");
+    let script = r#"#!/bin/sh
+hear() { read -r line; id=$(printf '%s' "$line" | grep -oE '"id":("[^"]*"|[0-9]+)' | head -n 1 | cut -d: -f2); }
+touch "$0.started"
+hear
+echo '{"jsonrpc":"2.0","id":'$id',"result":{"protocolVersion":1,"agentCapabilities":{"mcpCapabilities":{"acp":true},"sessionCapabilities":{"options":{}}},"agentInfo":{"name":"NAME","version":"VERSION"}}}'
+hear
+case "$line" in
+  *session/options*) prefix="" ;;
+  *session/new*'"configId":"model"'*) prefix='"sessionId":"example",' ;;
+  *) exit 1 ;;
+esac
+echo '{"jsonrpc":"2.0","id":'$id',"result":{'$prefix'"configOptions":[{"type":"select","category":"model","name":"Model","id":"model","currentValue":"a","options":[{"value":"a","name":"Alpha"},{"value":"b","name":"Beta"}]},{"type":"select","category":"thought_level","name":"Effort","id":"effort","currentValue":"low","options":[{"value":"low","name":"Low"},{"value":"high","name":"High"}]}]}}'
+if [ -n "$prefix" ]; then
+    hear
+    case "$line" in *session/set_mode*default*) ;; *) exit 1 ;; esac
+    echo '{"jsonrpc":"2.0","id":'$id',"result":{}}'
+fi
+while read -r line; do
+    case "$line" in *session/prompt*) touch "$0.prompt" ; exit 1 ;; esac
+done
+"#.replace("NAME", name).replace("VERSION", version);
+    fs::write(&program, script).await?;
+    fs::set_permissions(&program, Permissions::from_mode(0o700)).await?;
+    Ok(program)
+}
 
 /// What the service does after it has read a request.
 #[derive(Debug)]

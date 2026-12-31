@@ -21,9 +21,8 @@ const DRAW_EVERY: Duration = Duration::from_millis(200);
 
 #[derive(Default)]
 pub(super) struct ExternalAgents {
-    is_shown: bool,
     /// The agent that has the page for itself.
-    alone: Option<Kind>,
+    pub(super) alone: Option<Kind>,
     /// Only one at a time.
     work: Option<Work>,
     problem: Option<String>,
@@ -80,37 +79,19 @@ impl AiPanel {
         .detach();
     }
 
-    /// Shows only this agent, and turns it on if its program is already there.
-    pub(in crate::ui) fn set_up(&mut self, kind: Kind, w: &mut Window, cx: &mut Context<Self>) {
-        self.show_list(w, cx);
+    /// Open the requested program. Only an explicit enable or install may start it.
+    pub(in crate::ui) fn set_up(&mut self, kind: Kind, cx: &mut Context<Self>) {
         self.external.alone = Some(kind);
         self.external.problem = None;
-        if self.saved.external().contains_key(&kind) {
-            return;
-        }
-        let runtime = self.runtime.clone();
-        cx.spawn_in(w, async move |this, cx| {
-            let find = move || Ok(Adapter::find(kind, None).is_some());
-            if let Ok(true) = runtime.run_blocking(find).await {
-                let _ = this.update_in(cx, |s, w, cx| s.turn_on(kind, None, w, cx));
-            }
-        })
-        .detach();
+        cx.notify();
     }
 
     /// The page of the agent that the user wants to set up.
     pub(super) fn agent_page(&self, cx: &Context<Self>) -> Option<Div> {
         let kind = self.external.alone?;
-        let title = tf!("添加 {}", "Add {}", kind.name());
-        let back = tool("ai-external-back", I::ArrowLeft, tr("返回 AI 设置"));
         Some(
             column()
                 .gap_3()
-                .child(tool_row().child(back.on_click(cx.listener(|s, _, _, cx| {
-                    s.external.alone = None;
-                    cx.notify();
-                }))))
-                .child(div().font_semibold().child(title))
                 .child(about_agents())
                 .children(self.external.problem.clone().map(problem))
                 .child(self.external_line(kind, cx)),
@@ -293,31 +274,31 @@ impl AiPanel {
         let is_locked = is_busy && !on;
         let work = self.external.work.as_ref();
         let task = work.filter(|work| work.kind == kind).map(|work| &work.task);
-        let chip = check_chip(
-            SharedString::from(format!("ai-external-{}", kind.key())),
-            kind.name(),
-            on,
-        );
-        let chip = chip.test_support().map(|chip| {
-            if is_locked {
-                return chip.opacity(0.5);
-            }
-            chip.on_click(cx.listener(move |s, _, w, cx| {
-                if on {
-                    s.write(move || ai::set_external(kind, None), w, cx);
-                } else {
-                    s.turn_on(kind, None, w, cx);
-                }
-            }))
-        });
+        let toggle =
+            preferences::setting_switch(format!("ai-external-{}", kind.key()), kind.name(), on)
+                .disabled(is_locked || self.writing)
+                .on_change(cx.listener(move |s, &enabled, w, cx| {
+                    if enabled {
+                        s.turn_on(kind, None, w, cx);
+                    } else {
+                        s.write(move || ai::set_external(kind, None), w, cx);
+                    }
+                }));
         column()
             .gap_1()
+            .py_1()
             .child(
-                row().gap_2().child(chip).child(div().flex_1()).child(
-                    tool(id("path"), I::FolderOpen, tr("选择程序…"))
-                        .disabled(is_busy)
-                        .on_click(cx.listener(move |s, _, w, cx| s.choose_program(kind, w, cx))),
-                ),
+                row()
+                    .gap_2()
+                    .child(div().flex_1().font_medium().child(kind.name()))
+                    .child(
+                        tool(id("path"), I::FolderOpen, tr("选择程序…"))
+                            .disabled(is_busy)
+                            .on_click(
+                                cx.listener(move |s, _, w, cx| s.choose_program(kind, w, cx)),
+                            ),
+                    )
+                    .child(toggle),
             )
             .children(
                 agent
@@ -399,38 +380,11 @@ impl AiPanel {
     }
 
     pub(super) fn external_list(&self, cx: &Context<Self>) -> Div {
-        let is_shown = self.external.is_shown;
-        let on = self.saved.external().len();
-        let (icon, label) = if is_shown {
-            (I::ChevronUp, tr("收起外部 Agent").to_owned())
-        } else {
-            let label = tf!(
-                "显示外部 Agent（已启用 {on} 个）",
-                "Show external agents ({on} on)"
-            );
-            (I::ChevronDown, label)
-        };
-        let switch = tool("ai-external-show", icon, label).on_click(cx.listener(|s, _, _, cx| {
-            s.external.is_shown = !s.external.is_shown;
-            s.look_at_agents(cx);
-            cx.notify();
-        }));
         column()
-            .gap_1()
-            .child(
-                row()
-                    .gap_2()
-                    .child(div().font_medium().child(tr("外部 Agent")))
-                    .child(switch),
-            )
+            .gap_3()
+            .child(about_agents())
             .children(self.external.problem.clone().map(problem))
-            .when(is_shown, |list| {
-                list.child(about_agents()).child(
-                    column()
-                        .gap_3()
-                        .children(Kind::ALL.map(|kind| self.external_line(kind, cx))),
-                )
-            })
+            .children(Kind::ALL.map(|kind| self.external_line(kind, cx)))
     }
 }
 

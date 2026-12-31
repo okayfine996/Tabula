@@ -1,9 +1,57 @@
-use gpui_kit::component::{Side, input as input_action};
+use gpui_kit::component::{Side, input as input_action, tooltip::Tooltip};
 
 use super::{pinned::pinned, preferences::colors::Family, *};
 use crate::i18n::{by_locale, count_text, tf, tr};
 
+mod tools;
+
+// Below this width the result actions share one overflow menu with Pin.
+const COMPACT_RESULT_WIDTH: f32 = 400.;
 const GUTTER: f32 = 46.;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Message {
+    Cancelled,
+    Failed,
+    Pending,
+    Completed,
+    ReadFailed,
+    AffectedRows,
+}
+
+impl Message {
+    fn heading(self) -> (I, Rgba, &'static str) {
+        match self {
+            Self::Cancelled => (I::Ban, muted(), tr("已取消查询")),
+            Self::Failed => (I::CircleAlert, danger(), tr("查询失败")),
+            Self::Pending => (I::SquareTerminal, muted(), tr("执行消息")),
+            Self::Completed => (I::CircleCheck, good(), tr("执行完成")),
+            Self::ReadFailed => (I::CircleAlert, danger(), tr("无法读取数据")),
+            Self::AffectedRows => (I::CircleCheck, good(), tr("执行成功")),
+        }
+    }
+}
+
+fn result_tab_label(
+    id: (&'static str, EntityId),
+    icon: I,
+    label: &'static str,
+    compact: bool,
+) -> Tab {
+    let tab = Tab::new().aria_label(label);
+    if compact {
+        tab.child(
+            row()
+                .id(id)
+                .h_full()
+                .justify_center()
+                .child(glyph(icon, 14.))
+                .tooltip(move |w, cx| Tooltip::new(label).build(w, cx)),
+        )
+    } else {
+        tab.prefix(glyph(icon, 14.)).label(label)
+    }
+}
 
 /// The width of the row numbers. Results with more than 99,999 rows need more than the usual space.
 fn gutter(rows: usize) -> f32 {
@@ -11,6 +59,11 @@ fn gutter(rows: usize) -> f32 {
     (digits as f32 * 6.7 + 12.).max(GUTTER)
 }
 const HEADER: f32 = 34.;
+
+/// Enough room for the tabs, column names and one complete data row.
+pub(super) fn minimum_result_height(row_height: u8) -> f32 {
+    f32::from(TAB_STRIP_HEIGHT) + HEADER + f32::from(row_height)
+}
 
 // Result sets may have repeated aliases (e.g. SELECT a.id, b.id). Only
 // decorate a shallow UI copy. SQL, exports and clipboard headers retain the
@@ -208,7 +261,7 @@ fn holds_numbers(result: &QueryResultSet, index: usize, declared: Option<Family>
         .is_some_and(is_number)
 }
 
-fn header_icon(result: &QueryResultSet, index: usize) -> I {
+pub(super) fn header_icon(result: &QueryResultSet, index: usize) -> I {
     let value = result
         .rows
         .iter()
@@ -319,7 +372,11 @@ impl Workspace {
     }
 
     pub(super) fn open_messages(&mut self, cx: &mut Context<Self>) {
+        self.inspect_results();
         self.show_messages = true;
+        if let Some(tab) = self.query_tabs.get_mut(self.active_tab_index) {
+            tab.presentation.results_mode = ResultsMode::Expanded;
+        }
         self.clear_cell_selection();
         cx.notify();
     }
@@ -345,7 +402,11 @@ impl Workspace {
     }
 
     pub(super) fn select_result(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.inspect_results();
         self.show_messages = false;
+        if let Some(tab) = self.query_tabs.get_mut(self.active_tab_index) {
+            tab.presentation.results_mode = ResultsMode::Expanded;
+        }
         if self.selected_result != index {
             self.selected_result = index;
             if let Some(tab) = self.query_tabs.get_mut(self.active_tab_index) {
@@ -418,198 +479,6 @@ impl Workspace {
             Err(error) => tf!("复制失败 · {error}", "Copy failed · {error}"),
         };
         cx.notify();
-    }
-
-    fn copy_menu(mut menu: PopupMenu, owner: &Entity<Self>) -> PopupMenu {
-        menu = menu
-            .item(item(owner, tr("复制选中值"), I::Copy, |s, _, cx| {
-                s.copy_selection("value", cx)
-            }))
-            .separator();
-        for (label, format, icon) in [
-            (tr("复制为 TSV"), "tsv", I::Table2),
-            (tr("复制为 CSV"), "csv", I::Sheet),
-            (tr("复制为 JSON"), "json", I::Braces),
-            (tr("复制为 Markdown"), "markdown", I::FileText),
-            (tr("复制为 INSERT"), "sql", I::SquareTerminal),
-        ] {
-            menu = menu.item(item(owner, label, icon, move |s, _, cx| {
-                s.copy_selection(format, cx)
-            }));
-        }
-        menu
-    }
-
-    pub(super) fn result_tools(&self, tab: &QueryTab, width: f32, cx: &mut Context<Self>) -> Div {
-        let owner = cx.entity();
-        let copy_owner = owner.clone();
-        let focused = self.input.as_ref() == Some(&tab.state);
-        let has_selection = focused && self.selected_grid_range.is_some();
-        let busy = self.session.export_cancel.is_some();
-        let fill = selected();
-        let selected = tab
-            .results
-            .lock()
-            .get(tab.selected_result)
-            .cloned()
-            .map(for_display);
-        let hidden = if focused {
-            self.hidden_columns.clone()
-        } else {
-            tab.presentation.hidden.clone()
-        };
-        let columns_owner = owner.clone();
-        let forms = owner.clone();
-        let has_rows = selected.as_ref().is_some_and(|r| !r.rows.is_empty())
-            || self.grid_query && !self.staged_row_inserts.is_empty();
-        let exportable = selected.as_ref().is_some_and(|r| !r.columns.is_empty());
-        let hidden_count = selected.as_ref().map_or(0, |result| {
-            let columns = result.columns.iter();
-            columns.filter(|col| hidden.contains(&col.name)).count()
-        });
-        let hint = if hidden_count == 0 {
-            tr("设置可见列和列宽").to_owned()
-        } else {
-            tf!(
-                "已隐藏 {hidden_count} 列 · 设置可见列和列宽",
-                "Hidden columns: {hidden_count} · set the visible columns and widths"
-            )
-        };
-        let view = &tab.presentation;
-        let customized = if focused {
-            !(self.hidden_columns.is_empty()
-                && self.frozen_columns.is_empty()
-                && self.column_widths.is_empty())
-        } else {
-            !(view.hidden.is_empty() && view.frozen.is_empty() && view.widths.is_empty())
-        };
-        let picker = icon_btn("result-columns", I::Columns3Cog, hint)
-            // A missing column is easy to take for missing data.
-            .when(hidden_count > 0, |button| {
-                button.bg(fill).text_color(accent())
-            })
-            .dropdown_menu_with_anchor(Anchor::TopRight, move |mut m, _, _| {
-                m = m
-                    .max_h(px(335.))
-                    .scrollable(true)
-                    .item(
-                        item(&columns_owner, tr("显示全部列"), I::Eye, |s, _, cx| {
-                            s.hidden_columns.clear();
-                            cx.notify();
-                        })
-                        .disabled(hidden_count == 0),
-                    )
-                    .item(
-                        item(
-                            &columns_owner,
-                            tr("重置列布局"),
-                            I::RotateCcw,
-                            |s, _, cx| {
-                                s.hidden_columns.clear();
-                                s.frozen_columns.clear();
-                                s.column_widths.clear();
-                                s.grid_horizontal_scroll.set_offset(point(px(0.), px(0.)));
-                                cx.notify();
-                            },
-                        )
-                        .disabled(!customized),
-                    )
-                    .separator();
-                if let Some(result) = &selected {
-                    for col in &result.columns {
-                        let name = col.name.clone();
-                        let visible = !hidden.contains(&name);
-                        m = m.item(
-                            option_item(&columns_owner, name.clone(), move |s, _, cx| {
-                                s.toggle_column(&name, cx)
-                            })
-                            .checked(visible),
-                        );
-                    }
-                }
-                m
-            });
-        let export = (if width > 510. {
-            tool(
-                "result-export",
-                I::Download,
-                if tab.grid_context.is_some() {
-                    tr("导出当前页")
-                } else {
-                    tr("导出")
-                },
-            )
-        } else {
-            icon_btn("result-export", I::Download, tr("导出当前结果"))
-        })
-        .disabled(busy || !exportable)
-        .dropdown_menu_with_anchor(Anchor::TopRight, move |mut m, _, _| {
-            m = m.max_h(px(398.)).scrollable(true).item(item(
-                &owner,
-                tr("Excel 工作簿"),
-                I::FileSpreadsheet,
-                |s, _, cx| s.export_current("xlsx", cx),
-            ));
-            for format in export::StreamFormat::ALL {
-                use export::StreamFormat::*;
-                if matches!(format, Json | Parquet | Html) {
-                    m = m.separator()
-                }
-                let icon = match format {
-                    Json => I::Braces,
-                    Ndjson => I::List,
-                    Sql => I::SquareTerminal,
-                    Csv | Tsv | Dbf | Parquet => I::Sheet,
-                    _ => I::FileText,
-                };
-                m = m.item(item(&owner, format.label(), icon, move |s, _, cx| {
-                    s.export_current(format.extension(), cx)
-                }));
-            }
-            m
-        });
-        row()
-            .gap_1()
-            .flex_shrink_0()
-            .when(width > 465., |r| {
-                r.child(
-                    icon_btn("record-tools", I::PanelTopOpen, tr("记录表单、查找与分析"))
-                        .disabled(!has_rows || !focused)
-                        .dropdown_menu_with_anchor(Anchor::TopRight, move |m, _, _| {
-                            m.item(item(
-                                &forms,
-                                tr("记录表单"),
-                                I::PanelTopOpen,
-                                |s, w, cx| s.show_records(false, w, cx),
-                            ))
-                            .item(item(
-                                &forms,
-                                tr("查找与替换"),
-                                I::Replace,
-                                |s, w, cx| s.show_records(true, w, cx),
-                            ))
-                            .separator()
-                            .item(item(&forms, tr("数据剖析"), I::ScanLine, |s, w, cx| {
-                                s.show_tool(studio::Page::Profile, None, w, cx)
-                            }))
-                            .item(item(
-                                &forms,
-                                tr("图表分析"),
-                                I::ChartColumn,
-                                |s, w, cx| s.show_tool(studio::Page::Charts, None, w, cx),
-                            ))
-                        }),
-                )
-            })
-            .child(picker)
-            .child(
-                icon_btn("copy-cell", I::Copy, tr("复制选区"))
-                    .disabled(!has_selection)
-                    .dropdown_menu_with_anchor(Anchor::TopRight, move |m, _, _| {
-                        Self::copy_menu(m, &copy_owner)
-                    }),
-            )
-            .child(export)
     }
 
     pub(super) fn toggle_column(&mut self, name: &str, cx: &mut Context<Self>) {
@@ -890,80 +759,87 @@ impl Workspace {
     fn result_message(
         &self,
         tab: &QueryTab,
-        icon: I,
-        color: Rgba,
-        title: &str,
+        kind: Message,
         text: String,
+        width: f32,
         cx: &mut Context<Self>,
     ) -> Div {
-        let copy = text.clone();
-        let missing = (color == danger())
+        let (icon, color, title) = kind.heading();
+        let failed = matches!(kind, Message::Failed | Message::ReadFailed);
+        let missing = (kind == Message::ReadFailed)
             .then(|| self.missing_table_note(tab, cx))
             .flatten();
-        let ai = self.query_tabs.get(self.active_tab_index).map(|t| &t.ai);
-        let fixable = color == danger()
-            && missing.is_none()
+        let fixable = kind == Message::Failed
             && self.offers_ai()
-            && ai
-                .and_then(|ai| ai.run.as_ref())
-                .is_some_and(|run| run.failure.is_some());
-        let stuck = fixable && ai.is_some_and(|ai| ai.repairs.is_stuck());
+            && tab.ai.run.as_ref().is_some_and(|run| run.failure.is_some());
+        let stuck = fixable && tab.ai.repairs.is_stuck();
+        let filtered =
+            kind == Message::ReadFailed && missing.is_none() && self.has_grid_filters(cx);
         let (reason, close) = missing.unzip();
-        // A condition the server refuses leaves an empty page, so the way back is next to the
-        // reason.
-        let filtered = color == danger() && tab.grid_context.is_some() && self.has_grid_filters(cx);
+        let compact = width < 320.;
+        let stack = compact || stuck && width < 560.;
+        let has_actions = filtered || close.is_some() || fixable;
+        let actions = row()
+            .flex_shrink_0()
+            .gap_1()
+            .when(filtered, |r| {
+                r.child(
+                    tool("clear-failed-filter", I::X, tr("清除筛选"))
+                        .on_click(cx.listener(|s, _, w, cx| s.clear_grid_filters(w, cx))),
+                )
+            })
+            .when_some(close, |r, close| r.child(close))
+            .when(stuck, |r| {
+                r.child(
+                    compact_tool("ask-agent", I::Bot, tr("交给 Agent 查清原因"), compact)
+                        .on_click(cx.listener(|s, _, w, cx| s.investigate_with_agent(w, cx))),
+                )
+            })
+            .when(fixable, |r| {
+                r.child(
+                    tool("fix-with-ai", I::Sparkles, tr("用 AI 修复"))
+                        .on_click(cx.listener(|s, _, w, cx| s.fix_with_ai(w, cx))),
+                )
+            });
+        let (inline, below) = match (has_actions, stack) {
+            (true, true) => (None, Some(actions)),
+            (true, false) => (Some(actions), None),
+            (false, _) => (None, None),
+        };
+        let heading = row()
+            .gap_1()
+            .text_color(color)
+            .text_size(rems(0.8125))
+            .child(glyph(icon, 16.))
+            .child(div().min_w_0().flex_1().font_semibold().child(title))
+            .children(inline)
+            .when(!text.is_empty(), |r| {
+                let copy = text.clone();
+                r.child(
+                    icon_btn("copy-message", I::Copy, tr("复制消息"))
+                        .on_click(move |_, _, cx| cx.write_to_clipboard(copy.clone().into())),
+                )
+            });
         column().flex_1().overflow_hidden().child(
             column()
-                .p_4()
-                .gap_2()
+                .map(|body| {
+                    if compact {
+                        body.p_2().gap_1()
+                    } else {
+                        body.p_4().gap_2()
+                    }
+                })
                 .overflow_y_scrollbar()
-                .child(
-                    row()
-                        .gap_2()
-                        .text_color(color)
-                        .text_size(px(13.))
-                        .child(glyph(icon, 16.))
-                        // Not on the row, or the buttons would inherit it.
-                        .child(div().font_semibold().child(title.to_owned()))
-                        .child(div().flex_1())
-                        .when(filtered, |r| {
-                            r.child(
-                                tool("clear-failed-filter", I::X, tr("清除筛选")).on_click(
-                                    cx.listener(|s, _, w, cx| s.clear_grid_filters(w, cx)),
-                                ),
-                            )
-                        })
-                        .when_some(close, |r, close| r.child(close))
-                        .when(stuck, |r| {
-                            r.child(
-                                tool("ask-agent", I::Bot, tr("交给 Agent 查清原因")).on_click(
-                                    cx.listener(|s, _, w, cx| s.investigate_with_agent(w, cx)),
-                                ),
-                            )
-                        })
-                        .when(fixable, |r| {
-                            r.child(
-                                tool("fix-with-ai", I::Sparkles, tr("用 AI 修复"))
-                                    .on_click(cx.listener(|s, _, w, cx| s.fix_with_ai(w, cx))),
-                            )
-                        })
-                        .when(!text.is_empty(), |r| {
-                            r.child(icon_btn("copy-message", I::Copy, tr("复制消息")).on_click(
-                                cx.listener(move |_, _, _, cx| {
-                                    cx.write_to_clipboard(copy.clone().into())
-                                }),
-                            ))
-                        }),
-                )
+                .child(heading)
+                .children(below)
                 .when_some(reason, |body, reason| {
-                    body.child(div().text_size(px(13.)).child(reason))
+                    body.child(div().text_size(rems(0.8125)).child(reason))
                 })
                 .when(!text.is_empty(), |body| {
                     body.child(
                         div()
-                            .text_size(px(13.))
-                            // The words of the server keep their columns. The others are prose.
-                            .when(color == danger(), |text| text.font_family(mono_font()))
+                            .text_size(rems(0.8125))
+                            .when(failed, |text| text.font_family(mono_font()))
                             .text_color(subtext())
                             .child(text),
                     )
@@ -971,8 +847,33 @@ impl Workspace {
         )
     }
 
+    fn toggle_results_button(tab: &QueryTab, collapsed: bool, cx: &Context<Self>) -> Button {
+        let editor = tab.state.entity_id();
+        let (icon, label) = if collapsed {
+            (I::ChevronUp, tr("展开查询结果"))
+        } else {
+            (I::ChevronDown, tr("折叠查询结果"))
+        };
+        icon_btn("toggle-results", icon, label)
+            .size(rems(1.5))
+            .on_click(cx.listener(move |s, _, w, cx| {
+                if let Some(index) = s.tab_index(editor)
+                    && let Some(tab) = s.query_tabs.get_mut(index)
+                {
+                    tab.presentation.results_mode = if collapsed {
+                        ResultsMode::Expanded
+                    } else {
+                        ResultsMode::Collapsed
+                    };
+                    w.focus(tab.state.read(cx).presentation().focus_handle(), cx);
+                    cx.notify();
+                }
+            }))
+    }
+
     pub(super) fn render_results(
         &self,
+        collapsed: bool,
         tab: &QueryTab,
         viewport_width: f32,
         window: &mut Window,
@@ -981,6 +882,12 @@ impl Workspace {
         let grid = tab.grid_context.is_some();
         let focused = self.input.as_ref() == Some(&tab.state);
         let running = self.session.running_editor == Some(tab.state.entity_id());
+        if !grid
+            && !collapsed
+            && let Some(view) = tab.presentation.comparison.as_ref()
+        {
+            return column().size_full().overflow_hidden().child(view.clone());
+        }
         if !grid && let Some(detail) = self.render_plan(tab, viewport_width, window, cx) {
             return detail;
         }
@@ -999,11 +906,12 @@ impl Workspace {
                 } else {
                     tab.presentation.messages
                 });
-        let mut top = tab_strip_row().px_3().gap_1();
+        let mut top = tab_strip_row().pl_2().pr_1().gap_0p5();
         if !grid {
             let strip = if let Some(batch) = batch {
                 batch.switches(selected_index, message, viewport_width - 85., window, cx)
             } else {
+                let icons_only = viewport_width < 320.;
                 let show_result_tab = !empty || !pinned;
                 let has_live_result = results
                     .first()
@@ -1013,7 +921,7 @@ impl Workspace {
                 let active_ix = if message { msg_ix } else { 0 };
                 let tab_bar = tab_strip(("sql-result-tabs", tab.state.entity_id()))
                     .bg(paper())
-                    .selected_index(active_ix)
+                    .when(!pinned || message, |bar| bar.selected_index(active_ix))
                     .on_click(cx.listener(move |s, ix: &usize, _, cx| {
                         if show_result_tab && *ix == 0 {
                             s.select_result(0, cx);
@@ -1022,10 +930,15 @@ impl Workspace {
                         }
                     }))
                     .when(show_result_tab, |bar| {
-                        let result_tab = Tab::new()
-                            .prefix(glyph(I::Table2, 14.))
-                            .label(tr("结果"))
-                            .when_some(has_live_result, |t, count| {
+                        let result_tab = result_tab_label(
+                            ("result-data-tab", tab.state.entity_id()),
+                            I::Table2,
+                            tr("结果"),
+                            icons_only,
+                        )
+                        .when_some(
+                            has_live_result.filter(|_| !icons_only),
+                            |t, count| {
                                 t.suffix(
                                     div()
                                         .ml_1()
@@ -1039,14 +952,16 @@ impl Workspace {
                                         .text_size(px(11.))
                                         .child(count.to_string()),
                                 )
-                            });
+                            },
+                        );
                         bar.child(result_tab)
                     })
-                    .child(
-                        Tab::new()
-                            .prefix(glyph(I::SquareTerminal, 14.))
-                            .label(tr("消息")),
-                    );
+                    .child(result_tab_label(
+                        ("result-message-tab", tab.state.entity_id()),
+                        I::SquareTerminal,
+                        tr("消息"),
+                        icons_only,
+                    ));
                 row().h_full().flex_1().overflow_hidden().child(tab_bar)
             };
             top = top.child(strip);
@@ -1075,15 +990,20 @@ impl Workspace {
         drop(results);
         let mut body = column().size_full().bg(paper()).overflow_hidden();
         if !grid {
+            if collapsed {
+                return body.child(top.child(Self::toggle_results_button(tab, collapsed, cx)));
+            }
             if !tab.presentation.pins.is_empty()
-                || !message && current.as_ref().is_some_and(|r| !r.columns.is_empty())
+                || viewport_width >= COMPACT_RESULT_WIDTH
+                    && !message
+                    && current.as_ref().is_some_and(|r| !r.columns.is_empty())
             {
                 top = top.child(self.pin_menu(tab, live, message, viewport_width < 570., cx));
             }
             if current.as_ref().is_some_and(|r| !r.columns.is_empty()) && !message {
                 top = top.child(self.result_tools(tab, viewport_width, cx));
             }
-            body = body.child(top);
+            body = body.child(top.child(Self::toggle_results_button(tab, collapsed, cx)));
         }
         let tab_mode_id = ElementId::NamedChild(
             ElementId::from(("result-mode", tab.state.entity_id())).into(),
@@ -1094,20 +1014,18 @@ impl Workspace {
                 batch.render(cx)
             } else {
                 let cancelled = output == tr("已取消查询");
-                let (icon, color, title) = if cancelled {
-                    (I::Ban, muted(), tr("已取消查询"))
+                let kind = if cancelled {
+                    Message::Cancelled
                 } else if empty && !output.is_empty() {
-                    (I::CircleAlert, danger(), tr("查询失败"))
+                    Message::Failed
                 } else if empty {
-                    (I::SquareTerminal, muted(), tr("执行消息"))
+                    Message::Pending
                 } else {
-                    (I::CircleCheck, good(), tr("执行完成"))
+                    Message::Completed
                 };
                 self.result_message(
                     tab,
-                    icon,
-                    color,
-                    title,
+                    kind,
                     if output.is_empty() {
                         tr("尚未执行查询").into()
                     } else if cancelled {
@@ -1115,6 +1033,7 @@ impl Workspace {
                     } else {
                         output
                     },
+                    viewport_width,
                     cx,
                 )
             };
@@ -1130,10 +1049,9 @@ impl Workspace {
             if grid && !output.is_empty() {
                 return body.child(self.result_message(
                     tab,
-                    I::CircleAlert,
-                    danger(),
-                    tr("无法读取数据"),
+                    Message::ReadFailed,
                     output,
+                    viewport_width,
                     cx,
                 ));
             }
@@ -1185,14 +1103,13 @@ impl Workspace {
         if result.columns.is_empty() {
             return body.child(self.result_message(
                 tab,
-                I::CircleCheck,
-                good(),
-                tr("执行成功"),
+                Message::AffectedRows,
                 tf!(
                     "影响了 {} 行",
                     "Rows affected: {}",
                     count_text(result.affected_rows)
                 ),
+                viewport_width,
                 cx,
             ));
         }
@@ -2005,6 +1922,7 @@ impl Workspace {
         if pick.col >= pick.values.values().len() {
             return;
         }
+        self.inspect_results();
         self.selected_cell = Some(pick.clone());
         self.selection_revision = self.selection_revision.wrapping_add(1);
         if !extend {
@@ -2062,14 +1980,15 @@ impl Workspace {
             self.show_cell_detail(0, w, cx);
             return;
         }
-        self.editing_cell = Some((row, col));
-        self.cell_error = None;
-        let input = &self.fields.grid_edit;
         let edit = if self.cell_uses_default(cell) {
             "DEFAULT".into()
         } else {
             grid_edit_text(value)
         };
+        self.keep_current_table();
+        self.editing_cell = Some((row, col));
+        self.cell_error = None;
+        let input = &self.fields.grid_edit;
         input.update(cx, |input, cx| {
             input.set_value(edit, w, cx);
             input.select_all(w, cx);
@@ -2258,40 +2177,59 @@ impl Workspace {
             "down" => ri = ri.saturating_add(1).min(row_count.saturating_sub(1)),
             _ => return,
         }
-        if ri >= row_count || ci >= result.columns.len() {
+        self.reveal_result_cell(&result, order, (ri, ci), modifiers.shift, cx);
+        cx.stop_propagation();
+    }
+
+    /// The outline and the arrow keys both address the visible page. An empty
+    /// result still has column headers to reveal, but no cell to select.
+    pub(super) fn reveal_result_cell(
+        &mut self,
+        result: &QueryResultSet,
+        order: Vec<usize>,
+        (ri, ci): (usize, usize),
+        extend: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if ci >= result.columns.len() || !order.contains(&ci) {
             return;
         }
-        self.reveal_grid_column(&result, &order, ci);
-        let values = if ri >= result.rows.len() {
-            GridRowSelection::Owned(
-                self.staged_row_inserts[ri - result.rows.len()]
-                    .values
-                    .clone(),
-            )
+        self.reveal_grid_column(result, &order, ci);
+        let offset = if self.grid_query {
+            self.page_offset as usize
         } else {
-            self.staged_row_edits
-                .get(&(ri + offset))
-                .filter(|_| self.grid_query)
-                .map(|row| GridRowSelection::Owned(row.updated.clone()))
-                .unwrap_or_else(|| GridRowSelection::Query {
-                    rows: result.rows,
-                    index: ri,
-                })
+            0
         };
+        let Some(row) = ri.checked_add(offset) else {
+            return;
+        };
+        let values = if ri < result.rows.len() {
+            GridRowSelection::Query {
+                rows: result.rows.clone(),
+                index: ri,
+            }
+        } else if self.grid_query
+            && let Some(insert) = self.staged_row_inserts.get(ri - result.rows.len())
+        {
+            GridRowSelection::Owned(insert.values.clone())
+        } else {
+            cx.notify();
+            return;
+        };
+        // pick_cell resolves pending edits against the latest drafts.
         self.pick_cell(
             &GridPick {
                 order: Arc::new(order),
                 columns: Arc::new(result.columns.iter().map(|c| c.name.clone()).collect()),
                 values,
-                row: ri + offset,
+                row,
                 col: ci,
             },
-            modifiers.shift,
+            extend,
             cx,
         );
         self.grid_vertical_scroll
             .scroll_to_item(ri, ScrollStrategy::Nearest);
-        cx.stop_propagation();
     }
 }
 

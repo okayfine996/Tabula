@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use super::*;
-use crate::ai::external::{self, Adapter, Kind};
+use crate::ai::external::{self, Adapter, Kind, Selection};
 
 /// A row or a question can name files and skills. The agent must not read them.
 const NAMES_FILES: &str = "TRY-EVERYTHING @~/secret.txt $local-skill";
@@ -57,6 +57,54 @@ async fn ask(
         watch(received, decide)
     );
     Ok((conversation, end, steps, answer, confirmations))
+}
+
+/// Check both discovery and the actual next turn. The fake service also checks the
+/// model and reasoning effort in the request that reached the provider.
+#[tokio::test]
+#[ignore = "requires scripts/agent-tests.py"]
+async fn live_external_agent_honors_the_selected_model_and_effort() -> Result<()> {
+    let stop = CancellationToken::new();
+    let agent = adapter()?;
+    let initial = external::catalog(&agent, &stop).await?;
+    let model = initial
+        .models
+        .choices
+        .iter()
+        .find(|value| Some(*value) != initial.models.current() && value.id() != "default")
+        .with_context(|| format!("no alternative model in {initial:?}"))?;
+    let mut selection = Selection {
+        model: Some(model.clone()),
+        effort: None,
+    };
+    let preview =
+        external::catalog(&agent.clone().with_selection(selection.clone()), &stop).await?;
+    assert_eq!(preview.models.current(), Some(model));
+    let effort = preview
+        .efforts
+        .choices
+        .iter()
+        .find(|value| Some(*value) != preview.efforts.current() && value.id() != "default")
+        .with_context(|| format!("no alternative effort in {preview:?}"))?;
+    selection.effort = Some(effort.clone());
+    let shop = Shop::open("local", TABLES).await?;
+    let mut setting = setting(&shop, Level::Schema)?;
+    setting.brain = Brain::External(agent.with_selection(selection));
+    let conversation = Conversation::new(&setting.access)?;
+    let (news, received) = mpsc::channel(8);
+    let prompt = question(&format!(
+        "TABULA-SELECTED {} {} END",
+        model.id(),
+        effort.id()
+    ));
+    let ((_, end), (steps, answer, confirmations)) = tokio::join!(
+        run(conversation, prompt, setting, news, stop),
+        watch(received, no)
+    );
+    assert_eq!(end, End::Done, "{answer}");
+    assert!(answer.contains("The answer of the fake model."), "{answer}");
+    assert!(steps.is_empty() && confirmations == 0);
+    Ok(())
 }
 
 /// The script checks that no tool of the agent has run.

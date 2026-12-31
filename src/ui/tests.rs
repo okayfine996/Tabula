@@ -16,10 +16,12 @@ use std::{
 };
 
 use anyhow::Context as _;
+#[cfg(target_os = "macos")]
+use gpui_kit::OwnedMenuItem;
 use gpui_kit::{
     AnyWindowHandle, AppContext as _, Bounds, Entity, Focusable, InputEvent as _, MouseButton,
-    Pixels, Point, Role, ScrollDelta, ScrollEvent, Task, TestAppContext, Window, WindowBounds,
-    WindowOptions, point, px, size,
+    Pixels, Point, Role, ScrollDelta, ScrollEvent, SharedString, Task, TestAppContext, Window,
+    WindowBounds, WindowOptions, point, px, size,
     test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _},
 };
 use rusqlite::Connection;
@@ -29,15 +31,22 @@ use tokio::sync::Mutex;
 mod agent;
 mod ai_settings;
 mod inline;
+mod preferences;
+mod workspace_layout;
 
 use super::{
     ShowAbout, TableChange, ToggleCommandPalette, Workspace, initialize_theme,
     plugins::PLUGIN_PANEL,
+    preferences::Page as SettingsPage,
     studio::{Page, Target},
 };
 use crate::{
     bind_workspace_keys,
-    config::{connection::load_connections, dirs::project_dirs, settings::AppSettings},
+    config::{
+        connection::load_connections,
+        dirs::{project_dirs, start_test_workspace},
+        settings::AppSettings,
+    },
     db::{
         demo::{is_starter_sql, starter_sql},
         value::DbValue,
@@ -51,6 +60,7 @@ use crate::{
 
 /// The first column of a SQLite table is the one after the row number.
 const NAME: usize = 1;
+static WORKSPACE_TURN: Mutex<()> = Mutex::const_new(());
 
 struct App {
     window: AnyWindowHandle,
@@ -60,6 +70,10 @@ struct App {
 
 impl App {
     async fn open(cx: &mut TestAppContext) -> anyhow::Result<Self> {
+        Self::new_window(cx, true).await
+    }
+
+    async fn new_window(cx: &mut TestAppContext, initialize: bool) -> anyhow::Result<Self> {
         // The work of the database runs on Tokio, outside of the scheduler of the test.
         cx.executor().allow_parking();
         keyring::set_default_credential_builder(keyring::mock::default_credential_builder());
@@ -67,13 +81,17 @@ impl App {
         let folder = tempfile::tempdir()?;
         let runtime = AppRuntime::new()?;
         let opening = cx.update(|cx| {
-            gpui_kit::init(cx);
+            if initialize {
+                gpui_kit::init(cx);
+            }
             if let Err(error) = install(&Overrides::default(), cx) {
                 tracing::error!(%error, "the shortcuts are missing");
             }
             let mut settings = AppSettings::default();
             initialize_theme(cx.window_appearance(), &mut settings, cx);
-            bind_workspace_keys(cx);
+            if initialize {
+                bind_workspace_keys(cx);
+            }
             if let Err(error) = shortcuts::install(&settings.shortcut_overrides, cx) {
                 return Task::ready(Err(error));
             }
@@ -128,6 +146,11 @@ impl App {
             element.is_some_and(|e| e.visible() && e.disabled() != Some(true))
         })?;
         self.act(cx, |window, cx| window.click(id, cx))
+    }
+
+    fn open_tool(&self, page: Page, cx: &mut TestAppContext) -> anyhow::Result<()> {
+        self.click("studio", cx)?;
+        self.point_at(page.info().0, cx, click_position)
     }
 
     /// Waits until the window shows what the test needs next.
@@ -229,9 +252,11 @@ impl App {
     fn click_connection(&self, name: &'static str, cx: &mut TestAppContext) -> anyhow::Result<()> {
         self.act(cx, |window, cx| {
             let configs = &self.workspace.read(cx).configs;
-            let index = configs.iter().position(|config| config.name == name);
-            let index = index.with_context(|| format!("no connection {name}"))?;
-            window.click(("connection", index), cx);
+            let config = configs
+                .iter()
+                .find(|config| config.name == name)
+                .with_context(|| format!("no connection {name}"))?;
+            window.click(SharedString::from(format!("connection-{}", config.id)), cx);
             anyhow::Ok(())
         })?
     }
@@ -313,10 +338,17 @@ impl App {
 
     fn open_table(&self, name: &'static str, cx: &mut TestAppContext) -> anyhow::Result<()> {
         self.wait(name, cx, |window, _| {
-            window.try_find_by_label(name).is_some()
+            window
+                .within("object-browser")
+                .try_find_by_label(name)
+                .is_some_and(|row| row.visible())
         })?;
         self.act(cx, |window, cx| {
-            let row = window.find_by_label(name).bounds().center();
+            let row = window
+                .within("object-browser")
+                .find_by_label(name)
+                .bounds()
+                .center();
             click_position(window, row, cx);
         })?;
         let workspace = self.workspace.clone();
@@ -360,14 +392,14 @@ impl App {
     }
 }
 
-/// Runs a test. `#[gpui_kit::test]` ignores a returned error, so it has to panic. The workspaces of
-/// one process save their connections to the same file, so the tests take turns.
+/// Runs a test. `#[gpui_kit::test]` ignores a returned error, so it has to panic. The tests take
+/// turns because each workspace installs a process-wide configuration directory.
 async fn with_cities(
     cx: &mut TestAppContext,
     test: impl FnOnce(&App, &mut TestAppContext) -> anyhow::Result<()>,
 ) {
-    static TURN: Mutex<()> = Mutex::const_new(());
-    let _turn = TURN.blocking_lock();
+    let _turn = WORKSPACE_TURN.blocking_lock();
+    start_test_workspace();
     let result = match App::with_cities(cx).await {
         Ok(app) => test(&app, cx),
         Err(error) => Err(error),
@@ -446,7 +478,7 @@ async fn test_should_run_a_query_and_show_a_failure_only_once(cx: &mut TestAppCo
         app.click("dock-sql-run-current", cx)?;
         app.wait("the failure", cx, {
             let workspace = app.workspace.clone();
-            move |_, cx| *workspace.read(cx).notice.lock() == "查询失败"
+            move |_, cx| workspace.read(cx).notice.lock().starts_with("查询失败\n")
         })?;
         let message = app
             .workspace
@@ -456,6 +488,18 @@ async fn test_should_run_a_query_and_show_a_failure_only_once(cx: &mut TestAppCo
             1,
             "{message}"
         );
+        app.click("workspace-new-query", cx)?;
+        app.act(cx, |window, _| {
+            assert_eq!(window.find("status-detail").label(), Some("查询失败"));
+        })?;
+        app.click("status-detail", cx)?;
+        app.click("copy-status", cx)?;
+        app.act(cx, |_, cx| {
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|v| v.text()),
+                Some(format!("查询失败\n{message}"))
+            );
+        })?;
         Ok(())
     })
     .await;
@@ -634,8 +678,7 @@ async fn test_should_filter_the_rows_of_a_table(cx: &mut TestAppContext) {
 async fn test_should_stay_on_the_page_after_a_tool_writes_to_the_table(cx: &mut TestAppContext) {
     with_cities(cx, |app, cx| {
         app.open_table("city", cx)?;
-        app.click("studio", cx)?;
-        app.click("tool-page-Synthesis", cx)?;
+        app.open_tool(Page::Synthesis, cx)?;
         app.click("plan-generate", cx)?;
         // The first click asks for a confirmation.
         app.click("commit-plan", cx)?;
@@ -701,23 +744,105 @@ async fn test_should_ask_for_the_new_name_of_a_table_at_once(cx: &mut TestAppCon
 }
 
 #[gpui_kit::test]
-async fn test_should_show_the_current_tool_in_the_list(cx: &mut TestAppContext) {
+async fn test_should_open_local_tools_after_disconnect(cx: &mut TestAppContext) {
     with_cities(cx, |app, cx| {
-        // The list only scrolls in a low window.
-        cx.simulate_window_resize(app.window, size(px(1280.), px(600.)));
-        app.act(cx, |window, cx| {
-            app.workspace.update(cx, |workspace, cx| {
-                workspace.show_tool(Page::Maintenance, None, window, cx);
+        app.write_query("SELECT c.name FROM city AS c", cx)?;
+        app.act(cx, |_, cx| {
+            app.workspace.update(cx, |ws, cx| {
+                let id = ws.session.id().unwrap_or_default().to_owned();
+                assert!(ws.disconnect(&id, cx));
+                let scope = ws.tool_scope();
+                assert!(!scope.allows(Page::Monitor));
+                assert!(!scope.allows(Page::Query));
+                assert!(scope.allows(Page::Refactor));
             });
         })?;
-        app.wait("the last tool in the list", cx, |window, _| {
+        for (page, control) in [
+            (Page::Model, "model-menu"),
+            (Page::Dashboard, "reload-board"),
+            (Page::Jobs, "job-new"),
+        ] {
+            app.open_tool(page, cx)?;
+            app.wait(control, cx, |window, cx| {
+                let ws = app.workspace.read(cx);
+                assert!(ws.session.active.is_none());
+                window.try_find(control).is_some()
+                    && window.try_find("studio-pin").is_none()
+                    && window.find("close-studio").disabled() != Some(true)
+            })?;
+            app.click("close-studio", cx)?;
+        }
+        Ok(())
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn test_should_launch_a_utility_directly_from_the_menu(cx: &mut TestAppContext) {
+    with_cities(cx, |app, cx| {
+        cx.simulate_window_resize(app.window, size(px(1280.), px(600.)));
+        #[cfg(target_os = "macos")]
+        app.act(cx, |window, cx| {
+            let action = cx
+                .get_menus()
+                .into_iter()
+                .flatten()
+                .flat_map(|menu| menu.items)
+                .find_map(|item| match item {
+                    OwnedMenuItem::Action {
+                        name,
+                        action,
+                        disabled: false,
+                        ..
+                    } if name == Page::Maintenance.info().0 => Some(action),
+                    _ => None,
+                })
+                .context("maintenance missing from the application menu")?;
+            window.dispatch_action(action, cx);
+            Ok::<_, anyhow::Error>(())
+        })??;
+        #[cfg(not(target_os = "macos"))]
+        app.open_tool(Page::Maintenance, cx)?;
+        app.wait("the maintenance window", cx, |window, _| {
             window
-                .try_find("tool-page-Maintenance")
-                .is_some_and(|tool| tool.visible())
+                .try_find("close-studio")
+                .is_some_and(|title| title.visible())
+                && window.try_find("maintenance-task").is_some()
+        })
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn test_should_choose_a_source_before_connecting_for_transfer(cx: &mut TestAppContext) {
+    with_cities(cx, |app, cx| {
+        app.act(cx, |_, cx| {
+            app.workspace.update(cx, |ws, cx| {
+                let id = ws.session.id().unwrap_or_default().to_owned();
+                assert!(ws.disconnect(&id, cx));
+            })
         })?;
-        app.act(cx, |window, _| {
-            let first = window.find("tool-page-Query");
-            assert!(!first.visible(), "the list did not need to scroll");
+        app.open_tool(Page::Transfer, cx)?;
+        app.wait("source picker", cx, |_, cx| {
+            app.workspace.read(cx).tool_source == Some(Page::Transfer)
+                && app.workspace.read(cx).session.active.is_none()
+        })?;
+        app.act(cx, |window, cx| window.press("escape", cx))?;
+        app.workspace.read_with(cx, |ws, _| {
+            assert!(
+                ws.session.active.is_none()
+                    && ws.tool_source.is_none()
+                    && ws.pending_tool.is_none()
+            )
+        });
+        app.open_tool(Page::Transfer, cx)?;
+        app.act(cx, |window, cx| {
+            window.input("shop.db", cx);
+        })?;
+        app.act(cx, |window, cx| window.press("enter", cx))?;
+        app.wait("transfer on shop.db", cx, |window, cx| {
+            front(app.workspace.read(cx)) == Some("shop.db")
+                && window.try_find("close-studio").is_some()
         })
     })
     .await;
@@ -727,8 +852,7 @@ async fn test_should_show_the_current_tool_in_the_list(cx: &mut TestAppContext) 
 async fn test_should_move_a_tool_to_its_own_window_and_beside_the_query(cx: &mut TestAppContext) {
     with_cities(cx, |app, cx| {
         app.open_table("city", cx)?;
-        app.click("studio", cx)?;
-        app.click("tool-page-Dictionary", cx)?;
+        app.open_tool(Page::Dictionary, cx)?;
         app.click("studio-split", cx)?;
         app.wait("the tool beside the table", cx, |window, _| {
             window.try_find("studio-modal").is_some() && window.try_find("refresh-table").is_some()
@@ -749,9 +873,8 @@ async fn test_should_keep_the_tools_beside_the_query_in_one_pane(cx: &mut TestAp
     with_cities(cx, |app, cx| {
         app.open_table("city", cx)?;
         let mut heights = Vec::new();
-        for page in ["tool-page-Dictionary", "tool-page-Search"] {
-            app.click("studio", cx)?;
-            app.click(page, cx)?;
+        for page in [Page::Dictionary, Page::Search] {
+            app.open_tool(page, cx)?;
             app.click("studio-split", cx)?;
             app.wait("the tool beside the table", cx, |window, _| {
                 window.try_find("studio-modal").is_some()
@@ -778,8 +901,7 @@ async fn test_should_keep_the_diagram_commands_on_one_line_and_raise_the_level_f
 ) {
     with_cities(cx, |app, cx| {
         set_current(Locale::EnUs);
-        app.click("studio", cx)?;
-        app.click("tool-page-Model", cx)?;
+        app.open_tool(Page::Model, cx)?;
         app.wait("the diagram", cx, |window, _| {
             window.try_find("zoom-model").is_some()
         })?;
@@ -1255,11 +1377,11 @@ async fn test_should_dismiss_overlay_without_occluding_the_workspace(cx: &mut Te
         app.act(cx, |_, cx| assert!(!app.workspace.read(cx).has_overlay()))?;
         app.click("preferences", cx)?;
         app.act(cx, |_, cx| {
-            assert!(app.workspace.read(cx).workspace_tools_open)
+            assert!(app.workspace.read(cx).settings_panel.is_some())
         })?;
         app.act(cx, |window, cx| window.press("escape", cx))?;
         app.act(cx, |_, cx| {
-            assert!(!app.workspace.read(cx).workspace_tools_open)
+            assert!(app.workspace.read(cx).settings_panel.is_none())
         })
     })
     .await;
@@ -1671,8 +1793,9 @@ async fn test_should_keep_the_tab_key_inside_an_open_overlay(cx: &mut TestAppCon
         };
         assert!(!inside(cx)?);
         app.act(cx, |window, cx| {
-            app.workspace
-                .update(cx, |workspace, cx| workspace.preferences(0, window, cx));
+            app.workspace.update(cx, |workspace, cx| {
+                workspace.preferences(SettingsPage::Appearance, window, cx)
+            });
         })?;
         app.act(cx, |window, cx| window.simulate_next_frame(cx))?;
         for step in 0..40 {
@@ -1694,19 +1817,20 @@ async fn test_should_press_a_drawn_control_with_the_keyboard(cx: &mut TestAppCon
     with_cities(cx, |app, cx| {
         let page = |cx: &TestAppContext| {
             app.workspace
-                .read_with(cx, |workspace, _| workspace.preferences_page)
+                .read_with(cx, |workspace, _| workspace.settings_page())
         };
         app.act(cx, |window, cx| {
-            app.workspace
-                .update(cx, |workspace, cx| workspace.preferences(0, window, cx));
+            app.workspace.update(cx, |workspace, cx| {
+                workspace.preferences(SettingsPage::Appearance, window, cx)
+            });
         })?;
         app.act(cx, |window, cx| window.simulate_next_frame(cx))?;
-        // The close button, the open page, then the next page.
+        // The search field, the open page, then the next page.
         for key in ["tab", "tab", "tab", "enter"] {
-            assert_eq!(page(cx), 0);
+            assert_eq!(page(cx), Some(SettingsPage::Appearance));
             app.act(cx, |window, cx| window.press(key, cx))?;
         }
-        assert_eq!(page(cx), 1);
+        assert_eq!(page(cx), Some(SettingsPage::Editor));
         Ok(())
     })
     .await;
@@ -1719,30 +1843,23 @@ async fn test_should_leave_a_prose_field_with_the_tab_key(cx: &mut TestAppContex
             app.workspace
                 .update(cx, |workspace, cx| workspace.open_agent(None, window, cx));
         })?;
-        let question = |cx: &mut TestAppContext| {
+        // With the SQL editor beside the Agent, traversing the whole window would
+        // eventually indent SQL. Check the two neighbours of the actual prompt instead.
+        let check = |expected: bool, cx: &mut TestAppContext| {
             app.act(cx, |window, _| {
-                let field = window
-                    .elements()
-                    .into_iter()
-                    .find(|e| e.label() == Some("Agent 问题"));
-                field.map(|e| (e.focused(), e.value().map(str::to_owned)))
+                let field = window.find_by_label("Agent 问题");
+                assert_eq!(field.focused(), Some(expected));
+                assert_eq!(field.value().unwrap_or_default(), "");
             })
         };
-        let mut entered = false;
-        for _ in 0..80 {
-            app.act(cx, |window, cx| window.press("tab", cx))?;
-            let Some((focused, value)) = question(cx)? else {
-                anyhow::bail!("the agent shows no question field");
-            };
-            assert_eq!(value.unwrap_or_default(), "");
-            if focused == Some(true) {
-                assert!(!entered, "the focus stayed in the question field");
-                entered = true;
-            } else if entered {
-                return Ok(());
-            }
+        check(true, cx)?;
+        for (out, back) in [("tab", "shift-tab"), ("shift-tab", "tab")] {
+            app.keys(&[out], cx)?;
+            check(false, cx)?;
+            app.keys(&[back], cx)?;
+            check(true, cx)?;
         }
-        anyhow::bail!("the focus never reached and left the question field")
+        Ok(())
     })
     .await;
 }
@@ -1780,7 +1897,7 @@ async fn test_should_close_an_open_menu_before_anything_else_with_escape(cx: &mu
         };
         let searching = |cx: &TestAppContext| {
             app.workspace
-                .read_with(cx, |workspace, _| workspace.find_replace_open)
+                .read_with(cx, |workspace, _| workspace.find_editor.is_some())
         };
         app.click("editor-find", cx)?;
         cx.executor().advance_clock(Duration::from_millis(500));
@@ -1874,8 +1991,7 @@ async fn test_should_leave_the_review_of_a_tool_one_step_at_a_time_with_escape(
             app.act(cx, |window, _| window.try_find(id).is_some())
         };
         app.open_table("city", cx)?;
-        app.click("studio", cx)?;
-        app.click("tool-page-Synthesis", cx)?;
+        app.open_tool(Page::Synthesis, cx)?;
         app.click("plan-generate", cx)?;
         app.click("commit-plan", cx)?;
         app.act(cx, |window, cx| window.press("escape", cx))?;

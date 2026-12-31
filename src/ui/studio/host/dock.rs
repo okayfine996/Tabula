@@ -2,7 +2,7 @@
 //! entity, including its form fields and previews, survives the move.
 use gpui_kit::{
     base::Placement,
-    component::dock::{InsertTarget, TabGroup},
+    component::dock::{InsertTarget, PaneNode, PaneRef, TabGroup},
 };
 
 use super::*;
@@ -168,15 +168,40 @@ pub(super) fn insert(
             group_changes: None,
         }
     });
-    place(workspace, &panel, split, w, cx)?;
+    let position = if split {
+        Position::Beside
+    } else {
+        Position::Tab
+    };
+    place(workspace, &panel, position, w, cx)?;
     Ok(Frame::Tab(panel))
+}
+
+/// Where a newly opened center panel belongs relative to the active document.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::ui) enum Position {
+    Tab,
+    /// A new query in a dedicated group, even when a tool is beside the editor.
+    Split(Placement),
+    Beside,
+    /// Reuse the Agent group or open to the right when both editors fit.
+    Agent,
+}
+
+/// GPUI adds every new center panel to the first tab group, activating it
+/// before it can be moved. Preserve the document it would otherwise displace.
+fn first_selection(node: &PaneNode) -> Option<PanelId> {
+    match node.kind() {
+        PaneRef::Tabs { panels, active_ix } => panels.get(active_ix).copied(),
+        PaneRef::Split { children, .. } => children.iter().find_map(first_selection),
+    }
 }
 
 /// Puts a panel next to the active tab, or beside its group, and selects it.
 pub(in crate::ui) fn place<P: DockPanel>(
     workspace: &Workspace,
     panel: &Entity<P>,
-    split: bool,
+    position: Position,
     w: &mut Window,
     cx: &mut App,
 ) -> anyhow::Result<()> {
@@ -186,12 +211,18 @@ pub(in crate::ui) fn place<P: DockPanel>(
         .get(workspace.active_tab_index)
         .map(|t| &t.panel);
     let current = document.map(|panel| PanelId::from(panel.entity_id()));
-    let width = document
+    let available = document
         .and_then(|panel| panel.read(cx).panel_size)
-        .and_then(|size| split_width(size.width));
+        .map(|size| size.width);
+    let agent = workspace
+        .agents
+        .iter()
+        .rev()
+        .find_map(WeakEntity::upgrade)
+        .map(|agent| PanelId::from(agent.entity_id()));
     // A second tool joins the one that is already beside the query, so that the
     // workspace does not end up as a row of panes too narrow to use.
-    let beside = workspace
+    let tool = workspace
         .tools
         .values()
         .filter_map(|m| m.tab_id())
@@ -199,6 +230,7 @@ pub(in crate::ui) fn place<P: DockPanel>(
         .map(PanelId::from);
     let id = PanelId::from(panel.entity_id());
     area.update(cx, |dock, cx| {
+        let previous = dock.layout(DockPlacement::Center).and_then(|tree| first_selection(tree.root()));
         if dock.zoomed_group().is_some() {
             dock.set_zoomed_out(w, cx);
         }
@@ -212,32 +244,31 @@ pub(in crate::ui) fn place<P: DockPanel>(
         if let Some(tree) = dock.layout(DockPlacement::Center)
             && let Some(anchor) = current.and_then(|id| tree.find_panel_node(id))
         {
-            let target = if split {
-                let shared = beside
-                    .and_then(|id| tree.find_panel_node(id))
-                    .filter(|node| *node != anchor);
-                Some(match shared {
-                    Some(node) => InsertTarget::Tabs {
-                        node,
-                        ix: None,
-                        activate: true,
-                    },
-                    None => InsertTarget::Split {
-                        node: anchor,
-                        placement: Placement::Right,
-                        size: width,
-                    },
-                })
-            } else if tree.find_panel_node(id) != Some(anchor) {
-                Some(InsertTarget::Tabs {
-                    node: anchor,
-                    ix: None,
-                    activate: true,
-                })
-            } else {
-                None
+            let threads = agent.and_then(|id| tree.find_panel_node(id));
+            let tools = tool.and_then(|id| tree.find_panel_node(id)).filter(|node| *node != anchor);
+            let tabs = |node| InsertTarget::Tabs { node, ix: None, activate: true };
+            let right = |size| InsertTarget::Split { node: anchor, placement: Placement::Right, size };
+            let target = match position {
+                Position::Tab => tabs(anchor),
+                Position::Split(placement) => InsertTarget::Split { node: anchor, placement, size: None },
+                Position::Beside => tools.or(threads.filter(|node| *node != anchor))
+                    .map_or_else(|| right(available.and_then(split_width)), tabs),
+                Position::Agent => threads.or(tools).map_or_else(|| {
+                    // Leave enough space for the SQL toolbar and query results. Use
+                    // the document width so both sidebars count against the budget.
+                    let rem = w.rem_size();
+                    match available {
+                        Some(width) if width >= rem * 56. => {
+                            right(Some((width * 0.43).clamp(rem * 27., rem * 34.)))
+                        }
+                        _ => tabs(anchor),
+                    }
+                }, tabs),
             };
-            if let Some(target) = target {
+            if !matches!(target, InsertTarget::Tabs { node, .. } if tree.find_panel_node(id) == Some(node)) {
+                if let Some(previous) = previous {
+                    dock.select_panel(previous, w, cx);
+                }
                 dock.move_panel(id, target, w, cx);
             }
         }

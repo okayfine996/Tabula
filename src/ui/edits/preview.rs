@@ -2,7 +2,7 @@
 //! A 16 MiB attachment alone expands to over 32 MiB of hex in a SQL literal.
 use std::path::Path;
 
-use super::*;
+use super::{changes::Changes, *};
 use crate::{
     i18n::{tf, tr},
     local_file::write_atomic,
@@ -15,6 +15,7 @@ pub(in crate::ui) struct GridPreview {
     sql: Arc<String>,
     statements: usize,
     current: usize,
+    changes: Option<Rc<Changes>>,
 }
 
 impl GridPreview {
@@ -32,6 +33,7 @@ impl GridPreview {
             sql: Arc::new(sql),
             statements: count,
             current: 0,
+            changes: None,
         }
     }
 
@@ -69,12 +71,45 @@ impl GridPreview {
                 .floor_char_boundary((start + PAGE_BYTES).min(self.sql.len()))]
     }
 
+    pub(in crate::ui) fn change_button(&self, cx: &Context<Workspace>) -> Button {
+        switched(
+            tool(
+                "grid-diff",
+                I::GitCompare,
+                tf!("数据对比", "Compare values"),
+            ),
+            self.changes.is_some(),
+        )
+        .on_click(cx.listener(|s, _, _, cx| {
+            if let Some(preview) = &mut s.grid_sql_preview
+                && preview.changes.take().is_some()
+            {
+                cx.notify();
+                return;
+            }
+            let count = s
+                .results
+                .lock()
+                .get(s.selected_result)
+                .map_or(0, |r| r.rows.len());
+            let first = (s.page_offset as usize).saturating_add(count);
+            let changes = Changes::new(s.grid_snapshot(), first);
+            if let Some(preview) = &mut s.grid_sql_preview {
+                preview.changes = Some(Rc::new(changes));
+                cx.notify();
+            }
+        }))
+    }
+
     pub(in crate::ui) fn body(
         &self,
         h: f32,
         language: &'static str,
         cx: &mut Context<Workspace>,
     ) -> Div {
+        if let Some(changes) = &self.changes {
+            return changes.view(h);
+        }
         let pages = self.pages();
         let current = self.current;
         column()
