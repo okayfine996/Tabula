@@ -609,11 +609,9 @@ pub mod testing {
 mod tests {
     use std::collections::HashMap;
 
-    use tokio::{
-        fs::{metadata, read_to_string},
-        io::AsyncReadExt as _,
-        net::TcpListener,
-    };
+    #[cfg(unix)]
+    use tokio::fs::metadata;
+    use tokio::{fs::read_to_string, io::AsyncReadExt as _, net::TcpListener};
 
     use super::{
         super::check,
