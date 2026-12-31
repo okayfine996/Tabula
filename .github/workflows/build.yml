@@ -53,8 +53,12 @@ jobs:
         uses: EmbarkStudios/cargo-deny-action@v2
 
   build-rust:
-    name: Build & test (ubuntu-22.04)
-    runs-on: ubuntu-22.04
+    name: Build & test (${{ matrix.platform }})
+    strategy:
+      matrix:
+        platform: [ubuntu-22.04, macos-15, windows-2022]
+      fail-fast: false
+    runs-on: ${{ matrix.platform }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
