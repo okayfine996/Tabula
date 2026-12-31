@@ -1,6 +1,6 @@
 //! The version, the update check, and what a user needs to report a problem.
 use gpui_kit::component::{
-    ActiveTheme as _, WindowExt as _,
+    WindowExt as _,
     link::Link,
     notification::{Notification, NotificationType},
 };
