@@ -8,6 +8,7 @@ flate = "flate"
 IIF = "IIF"
 iy = "iy"
 nin = "nin"
+SEH = "SEH"
 SELEC = "SELEC"
 # A database product, and wrong names on purpose, which the AI assistant has to notice.
 Vertica = "Vertica"

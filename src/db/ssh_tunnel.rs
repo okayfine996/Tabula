@@ -141,7 +141,7 @@ impl SshTunnel {
         // The guard cancels the accept loop when the final driver reference drops.
         // The loop owns and joins every channel before closing the SSH session.
         drop(tokio::spawn(async move {
-            if std::panic::AssertUnwindSafe(job)
+            if std::panic::AssertUnwindSafe(crate::diagnostics::RecoverableFuture(Box::pin(job)))
                 .catch_unwind()
                 .await
                 .is_err()

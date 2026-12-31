@@ -21,3 +21,4 @@
 - [Plugin Tools Design](ai-agent-plugins-design.md) (Chinese) — Design and status of AI milestone M10: tools that a plugin offers to the agent, each call confirmed with all its arguments.
 - [AI Verification Plan](ai-modes-verification-plan.md) (Chinese) — The checks by hand before a release of M1–M10: real AI services and accounts, macOS and Windows, answer quality, and the decisions that only the owner can take.
 - [AI Foundation Review](ai-foundation-review.md) (Chinese) — Findings of the M1 review, the backlog and what still has to be checked with real services.
+- [Crash Collection & Offline Symbolication](crash-collection-design.md) — Local-first panic, native minidump, and unclean-exit capture, separated release symbols, offline `make symbolicate`, and one-click GitHub reporting.
