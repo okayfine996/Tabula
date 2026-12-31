@@ -21,6 +21,7 @@ const DRAW_EVERY: Duration = Duration::from_millis(200);
 
 #[derive(Default)]
 pub(super) struct ExternalAgents {
+    refresh_generation: u64,
     /// The agent that has the page for itself.
     pub(super) alone: Option<Kind>,
     /// Only one at a time.
@@ -51,6 +52,8 @@ enum Task {
 impl AiPanel {
     /// Looks again at what is installed and who is logged in.
     pub(super) fn look_at_agents(&mut self, cx: &mut Context<Self>) {
+        self.external.refresh_generation = self.external.refresh_generation.wrapping_add(1);
+        let generation = self.external.refresh_generation;
         let runtime = self.runtime.clone();
         cx.spawn(async move |this, cx| {
             let seen = runtime
@@ -65,6 +68,9 @@ impl AiPanel {
                 })
                 .await;
             let _ = this.update(cx, |s, cx| {
+                if s.external.refresh_generation != generation {
+                    return;
+                }
                 match seen {
                     Ok((installed, logins, strangers)) => {
                         s.external.installed = installed;

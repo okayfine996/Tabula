@@ -8,6 +8,7 @@ use crate::{
 
 #[derive(Default)]
 pub(super) struct Skills {
+    refresh_generation: u64,
     found: Vec<Installed>,
     problem: Option<String>,
     /// The skill whose text is open.
@@ -17,6 +18,8 @@ pub(super) struct Skills {
 impl AiPanel {
     /// Reads the folder again. The user can have installed a skill since.
     pub(super) fn load_skills(&mut self, cx: &mut Context<Self>) {
+        self.skills.refresh_generation = self.skills.refresh_generation.wrapping_add(1);
+        let generation = self.skills.refresh_generation;
         let runtime = self.runtime.clone();
         cx.spawn(async move |this, cx| {
             let found = runtime
@@ -26,15 +29,21 @@ impl AiPanel {
                 })
                 .await;
             let _ = this.update(cx, |s, cx| {
-                s.skills = match found {
-                    Ok(found) => Skills {
-                        found,
-                        ..Skills::default()
-                    },
-                    Err(error) => Skills {
-                        problem: Some(error_text(&error)),
-                        ..Skills::default()
-                    },
+                if s.skills.refresh_generation != generation {
+                    return;
+                }
+                s.skills = Skills {
+                    refresh_generation: generation,
+                    ..match found {
+                        Ok(found) => Skills {
+                            found,
+                            ..Skills::default()
+                        },
+                        Err(error) => Skills {
+                            problem: Some(error_text(&error)),
+                            ..Skills::default()
+                        },
+                    }
                 };
                 cx.notify();
             });
