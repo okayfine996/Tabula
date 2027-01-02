@@ -63,6 +63,7 @@ async fn play_writes(shop: &Shop, scripts: Vec<Vec<Play>>, answers: Answers) -> 
         pictures: false,
         skills: Vec::new(),
         plugins: Vec::new(),
+        guidance: Default::default(),
         limits: Limits::default(),
     };
     let conversation = Conversation::new(&setting.access)?;
@@ -318,6 +319,86 @@ async fn test_should_not_touch_an_open_transaction_of_the_user() -> Result<()> {
     assert_eq!(customers(&shop).await?, "1,2,2,3");
     let done = answered(&shop, &[MERGE], YES).await?;
     assert_eq!(done.steps[0].state, StepState::Done);
+    assert_eq!(customers(&shop).await?, "1,1,1,3");
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_should_bypass_confirmations_and_still_respect_connection_guards() -> Result<()> {
+    for (environment, read_only, allowed, can_bypass) in [
+        ("dev", false, false, true),
+        ("dev", true, false, false),
+        ("dev", true, true, false),
+        ("production", false, false, false),
+        ("production", false, true, true),
+        ("", false, false, false),
+    ] {
+        let mut shop = Shop::open(environment, ORDERS).await?;
+        shop.config.read_only = read_only;
+        let mut access = shop.access();
+        access.set_production(allowed);
+        assert_eq!(
+            access.blocked(Level::Bypass).is_none(),
+            can_bypass,
+            "{environment} read_only={read_only} allowed={allowed}"
+        );
+        assert!(access.usual_level() < Level::Write);
+    }
+
+    let shop = Shop::open("dev", ORDERS).await?;
+    let query = ("run_query", json!({"sql": "SELECT COUNT(*) FROM orders"}));
+    let scripts = vec![calls(&[query, write(MERGE)]), answer(&["done"])];
+    let (address, server) = serve(scripts).await?;
+    let setting = Setting {
+        access: shop.access(),
+        brain: Brain::Service(Service::new(
+            address.as_str().try_into()?,
+            "model".try_into()?,
+            None,
+        )?),
+        level: Dial::new(Level::Bypass),
+        rules: AgentRules {
+            structure: Some(Rule::EveryTime),
+            plan: Some(Rule::EveryTime),
+            query: Some(Rule::EveryTime),
+        },
+        preview: false,
+        pictures: false,
+        skills: Vec::new(),
+        plugins: Vec::new(),
+        guidance: Default::default(),
+        limits: Limits::default(),
+    };
+    let conversation = Conversation::new(&setting.access)?;
+    let (news, mut received) = mpsc::channel(8);
+    let question = Question {
+        text: "count and merge".into(),
+        references: Vec::new(),
+        files: Vec::new(),
+    };
+    let stop = CancellationToken::new();
+    let work = tokio::spawn(run(conversation, question, setting, news, stop));
+    let mut steps = Vec::<Step>::new();
+    while let Some(news) = received.recv().await {
+        match news {
+            News::Step(step) => match steps.iter_mut().find(|known| known.id == step.id) {
+                Some(known) => *known = step,
+                None => steps.push(step),
+            },
+            News::Confirm { .. }
+            | News::Write { .. }
+            | News::Settle { .. }
+            | News::Plugin { .. } => {
+                anyhow::bail!("bypass mode must not prompt for confirmation: {news:?}");
+            }
+            _ => {}
+        }
+    }
+    let end = work.await?.1;
+    let _ = sent(server).await?;
+    assert_eq!(end, End::Done);
+    assert_eq!(steps.len(), 2);
+    assert!(steps.iter().all(|step| step.state == StepState::Done));
     assert_eq!(customers(&shop).await?, "1,1,1,3");
     Ok(())
 }

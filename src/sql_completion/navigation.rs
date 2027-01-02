@@ -8,13 +8,14 @@ use std::{
 
 use anyhow::Result;
 use gpui_kit::{
-    App, Task, Window,
-    component::input::{DefinitionProvider, HoverProvider, Rope},
+    App, EntityInputHandler as _, Task, WeakEntity, Window,
+    component::input::{DefinitionProvider, EditorState, HoverProvider, Rope, RopeExt as _},
 };
 use lsp_types::{Hover, HoverContents, LocationLink, MarkupContent, MarkupKind};
 
 use super::{SqlCompletionProvider, editor_range};
 use crate::{
+    config::connection::DatabaseKind,
     db::{
         QueryResultSet,
         schema::TableSchema,
@@ -179,7 +180,10 @@ impl Target {
 #[derive(Debug)]
 pub(crate) struct Navigation {
     pub(crate) document: Document,
-    provider: Weak<SqlCompletionProvider>,
+    dialect: DatabaseKind,
+    // An offline draft can resolve local aliases. Only a live catalog can
+    // resolve a table or column, even if a previous connection used this name.
+    provider: Option<Weak<SqlCompletionProvider>>,
     namespace: String,
 }
 
@@ -189,18 +193,31 @@ impl Navigation {
 
     pub(crate) fn new(
         document: Document,
-        provider: &Rc<SqlCompletionProvider>,
+        dialect: DatabaseKind,
+        provider: Option<&Rc<SqlCompletionProvider>>,
         namespace: String,
     ) -> Self {
         Self {
             document,
-            provider: Rc::downgrade(provider),
+            dialect,
+            provider: provider.map(Rc::downgrade),
             namespace,
         }
     }
 
-    pub(crate) fn belongs_to(&self, provider: &Rc<SqlCompletionProvider>, namespace: &str) -> bool {
-        self.provider.ptr_eq(&Rc::downgrade(provider)) && self.namespace == namespace
+    pub(crate) fn belongs_to(
+        &self,
+        dialect: &DatabaseKind,
+        provider: Option<&Rc<SqlCompletionProvider>>,
+        namespace: &str,
+    ) -> bool {
+        &self.dialect == dialect
+            && self.namespace == namespace
+            && match (&self.provider, provider) {
+                (None, None) => true,
+                (Some(saved), Some(live)) => saved.ptr_eq(&Rc::downgrade(live)),
+                _ => false,
+            }
     }
 
     fn table(&self, reference: &TableRef, provider: &SqlCompletionProvider) -> Option<String> {
@@ -211,7 +228,7 @@ impl Navigation {
     }
 
     pub(crate) fn target(&self, offset: usize) -> Option<Target> {
-        let provider = self.provider.upgrade()?;
+        let provider = self.provider.as_ref()?.upgrade()?;
         let names = &self.document.names;
         let contains = |r: &Range<usize>| r.start <= offset && offset <= r.end;
         let cache = provider.schemas.borrow();
@@ -258,7 +275,7 @@ impl Navigation {
     }
 
     pub(crate) fn uncached(&self) -> Vec<String> {
-        let Some(provider) = self.provider.upgrade() else {
+        let Some(provider) = self.provider.as_ref().and_then(Weak::upgrade) else {
             return Vec::new();
         };
         let mut tables = Vec::new();
@@ -287,8 +304,7 @@ impl Navigation {
         let (origin, target, uri) = if let Some(target) = self.target(offset) {
             (target.origin.clone(), target.origin, Self::CATALOG)
         } else {
-            let provider = self.provider.upgrade()?;
-            let info = insight::symbol(sql, offset, &provider.kind.borrow())?;
+            let info = insight::symbol(sql, offset, &self.dialect)?;
             if info.origin == info.definition {
                 return None;
             }
@@ -303,12 +319,21 @@ impl Navigation {
         })
     }
 
+    pub(crate) fn hover_provider(
+        self: &Rc<Self>,
+        editor: WeakEntity<EditorState>,
+    ) -> Rc<dyn HoverProvider> {
+        Rc::new(EditorHover {
+            editor,
+            analysis: self.clone(),
+        })
+    }
+
     fn describe(&self, rope: &Rope, offset: usize) -> Option<Hover> {
         let (origin, value) = if let Some(target) = self.target(offset) {
             (target.origin.clone(), target.summary())
         } else {
-            let provider = self.provider.upgrade()?;
-            let info = insight::symbol(&self.document.sql, offset, &provider.kind.borrow())?;
+            let info = insight::symbol(&self.document.sql, offset, &self.dialect)?;
             // A local reference can still be described even when we cannot
             // resolve a unique catalog object (e.g. a CTE or foreign schema).
             let title = match &info.column {
@@ -325,6 +350,9 @@ impl Navigation {
             );
             (info.origin, value)
         };
+        if !origin.contains(&offset) {
+            return None;
+        }
         Some(Hover {
             contents: HoverContents::Markup(MarkupContent {
                 kind: MarkupKind::PlainText,
@@ -335,18 +363,37 @@ impl Navigation {
     }
 }
 
-impl HoverProvider for Navigation {
+/// The editor maps empty space to the nearest caret. Use the glyph under
+/// the pointer for tooltips, keeping the caret semantics for F12.
+struct EditorHover {
+    editor: WeakEntity<EditorState>,
+    analysis: Rc<Navigation>,
+}
+
+impl HoverProvider for EditorHover {
     fn hover(
         &self,
-        rope: &Rope,
-        offset: usize,
-        _: &mut Window,
-        _: &mut App,
+        _: &Rope,
+        _: usize,
+        window: &mut Window,
+        cx: &mut App,
     ) -> Task<Result<Option<Hover>>> {
-        let hover = (rope == self.document.sql.as_str())
-            .then(|| self.describe(rope, offset))
-            .flatten();
-        Task::ready(Ok(hover))
+        let editor = self.editor.clone();
+        let analysis = self.analysis.clone();
+        // The editor is still borrowed while it calls the provider.
+        window.spawn(cx, async move |cx| {
+            cx.update(|window, cx| {
+                editor.upgrade()?.update(cx, |editor, cx| {
+                    if editor.text() != analysis.document.sql.as_str() {
+                        return None;
+                    }
+                    let point = window.mouse_position();
+                    let index = editor.character_index_for_point(point, window, cx)?;
+                    let text = editor.text();
+                    analysis.describe(text, text.offset_utf16_to_offset(index))
+                })
+            })
+        })
     }
 }
 

@@ -37,27 +37,22 @@ impl AiPanel {
         });
         column()
             .gap_1()
-            .py_1()
+            .py_3()
             .border_b_1()
             .border_color(hairline())
             .child(
                 row()
-                    .gap_2()
+                    .gap_3()
+                    .child(div().min_w_0().flex_1().font_medium().child(one.label()))
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .font_medium()
-                            .child(one.label()),
-                    )
-                    .child(
-                        preferences::setting_switch(text("on"), one.label(), on)
+                        Switch::new(text("on"))
+                            .accessibility_label(one.label())
+                            .checked(on)
                             .disabled(self.writing)
-                            .on_change(cx.listener(move |s, &enabled: &bool, w, cx| {
-                                let (id, digest) = (id.clone(), digest.clone());
-                                let digest = enabled.then_some(digest);
-                                s.write(move || ai::set_plugin(&id, digest.as_deref()), w, cx);
+                            .on_change(cx.listener(move |s, enabled: &bool, _, cx| {
+                                let id = id.clone();
+                                let digest = enabled.then(|| digest.clone());
+                                s.write(move || ai::set_plugin(&id, digest.as_deref()), cx);
                             })),
                     ),
             )
@@ -83,31 +78,22 @@ impl AiPanel {
         let plugin = id.to_owned();
         column()
             .gap_1()
-            .py_1()
+            .py_3()
             .border_b_1()
             .border_color(hairline())
             .child(
                 row()
-                    .gap_2()
+                    .gap_3()
+                    .child(div().min_w_0().flex_1().font_medium().child(id.to_owned()))
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .font_medium()
-                            .child(id.to_owned()),
-                    )
-                    .child(
-                        preferences::setting_switch(
-                            format!("ai-plugin-on-{id}"),
-                            id.to_owned(),
-                            true,
-                        )
-                        .disabled(self.writing)
-                        .on_change(cx.listener(move |s, _, w, cx| {
-                            let id = plugin.clone();
-                            s.write(move || ai::set_plugin(&id, None), w, cx);
-                        })),
+                        Switch::new(format!("ai-plugin-on-{id}"))
+                            .accessibility_label(id.to_owned())
+                            .checked(true)
+                            .disabled(self.writing)
+                            .on_change(cx.listener(move |s, _, _, cx| {
+                                let id = plugin.clone();
+                                s.write(move || ai::set_plugin(&id, None), cx);
+                            })),
                     ),
             )
             .child(caption_text(

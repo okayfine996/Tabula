@@ -11,7 +11,60 @@ pub(super) fn ordered_profiles(models: &AiSettings) -> Vec<&Profile> {
     profiles
 }
 
-/// Compact model menu shared by the default setting and the inline assistant.
+/// Use the same favorite order in the Agent and the inline assistant.
+pub(super) fn next_favorite(models: &AiSettings, current: Option<&ProfileId>) -> Option<ProfileId> {
+    let favorites = ordered_profiles(models)
+        .into_iter()
+        .filter(|p| models.favorite(&p.id) && p.target().is_ok())
+        .collect::<Vec<_>>();
+    let index = favorites
+        .iter()
+        .position(|p| Some(&p.id) == current)
+        .map_or(0, |i| i + 1);
+    favorites
+        .get(index)
+        .or_else(|| favorites.first())
+        .map(|p| p.id.clone())
+}
+
+/// The menu must return focus to its own button even if a settings write
+/// disabled the trigger while the popup was closing.
+#[derive(IntoElement)]
+struct ChoiceMenu {
+    id: &'static str,
+    trigger: Button,
+    populate: Box<dyn Fn(PopupMenu) -> PopupMenu>,
+}
+
+impl RenderOnce for ChoiceMenu {
+    fn render(self, w: &mut Window, cx: &mut App) -> impl IntoElement {
+        let key = SharedString::from(format!("choice-focus-{}", self.id));
+        let focus = w
+            .use_keyed_state(key, cx, |_, cx| cx.focus_handle())
+            .read(cx)
+            .clone();
+        self.trigger
+            .track_focus(&focus)
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                (self.populate)(menu.action_context(focus.clone()))
+            })
+    }
+}
+
+pub(super) fn choice_menu(
+    id: &'static str,
+    trigger: Button,
+    populate: impl Fn(PopupMenu) -> PopupMenu + 'static,
+) -> AnyElement {
+    ChoiceMenu {
+        id,
+        trigger,
+        populate: Box::new(populate),
+    }
+    .into_any_element()
+}
+
+/// Compact menu for the default model setting.
 pub(super) fn model_dropdown<V: 'static>(
     button: Button,
     models: &AiSettings,
@@ -29,31 +82,28 @@ pub(super) fn model_dropdown<V: 'static>(
         .collect::<Vec<_>>();
     let chosen = chosen.clone();
     let owner = cx.weak_entity();
-    button
-        .dropdown_menu(move |menu, _, _| {
-            let menu = choices
-                .iter()
-                .fold(menu.scrollable(true), |menu, (id, label, invalid)| {
-                    let owner = owner.clone();
-                    let id = id.clone();
-                    menu.item(
-                        PopupMenuItem::new(label.clone())
-                            .checked(id == chosen)
-                            .disabled(*invalid)
-                            .on_click(move |_, w, cx| {
-                                let _ = owner.update(cx, |s, cx| select(s, id.clone(), w, cx));
-                            }),
-                    )
-                });
-            let owner = owner.clone();
-            menu.separator()
-                .item(
-                    PopupMenuItem::new(tr("配置提供商…")).on_click(move |_, w, cx| {
-                        let _ = owner.update(cx, |s, cx| configure(s, w, cx));
-                    }),
+    choice_menu("ai-default-model", button, move |menu| {
+        let menu = choices
+            .iter()
+            .fold(menu.scrollable(true), |menu, (id, label, invalid)| {
+                let owner = owner.clone();
+                let id = id.clone();
+                menu.item(
+                    PopupMenuItem::new(label.clone())
+                        .checked(id == chosen)
+                        .disabled(*invalid)
+                        .on_click(move |_, w, cx| {
+                            let _ = owner.update(cx, |s, cx| select(s, id.clone(), w, cx));
+                        }),
                 )
-        })
-        .into_any_element()
+            });
+        let owner = owner.clone();
+        menu.separator().item(
+            PopupMenuItem::new(tr("配置提供商…")).on_click(move |_, w, cx| {
+                let _ = owner.update(cx, |s, cx| configure(s, w, cx));
+            }),
+        )
+    })
 }
 
 /// Small loading rings use the scene clock, so fetching a model or running a

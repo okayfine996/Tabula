@@ -30,29 +30,24 @@ impl Run {
         }
         // Each question starts a new session, which gets the conversation as one message. So
         // nothing of it stays in the agent, and the user can go on with another model.
-        let before = self.conversation.says.clone();
-        self.conversation.join_whole(self.setting.level.get());
-        let outbound = match self.check() {
-            Err(OutboundError::TooLong) => {
-                self.conversation.says = before;
-                self.compact(false).await
-            }
-            checked => checked,
-        };
-        let outbound = match outbound {
+        let outbound = match self.prepare_outbound(false).await {
             Ok(outbound) => Arc::new(outbound),
             Err(error) => {
                 self.conversation.take_back_question();
                 return End::Failed(too_long(&error));
             }
         };
-        self.tell(News::Asking(1)).await;
+        self.tell(News::Asking {
+            number: 1,
+            chars: outbound.chars(),
+        })
+        .await;
         self.tell(News::Thinking).await;
         // The channel has no limit, because the adapter must always be able to say that it does
         // not wait any more. `external` limits the text instead.
         let (events, mut heard) = mpsc::unbounded_channel();
         // The agent has its own token, so that it can be stopped when it does not finish.
-        let own_stop = self.stop.child_token();
+        let own_stop = self.generation.child_token();
         // It runs beside the steps, because it also has to say that it does not wait any more.
         let mut work = JoinSet::new();
         let stop = own_stop.clone();
@@ -75,6 +70,7 @@ impl Run {
                     text.push_str(&piece);
                     self.tell(News::Text(piece)).await;
                 }
+                Heard::Thought(piece) => self.tell(News::Thought(piece)).await,
                 Heard::Asked(asked) => {
                     // Or it looks at the database again. The user still confirms every write.
                     self.halted &= !is_new || asked.call.name == tools::WRITE;
@@ -110,8 +106,11 @@ impl Run {
         {
             self.tell(News::Usage(ended.usage)).await;
         }
-        if self.stop.is_cancelled() {
+        if self.generation.is_cancelled() {
             self.keep_partial(text);
+            if !self.stop.is_cancelled() && self.ended && !self.unclear {
+                return End::Interrupted;
+            }
             let confirmed = self.ended;
             return End::Stopped { confirmed };
         }

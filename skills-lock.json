@@ -12,6 +12,18 @@
       "sourceType": "github",
       "skillPath": "skills/gpui-kit-design-guides/SKILL.md",
       "computedHash": "6a50488045c47dbfc7a0c81c64a3d21c6619cf0e0ebf5c04c08661e678738eb4"
+    },
+    "rust-best-practices": {
+      "source": "morganlinton/BeautifulRust",
+      "sourceType": "github",
+      "skillPath": "skills/rust-best-practices/SKILL.md",
+      "computedHash": "e91e9a83a682f8ad7c7fd020c1712b032e0efcc6ea015b316ff77f779b2a7c32"
+    },
+    "rust-review": {
+      "source": "morganlinton/BeautifulRust",
+      "sourceType": "github",
+      "skillPath": "skills/rust-review/SKILL.md",
+      "computedHash": "6c39e636f993482dd536300819f8a4c36a713eaeb6b986dc114f0c6654a91eaf"
     }
   }
 }

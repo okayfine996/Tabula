@@ -60,6 +60,15 @@ struct Used {
 /// The user answers each question about a plugin with the next of `answers`, and stops the work
 /// when there is none left.
 async fn talk(plugins: Vec<Provider>, scripts: Vec<Vec<Play>>, answers: &[bool]) -> Result<Used> {
+    talk_at_level(plugins, scripts, answers, Dial::new(Level::Schema)).await
+}
+
+async fn talk_at_level(
+    plugins: Vec<Provider>,
+    scripts: Vec<Vec<Play>>,
+    answers: &[bool],
+    level: Dial,
+) -> Result<Used> {
     let shop = Shop::open("local", TABLES).await?;
     let (address, server) = serve(scripts).await?;
     let setting = Setting {
@@ -69,12 +78,13 @@ async fn talk(plugins: Vec<Provider>, scripts: Vec<Vec<Play>>, answers: &[bool])
             "model".try_into()?,
             None,
         )?),
-        level: Dial::new(Level::Schema),
+        level,
         rules: AgentRules::default(),
         preview: false,
         pictures: false,
         skills: Vec::new(),
         plugins,
+        guidance: Default::default(),
         limits: Limits::default(),
     };
     let conversation = Conversation::new(&setting.access)?;
@@ -115,6 +125,28 @@ async fn talk(plugins: Vec<Provider>, scripts: Vec<Vec<Play>>, answers: &[bool])
         asked,
         sent: sent(server).await?,
     })
+}
+
+#[tokio::test]
+async fn test_should_keep_blocked_calls_out_of_plugins_in_bypass_mode() -> Result<()> {
+    let plugin = Plugin::open()?;
+    for policy in [ToolPolicy::Deny, ToolPolicy::Confirm] {
+        let scripts = vec![calls(&[post("no")]), answer(&["done"])];
+        let level = Dial::new(Level::Bypass).with_tools(ToolPermissions {
+            plugin: policy,
+            ..ToolPermissions::default()
+        });
+        let used = talk_at_level(plugin.enabled(), scripts, &[false], level).await?;
+        assert_eq!(used.end, End::Done);
+        assert_eq!(used.asked.len(), usize::from(policy == ToolPolicy::Confirm));
+        assert_eq!(
+            used.sent[0]["tools"].to_string().contains("plugin_post"),
+            policy == ToolPolicy::Confirm
+        );
+        assert_eq!(used.steps[0].state, StepState::Refused);
+        assert!(plugin.got.lock().is_empty());
+    }
+    Ok(())
 }
 
 #[tokio::test]

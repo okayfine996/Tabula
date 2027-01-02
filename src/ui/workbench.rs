@@ -416,8 +416,9 @@ impl Workspace {
         } else {
             tr("进入专注模式")
         };
-        icon_btn("workspace-layout", I::PanelsTopLeft, tr("工作区布局")).dropdown_menu(
-            move |menu, w, _| {
+        icon_btn("workspace-layout", I::PanelsTopLeft, tr("工作区布局"))
+            .size(rems(1.5))
+            .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, w, _| {
                 let mut menu = menu
                     .min_w(rems(13.).to_pixels(w.rem_size()))
                     .label(tr("工作区布局"));
@@ -477,8 +478,7 @@ impl Workspace {
                         if focus { I::Minimize2 } else { I::Maximize2 },
                         |s, w, cx| s.toggle_focus(w, cx),
                     ))
-            },
-        )
+            })
     }
 
     pub(super) fn toggle_view(&mut self, panel: Panel, w: &mut Window, cx: &mut Context<Self>) {
@@ -527,7 +527,7 @@ impl Workspace {
 impl SqlEditorDockPanel {
     pub(super) fn pane_buttons(&self, window: &Window, cx: &Context<Self>) -> Option<Vec<Button>> {
         let workspace = self.workspace.upgrade()?;
-        let compact = self.compact_title(window, cx);
+        let compact = self.compact_strip_width(window, cx).is_some();
         let state = workspace.read(cx);
         let new_key = state.shortcut_hint("new_query", cx);
         let split_key = state.shortcut_hint("split_query", cx);
@@ -557,7 +557,7 @@ impl SqlEditorDockPanel {
         )];
         // In a short tab strip the document menu needs this slot. Split remains
         // available in the layout menu and through its keyboard shortcut.
-        if self.title != "Welcome" && (!compact || self.alone_in_group) {
+        if self.title != "Welcome" && (!compact || self.group_tab_count == 1) {
             buttons.push(button(
                 "split-query",
                 I::Columns2,

@@ -10,7 +10,7 @@ use super::{
     },
     *,
 };
-use crate::ai::wire::ANTHROPIC_MAX_TOKENS;
+use crate::ai::{Effort, GenerationMode, OutputLimit, Temperature, wire::ANTHROPIC_MAX_TOKENS};
 
 const CHAT: &str = include_str!("../testdata/chat.sse");
 const ANTHROPIC: &str = include_str!("../testdata/anthropic.sse");
@@ -47,7 +47,7 @@ async fn run(
         while let Some(event) = received.recv().await {
             match event {
                 Event::Text(piece) => text.push_str(&piece),
-                Event::Active => active += 1,
+                Event::Active | Event::Thought(_) => active += 1,
             }
         }
         (text, active)
@@ -298,6 +298,7 @@ async fn test_should_accept_a_service_that_does_not_stream() -> Result<()> {
         Reader::new(Provider::Anthropic).whole(body)?,
         Piece {
             text: Some("a\nb".into()),
+            thought: Some("x".into()),
             finish: Some(Finish::Limit),
             ..Piece::default()
         }
@@ -448,5 +449,53 @@ fn test_should_read_the_usage_that_a_service_reports() -> Result<()> {
     assert_eq!(usage, Usage { input, output });
     let none = Reader::new(Provider::ChatCompletions).event(r#"{"choices":[],"usage":null}"#)?;
     assert!(none.usage.is_empty());
+    Ok(())
+}
+
+#[test]
+fn test_should_encode_only_explicit_parameters_in_the_selected_protocol() -> Result<()> {
+    let encode = |service: &Service| -> Result<Value> {
+        let request = request(service, &outbound()?)?.build()?;
+        let bytes = request
+            .body()
+            .and_then(reqwest::Body::as_bytes)
+            .context("missing request")?;
+        Ok(serde_json::from_slice(bytes)?)
+    };
+    let chat = service("http://localhost:11434/v1", None)?;
+    let claude = service("https://api.anthropic.com", Some("test-key"))?;
+    let baseline = encode(&chat)?;
+    for field in [
+        "temperature",
+        "reasoning_effort",
+        "max_tokens",
+        "max_completion_tokens",
+    ] {
+        assert!(baseline.get(field).is_none(), "{field}");
+    }
+    let options = ModelParameters {
+        generation: GenerationMode::ReasoningEffort(Effort::Medium),
+        max_output_tokens: Some(OutputLimit::try_from(4096).map_err(anyhow::Error::msg)?),
+    };
+    let openai = encode(&chat.clone().with_parameters(options)?)?;
+    assert_eq!(openai["reasoning_effort"], "medium");
+    assert_eq!(openai["max_completion_tokens"], 4096);
+    assert_eq!(openai["messages"], baseline["messages"]);
+    assert!(openai.get("max_tokens").is_none());
+    let anthropic = encode(&claude.clone().with_parameters(options)?)?;
+    assert_eq!(anthropic["output_config"]["effort"], "medium");
+    assert_eq!(anthropic["max_tokens"], 4096);
+    assert!(anthropic.get("reasoning_effort").is_none());
+    assert!(anthropic.get("max_completion_tokens").is_none());
+    let sampled = ModelParameters {
+        generation: GenerationMode::Temperature(
+            Temperature::try_from(0.2).map_err(anyhow::Error::msg)?,
+        ),
+        ..ModelParameters::default()
+    };
+    assert!(claude.with_parameters(sampled).is_err());
+    let result = encode(&chat.with_parameters(sampled)?)?;
+    assert_eq!(result["temperature"], 0.2);
+    assert!(result.get("reasoning_effort").is_none());
     Ok(())
 }

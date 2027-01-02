@@ -5,6 +5,8 @@ use super::*;
 #[derive(Default)]
 pub(in crate::ui) struct Slot {
     pub(in crate::ui) panel: Option<Entity<Inline>>,
+    /// Sent prompts stay in memory only for the lifetime of this tab.
+    prompts: Vec<SharedString>,
     /// The last run of this editor.
     pub(in crate::ui) run: Option<LastRun>,
     pub(in crate::ui) repairs: Repairs,
@@ -69,21 +71,24 @@ impl LastRun {
 impl Workspace {
     /// Whether the assistant works with this connection.
     pub(in crate::ui) fn offers_ai(&self) -> bool {
-        self.session
-            .active
-            .as_ref()
-            .is_some_and(|a| a.config.kind.is_sql())
+        self.settings_snapshot.ai.preferences.enabled
+            && self
+                .session
+                .active
+                .as_ref()
+                .is_some_and(|a| a.config.kind.is_sql())
     }
 
     /// Whether the agent works with this connection. It also reads from some engines without SQL.
     pub(in crate::ui) fn offers_agent(&self) -> bool {
-        self.session.active.as_ref().is_some_and(|active| {
-            let commands = active.config.kind.commands();
-            commands.is_none_or(|commands| commands.reading().is_some())
-        })
+        self.settings_snapshot.ai.preferences.enabled
+            && self.session.active.as_ref().is_some_and(|active| {
+                let commands = active.config.kind.commands();
+                commands.is_none_or(|commands| commands.reading().is_some())
+            })
     }
 
-    fn sql_tab(&self) -> Option<&QueryTab> {
+    pub(in crate::ui) fn sql_tab(&self) -> Option<&QueryTab> {
         let tab = self.query_tabs.get(self.active_tab_index);
         tab.filter(|tab| tab.is_sql() && self.input.as_ref() == Some(&tab.state))
     }
@@ -93,7 +98,7 @@ impl Workspace {
         let editor = self.sql_tab()?.state.read(cx);
         let kind = self.session.active.as_ref()?.dialect();
         Some(Scope::at(
-            editor.value().to_string(),
+            editor.text().to_string(),
             editor.selected_range(),
             editor.cursor(),
             kind,
@@ -103,11 +108,8 @@ impl Workspace {
     /// Opens the assistant, or returns to the one that waits for the user.
     pub(in crate::ui) fn edit_with_ai(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let tab = self.query_tabs.get(self.active_tab_index);
-        if let Some(open) = tab.and_then(|tab| tab.ai.panel.clone())
-            && !matches!(open.read(cx).state, State::Asking)
-        {
-            let focus = open.read(cx).focus.clone();
-            w.focus(&focus, cx);
+        if let Some(open) = tab.and_then(|tab| tab.ai.panel.clone()) {
+            open.update(cx, |s, cx| s.refocus(w, cx));
             return;
         }
         if self.is_grid_tab() {
@@ -117,19 +119,118 @@ impl Workspace {
         }
     }
 
-    /// Starts a task for the selection or the statement at the cursor.
-    pub(in crate::ui) fn ai_task(&mut self, task: Task, w: &mut Window, cx: &mut Context<Self>) {
-        let Some(scope) = self.current_scope(cx) else {
-            self.say(tr("请先连接 SQL 数据库并打开一个查询标签页"), cx);
+    /// Custom shortcuts fill the existing composer or open one for the current selections.
+    /// A shortcut cannot approve, retry, discard, or dispatch an existing request.
+    pub(in crate::ui) fn prefill_assistant(
+        &mut self,
+        name: &str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.has_overlay() || !self.offers_ai() || self.sql_tab().is_none() {
+            return;
+        }
+        let Some(text) = self.ai_panel.read(cx).prefill(name, cx) else {
             return;
         };
-        if task == Task::Explain && scope.sql().is_none() {
+        self.edit_with_ai(w, cx);
+        if let Some(panel) = self.sql_tab().and_then(|t| t.ai.panel.clone()) {
+            panel.update(cx, |s, cx| {
+                if !matches!(s.state, State::Asking) || s.prompt.read(cx).is_composing() {
+                    return;
+                }
+                s.prompt.update(cx, |input, cx| {
+                    let value = input.value();
+                    let end = value.len();
+                    let prefix = if value.is_empty() || value.ends_with('\n') {
+                        ""
+                    } else {
+                        "\n"
+                    };
+                    input.set_selected_range(end..end, cx);
+                    input.insert(format!("{prefix}{text}"), w, cx);
+                    input.focus(w, cx);
+                });
+                cx.notify();
+            });
+        }
+    }
+
+    /// Review one complete Agent SQL block in the originating database. No request is sent.
+    /// Returns whether the review is open.
+    pub(in crate::ui) fn review_agent_sql(
+        &mut self,
+        sql: &str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.offers_ai() || self.has_overlay() {
+            return false;
+        }
+        if self.sql_tab().is_none() {
+            self.new_query_tab(w, cx);
+        }
+        if let Some(panel) = self.sql_tab().and_then(|t| t.ai.panel.clone()) {
+            panel.update(cx, |s, cx| s.refocus(w, cx));
+            self.say(tr("请先完成当前的 AI 助手任务"), cx);
+            return false;
+        }
+        self.select_tab(self.active_tab_index, w, cx);
+        let Some(scope) = self.current_scope(cx) else {
+            return false;
+        };
+        self.open_inline(
+            Place::Editor,
+            Order {
+                task: Task::Edit,
+                scopes: scope.into(),
+                tables: Vec::new(),
+            },
+            w,
+            cx,
+        );
+        let Some(panel) = self.sql_tab().and_then(|t| t.ai.panel.clone()) else {
+            return false;
+        };
+        panel.update(cx, |s, cx| s.review_agent_sql(sql, w, cx));
+        true
+    }
+
+    fn selected_scopes(&self, task: &Task, cx: &App) -> anyhow::Result<Scopes> {
+        let editor = self
+            .sql_tab()
+            .context(tr("请先连接 SQL 数据库并打开一个查询标签页"))?
+            .state
+            .read(cx);
+        let active = self
+            .session
+            .active
+            .as_ref()
+            .context(tr("请先连接 SQL 数据库并打开一个查询标签页"))?;
+        Scopes::selections(
+            editor.value().to_string(),
+            editor.selections(),
+            active.dialect(),
+            task == &Task::Edit && self.settings_snapshot.ai.preferences.insert_at_cursor,
+        )
+    }
+
+    /// Starts a task for the selection or the statement at the cursor.
+    pub(in crate::ui) fn ai_task(&mut self, task: Task, w: &mut Window, cx: &mut Context<Self>) {
+        let scopes = match self.selected_scopes(&task, cx) {
+            Ok(scopes) => scopes,
+            Err(error) => {
+                self.say(&error_text(&error), cx);
+                return;
+            }
+        };
+        if task == Task::Explain && scopes.iter().any(|scope| scope.sql().is_none()) {
             self.say(tr("请将光标放在查询中"), cx);
             return;
         }
         let order = Order {
             task,
-            scope,
+            scopes,
             tables: Vec::new(),
         };
         self.open_inline(Place::Editor, order, w, cx);
@@ -183,7 +284,7 @@ impl Workspace {
         if let Some(scope) = self.part(scope, cx) {
             let order = Order {
                 task,
-                scope,
+                scopes: scope.into(),
                 tables: Vec::new(),
             };
             self.open_inline(Place::Editor, order, w, cx);
@@ -214,7 +315,7 @@ impl Workspace {
                 name: action.name().to_owned(),
                 instruction,
             },
-            scope,
+            scopes: scope.into(),
             tables: vec![table],
         };
         self.open_inline(Place::Editor, order, w, cx);
@@ -231,7 +332,7 @@ impl Workspace {
         };
         let order = Order {
             task: Task::Filter,
-            scope: Scope::all(String::new(), active.dialect()),
+            scopes: Scope::all(String::new(), active.dialect()).into(),
             tables: vec![table],
         };
         self.open_inline(Place::Filter, order, w, cx);
@@ -246,28 +347,40 @@ impl Workspace {
         else {
             return;
         };
+        if !self.settings_snapshot.ai.preferences.enabled {
+            self.ai_preferences(ai_settings::Section::General, w, cx);
+            return;
+        }
         if !self.offers_ai() {
             self.say(tr("此连接暂不支持 AI 助手"), cx);
             return;
         }
         if let Some(panel) = &tab.ai.panel {
-            panel.update(cx, |panel, cx| panel.start(order, w, cx));
+            panel.update(cx, |panel, cx| panel.refocus(w, cx));
+            self.say(tr("请先完成当前的 AI 助手任务"), cx);
             return;
         }
         let editor = tab.state.clone();
         let setting = Setting {
             source: dbtools::Source {
                 driver: active.driver.clone(),
-                kind: active.config.kind.clone(),
+                kind: active.dialect().clone(),
                 namespace: active.config.catalog_namespace().to_owned(),
             },
-            connection: (active.config.id.clone(), active.config.name.clone()),
+            connection: active.config.clone(),
+            owner: cx.weak_entity(),
+            views: self.session.object_views.lock().clone(),
             catalog: self.session.objects.lock().clone(),
             editor: editor.clone(),
             place,
         };
         let (runtime, models) = (self.runtime.clone(), self.settings_snapshot.ai.clone());
-        let panel = cx.new(|cx| Inline::new(setting, order, runtime, models, w, cx));
+        let prompts = tab.ai.prompts.clone();
+        let panel = cx.new(|cx| {
+            let mut panel = Inline::new(setting, order, runtime, models, w, cx);
+            panel.prompts.sent = prompts;
+            panel
+        });
         // The tab has its own render cache, and it follows the workspace.
         cx.observe(&panel, |_, _, cx| cx.notify()).detach();
         let id = editor.entity_id();
@@ -292,12 +405,25 @@ impl Workspace {
             .iter()
             .position(|tab| tab.state.entity_id() == editor);
         match ask {
-            Ask::OpenSettings(section) => {
-                self.ai_preferences(*section, w, cx);
-                if let Some(settings) = &mut self.settings_panel
-                    && matches!(panel.read(cx).state, State::Asking)
+            Ask::OpenSettings(section) => self.ai_preferences(*section, w, cx),
+            Ask::QuoteInAgent(text) => {
+                if index == Some(self.active_tab_index)
+                    && self
+                        .query_tabs
+                        .get(self.active_tab_index)
+                        .and_then(|t| t.ai.panel.as_ref())
+                        == Some(panel)
+                    && self.is_at(&panel.read(cx).setting.connection)
                 {
-                    settings.return_focus = Some(panel.read(cx).prompt.focus_handle(cx));
+                    self.open_agent(Some(text), w, cx);
+                } else {
+                    self.say(
+                        by_locale(
+                            "请切回原来的查询和连接",
+                            "Return to the original query and connection.",
+                        ),
+                        cx,
+                    );
                 }
             }
             Ask::Saved(settings) => self.keep_ai_settings(settings, cx),
@@ -307,21 +433,41 @@ impl Workspace {
                 }
             }
             Ask::Renew => {
+                if index != Some(self.active_tab_index) {
+                    return;
+                }
                 let filter = panel.read(cx).setting.place == Place::Filter;
-                let scope = panel.read(cx).scope.clone();
-                let scope = if filter {
-                    Some(scope)
+                let scopes = &panel.read(cx).scopes;
+                let renewed = if filter {
+                    Some(scopes.clone())
                 } else {
-                    self.part(&scope, cx)
+                    self.sql_tab()
+                        .and_then(|t| scopes.renew(&t.state.read(cx).value()))
                 };
-                if let Some(scope) = scope {
-                    panel.update(cx, |panel, cx| panel.retry(scope, w, cx));
+                match renewed
+                    .map(Ok)
+                    .unwrap_or_else(|| self.selected_scopes(&panel.read(cx).task, cx))
+                {
+                    Ok(scopes) => panel.update(cx, |s, cx| s.retry(scopes, w, cx)),
+                    Err(error) => self.say(&error_text(&error), cx),
                 }
             }
-            Ask::Accept { scope, text } => {
-                let Some(index) = index else { return };
+            Ask::Accept => {
+                let Some(index) = index.filter(|index| *index == self.active_tab_index) else {
+                    return;
+                };
+                let Some(tab) = self
+                    .query_tabs
+                    .get(index)
+                    .filter(|t| t.ai.panel.as_ref() == Some(panel))
+                else {
+                    return;
+                };
+                let Some(change) = panel.read(cx).acceptable(cx) else {
+                    return;
+                };
                 if panel.read(cx).setting.place == Place::Filter {
-                    let text = text.clone();
+                    let text = change.text.clone();
                     self.fields
                         .filter
                         .update(cx, |input, cx| input.set_value(text, w, cx));
@@ -329,44 +475,59 @@ impl Workspace {
                     self.close_inline(index, w, cx);
                     return;
                 }
-                let tab = &self.query_tabs[index];
-                let done = tab.state.update(cx, |editor, cx| {
-                    let Some(range) = scope.locate(&editor.value()) else {
-                        return false;
-                    };
-                    editor.begin_undo_group();
-                    editor.set_selected_range(range, cx);
-                    editor.replace(text.clone(), w, cx);
-                    editor.end_undo_group();
-                    true
-                });
-                if done {
-                    if let Task::Fix(error) = &panel.read(cx).task {
-                        self.query_tabs[index].ai.repairs.accepted(error);
-                    }
+                let Some(review) = &change.diff else { return };
+                let edits = review
+                    .patch
+                    .edits()
+                    .map(|(range, text)| (range, text.to_owned()))
+                    .collect::<Vec<_>>();
+                let unchanged = review.patch.is_empty();
+                // acceptable() compared the live text with the patch snapshot in this update.
+                if !unchanged {
+                    tab.state
+                        .update(cx, |editor, cx| editor.replace_ranges(edits, w, cx));
                     self.say(tr("已更新编辑器，SQL 尚未执行"), cx);
-                    self.close_inline(index, w, cx);
                 }
+                if let Task::Fix(error) = &panel.read(cx).task {
+                    self.query_tabs[index].ai.repairs.accepted(error);
+                }
+                self.close_inline(index, w, cx);
             }
         }
     }
 
     /// Takes over settings that are already saved.
     pub(in crate::ui) fn keep_ai_settings(&mut self, new: &AiSettings, cx: &mut Context<Self>) {
-        self.settings_snapshot.ai = new.clone();
         self.ai_panel
             .update(cx, |page, cx| page.reload(new.clone(), cx));
-        self.offer_ai_models(cx);
-        cx.notify();
+        self.apply_ai_settings(new, cx);
     }
 
-    /// Offers the saved models in the assistants that are open.
-    pub(in crate::ui) fn offer_ai_models(&self, cx: &mut Context<Self>) {
-        for panel in self.query_tabs.iter().filter_map(|t| t.ai.panel.as_ref()) {
-            panel.update(cx, |panel, cx| {
-                panel.offer_models(self.settings_snapshot.ai.clone(), cx);
-            });
+    /// Apply settings to all open queries, including those in another connection.
+    pub(in crate::ui) fn apply_ai_settings(&mut self, new: &AiSettings, cx: &mut Context<Self>) {
+        if new.older_than(&self.settings_snapshot.ai) {
+            return;
         }
+        if self.settings_snapshot.ai.preferences.open_thread_list
+            != new.preferences.open_thread_list
+        {
+            self.agent_sidebar = new.preferences.open_thread_list;
+        }
+        if self.settings_snapshot.ai.preferences.thread_list_width
+            != new.preferences.thread_list_width
+        {
+            self.agent_sidebar_width = None;
+        }
+        self.settings_snapshot.ai = new.clone();
+        for tab in &mut self.query_tabs {
+            if !new.preferences.prompt_history {
+                tab.ai.prompts.clear();
+            }
+            if let Some(panel) = &tab.ai.panel {
+                panel.update(cx, |panel, cx| panel.offer_models(new.clone(), cx));
+            }
+        }
+        cx.notify();
     }
 
     /// The same for the actions of the user.
@@ -383,6 +544,9 @@ impl Workspace {
         let Some(panel) = tab.ai.panel.take() else {
             return;
         };
+        tab.ai.prompts.clone_from(&panel.read(cx).prompts.sent);
+        tab.state
+            .update(cx, |editor, cx| editor.set_spacer_provider(None, cx));
         let focus = match panel.read(cx).setting.place {
             Place::Editor => tab.state.read(cx).presentation().focus_handle().clone(),
             Place::Filter => self

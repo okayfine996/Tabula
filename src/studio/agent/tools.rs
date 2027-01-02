@@ -13,7 +13,7 @@ use super::{
 };
 use crate::{
     ai::{Call, Tool},
-    config::connection::DatabaseKind,
+    config::{ai::Amount, connection::DatabaseKind},
     db::{
         Entries, Facts, QueryResultSet, Rest,
         explain::{explain_sql, render_plan},
@@ -33,7 +33,6 @@ const MAX_COLUMNS: usize = 200;
 const MAX_COMMENT: usize = 200;
 /// The longest name that a tool accepts, in bytes.
 const MAX_NAME: usize = 512;
-const MAX_ROWS: usize = 50;
 /// The longest value of a row, in characters.
 const MAX_CELL: usize = 200;
 /// A value or a part of a document is often the whole result.
@@ -42,7 +41,7 @@ const MAX_VALUE: usize = 2_000;
 const MAX_PLAN: usize = 2_000;
 /// The longest explanation of a write, in characters.
 const MAX_PURPOSE: usize = 300;
-const MAX_SQL: usize = 32 * 1024;
+pub(super) const MAX_SQL: usize = 32 * 1024;
 /// The longest result, in characters.
 const MAX_RESULT: usize = 12_000;
 
@@ -120,7 +119,7 @@ struct Writing {
     purpose: String,
 }
 
-/// The tools for a database. They stay the same for a whole conversation.
+/// The engine's full catalog. The dispatcher filters it for the current permissions.
 pub(super) fn offered(kind: &DatabaseKind) -> Vec<Tool> {
     let schema = |properties: Value, required: Value| {
         json!({
@@ -161,13 +160,13 @@ pub(super) fn offered(kind: &DatabaseKind) -> Vec<Tool> {
             arguments: schema(json!({"sql": {"type": "string"}}), json!(["sql"])),
         });
     }
-    // It stays here at every level, because the tools of a conversation never change.
     if kind.engine().read_only() {
-        let description = tr("运行一条只读查询，返回前 50 \
-                              行。需要“只读”或更高权限。数据库会拒绝写入。请先查看表结构，\
-                              并尽量在 SQL 中汇总，不要读取明细。适合用图表示结果时，用 chart \
-                              让应用根据结果为用户画图：x、y、series 是结果中的列名，每个 x（和 \
-                              series）只能有一行，y 是数值。");
+        let description = tr(
+            "运行一条只读查询，按本轮上限返回结果。需要“只读”或更高权限。数据库会拒绝写入。\
+             请先查看表结构，并尽量在 SQL 中汇总，不要读取明细。适合用图表示结果时，用 chart \
+             让应用根据结果为用户画图：x、y、series 是结果中的列名，每个 x（和 \
+             series）只能有一行，y 是数值。",
+        );
         tools.push(Tool {
             name: "run_query".into(),
             description: description.into(),
@@ -179,7 +178,7 @@ pub(super) fn offered(kind: &DatabaseKind) -> Vec<Tool> {
     }
     if kind.engine().writes().is_some() {
         let description = tr(
-            "执行一条修改数据或结构的语句。需要“读写”权限，用户每次都会确认。purpose \
+            "执行一条修改数据或结构的语句。需要写入权限，应用负责确认。purpose \
              用一句话向用户说明要改什么、为什么。结果是实际影响的行数，不返回数据行。不接受账号、\
              权限、设置和事务语句。",
         );
@@ -230,10 +229,10 @@ fn offered_keys(kind: &DatabaseKind, schema: &dyn Fn(Value, Value) -> Value) -> 
     tools.extend(reading.map(|reading| Tool {
         name: "run_command".into(),
         description: tf!(
-            "执行一条读取命令，返回前 50 行。需要“只读”权限。先用 describe_keys \
+            "执行一条读取命令，按本轮上限返回结果。需要“只读”权限。先用 describe_keys \
              查看键的类型和大小。{}",
-            "Runs one command that reads and returns the first 50 rows. It needs the permission \
-             “Read-only”. Look at the type and the size of a key with describe_keys first. {}",
+            "Read rows up to the current turn's limit. It needs the permission “Read-only”. Look \
+             at the type and the size of a key with describe_keys first. {}",
             reading.guide()
         ),
         arguments: schema(json!({"command": {"type": "string"}}), json!(["command"])),
@@ -278,15 +277,15 @@ fn offered_collections(kind: &DatabaseKind, schema: &dyn Fn(Value, Value) -> Val
     tools.extend(reading.map(|reading| Tool {
         name: "run_query".into(),
         description: tf!(
-            "执行一条读取命令，返回前 50 \
-             个文档。需要“只读”权限。请先查看集合的字段，用投影只取需要的字段，并尽量用 aggregate \
-             汇总。适合用图表示结果时，用 chart 让应用根据结果画图：x、y、series \
-             是结果中的字段名，每个 x（和 series）只能有一行，y 是数值。{}",
-            "Runs one command that reads and returns the first 50 documents. It needs the \
-             permission “Read-only”. Look at the fields of the collection first, ask only for the \
-             fields that you need, and aggregate where possible. If a chart suits the result, use \
-             chart to let the app draw it: x, y and series are fields of the result, each x (with \
-             its series) can have only one row, and y is a number. {}",
+            "执行一条读取命令，按本轮上限返回文档。需要“只读”权限。请先查看集合的字段，\
+             用投影只取需要的字段，并尽量用 aggregate 汇总。适合用图表示结果时，用 chart \
+             让应用根据结果画图：x、y、series 是结果中的字段名，每个 x（和 series）只能有一行，y \
+             是数值。{}",
+            "Read documents up to the current turn's limit. It needs the permission “Read-only”. \
+             Look at the fields of the collection first, ask only for the fields that you need, \
+             and aggregate where possible. If a chart suits the result, use chart to let the app \
+             draw it: x, y and series are fields of the result, each x (with its series) can have \
+             only one row, and y is a number. {}",
             reading.guide()
         ),
         arguments: schema(
@@ -438,7 +437,12 @@ impl Request {
     }
 
     /// Reads from the database and writes the result for the model.
-    pub(super) async fn run(&self, open: &Open, kind: &DatabaseKind) -> Result<Found> {
+    pub(super) async fn run(
+        &self,
+        open: &Open,
+        kind: &DatabaseKind,
+        row_limit: Amount<1, 50>,
+    ) -> Result<Found> {
         let text = match self {
             Self::Databases => databases(open).await?,
             Self::Tables { filter } => tables(open, filter).await?,
@@ -447,11 +451,12 @@ impl Request {
             Self::Write { .. } => anyhow::bail!(tr("没有这个工具")),
             Self::Query { sql, drawing } => {
                 // The chart stays on this computer, so it can show more than the model gets.
-                let limit = drawing.as_ref().map_or(MAX_ROWS, |_| chart::MAX_ROWS);
+                let shared = usize::from(row_limit.get());
+                let limit = drawing.as_ref().map_or(shared, |_| chart::MAX_ROWS);
                 let (set, rest) = open.driver.read_for_agent(sql, limit).await?;
                 let more = rest != Rest::Nothing;
                 let cell = if kind.is_sql() { MAX_CELL } else { MAX_VALUE };
-                let mut text = rows(&set, rest, cell);
+                let mut text = rows(&set, rest, cell, shared);
                 let chart = match drawing.as_ref().map(|drawing| drawing.draw(&set, more)) {
                     None => None,
                     Some(Ok(chart)) => {
@@ -527,12 +532,12 @@ pub(super) fn shorten(text: &str, limit: usize) -> String {
 
 /// The rows as JSON, one on each line. It always says whether there are more, because a part of a
 /// result leads to wrong answers when it is taken for the whole.
-fn rows(set: &QueryResultSet, rest: Rest, longest: usize) -> String {
+fn rows(set: &QueryResultSet, rest: Rest, longest: usize, shared: usize) -> String {
     let names = set.columns.iter().map(|column| json!(column.name));
     let mut text = tf!("列：{}", "Columns: {}", Value::Array(names.collect()));
     let mut length = text.chars().count();
     let mut shown = 0;
-    for row in set.rows.iter().take(MAX_ROWS) {
+    for row in set.rows.iter().take(shared) {
         let line = Value::Array(row.iter().map(|value| cell(value, longest)).collect()).to_string();
         length += line.chars().count() + 1;
         if length > MAX_RESULT {

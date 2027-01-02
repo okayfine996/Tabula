@@ -1,6 +1,5 @@
 //! The version, the update check, and what a user needs to report a problem.
 use gpui_kit::component::{
-    WindowExt as _,
     link::Link,
     notification::{Notification, NotificationType},
 };
@@ -12,6 +11,9 @@ use crate::{
     diagnostics,
     update::{self, Finding, REPOSITORY},
 };
+
+/// The position of the page in the settings.
+pub(in crate::ui) const PAGE: usize = 6;
 
 const LICENSE_FILES: [(&str, &str); 2] = [
     ("MIT", "blob/master/LICENSE-MIT"),
@@ -142,7 +144,7 @@ impl Workspace {
                         .small()
                         .label(tr("查看详情"))
                         .on_click(move |_, w, cx| {
-                            owner.update(cx, |s, cx| s.preferences(Page::About, w, cx));
+                            owner.update(cx, |s, cx| s.preferences(PAGE, w, cx));
                         })
                 }),
             cx,
@@ -193,7 +195,7 @@ impl Workspace {
     }
 
     pub(in crate::ui) fn check_for_updates(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        self.preferences(Page::About, w, cx);
+        self.preferences(PAGE, w, cx);
         if self.about.checking {
             return;
         }
@@ -212,6 +214,7 @@ impl Workspace {
     }
 
     fn set_check_updates(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.settings_ui.page.update_error = None;
         diagnostics::record_breadcrumb(diagnostics::BreadcrumbKind::SettingsChanged);
         self.settings_snapshot.check_updates = on;
         let runtime = self.runtime.clone();
@@ -222,7 +225,7 @@ impl Workspace {
             if let Err(error) = saved {
                 let _ = this.update(cx, |s, cx| {
                     s.settings_snapshot.check_updates = !on;
-                    s.overlay_feedback = Some(tf!(
+                    s.settings_ui.page.update_error = Some(tf!(
                         "无法保存设置 · {error}",
                         "Could not save settings · {error}"
                     ));
@@ -280,41 +283,24 @@ impl Workspace {
 
     pub(super) fn about_page(&self, cx: &mut Context<Self>) -> Div {
         column()
-            .gap_4()
-            .child(
-                row()
-                    .gap_3()
-                    .child(
-                        svg()
-                            .path("tabula-mark.svg")
-                            .size(px(40.))
-                            .text_color(accent()),
-                    )
-                    .child(
-                        column()
-                            .gap_1()
-                            .child(div().font_semibold().child("Tabula"))
-                            .child(div().text_xs().text_color(muted()).child(tf!(
-                                "版本 {}",
-                                "Version {}",
-                                diagnostics::version()
-                            ))),
-                    ),
-            )
+            .gap_5()
             .children(
                 self.about
                     .crash
                     .as_ref()
                     .map(|name| self.crash_details(name, cx)),
             )
-            .child(rule())
-            .child(self.update_section(cx))
-            .child(rule())
-            .child(self.help_section(cx))
-            .child(rule())
-            .child(license_section())
-            .when_some(self.overlay_feedback.clone(), |page, message| {
-                page.child(failure_text(message))
+            .when(self.settings_ui.shows("updates"), |col| {
+                col.child(self.update_section(cx)).when_some(
+                    self.settings_ui.page.update_error.clone(),
+                    |page, message| page.child(settings_error("update-error", message)),
+                )
+            })
+            .when(self.settings_ui.shows("help"), |col| {
+                col.child(self.help_section(cx))
+            })
+            .when(self.settings_ui.shows("licenses"), |col| {
+                col.child(license_section())
             })
     }
 
@@ -406,30 +392,17 @@ impl Workspace {
     fn update_section(&self, cx: &mut Context<Self>) -> Div {
         let finding = self.about.finding.as_ref();
         column()
-            .gap_2()
-            .child(
-                row()
-                    .justify_between()
-                    .child(section_heading(tr("版本更新")))
-                    .child(
-                        tool("check-updates", I::RefreshCw, tr("检查更新"))
-                            .loading(self.about.checking)
-                            .disabled(self.about.checking)
-                            .on_click(cx.listener(|s, _, w, cx| s.check_for_updates(w, cx))),
-                    ),
-            )
-            .child(
-                row().justify_between().child(tr("启动时检查")).child(
-                    setting_switch(
-                        "auto-check-updates",
-                        tr("启动时检查"),
-                        self.settings_snapshot.check_updates,
-                    )
-                    .on_change(cx.listener(|s, on: &bool, _, cx| {
-                        s.set_check_updates(*on, cx);
-                    })),
-                ),
-            )
+            .child(section_header(tr("版本更新")))
+            .child(setting_item(
+                format!("Tabula {}", diagnostics::version()),
+                tr("检查时只向 GitHub \
+                    查询最新版本号，不发送本机或数据库的任何信息，也不会自动下载安装。"),
+                None,
+                setting_button("check-updates", tr("检查更新"))
+                    .loading(self.about.checking)
+                    .disabled(self.about.checking)
+                    .on_click(cx.listener(|s, _, w, cx| s.check_for_updates(w, cx))),
+            ))
             .when(self.about.checking, |section| {
                 section.child(description(tr("正在检查更新…")))
             })
@@ -437,30 +410,61 @@ impl Workspace {
                 match finding {
                     Ok(finding @ Finding::Newer(version)) => row()
                         .gap_2()
-                        .text_size(px(13.))
+                        .text_size(rems(0.8125))
                         .child(finding.message())
                         .child(
                             Link::new("release-page")
                                 .href(update::release_page(version))
                                 .child(tr("打开下载页面")),
                         ),
-                    Ok(finding) => div().text_size(px(13.)).child(finding.message()),
+                    Ok(finding) => div().text_size(rems(0.8125)).child(finding.message()),
                     Err(error) => div().text_xs().text_color(danger()).child(error.clone()),
                 }
             }))
-            .child(description(tr("检查时只向 GitHub \
-                                   查询最新版本号，不发送本机或数据库的任何信息，\
-                                   也不会自动下载安装。")))
+            .child(setting_item(
+                tr("启动时检查"),
+                by_locale(
+                    "启动 Tabula 时检查更新，有新版本时显示通知。",
+                    "Notify me when a new version is available at launch.",
+                ),
+                None,
+                Switch::new("auto-check-updates")
+                    .accessibility_label(tr("启动时检查"))
+                    .checked(self.settings_snapshot.check_updates)
+                    .on_change(cx.listener(|s, on: &bool, _, cx| s.set_check_updates(*on, cx))),
+            ))
     }
 
     fn help_section(&self, cx: &mut Context<Self>) -> Div {
         column()
-            .gap_2()
-            .child(section_heading(tr("帮助与反馈")))
+            .child(section_header(by_locale("帮助与反馈", "Help & Feedback")))
+            .child(setting_item(
+                by_locale("版本信息", "Version Details"),
+                by_locale(
+                    "复制 Tabula 版本、系统、处理器架构和构建类型，方便反馈问题。",
+                    "Copy the Tabula version, operating system, architecture and build type for a \
+                     bug report.",
+                ),
+                None,
+                setting_button("copy-diagnostics", tr("复制版本信息")).on_click(cx.listener(
+                    |_, _, w, cx| {
+                        cx.write_to_clipboard(diagnostics::summary().into());
+                        w.push_notification(Notification::success(tr("已复制版本信息")), cx);
+                    },
+                )),
+            ))
+            .child(setting_item(
+                by_locale("本地日志", "Local Logs"),
+                tr("日志只保存在本机，不包含 SQL、数据、主机名或密码。"),
+                None,
+                setting_button("open-logs", tr("打开日志文件夹"))
+                    .on_click(|_, _, cx| open_logs(cx)),
+            ))
             .child(
                 row()
+                    .pt_4()
                     .gap_4()
-                    .text_size(px(13.))
+                    .text_size(rems(0.8125))
                     .child(Link::new("guide").href(guide()).child(tr("使用指南")))
                     .child(
                         Link::new("report-issue")
@@ -469,46 +473,28 @@ impl Workspace {
                     )
                     .child(Link::new("project").href(REPOSITORY).child(tr("项目主页"))),
             )
-            .child(
-                tool_row()
-                    .child(
-                        tool("copy-diagnostics", I::Copy, tr("复制版本信息")).on_click(
-                            cx.listener(|_, _, w, cx| {
-                                cx.write_to_clipboard(diagnostics::summary().into());
-                                w.push_notification(
-                                    Notification::success(tr("已复制版本信息")),
-                                    cx,
-                                );
-                            }),
-                        ),
-                    )
-                    .child(
-                        tool("open-logs", I::FolderOpen, tr("打开日志文件夹"))
-                            .on_click(|_, _, cx| open_logs(cx)),
-                    ),
-            )
-            .child(description(tr(
-                "日志只保存在本机，不包含 SQL、数据、主机名或密码。"
-            )))
     }
 }
 
 fn license_section() -> Div {
-    column().gap_2().child(section_heading(tr("许可"))).child(
-        row()
-            .gap_4()
-            .text_size(px(13.))
-            .children(LICENSE_FILES.map(|(name, file)| {
-                Link::new(name)
-                    .href(format!("{REPOSITORY}/{file}"))
-                    .child(name)
-            }))
-            .child(
-                Link::new("third-party")
-                    .href(format!("{REPOSITORY}/releases"))
-                    .child(tr("第三方组件许可")),
-            ),
-    )
+    column()
+        .gap_4()
+        .child(section_header(by_locale("许可", "Licenses")))
+        .child(
+            row()
+                .gap_4()
+                .text_size(rems(0.8125))
+                .children(LICENSE_FILES.map(|(name, file)| {
+                    Link::new(name)
+                        .href(format!("{REPOSITORY}/{file}"))
+                        .child(name)
+                }))
+                .child(
+                    Link::new("third-party")
+                        .href(format!("{REPOSITORY}/releases"))
+                        .child(tr("第三方组件许可")),
+                ),
+        )
 }
 
 fn description(text: impl Into<SharedString>) -> Div {

@@ -59,6 +59,9 @@ impl Run {
         step: &Step,
     ) -> (StepState, String) {
         let operation = Operation::Plugin;
+        if let Some(refusal) = self.beyond_level(operation) {
+            return refusal;
+        }
         let detail = format!("{} {} {}", provider.id, request.tool, request.shown());
         if contains_credential(&detail) {
             let text = tr("参数中有疑似凭据的内容，因此没有交给插件");
@@ -67,26 +70,31 @@ impl Run {
         if self.conversation.decisions.is_refused(operation, &detail) {
             return refused();
         }
-        self.tell(News::Step(Step {
-            state: StepState::Asking,
-            ..step.clone()
-        }))
-        .await;
-        let (answer, answered) = oneshot::channel();
-        let question = News::Plugin {
-            request: request.clone(),
-            answer,
-        };
-        self.tell(question).await;
-        let is_allowed = self.answered(answered).await.unwrap_or(false);
-        if self.stop.is_cancelled() {
-            return (StepState::Stopped, super::stopped_text());
-        }
-        if !is_allowed {
-            self.conversation.decisions.refuse(operation, &detail);
-            return refused();
+        if !self.setting.level.skips_confirmation(operation) {
+            self.tell(News::Step(Step {
+                state: StepState::Asking,
+                ..step.clone()
+            }))
+            .await;
+            let (answer, answered) = oneshot::channel();
+            let question = News::Plugin {
+                request: request.clone(),
+                answer,
+            };
+            self.tell(question).await;
+            let is_allowed = self.answered(answered).await.unwrap_or(false);
+            if self.stop.is_cancelled() {
+                return (StepState::Stopped, super::stopped_text());
+            }
+            if !is_allowed {
+                self.conversation.decisions.refuse(operation, &detail);
+                return refused();
+            }
         }
         self.tell(News::Step(step.clone())).await;
+        if let Some(refusal) = self.beyond_level(operation) {
+            return refusal;
+        }
         let handover = tokio::select! {
             biased;
             () = self.stop.cancelled() => return (StepState::Stopped, super::stopped_text()),

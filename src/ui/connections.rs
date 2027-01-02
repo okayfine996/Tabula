@@ -55,9 +55,11 @@ pub(super) fn checked_field(
     let is_invalid = invalid == Some(input.entity_id());
     column()
         .flex_1()
+        .min_w_0()
         .gap(px(5.))
         .child(
             div()
+                .min_w_0()
                 .text_size(px(12.))
                 .font_medium()
                 .text_color(subtext())

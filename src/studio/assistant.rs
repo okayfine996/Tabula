@@ -1,9 +1,9 @@
-//! Questions about SQL to one model. No query is executed and no transcript is
+//! Questions about SQL to explicitly chosen models. No query is executed and no transcript is
 //! written to disk. Outgoing text is assembled once for review and sending.
 use std::{
     collections::{BTreeMap, BTreeSet},
     mem,
-    sync::{Arc, OnceLock},
+    sync::Arc,
     time::Instant,
 };
 
@@ -17,10 +17,10 @@ use super::{Source, check_cancel};
 use crate::{
     ai::{
         EVENT_BUFFER, Event, Finish, Message, Outbound, Part, PartSource, Role, Service,
-        contains_credential, sql_suggestions, stream as ask_model,
+        contains_credential, stream as ask_model,
     },
     config::{
-        ai::{Profile, Target},
+        ai::{Profile, Target, instructions::Guidance},
         connection::DatabaseKind,
         keyring,
     },
@@ -35,7 +35,7 @@ pub mod inline;
 pub mod review;
 pub mod tables;
 
-use self::review::{Checker, Review, Structures};
+use self::review::Structures;
 
 /// An action that comes with the app.
 ///
@@ -106,9 +106,13 @@ impl BuiltIn {
 }
 
 #[derive(Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
 pub struct Actions {
     pub pinned: BTreeSet<String>,
     pub custom: BTreeMap<String, String>,
+    /// Only explicitly bound custom instructions may prefill the SQL assistant.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub shortcuts: BTreeMap<String, String>,
 }
 impl Actions {
     pub fn names(&self) -> Vec<String> {
@@ -130,9 +134,7 @@ impl Actions {
             .or_else(|| self.custom.get(name).map(String::as_str))
             .context(tr("请先选择一个操作"))
     }
-    fn save(&mut self, name: &str, prompt: &str) -> Result<()> {
-        let name = name.trim();
-        let prompt = prompt.trim();
+    fn validate(name: &str, prompt: &str) -> Result<()> {
         ensure!(
             !name.is_empty() && name.chars().count() <= 32 && !name.chars().any(char::is_control),
             tr("请填写 1 至 32 个字符的操作名")
@@ -151,8 +153,14 @@ impl Actions {
             !contains_credential(prompt),
             tr("请勿将凭据保存到自定义操作")
         );
-        self.custom.insert(name.to_owned(), prompt.to_owned());
         Ok(())
+    }
+
+    /// Recheck instructions read from disk before binding or quoting a prompt.
+    pub fn prompt(&self, name: &str) -> Result<&str> {
+        let text = self.custom.get(name).context(tr("请先选择一个操作"))?;
+        Self::validate(name, text)?;
+        Ok(text)
     }
 
     /// Saves an action that had the name `old`, or a new one. A new name keeps the pin.
@@ -166,9 +174,14 @@ impl Actions {
             old == Some(name) || !self.custom.contains_key(name),
             tr("同名操作已经存在，请选择其他名称")
         );
-        self.save(name, prompt)?;
+        let prompt = prompt.trim();
+        Self::validate(name, prompt)?;
+        self.custom.insert(name.to_owned(), prompt.to_owned());
         if let Some(old) = old.filter(|old| *old != name) {
             self.custom.remove(old);
+            if let Some(key) = self.shortcuts.remove(old) {
+                self.shortcuts.insert(name.to_owned(), key);
+            }
             if self.pinned.remove(old) {
                 self.pinned.insert(name.to_owned());
             }
@@ -239,10 +252,12 @@ impl Answer {
 
     pub fn apply(&mut self, update: Update) {
         match update {
-            Update::Event(Event::Active) if self.state == AnswerState::Waiting => {
+            Update::Event(Event::Active | Event::Thought(_))
+                if self.state == AnswerState::Waiting =>
+            {
                 self.state = AnswerState::Thinking;
             }
-            Update::Event(Event::Active) => {}
+            Update::Event(Event::Active | Event::Thought(_)) => {}
             Update::Event(Event::Text(piece)) => {
                 self.text.push_str(&piece);
                 self.state = AnswerState::Streaming;
@@ -265,26 +280,8 @@ pub struct Turn {
     pub sent: Message,
     pub answer: Answer,
     pub structures: Structures,
-    /// What was found out about the SQL of the answer, once it is known.
-    pub reviews: OnceLock<Vec<Review>>,
 }
 impl Turn {
-    /// Compares the SQL of the answer with the database and keeps the result.
-    pub async fn check(&self, checker: &Checker) {
-        let sql = if self.answer.is_usable() {
-            sql_suggestions(self.answer.body())
-        } else {
-            Vec::new()
-        };
-        let found = if sql.is_empty() {
-            Vec::new()
-        } else {
-            checker.check(sql).await
-        };
-        // Only this method sets it, once for each turn.
-        let _ = self.reviews.set(found);
-    }
-
     /// Ends the answer if it is still running, when no more news can arrive.
     pub fn close(&mut self, reason: &str) {
         if self.answer.is_running() {
@@ -301,6 +298,7 @@ pub struct Draft {
     pub model: Profile,
     pub action: String,
     pub instruction: String,
+    pub(crate) guidance: Guidance,
     pub question: String,
     pub tables: Vec<String>,
     pub sql: Option<String>,
@@ -312,7 +310,7 @@ pub struct Draft {
 /// A checked draft. Exactly this text is sent, to exactly this service.
 pub struct Request {
     pub receiver: Receiver,
-    outbound: Outbound,
+    outbound: Arc<Outbound>,
     /// What was read for the question. The reply is compared with it.
     structures: Structures,
 }
@@ -335,7 +333,8 @@ pub async fn service(target: &Target) -> Result<Service> {
             Some(key.context(tr("未找到此服务的密钥，请前往 AI 设置"))?)
         }
     };
-    Service::new(target.endpoint.clone(), target.model.clone(), key)
+    Service::new(target.endpoint.clone(), target.model.clone(), key)?
+        .with_parameters(target.parameters)
 }
 
 pub fn engine(kind: &DatabaseKind) -> Result<&'static str> {
@@ -375,7 +374,53 @@ fn table_part(table: &str, schema: &TableSchema) -> Result<Part> {
 
 impl Draft {
     pub async fn prepare(self, db: &Source, token: &CancellationToken) -> Result<Request> {
+        ensure!(
+            self.tables.len() <= tables::MAX_TABLES,
+            tr("每次最多附加 20 张表")
+        );
         let started = Instant::now();
+        let schemas = stream::iter(self.tables.clone())
+            .map(|table| async move {
+                check_cancel(token)?;
+                let schema = db.schema(&table).await?;
+                anyhow::Ok((table, schema))
+            })
+            .buffered(SCHEMA_READS)
+            .try_collect::<Vec<_>>()
+            .await?;
+        check_cancel(token)?;
+        tracing::debug!(
+            tables = schemas.len(),
+            elapsed_ms = started.elapsed().as_millis(),
+            "prepared schema for the assistant"
+        );
+        self.with_structures(db, Arc::new(schemas.into_iter().collect()))
+    }
+
+    /// A request per selection, all using the same schema snapshot and table order.
+    ///
+    /// # Errors
+    /// Fails the entire batch before sending if any selection or attachment is invalid.
+    pub async fn prepare_batch(
+        drafts: Vec<Self>,
+        db: &Source,
+        token: &CancellationToken,
+    ) -> Result<Vec<Request>> {
+        let mut drafts = drafts.into_iter();
+        let first = drafts
+            .next()
+            .context(tr("请将光标放在查询中或选中一段 SQL"))?;
+        let request = first.prepare(db, token).await?;
+        let structures = request.structures.clone();
+        let mut requests = vec![request];
+        for draft in drafts {
+            check_cancel(token)?;
+            requests.push(draft.with_structures(db, structures.clone())?);
+        }
+        Ok(requests)
+    }
+
+    fn with_structures(self, db: &Source, structures: Structures) -> Result<Request> {
         let receiver = Receiver {
             target: self.model.target()?,
             name: self.model.name,
@@ -417,20 +462,11 @@ impl Draft {
             parts.push(Part::new(PartSource::Sql, sql).after(tr("\n\n附加 SQL\n")));
         }
         parts.extend(self.material);
-        // The order stays the same, so the preview does not change between two attempts.
-        let schemas = stream::iter(self.tables)
-            .map(|table| async move {
-                check_cancel(token)?;
-                let schema = db.schema(&table).await?;
-                anyhow::Ok((table, schema))
-            })
-            .buffered(SCHEMA_READS)
-            .try_collect::<Vec<_>>()
-            .await?;
-        for (table, schema) in &schemas {
+        // Use the user-visible table order, never the iteration order of the cache.
+        for table in &self.tables {
+            let schema = structures.get(table).context(tr("请核对发送内容"))?;
             parts.push(table_part(table, schema)?);
         }
-        check_cancel(token)?;
         let mut messages = self
             .history
             .into_iter()
@@ -441,16 +477,10 @@ impl Draft {
             })
             .collect::<Vec<_>>();
         messages.push((Role::User, parts));
-        // Names, addresses and content stay out of the log.
-        tracing::debug!(
-            tables = schemas.len(),
-            elapsed_ms = started.elapsed().as_millis(),
-            "prepared a question for the assistant"
-        );
         Ok(Request {
-            structures: Arc::new(schemas.into_iter().collect()),
+            structures,
             receiver,
-            outbound: Outbound::check(system, messages)?,
+            outbound: Arc::new(Outbound::check(self.guidance.apply(system), messages)?),
         })
     }
 }
@@ -459,6 +489,23 @@ impl Request {
     pub fn preview(&self) -> String {
         self.outbound.transcript()
     }
+
+    /// Share an already checked message verbatim with another chosen recipient.
+    ///
+    /// # Errors
+    /// Returns an error if this model is not configured correctly.
+    pub fn for_profile(&self, model: &Profile) -> Result<Self> {
+        let receiver = Receiver {
+            name: model.name.clone(),
+            target: model.target()?,
+        };
+        Ok(Self {
+            receiver,
+            structures: self.structures.clone(),
+            outbound: self.outbound.clone(),
+        })
+    }
+
     /// The turn before any news has arrived.
     ///
     /// # Errors
@@ -466,7 +513,6 @@ impl Request {
     pub fn turn(&self) -> Result<Turn> {
         Ok(Turn {
             structures: self.structures.clone(),
-            reviews: OnceLock::new(),
             sent: self.outbound.question().context(tr("请核对发送内容"))?,
             answer: Answer::default(),
         })
@@ -496,7 +542,7 @@ impl Request {
             let (mut active, mut text) = (false, false);
             while let Some(event) = received.recv().await {
                 let seen = match event {
-                    Event::Active => &mut active,
+                    Event::Active | Event::Thought(_) => &mut active,
                     Event::Text(_) => &mut text,
                 };
                 if !mem::replace(seen, true) {

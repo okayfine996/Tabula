@@ -45,6 +45,7 @@ pub enum Reason {
     /// Only a table whose name differs in case is there.
     Case,
     /// A transaction is open, so nothing was read.
+    Transaction,
     Busy,
     Unreadable,
     /// The editor has temporary tables or uses another schema.
@@ -64,7 +65,8 @@ impl Reason {
             Self::OtherSchema => tr("引用了其他架构"),
             Self::System => tr("引用了系统表"),
             Self::Case => tr("表名大小写不同"),
-            Self::Busy => tr("有未结束的事务"),
+            Self::Transaction => tr("有未结束的事务"),
+            Self::Busy => tr("数据库正在使用，请稍后再试"),
             Self::Unreadable => tr("无法读取结构"),
             Self::Session => tr("编辑器会话使用了临时表或其他架构"),
             Self::TooMany => tr("引用的表过多"),
@@ -210,6 +212,18 @@ impl Checker {
             .collect()
     }
 
+    /// Some drivers refuse a second reader even outside a transaction.
+    fn unavailable(&self) -> Option<Reason> {
+        let driver = &self.source.driver;
+        driver.ensure_can_reopen().err().map(|_| {
+            if driver.editor_transaction().is_open() {
+                Reason::Transaction
+            } else {
+                Reason::Busy
+            }
+        })
+    }
+
     /// The listed name of every table, or why there is none.
     async fn find_tables(
         &self,
@@ -232,8 +246,8 @@ impl Checker {
             return found;
         }
         // The list can be old, and it leaves out some kinds of relations.
-        let reason = if self.source.driver.ensure_can_reopen().is_err() {
-            Reason::Busy
+        let reason = if let Some(reason) = self.unavailable() {
+            reason
         } else if let Ok(Ok(fresh)) = timeout(READ_TIMEOUT, self.relations(rules)).await {
             return find(&fresh);
         } else {
@@ -272,14 +286,14 @@ impl Checker {
         &self,
         wanted: BTreeSet<String>,
     ) -> HashMap<String, Result<TableSchema, Reason>> {
-        let busy = self.source.driver.ensure_can_reopen().is_err();
+        let unavailable = self.unavailable();
         let read = |(index, table): (usize, String)| async move {
             let schema = if let Some(schema) = self.known.get(&table) {
                 Ok(schema.clone())
             } else if index >= MAX_TABLES {
                 Err(Reason::TooMany)
-            } else if busy {
-                Err(Reason::Busy)
+            } else if let Some(reason) = unavailable {
+                Err(reason)
             } else {
                 match timeout(READ_TIMEOUT, self.source.schema(&table)).await {
                     Ok(Ok(schema)) if !schema.columns.is_empty() => Ok(schema),

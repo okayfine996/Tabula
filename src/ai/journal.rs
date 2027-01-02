@@ -34,6 +34,17 @@ impl Usage {
         self.output = news.output.or(self.output);
     }
 
+    /// Add the final report of one request, preserving the absence of a counter.
+    pub(crate) fn add_report(&mut self, report: Self) {
+        let add = |total: &mut Option<u64>, value| {
+            if let Some(value) = value {
+                *total = Some(total.unwrap_or_default().saturating_add(value));
+            }
+        };
+        add(&mut self.input, report.input);
+        add(&mut self.output, report.output);
+    }
+
     pub fn is_empty(self) -> bool {
         self.input.is_none() && self.output.is_none()
     }

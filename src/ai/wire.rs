@@ -191,6 +191,8 @@ fn anthropic_call(call: &Call) -> Value {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct Piece {
     pub text: Option<String>,
+    /// What the model thinks before it answers.
+    pub thought: Option<String>,
     pub finish: Option<Finish>,
     pub usage: Usage,
 }
@@ -257,13 +259,15 @@ impl Reader {
             return self.chat(&value, "/choices/0/message");
         }
         let blocks = value.get("content").and_then(Value::as_array);
-        let mut texts = Vec::new();
+        let (mut texts, mut thoughts) = (Vec::new(), Vec::new());
         for (index, block) in (0_u64..).zip(blocks.into_iter().flatten()) {
             texts.extend(text_at(block, "/text"));
+            thoughts.extend(text_at(block, "/thinking"));
             self.begin_block(index, block)?;
         }
         Ok(Piece {
             text: (!texts.is_empty()).then(|| texts.join("\n")),
+            thought: (!thoughts.is_empty()).then(|| thoughts.join("\n")),
             finish: text_at(&value, "/stop_reason").map(|reason| self.anthropic_finish(&reason)),
             usage: value.get("usage").map(anthropic_usage).unwrap_or_default(),
         })
@@ -343,6 +347,8 @@ impl Reader {
             self.keep(thoughts.len())?;
             self.thoughts.get_or_insert_default().push_str(thoughts);
         }
+        // Some services have another name for the thoughts, and do not want them back.
+        let thought = text_at(message, "/reasoning_content").or(text_at(message, "/reasoning"));
         for call in message
             .get("tool_calls")
             .and_then(Value::as_array)
@@ -353,6 +359,7 @@ impl Reader {
         }
         Ok(Piece {
             text,
+            thought,
             finish: self.chat_finish(value),
             usage: chat_usage(value),
         })
@@ -428,6 +435,7 @@ impl Reader {
         }
         Ok(Piece {
             text,
+            thought: text_at(value, "/delta/thinking"),
             finish: text_at(value, "/delta/stop_reason")
                 .map(|reason| self.anthropic_finish(&reason)),
             // The first event counts the input, the last one the output.

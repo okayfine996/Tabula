@@ -33,6 +33,13 @@ fn notice_key(message: &str) -> SharedString {
     format!("status-notice-{}", words.collect::<String>()).into()
 }
 
+fn status_divider(cx: &App) -> Div {
+    separator()
+        .mx_0()
+        .h_3p5()
+        .bg(cx.theme().foreground.opacity(0.18))
+}
+
 impl Workspace {
     fn panel_controls(
         &self,
@@ -53,28 +60,66 @@ impl Workspace {
                     .selected(open)
                     .toggled(open)
                     .text_color(motion::mix_rgba(subtext(), accent(), t))
-                    .bg(motion::mix_rgba(panel(), selected(), t))
+                    .when(t > 0., |b| b.bg(cx.theme().list_active.opacity(t)))
                     .on_click(cx.listener(move |s, _, w, cx| s.toggle_view(panel_view, w, cx)))
             }))
     }
 
-    fn agent_button(&self, compact: bool, w: &Window, cx: &Context<Self>) -> Button {
+    fn palette_button(&self, compact: bool, cx: &Context<Self>) -> Button {
+        let shortcut = self.shortcut_hint("command_palette", cx);
+        Button::new("palette-toggle")
+            .ghost()
+            .small()
+            .h_6()
+            .icon(glyph(I::Search, 15.))
+            .accessibility_label(tr("搜索命令"))
+            .tooltip(format!("{}  {shortcut}", tr("命令面板")))
+            .when(compact, |b| b.w_6())
+            .when(!compact && !shortcut.is_empty(), |b| {
+                b.px_1().child(key_hint(shortcut))
+            })
+            .on_click(cx.listener(|s, _, w, cx| s.open_palette(false, w, cx)))
+    }
+
+    fn workspace_controls(&self, cx: &Context<Self>) -> Div {
+        let focus = self.focus_layout.is_some();
+        row()
+            .gap_0p5()
+            .flex_shrink_0()
+            .child(self.layout_menu(cx))
+            .when(focus, |bar| {
+                bar.child(
+                    switched(tool("focus-window", I::Minimize2, tr("退出专注")), true)
+                        .h(rems(1.5))
+                        .tooltip(tf!(
+                            "切换专注模式  {}",
+                            "Toggle focus mode  {}",
+                            self.shortcut_hint("focus_mode", cx)
+                        ))
+                        .on_click(cx.listener(|s, _, w, cx| s.toggle_focus(w, cx))),
+                )
+            })
+            .child(
+                icon_btn("preferences", I::Settings2, tr("设置"))
+                    .size(rems(1.5))
+                    .on_click(cx.listener(|this, _, window, cx| this.preferences(0, window, cx))),
+            )
+    }
+
+    fn agent_button(&self, w: &Window, cx: &Context<Self>) -> Button {
         let label = if self.offers_agent() {
             tr("在工作区和 Agent 之间切换")
         } else {
             tr("Agent 设置")
         };
-        switched(
-            compact_tool("workspace-agent", I::Bot, "Agent", compact)
-                .h(rems(1.5))
-                .accessibility_label(label)
-                .tooltip(format!(
-                    "{label}  {}",
-                    self.shortcut_hint("focus_agent", cx)
-                ))
-                .on_click(cx.listener(|s, _, w, cx| s.toggle_agent_focus(w, cx))),
-            self.focused_agent_input(w, cx).is_some(),
-        )
+        let open = self.focused_agent_input(w, cx).is_some();
+        switched(icon_btn("workspace-agent", I::Bot, label), open)
+            .size(rems(1.5))
+            .tooltip(format!(
+                "{label}  {}",
+                self.shortcut_hint("focus_agent", cx)
+            ))
+            .on_click(cx.listener(|s, _, w, cx| s.toggle_agent_focus(w, cx)))
     }
 
     fn server_status(&self, config: &ConnectionConfig, compact: bool, cx: &App) -> Div {
@@ -90,7 +135,15 @@ impl Workspace {
         } else {
             format!("{engine} {number}")
         };
-        let full = SharedString::from(version.to_owned());
+        let latency = (!config.is_demo)
+            .then_some(self.session.connection_latency_ms)
+            .flatten()
+            .map(duration_label);
+        let full = match (version.is_empty(), latency) {
+            (true, Some(ms)) => SharedString::from(ms),
+            (false, Some(ms)) => SharedString::from(format!("{version} · {ms}")),
+            _ => SharedString::from(version.to_owned()),
+        };
         let env = if config.is_demo {
             tr("内存示例").into()
         } else {
@@ -112,35 +165,25 @@ impl Workspace {
                     .child(label),
             )
             .when(!env.is_empty(), |server| {
-                server.child(
+                server.when(!prod, |r| r.child("·")).child(
                     div()
                         .id("server-environment")
                         .max_w(if compact { rems(7.5) } else { rems(9.) })
                         .truncate()
-                        .rounded_sm()
-                        .px_1p5()
-                        .text_size(rems(0.6875))
-                        .font_medium()
-                        .bg(if prod {
-                            cx.theme().danger
-                        } else {
-                            hover().into()
-                        })
-                        .text_color(if prod {
-                            cx.theme().danger_foreground
-                        } else {
-                            subtext().into()
+                        .when(prod, |tag| {
+                            tag.rounded_sm()
+                                .px_1p5()
+                                .font_semibold()
+                                .bg(cx.theme().button_danger)
+                                .text_color(cx.theme().button_danger_foreground)
                         })
                         .child(env.clone())
                         .tooltip(move |w, cx| Tooltip::new(env.clone()).build(w, cx)),
                 )
             })
-            .when(!config.is_demo && !compact, |server| {
-                server.children(self.session.connection_latency_ms.map(duration_label))
-            })
     }
 
-    fn safety_controls(&self, config: &ConnectionConfig, cx: &Context<Self>) -> Div {
+    fn safety_controls(&self, config: &ConnectionConfig, compact: bool, cx: &Context<Self>) -> Div {
         let safe = config.safe_mode;
         let read_only = config.read_only;
         let busy = self.session.is_busy() || self.is_importing;
@@ -165,50 +208,49 @@ impl Workspace {
         };
         row()
             .flex_shrink_0()
-            .gap_1()
+            .gap_0p5()
             .child(
-                Button::new("toggle-safe")
-                    .ghost()
-                    .small()
-                    .h(rems(1.5))
-                    .px_1p5()
-                    .text_xs()
-                    .toggled(safe)
-                    .disabled(busy)
-                    .when(!busy, |b| {
-                        b.text_color(if safe { muted() } else { warning() })
-                    })
-                    .icon(glyph(if safe { I::ShieldCheck } else { I::ShieldOff }, 14.))
-                    .label(safe_label)
-                    .tooltip(if busy {
-                        tr("操作完成后才能切换安全模式")
-                    } else if safe {
-                        tr("关闭安全模式")
-                    } else {
-                        tr("开启安全模式")
-                    })
-                    .on_click(cx.listener(move |s, _, _, cx| s.set_active_safe_mode(!safe, cx))),
+                icon_btn(
+                    "toggle-safe",
+                    if safe { I::ShieldCheck } else { I::ShieldOff },
+                    safe_label,
+                )
+                .size(rems(1.5))
+                .toggled(safe)
+                .disabled(busy)
+                .when(!busy, |b| {
+                    b.text_color(if safe { muted() } else { warning() })
+                })
+                .tooltip(if busy {
+                    tr("操作完成后才能切换安全模式")
+                } else if safe {
+                    tr("关闭安全模式")
+                } else {
+                    tr("开启安全模式")
+                })
+                .on_click(cx.listener(move |s, _, _, cx| s.set_active_safe_mode(!safe, cx))),
             )
-            .child(separator())
             .child(
                 Button::new("toggle-readonly")
                     .ghost()
                     .small()
-                    .h(rems(1.5))
-                    .px_1p5()
-                    .text_xs()
-                    .toggled(read_only)
-                    .disabled(self.editor_transaction().is_open() || self.grid_locked())
-                    .when(read_only, |b| b.text_color(accent()))
+                    .h_6()
                     .icon(glyph(
                         if read_only {
                             I::LockKeyhole
                         } else {
                             I::LockKeyholeOpen
                         },
-                        14.,
+                        15.,
                     ))
-                    .label(access_label)
+                    .accessibility_label(access_label)
+                    .when(compact, |b| b.w_6())
+                    .when(!compact, |b| {
+                        b.px_1().child(div().text_xs().child(access_label))
+                    })
+                    .toggled(read_only)
+                    .disabled(self.editor_transaction().is_open() || self.grid_locked())
+                    .when(read_only, |b| b.text_color(accent()))
                     .tooltip(read_only_hint)
                     .on_click(
                         cx.listener(move |s, _, _, cx| s.set_active_read_only(!read_only, cx)),
@@ -220,6 +262,7 @@ impl Workspace {
         let slot = row().flex_1().min_w_0().gap_1();
         if status.is_empty()
             || status == tr("未连接")
+            || (self.session.active.is_none() && status == tr("已断开连接"))
             || status == tr("查询完成")
             || status.starts_with(tr("已连接 · "))
         {
@@ -306,23 +349,56 @@ impl Workspace {
             .px_1()
             .gap_1p5()
             .flex_shrink_0()
-            .bg(panel())
+            .bg(cx.theme().status_bar)
             .border_t_1()
-            .border_color(line())
-            .text_color(muted())
+            .border_color(cx.theme().status_bar_border)
+            .text_color(cx.theme().secondary_foreground)
             .text_xs()
             .whitespace_nowrap()
+            // Left icon cluster: panels, command palette, connection, diagnostics, transaction
             .child(self.panel_controls(WorkspacePanel::LEFT, window, cx))
-            .child(separator())
+            .child(self.palette_button(compact, cx))
+            .child(status_divider(cx))
             .when(config.is_none(), |bar| {
-                bar.child(dot(soft_icon())).child(tr("未连接"))
+                let label = if status == tr("已断开连接") {
+                    tr("已断开连接")
+                } else {
+                    tr("未连接")
+                };
+                bar.child(dot(soft_icon())).child(label)
             })
             .when_some(config, |bar, c| {
                 bar.child(self.server_status(c, compact, cx))
             })
+            .when(problems > 0, |bar| {
+                let title = tf!(
+                    "查看 {} 个诊断问题",
+                    "Show {} diagnostics",
+                    count_text(problems)
+                );
+                bar.child(
+                    Button::new("sql-problems")
+                        .ghost()
+                        .small()
+                        .gap_1()
+                        .px_1()
+                        .h(rems(1.5))
+                        .icon(glyph(I::TriangleAlert, 14.).text_color(warning()))
+                        .label(count_text(problems))
+                        .accessibility_label(title.clone())
+                        .tooltip(format!(
+                            "{title}  {}",
+                            self.shortcut_hint("show_problems", cx)
+                        ))
+                        .on_click(
+                            cx.listener(|s, _, w, cx| s.show_output(Output::Problems, w, cx)),
+                        ),
+                )
+            })
             .when(transaction, |bar| {
                 bar.child(self.transaction_menu("transaction-status", &self.session, cx))
             })
+            // Flexible live feedback
             .child(self.status_message(status, cx))
             .when_some(export_path, |bar, path| {
                 bar.child(
@@ -364,42 +440,26 @@ impl Workspace {
                         })),
                 )
             })
+            // Right icon cluster: metrics, cursor, jobs, safety, layout/settings, panels, Agent
             .when_some(metrics, |bar, text| {
                 bar.child(div().max_w(rems(14.)).truncate().child(text))
-            })
-            .when(problems > 0, |bar| {
-                let title = tf!(
-                    "查看 {} 个诊断问题",
-                    "Show {} diagnostics",
-                    count_text(problems)
-                );
-                bar.child(
-                    Button::new("sql-problems")
-                        .ghost()
-                        .small()
-                        .gap_1()
-                        .px_1()
-                        .h(rems(1.5))
-                        .icon(glyph(I::TriangleAlert, 14.).text_color(warning()))
-                        .label(count_text(problems))
-                        .accessibility_label(title.clone())
-                        .tooltip(format!(
-                            "{title}  {}",
-                            self.shortcut_hint("show_problems", cx)
-                        ))
-                        .on_click(
-                            cx.listener(|s, _, w, cx| s.show_output(Output::Problems, w, cx)),
-                        ),
-                )
             })
             .children(cursor)
             .when(self.job_hub.active() > 0, |bar| {
                 bar.child(self.active_jobs(row(), cx))
             })
-            .when_some(config, |bar, c| bar.child(self.safety_controls(c, cx)))
-            .child(separator())
-            .child(self.agent_button(compact, window, cx))
+            .when_some(config, |bar, c| {
+                bar.child(self.safety_controls(c, compact, cx))
+                    .child(status_divider(cx))
+            })
+            .child(self.workspace_controls(cx))
+            .child(status_divider(cx))
             .child(self.panel_controls(WorkspacePanel::RIGHT, window, cx))
+            .when(
+                self.settings_snapshot.ai.preferences.enabled
+                    && self.settings_snapshot.ai.preferences.agent_button,
+                |bar| bar.child(self.agent_button(window, cx)),
+            )
     }
 }
 

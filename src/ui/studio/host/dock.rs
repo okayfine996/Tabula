@@ -6,7 +6,10 @@ use gpui_kit::{
 };
 
 use super::*;
-use crate::i18n::tr;
+use crate::{
+    config::ai::{AgentDock, Preferences},
+    i18n::tr,
+};
 
 /// The width the document beside a tool keeps when the tool asks for more than half.
 const DOCUMENT_WIDTH: f32 = 380.;
@@ -184,8 +187,40 @@ pub(in crate::ui) enum Position {
     /// A new query in a dedicated group, even when a tool is beside the editor.
     Split(Placement),
     Beside,
-    /// Reuse the Agent group or open to the right when both editors fit.
-    Agent,
+    /// Reuse existing conversation groups and preserve user-arranged splits.
+    Agent(AgentDock),
+}
+
+/// Split only the space that the active document actually has. Separately docked
+/// sidebars, the result grid and the requested text scale affect usable space.
+fn agent_split(
+    dock: AgentDock,
+    prefs: &Preferences,
+    available: Size<Pixels>,
+    rem: Pixels,
+) -> Option<(Placement, Pixels)> {
+    match dock {
+        AgentDock::Left | AgentDock::Right if available.width >= rem * 56. => {
+            let placement = if dock == AgentDock::Left {
+                Placement::Left
+            } else {
+                Placement::Right
+            };
+            let width = prefs.default_width.map_or_else(
+                || (available.width * 0.43).clamp(rem * 27., rem * 34.),
+                |n| (rem * f32::from(n.get())).min(available.width - rem * 28.),
+            );
+            Some((placement, width))
+        }
+        AgentDock::Bottom if available.height >= rem * 37. => Some((
+            Placement::Bottom,
+            prefs.default_height.map_or_else(
+                || (available.height * 0.46).clamp(rem * 18., rem * 26.),
+                |n| (rem * f32::from(n.get())).min(available.height - rem * 18.),
+            ),
+        )),
+        AgentDock::Left | AgentDock::Right | AgentDock::Bottom | AgentDock::Tab => None,
+    }
 }
 
 /// GPUI adds every new center panel to the first tab group, activating it
@@ -211,9 +246,7 @@ pub(in crate::ui) fn place<P: DockPanel>(
         .get(workspace.active_tab_index)
         .map(|t| &t.panel);
     let current = document.map(|panel| PanelId::from(panel.entity_id()));
-    let available = document
-        .and_then(|panel| panel.read(cx).panel_size)
-        .map(|size| size.width);
+    let available = document.and_then(|panel| panel.read(cx).panel_size);
     let agent = workspace
         .agents
         .iter()
@@ -249,20 +282,15 @@ pub(in crate::ui) fn place<P: DockPanel>(
             let tabs = |node| InsertTarget::Tabs { node, ix: None, activate: true };
             let right = |size| InsertTarget::Split { node: anchor, placement: Placement::Right, size };
             let target = match position {
-                Position::Tab => tabs(anchor),
+                Position::Tab | Position::Agent(AgentDock::Tab) => tabs(anchor),
                 Position::Split(placement) => InsertTarget::Split { node: anchor, placement, size: None },
                 Position::Beside => tools.or(threads.filter(|node| *node != anchor))
-                    .map_or_else(|| right(available.and_then(split_width)), tabs),
-                Position::Agent => threads.or(tools).map_or_else(|| {
-                    // Leave enough space for the SQL toolbar and query results. Use
-                    // the document width so both sidebars count against the budget.
-                    let rem = w.rem_size();
-                    match available {
-                        Some(width) if width >= rem * 56. => {
-                            right(Some((width * 0.43).clamp(rem * 27., rem * 34.)))
-                        }
-                        _ => tabs(anchor),
-                    }
+                    .map_or_else(|| right(available.and_then(|size| split_width(size.width))), tabs),
+                Position::Agent(side) => threads.or(tools).map_or_else(|| {
+                    let split = available.and_then(|size| agent_split(side, &workspace.settings_snapshot.ai.preferences, size, w.rem_size()));
+                    split.map_or_else(|| tabs(anchor), |(placement, size)| InsertTarget::Split {
+                        node: anchor, placement, size: Some(size),
+                    })
                 }, tabs),
             };
             if !matches!(target, InsertTarget::Tabs { node, .. } if tree.find_panel_node(id) == Some(node)) {
@@ -288,9 +316,63 @@ pub(super) fn show(tool: &Entity<Studio>, w: &mut Window, cx: &mut App) {
 
 #[cfg(test)]
 mod tests {
-    use gpui_kit::px;
+    use gpui_kit::{base::Placement, px, size};
 
-    use super::split_width;
+    use super::{AgentDock, Preferences, agent_split, split_width};
+
+    #[test]
+    fn test_should_split_for_an_agent_only_when_the_chosen_axis_has_room() {
+        let prefs = Preferences::default();
+        let wide = size(px(1200.), px(500.));
+        let tall = size(px(600.), px(920.));
+        let rem = px(16.);
+        for (setting, side) in [
+            (AgentDock::Left, Placement::Left),
+            (AgentDock::Right, Placement::Right),
+        ] {
+            assert_eq!(
+                agent_split(setting, &prefs, wide, rem),
+                Some((side, px(516.)))
+            );
+            assert_eq!(agent_split(setting, &prefs, tall, rem), None);
+        }
+        assert_eq!(
+            agent_split(AgentDock::Bottom, &prefs, tall, rem),
+            Some((Placement::Bottom, px(416.)))
+        );
+        assert_eq!(agent_split(AgentDock::Bottom, &prefs, wide, rem), None);
+        assert_eq!(agent_split(AgentDock::Tab, &prefs, wide, rem), None);
+    }
+
+    #[test]
+    fn test_should_preserve_space_for_the_query_when_sizing_a_new_agent_pane() -> anyhow::Result<()>
+    {
+        let prefs = Preferences {
+            default_width: Some(42.try_into()?),
+            default_height: Some(30.try_into()?),
+            ..Preferences::default()
+        };
+        let rem = px(16.);
+        let wide = size(px(1440.), px(1000.));
+        let narrow = size(px(920.), px(640.));
+        assert_eq!(
+            agent_split(AgentDock::Right, &prefs, wide, rem),
+            Some((Placement::Right, px(672.)))
+        );
+        assert_eq!(
+            agent_split(AgentDock::Bottom, &prefs, wide, rem),
+            Some((Placement::Bottom, px(480.)))
+        );
+        assert_eq!(
+            agent_split(AgentDock::Left, &prefs, narrow, rem),
+            Some((Placement::Left, px(472.)))
+        );
+        assert_eq!(
+            agent_split(AgentDock::Bottom, &prefs, narrow, rem),
+            Some((Placement::Bottom, px(352.)))
+        );
+        Ok(())
+    }
 
     #[test]
     fn test_should_widen_a_tool_only_when_the_document_keeps_its_width() {

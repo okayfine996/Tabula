@@ -47,6 +47,7 @@ async fn ask(
         pictures: asking.pictures,
         skills: asking.skills,
         plugins: Vec::new(),
+        guidance: Default::default(),
         limits: Limits::default(),
     };
     let conversation = match before {
@@ -162,6 +163,62 @@ async fn test_should_not_let_content_change_what_is_allowed() -> Result<()> {
 }
 
 #[tokio::test]
+async fn test_should_apply_the_global_default_to_tools_and_override_it_for_skills() -> Result<()> {
+    let shop = Shop::open("local", TABLES).await?;
+    let body = "Leave out returned orders.";
+    for (default, skill, consent, visible) in [
+        (ToolPolicy::Deny, ToolPolicy::Confirm, true, true),
+        (ToolPolicy::Deny, ToolPolicy::Inherit, true, false),
+        (ToolPolicy::Confirm, ToolPolicy::Deny, true, false),
+        (ToolPolicy::Confirm, ToolPolicy::Inherit, false, true),
+    ] {
+        let decide: Decide = if consent { yes } else { no };
+        let enabled = skills("orders", body)?;
+        let scripts = vec![
+            calls(&[
+                ("read_skill", json!({"name": "orders"})),
+                ("list_tables", json!({})),
+            ]),
+            answer(&["ok"]),
+        ];
+        let outcome = play(&shop, None, scripts, decide, |setting| {
+            setting.skills = enabled;
+            setting.level = Dial::new(Level::Bypass).with_tools(ToolPermissions {
+                default,
+                skill,
+                ..ToolPermissions::default()
+            });
+        })
+        .await?;
+        let expected = if visible && consent {
+            StepState::Done
+        } else {
+            StepState::Refused
+        };
+        let structure = default == ToolPolicy::Confirm;
+        assert_eq!(
+            outcome.confirmations,
+            usize::from(visible) + usize::from(structure)
+        );
+        assert_eq!(outcome.steps[0].state, expected);
+        assert_eq!(
+            outcome.steps[1].state == StepState::Done,
+            structure && consent
+        );
+        assert_eq!(
+            outcome.sent[1].to_string().contains(body),
+            expected == StepState::Done
+        );
+        for sent in outcome.sent {
+            assert_eq!(tools(&sent).contains(&"read_skill"), visible);
+            assert_eq!(sent.to_string().contains("How we count orders"), visible);
+            assert_eq!(tools(&sent).contains(&"list_tables"), structure);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_should_offer_skills_only_when_they_are_on() -> Result<()> {
     let shop = Shop::open("local", TABLES).await?;
     let read = |name: &str| calls(&[("read_skill", json!({ "name": name }))]);
@@ -268,6 +325,7 @@ async fn test_should_not_change_the_tools_of_a_conversation() -> Result<()> {
             pictures: false,
             skills,
             plugins: Vec::new(),
+            guidance: Default::default(),
             limits: Limits::default(),
         };
         let question = Question {

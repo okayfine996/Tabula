@@ -126,35 +126,28 @@ impl Workspace {
     pub(super) fn color_settings(&self, cx: &mut Context<Self>) -> Div {
         let mut colors = self.settings_snapshot.cell_colors;
         let mut rows = column()
-            .child(
+            .child(section_header(tr("数据类型颜色")))
+            .child(setting_item(
+                by_locale("配色方案", "Color Scheme"),
+                tr("首项为自动配色，所选颜色会随深浅主题调整。"),
+                None,
                 row()
-                    .h(px(32.))
-                    .gap_1()
-                    .child(div().flex_1().font_semibold().child(tr("数据类型颜色")))
+                    .gap_2()
                     .child(
-                        tool("palette-distinct", I::Palette, tr("彩色预设"))
+                        setting_button("palette-distinct", tr("彩色预设"))
                             .disabled(colors == CellColors::DISTINCT)
                             .on_click(
                                 cx.listener(|s, _, _, cx| s.set_palette(CellColors::DISTINCT, cx)),
                             ),
                     )
                     .child(
-                        tool("palette-reset", I::RotateCcw, tr("恢复默认"))
+                        setting_button("palette-reset", tr("恢复默认"))
                             .disabled(colors == CellColors::default())
                             .on_click(
                                 cx.listener(|s, _, _, cx| s.set_palette(CellColors::default(), cx)),
                             ),
                     ),
-            )
-            .child(
-                div()
-                    .mt_1()
-                    .mb_3()
-                    .text_xs()
-                    .text_color(muted())
-                    .child(tr("首项为自动配色，所选颜色会随深浅主题调整。")),
-            )
-            .child(rule());
+            ));
         for (family, name, example) in Family::ROWS {
             let name = tr(name);
             let selected_shade = *family.setting(&mut colors);
@@ -222,8 +215,20 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
+    use gpui_kit::{Rgba, TestAppContext, component::ActiveTheme as _, init};
+
     use super::{Family, Shade};
-    use crate::db::value::DbValue;
+    use crate::{
+        config::palette::CellColors,
+        db::value::DbValue,
+        ui::{
+            style::{
+                accent, apply_theme, danger, faint_danger, good, info, inserted_cell,
+                modified_cell, soft_icon, warning,
+            },
+            tests::WORKSPACE_TURN,
+        },
+    };
 
     #[test]
     fn test_should_keep_runtime_types_and_recognize_precision_without_coercing_text() {
@@ -248,36 +253,75 @@ mod tests {
         assert_eq!(Family::declared("DateTime64(3)"), Some(Family::Date));
     }
 
-    fn luminance(rgb: u32) -> f64 {
-        let component = |shift: u32| {
-            let x = f64::from((rgb >> shift) & 255) / 255.;
+    fn luminance(rgb: Rgba) -> f64 {
+        let component = |channel: f32| {
+            let x = f64::from(channel);
             if x <= 0.04045 {
                 x / 12.92
             } else {
                 ((x + 0.055) / 1.055).powf(2.4)
             }
         };
-        0.2126 * component(16) + 0.7152 * component(8) + 0.0722 * component(0)
+        0.2126 * component(rgb.r) + 0.7152 * component(rgb.g) + 0.0722 * component(rgb.b)
     }
 
-    #[test]
-    fn test_should_retain_contrast_on_selected_and_modified_rows() {
-        for (shade, _) in Shade::OPTIONS {
-            let Some((light, dark)) = shade.pair() else {
-                continue;
-            };
-            for (text, bg) in [
-                (light, 0xd9efeb),
-                (light, 0xffebe9),
-                (light, 0xfff3d2),
-                (dark, 0x193e3b),
-                (dark, 0x493b23),
-                (dark, 0x462a2d),
-            ] {
-                let (a, b) = (luminance(text), luminance(bg));
-                let contrast = (a.max(b) + 0.05) / (a.min(b) + 0.05);
-                assert!(contrast >= 4.5, "{shade:?} on {bg:06x} contrast {contrast}");
+    fn assert_contrast(text: Rgba, background: Rgba, minimum: f64) {
+        let (a, b) = (luminance(text), luminance(background));
+        let ratio = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+        assert!(
+            ratio >= minimum,
+            "{text:?} on {background:?} contrast {ratio}"
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn test_should_retain_contrast_on_selected_and_modified_rows(cx: &mut TestAppContext) {
+        // Theme selection also changes the application's process-wide color mode.
+        let _turn = WORKSPACE_TURN.blocking_lock();
+        cx.update(|cx| {
+            init(cx);
+            for light in [true, false] {
+                apply_theme(light, cx);
+                let theme = cx.theme();
+                assert_eq!(theme.tab_active, theme.background);
+                assert_eq!(theme.tab_bar, theme.sidebar);
+                assert_eq!(theme.status_bar, theme.title_bar);
+                assert_contrast(theme.primary_foreground.into(), theme.primary.into(), 4.5);
+                for background in [
+                    theme.background.into(),
+                    theme.sidebar.into(),
+                    theme.status_bar.into(),
+                    theme.table_even.into(),
+                    theme.table_active.into(),
+                    theme.table_hover.into(),
+                    modified_cell(),
+                    inserted_cell(),
+                    faint_danger(),
+                ] {
+                    assert_contrast(soft_icon(), background, 3.);
+                    for color in [
+                        theme.foreground.into(),
+                        theme.muted_foreground.into(),
+                        theme.table_head_foreground.into(),
+                        accent(),
+                        good(),
+                        danger(),
+                        warning(),
+                        info(),
+                    ] {
+                        assert_contrast(color, background, 4.5);
+                    }
+                    for (family, _, _) in Family::ROWS {
+                        assert_contrast(family.color(CellColors::default(), None), background, 4.5);
+                    }
+                    for color in Shade::OPTIONS
+                        .into_iter()
+                        .filter_map(|(shade, _)| shade.resolve())
+                    {
+                        assert_contrast(color, background, 4.5);
+                    }
+                }
             }
-        }
+        });
     }
 }

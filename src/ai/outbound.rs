@@ -15,7 +15,7 @@ use super::{
 };
 use crate::{
     engine::redis::driver::draft_has_credentials,
-    i18n::{tf, tr},
+    i18n::{by_locale, tf, tr},
 };
 
 const MAX_CHARS: usize = 64_000;
@@ -99,6 +99,8 @@ pub enum PartSource {
     Sql,
     /// The structure of the named table.
     Table(String),
+    /// Local editor diagnostics explicitly quoted by the user.
+    Diagnostics,
     /// What the database said when a query failed.
     Failure,
     /// An explain plan.
@@ -129,6 +131,7 @@ impl fmt::Display for PartSource {
             Self::Instruction => f.write_str(tr("操作指令")),
             Self::Question => f.write_str(tr("问题")),
             Self::Sql => f.write_str("SQL"),
+            Self::Diagnostics => f.write_str(by_locale("SQL 诊断", "SQL diagnostics")),
             Self::Failure => f.write_str(tr("错误信息")),
             Self::Plan => f.write_str(tr("执行计划")),
             Self::Table(name) => f.write_str(&tf!("表 {name} 的结构", "The structure of {name}")),
@@ -235,6 +238,14 @@ pub struct Outbound {
 }
 
 impl Outbound {
+    /// Limit on the weighted character count of a single request.
+    pub(crate) const CHAR_LIMIT: usize = MAX_CHARS;
+
+    /// Compare the same weighted character count used by validation with the local request budget.
+    pub(crate) fn reaches_budget(&self, percent: u8) -> bool {
+        self.chars().saturating_mul(100) >= MAX_CHARS.saturating_mul(usize::from(percent))
+    }
+
     /// Checks every part, then joins the parts of each message.
     ///
     /// # Errors
@@ -392,7 +403,7 @@ impl Outbound {
         contents
     }
 
-    pub(super) fn chars(&self) -> usize {
+    pub(crate) fn chars(&self) -> usize {
         let tools = self.tools.iter().map(|tool| {
             tool.name.len() + tool.description.chars().count() + tool.arguments.to_string().len()
         });

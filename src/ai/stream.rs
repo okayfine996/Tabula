@@ -5,7 +5,11 @@ use std::{
 };
 
 use anyhow::{Result, anyhow, bail, ensure};
-use reqwest::{Client, Response, StatusCode, redirect::Policy};
+use reqwest::{
+    Client, Response, StatusCode,
+    header::{HeaderMap, RETRY_AFTER},
+    redirect::Policy,
+};
 use tokio::{sync::mpsc, time::timeout};
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
@@ -15,6 +19,7 @@ use super::{
     endpoint::{Endpoint, ModelName, Provider},
     journal::{Entry, Usage},
     outbound::Outbound,
+    parameters::ModelParameters,
     sse::Decoder,
     tools::{Call, Original},
     wire::{Piece, Reader, body},
@@ -56,6 +61,7 @@ pub struct Service {
     endpoint: Endpoint,
     model: ModelName,
     key: Option<Zeroizing<String>>,
+    parameters: ModelParameters,
 }
 
 impl Service {
@@ -75,7 +81,14 @@ impl Service {
             endpoint,
             model,
             key,
+            parameters: ModelParameters::default(),
         })
+    }
+
+    pub(crate) fn with_parameters(mut self, parameters: ModelParameters) -> Result<Self> {
+        parameters.validate(&self.endpoint)?;
+        self.parameters = parameters;
+        Ok(self)
     }
 
     /// The address and the model, for telling whether two services are the same receiver.
@@ -98,11 +111,23 @@ impl fmt::Debug for Service {
     }
 }
 
+/// The service has not taken a request, because there are too many. Nothing was generated, so the
+/// same request can go out again.
+#[derive(Debug, thiserror::Error)]
+#[error("{message}")]
+pub struct Busy {
+    message: String,
+    /// How long the service wants the next request to wait.
+    pub wait: Option<Duration>,
+}
+
 /// What arrives while the model answers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
     /// The service is at work but has no text yet, for example while the model thinks.
     Active,
+    /// What the model thinks. It is no part of the reply.
+    Thought(String),
     Text(String),
 }
 
@@ -296,7 +321,13 @@ impl Sink<'_> {
             self.usage.update(piece.usage);
             self.entry.usage(piece.usage);
         }
-        let event = match piece.text {
+        let (text, thought) = (piece.text, piece.thought);
+        if let Some(thought) = thought
+            && self.events.send(Event::Thought(thought)).await.is_err()
+        {
+            return Ok(Some(Finish::Stopped));
+        }
+        let event = match text {
             Some(text) => {
                 self.bytes = self.bytes.saturating_add(text.len());
                 ensure!(self.bytes <= MAX_TEXT_BYTES, tr("模型回复超过 1 MiB"));
@@ -329,7 +360,7 @@ async fn receive(
     debug!(elapsed = ?sink.started.elapsed(), status = status.as_u16(), "AI service replied");
     if !status.is_success() {
         // Some gateways echo the request, including its authorization header.
-        return Err(status_error(status));
+        return Err(status_error(status, response.headers()));
     }
     let mut decoder = Decoder::default();
     let mut size = 0_usize;
@@ -455,24 +486,36 @@ pub(super) fn authorize(
 
 fn request(service: &Service, outbound: &Outbound) -> Result<reqwest::RequestBuilder> {
     let endpoint = &service.endpoint;
-    let body = body(endpoint, service.model.as_str(), outbound);
+    let mut body = body(endpoint, service.model.as_str(), outbound);
+    service.parameters.apply(endpoint.provider, &mut body);
     let request = client(endpoint)?.post(endpoint.url.clone()).json(&body);
     Ok(authorize(endpoint.provider, request, service.secret()))
 }
 
-fn status_error(status: StatusCode) -> anyhow::Error {
+/// The seconds of a `Retry-After`. A date is not worth reading: only short waits matter.
+fn wait_of(headers: &HeaderMap) -> Option<Duration> {
+    let value = headers.get(RETRY_AFTER)?.to_str().ok()?;
+    value.trim().parse().ok().map(Duration::from_secs)
+}
+
+fn status_error(status: StatusCode, headers: &HeaderMap) -> anyhow::Error {
     let code = status.as_u16();
     let text = match code {
         401 | 403 => tr("密钥无效，或没有使用此模型的权限"),
         404 => tr("没有找到此模型或服务地址"),
         429 => tr("请求过多或额度不足，请稍后重试"),
-        529 => tr("AI 服务繁忙，请稍后重试"),
+        503 | 529 => tr("AI 服务繁忙，请稍后重试"),
         _ => tr("请检查服务地址、密钥和模型名称"),
     };
-    anyhow!(tf!(
+    let message = tf!(
         "服务返回 HTTP {code}：{text}",
         "The service returned HTTP {code}: {text}"
-    ))
+    );
+    if matches!(code, 429 | 503 | 529) {
+        let wait = wait_of(headers);
+        return Busy { message, wait }.into();
+    }
+    anyhow!(message)
 }
 
 fn too_slow(service: &Service) -> anyhow::Error {

@@ -61,6 +61,7 @@ impl Workspace {
                                     p.script_path = Some(path);
                                     cx.notify();
                                 });
+                                s.schedule_layout_save(cx);
                             }
                             *s.notice.lock() = tr("已在新查询中打开脚本").into();
                         }
@@ -76,6 +77,46 @@ impl Workspace {
                     }
                     cx.notify();
                 });
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn save_script(&self, cx: &mut Context<Self>) {
+        let Some(tab) = self
+            .query_tabs
+            .get(self.active_tab_index)
+            .filter(|tab| tab.is_sql())
+        else {
+            return;
+        };
+        let Some(path) = tab.panel.read(cx).script_path.clone() else {
+            self.save_script_as(cx);
+            return;
+        };
+        let sql = tab.state.read(cx).value().to_string();
+        let destination = path.clone();
+        let runtime = self.runtime.clone();
+        cx.spawn(async move |this, cx| {
+            let result = runtime
+                .run_blocking(move || save_script(&destination, &sql))
+                .await;
+            let _ = this.update(cx, |s, cx| {
+                match result {
+                    Ok(()) => {
+                        *s.notice.lock() =
+                            tf!("已保存脚本 · {}", "Script saved · {}", path.display());
+                        s.persist_query_drafts(cx);
+                    }
+                    Err(e) => {
+                        *s.notice.lock() = tf!(
+                            "保存脚本失败 · {e}",
+                            "Could not save the script · {e}",
+                            e = error_text(&e)
+                        )
+                    }
+                }
+                cx.notify();
             });
         })
         .detach();
@@ -121,6 +162,7 @@ impl Workspace {
                             p.script_path = Some(path);
                             cx.notify();
                         });
+                        s.schedule_layout_save(cx);
                     }
                     Ok(None) => return,
                     Err(e) => {

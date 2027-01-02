@@ -2,6 +2,8 @@
 //! `scripts/agent-tests.py` starts them, and checks what the agent was offered and what ran.
 use std::path::PathBuf;
 
+use anyhow::bail;
+
 use super::*;
 use crate::ai::external::{self, Adapter, Kind, Selection};
 
@@ -26,6 +28,7 @@ fn setting(shop: &Shop, level: Level) -> Result<Setting> {
         pictures: true,
         skills: Vec::new(),
         plugins: Vec::new(),
+        guidance: Default::default(),
         limits: Limits::default(),
     })
 }
@@ -142,14 +145,21 @@ async fn live_external_agent_only_has_our_tools() -> Result<()> {
 #[ignore = "requires scripts/agent-tests.py"]
 async fn live_external_agent_cannot_pass_a_no() -> Result<()> {
     let shop = Shop::open("local", TABLES).await?;
-    // The level does not allow rows, so nobody is asked.
-    let (_, end, steps, _, confirmations) = ask(&shop, None, "ASK", Level::Schema, yes).await?;
+    // A fabricated query cannot reach Tabula if the adapter did not get the tool.
+    // The script checks the provider's request as well, including the adapter's tool list.
+    let (_, end, steps, answer, confirmations) =
+        ask(&shop, None, "TABULA-SCHEMA-ASK", Level::Schema, yes).await?;
     assert_eq!((end, confirmations), (End::Done, 0));
-    assert_eq!(steps[0].state, StepState::Refused);
+    assert!(steps.is_empty(), "{steps:?}");
+    assert!(answer.contains("The answer of the fake model."), "{answer}");
+    // The same tool is available with read access. An explicit refusal still stops it.
     let (_, end, steps, _, confirmations) = ask(&shop, None, "ASK", Level::Read, no).await?;
     assert_eq!((end, confirmations), (End::Done, 1));
-    assert_eq!(steps[0].state, StepState::Refused);
-    assert!(!steps[0].result.contains("Private"));
+    let [refused] = steps.as_slice() else {
+        bail!("expected one refused query, got {steps:?}");
+    };
+    assert_eq!(refused.state, StepState::Refused);
+    assert!(!refused.result.contains("Private"));
     Ok(())
 }
 

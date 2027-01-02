@@ -1,6 +1,11 @@
 //! The last row of a running conversation. It stays out of the transcript and
 //! can move to the composer while the user has the message list hidden.
-use gpui_kit::component::{ActiveTheme as _, tooltip::Tooltip};
+use std::time::Instant;
+
+use gpui_kit::{
+    Task,
+    component::{ActiveTheme as _, tooltip::Tooltip},
+};
 
 use super::*;
 
@@ -9,14 +14,79 @@ use super::*;
 pub(super) struct Progress {
     generating: Entity<Indicator>,
     confirming: Entity<Indicator>,
+    started: Instant,
+    usage: Usage,
+    clock: Option<Entity<Elapsed>>,
 }
 
 impl Progress {
-    pub(super) fn new(cx: &mut App) -> Self {
+    pub(super) fn new(show_stats: bool, cx: &mut App) -> Self {
+        let started = Instant::now();
         Self {
             generating: cx.new(|_| Indicator::Dots),
             confirming: cx.new(|_| Indicator::Sand),
+            started,
+            usage: Usage::default(),
+            clock: show_stats.then(|| cx.new(|cx| Elapsed::new(started, cx))),
         }
+    }
+
+    pub(super) fn show_stats(&mut self, enabled: bool, cx: &mut App) {
+        if !enabled {
+            self.clock = None;
+        } else if self.clock.is_none() {
+            self.clock = Some(cx.new(|cx| Elapsed::new(self.started, cx)));
+        }
+    }
+
+    pub(super) fn count(&mut self, usage: Usage) {
+        self.usage.add_report(usage);
+    }
+
+    pub(super) fn summary(&self) -> SharedString {
+        let elapsed = self.started.elapsed().as_secs_f64();
+        let mut label = tf!("耗时 {elapsed:.1} 秒", "{elapsed:.1} s elapsed");
+        if let Some(input) = self.usage.input {
+            label.push_str(&tf!(" · 输入 {input} token", " · {input} input tokens"));
+        }
+        if let Some(output) = self.usage.output {
+            label.push_str(&tf!(" · 输出 {output} token", " · {output} output tokens"));
+        }
+        label.into()
+    }
+}
+
+/// Only this small view wakes once a second. Dropping the turn or disabling stats stops the timer.
+#[derive(Debug)]
+struct Elapsed {
+    started: Instant,
+    _ticker: Task<()>,
+}
+
+impl Elapsed {
+    fn new(started: Instant, cx: &mut Context<Self>) -> Self {
+        let ticker = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            started,
+            _ticker: ticker,
+        }
+    }
+}
+
+impl Render for Elapsed {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let seconds = self.started.elapsed().as_secs();
+        ai_parts::caption_text(
+            "agent-elapsed",
+            tf!("已用 {seconds} 秒", "{seconds} s elapsed"),
+        )
     }
 }
 
@@ -95,6 +165,9 @@ impl Agent {
         // Approval cards take precedence over updates from a still-running tool.
         let label = match &work.waiting {
             Some(Waiting::Settle { .. }) => tr("改动还没有提交，正在等待你决定").into(),
+            Some(Waiting::Inquiry { .. }) => {
+                by_locale("正在等待你回答", "Waiting for your answer").into()
+            }
             Some(_) => tr("正在等待你确认").into(),
             None => work.status.clone(),
         };
@@ -108,7 +181,10 @@ impl Agent {
             .h_5()
             .px_2()
             .map(|r| {
-                if cx.reduce_motion() || work.stop.is_cancelled() {
+                // These say what the user can do or how long it takes, which a symbol cannot.
+                let is_plain =
+                    work.retrying || matches!(work.waiting, Some(Waiting::Inquiry { .. }));
+                if is_plain || cx.reduce_motion() || work.stop.is_cancelled() {
                     r.child(div().truncate().child(label.clone()))
                 } else if work.waiting.is_some() {
                     r.child(work.progress.confirming.clone())
@@ -117,7 +193,13 @@ impl Agent {
                 }
             })
             .tooltip(move |w, cx| Tooltip::new(label.clone()).build(w, cx));
-        Some(row().py_2().child(status))
+        Some(
+            row()
+                .py_2()
+                .gap_2()
+                .child(status)
+                .children(work.progress.clock.clone()),
+        )
     }
 }
 

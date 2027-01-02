@@ -310,6 +310,8 @@ impl Adapter {
 #[derive(Debug)]
 pub enum News {
     Text(String),
+    /// What the agent thinks. It is no part of the reply.
+    Thought(String),
     Asked(Asked),
 }
 
@@ -506,11 +508,21 @@ async fn talk(
         .on_receive_notification(
             async move |note: SessionNotification, _cx| {
                 heard.sign_of_life();
-                if let SessionUpdate::AgentMessageChunk(chunk) = note.update
-                    && let ContentBlock::Text(text) = chunk.content
-                    && heard.text(text.text.len())
-                {
-                    let _ = texts.send(News::Text(text.text));
+                let text = |content| match content {
+                    ContentBlock::Text(text) => Some(text.text),
+                    _ => None,
+                };
+                let news = match note.update {
+                    SessionUpdate::AgentMessageChunk(chunk) => text(chunk.content)
+                        .filter(|text| heard.text(text.len()))
+                        .map(News::Text),
+                    SessionUpdate::AgentThoughtChunk(chunk) => text(chunk.content)
+                        .filter(|text| heard.thought(text.len()))
+                        .map(News::Thought),
+                    _ => None,
+                };
+                if let Some(news) = news {
+                    let _ = texts.send(news);
                 }
                 Ok(())
             },

@@ -17,6 +17,7 @@ fn draft(endpoint: &str) -> Draft {
         model: local("first", endpoint, "good-model"),
         action: "审阅 SQL".into(),
         instruction: "审查查询".into(),
+        guidance: Guidance::default(),
         question: "统计每个客户的订单数".into(),
         tables: vec!["orders".into()],
         sql: Some("SELECT customer_id, count(*) FROM orders GROUP BY customer_id".into()),
@@ -151,7 +152,6 @@ fn test_should_close_an_answer_when_the_task_is_lost() {
         },
         answer: Answer::default(),
         structures: Structures::default(),
-        reviews: OnceLock::new(),
     };
     turn.answer.apply(Update::Event(Event::Active));
     assert_eq!(turn.answer.state, AnswerState::Thinking);
@@ -207,8 +207,8 @@ async fn invalid_input_credentials_and_cancellation_are_stopped_locally() -> Res
 #[test]
 fn pinned_custom_prompts_round_trip_without_storing_history() -> Result<()> {
     let mut actions = Actions::default();
-    assert!(actions.save("自由提问", "覆盖").is_err());
-    actions.save("新建索引", "根据字段类型和查询设计索引")?;
+    assert!(actions.replace(None, "自由提问", "覆盖").is_err());
+    actions.replace(None, "新建索引", "根据字段类型和查询设计索引")?;
     actions.pinned.insert("新建索引".into());
     let path = tempfile::tempdir()?;
     let lib = crate::studio::library::Library::for_test(path.path().join("prompts.json"));

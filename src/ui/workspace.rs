@@ -20,7 +20,6 @@ impl Render for Workspace {
             }
         }
         if self.input.is_none() {
-            let provider = self.session.completion_provider.clone();
             let saved_objects = self
                 .dock_layout_state
                 .as_ref()
@@ -61,14 +60,11 @@ impl Render for Workspace {
             let numbers = restored_query_numbers(self.dock_layout_state.as_ref(), drafts.len());
             self.query_tabs.clear();
             for (index, draft) in drafts.into_iter().enumerate() {
-                let provider = provider.clone();
                 let sample = is_starter_sql(&draft);
                 let state = cx.new(|cx| {
-                    let mut state = EditorState::new(window, cx)
+                    EditorState::new(window, cx)
                         .searchable(true)
-                        .default_value(draft);
-                    provider.attach(&mut state);
-                    state
+                        .default_value(draft)
                 });
                 let is_welcome = welcome && index == 0;
                 if !is_welcome {
@@ -131,14 +127,11 @@ impl Render for Workspace {
                 if self.query_tabs.iter().any(|tab| tab.title == title) {
                     continue;
                 }
-                let provider = provider.clone();
                 let state = cx.new(|cx| {
-                    let mut state = EditorState::new(window, cx)
+                    EditorState::new(window, cx)
                         .language("sql")
                         .searchable(true)
-                        .default_value("");
-                    provider.attach(&mut state);
-                    state
+                        .default_value("")
                 });
                 let panel = self.create_query_panel(
                     title.clone(),
@@ -172,6 +165,10 @@ impl Render for Workspace {
             self.restore_views(cx);
             if demo {
                 self.connect(0, cx);
+            } else if self.memory.output() == Output::Problems {
+                self.analyze_missing_editors(cx);
+            } else {
+                self.analyze_editor(cx);
             }
             // Keep the flag set for the lifetime of the window. Neither a test
             // tab close nor a dock event should overwrite a normal session.
@@ -279,10 +276,7 @@ impl Render for Workspace {
                 cx.observe(&source, |_, _, cx| cx.notify()).detach()
             });
             self.inspector_panel = Some(inspector_panel.clone());
-            let (dock_area, skin) = DockSkin::dock_area("tabula-workspace", Some(2), window, cx);
-            skin.set_toggle_button_visible(false, cx);
-            skin.set_collapsed_tab_bar_visible(false, cx);
-            skin.set_tab_variant(TabVariant::Tab, cx);
+            let dock_area = dock::new_area(window, cx);
             let sql_panels = self
                 .query_tabs
                 .iter()
@@ -615,6 +609,50 @@ impl Render for Workspace {
             })
             .detach();
         }
+        let saved_scope = self.session.active.as_ref().map(|a| {
+            (
+                a.config.id.clone(),
+                a.config.database.clone().unwrap_or_default(),
+                self.state.history_revision(),
+            )
+        });
+        if self.requested_saved_queries != saved_scope {
+            self.requested_saved_queries = saved_scope.clone();
+            let request_revision = self
+                .saved_queries_load_revision
+                .fetch_add(1, Ordering::Relaxed)
+                + 1;
+            if let Some((connection_id, database_name, _)) = saved_scope {
+                let latest_revision = self.saved_queries_load_revision.clone();
+                let history_state = self.state.clone();
+                let runtime = self.runtime.clone();
+                cx.spawn(async move |this, cx| {
+                    let result = runtime
+                        .run_blocking(move || {
+                            history_state.list_saved_queries(&connection_id, &database_name)
+                        })
+                        .await;
+                    if latest_revision.load(Ordering::Relaxed) != request_revision {
+                        return;
+                    }
+                    let _ = this.update(cx, |workspace, cx| {
+                        match result {
+                            Ok(queries) => workspace.saved_queries = queries,
+                            Err(error) => {
+                                *workspace.notice.lock() = tf!(
+                                    "加载已保存查询失败 · {error}",
+                                    "Could not load saved queries · {error}"
+                                );
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            } else {
+                self.saved_queries.clear();
+            }
+        }
         let focus = self
             .workspace_focus
             .get_or_insert_with(|| cx.focus_handle())
@@ -682,7 +720,7 @@ impl Render for Workspace {
         crate::startup_trace::render_tree_ready();
         if self.has_overlay() {
             return root
-                .on_action(cx.listener(|this, _: &StopQuery, w, cx| this.cancel_overlay(w, cx)));
+                .on_action(cx.listener(|this, _: &StopQuery, w, cx| this.dismiss_overlay(w, cx)));
         }
         #[cfg(target_os = "macos")]
         {
@@ -690,20 +728,16 @@ impl Render for Workspace {
                 s.launch_tool(action.0, w, cx);
             }));
         }
-        root = root
-            .on_action(cx.listener(|s, _: &OpenPreferences, w, cx| {
-                s.preferences(preferences::Page::Appearance, w, cx)
-            }))
-            .on_action(
-                cx.listener(|s, _: &ShowAbout, w, cx| {
-                    s.preferences(preferences::Page::About, w, cx)
-                }),
-            )
-            .on_action(cx.listener(|s, _: &CheckForUpdates, w, cx| s.check_for_updates(w, cx)))
-            .on_action(cx.listener(|s, _: &NewConnection, w, cx| s.new_connection(w, cx)))
-            .on_action(cx.listener(|s, _: &ToggleQueryLog, w, cx| {
-                s.toggle_view(WorkspacePanel::Log, w, cx)
-            }));
+        root =
+            root.on_action(cx.listener(|s, _: &OpenPreferences, w, cx| s.preferences(0, w, cx)))
+                .on_action(cx.listener(|s, _: &ShowAbout, w, cx| {
+                    s.preferences(preferences::about::PAGE, w, cx)
+                }))
+                .on_action(cx.listener(|s, _: &CheckForUpdates, w, cx| s.check_for_updates(w, cx)))
+                .on_action(cx.listener(|s, _: &NewConnection, w, cx| s.new_connection(w, cx)))
+                .on_action(cx.listener(|s, _: &ToggleQueryLog, w, cx| {
+                    s.toggle_view(WorkspacePanel::Log, w, cx)
+                }));
         root = root.on_action(
             cx.listener(|this, _: &OpenScript, window, cx| this.open_script(window, cx)),
         );
@@ -747,6 +781,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|s, _: &EditWithAi, w, cx| s.edit_with_ai(w, cx)))
             .on_action(cx.listener(|s, _: &AddSqlToAgent, w, cx| s.quote_sql_in_agent(w, cx)))
             .on_action(cx.listener(|s, _: &ToggleAgentFocus, w, cx| s.toggle_agent_focus(w, cx)))
+            .on_action(cx.listener(|s, _: &FocusAgentThreads, w, cx| s.focus_agent_threads(w, cx)))
             .on_action(cx.listener(|s, _: &NewAgent, w, cx| s.open_agent(None, w, cx)));
         root = root
             .on_action(cx.listener(|this, _: &ExecuteAllQuery, w, cx| this.run_all_query(w, cx)));
@@ -758,7 +793,7 @@ impl Render for Workspace {
                 .get(this.active_tab_index)
                 .is_some_and(QueryTab::is_sql)
             {
-                this.save_script_as(cx);
+                this.save_active_query(window, cx);
             }
         }));
         root = root.on_action(cx.listener(|this, _: &RefreshObjects, _, cx| {
@@ -780,7 +815,7 @@ impl Render for Workspace {
         }));
         root = root.on_action(cx.listener(|this, _: &StopQuery, window, cx| {
             if this.has_overlay() {
-                this.cancel_overlay(window, cx);
+                this.dismiss_overlay(window, cx);
             } else if this.session.query_cancel.is_none()
                 && this.session.export_cancel.is_none()
                 && this.restore_cancel.is_none()

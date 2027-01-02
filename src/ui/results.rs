@@ -1,4 +1,6 @@
-use gpui_kit::component::{Side, input as input_action, tooltip::Tooltip};
+use std::{ops::RangeInclusive, sync::Weak};
+
+use gpui_kit::component::{ActiveTheme as _, Side, input as input_action, tooltip::Tooltip};
 
 use super::{pinned::pinned, preferences::colors::Family, *};
 use crate::i18n::{by_locale, count_text, tf, tr};
@@ -8,6 +10,8 @@ mod tools;
 // Below this width the result actions share one overflow menu with Pin.
 const COMPACT_RESULT_WIDTH: f32 = 400.;
 const GUTTER: f32 = 46.;
+/// Header labels and values share a text edge, independent of the resize target.
+const CELL_INSET: Rems = rems(0.6875);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Message {
@@ -58,7 +62,7 @@ fn gutter(rows: usize) -> f32 {
     let digits = rows.max(1).ilog10() + 1;
     (digits as f32 * 6.7 + 12.).max(GUTTER)
 }
-const HEADER: f32 = 34.;
+const HEADER: f32 = 32.;
 
 /// Enough room for the tabs, column names and one complete data row.
 pub(super) fn minimum_result_height(row_height: u8) -> f32 {
@@ -112,12 +116,91 @@ pub(super) fn column_order(
     first
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(super) struct GridRange {
     pub(super) first: usize,
     pub(super) last: usize,
     pub(super) columns: Vec<usize>,
 }
+
+/// A tab remembers coordinates, never the contents of an old page. The
+/// allocation identifies the exact result even if a refresh has the same shape.
+#[derive(Debug)]
+pub(super) struct SavedSelection {
+    rows: Weak<Vec<Vec<DbValue>>>,
+    result: usize,
+    page: Option<u64>,
+    range: GridRange,
+    anchor: Option<(usize, usize)>,
+    cursor: Option<(usize, usize)>,
+}
+
+/// Project a range onto the current column order once per grid. Pinning
+/// a column can split an existing selection into several visible runs.
+#[derive(Debug)]
+struct SelectionOutline {
+    rows: RangeInclusive<usize>,
+    columns: HashMap<usize, Edges<bool>>,
+}
+
+impl SelectionOutline {
+    fn new(range: &GridRange, order: &[usize]) -> Self {
+        let mut columns: HashMap<_, _> = range
+            .columns
+            .iter()
+            .map(|&index| {
+                (
+                    index,
+                    Edges {
+                        left: true,
+                        right: true,
+                        ..Edges::default()
+                    },
+                )
+            })
+            .collect();
+        let mut previous = None;
+        for &index in order {
+            let Some(edges) = columns.get_mut(&index) else {
+                previous = None;
+                continue;
+            };
+            edges.left = previous.is_none();
+            if let Some(neighbor) = previous.and_then(|id| columns.get_mut(&id)) {
+                neighbor.right = false;
+            }
+            previous = Some(index);
+        }
+        Self {
+            rows: range.first..=range.last,
+            columns,
+        }
+    }
+
+    fn cell(&self, row: usize, column: usize) -> Option<Edges<bool>> {
+        if !self.rows.contains(&row) {
+            return None;
+        }
+        Some(Edges {
+            top: row == *self.rows.start(),
+            bottom: row == *self.rows.end(),
+            ..*self.columns.get(&column)?
+        })
+    }
+}
+
+/// Keep the range visible over dirty cells without moving the text inside.
+fn selection_stroke(edges: Edges<bool>, active: bool) -> Div {
+    div()
+        .absolute()
+        .inset_0()
+        .when(active || edges.top, |stroke| stroke.border_t_1())
+        .when(active || edges.bottom, |stroke| stroke.border_b_1())
+        .when(active || edges.left, |stroke| stroke.border_l_1())
+        .when(active || edges.right, |stroke| stroke.border_r_1())
+        .border_color(Hsla::from(accent()).opacity(if active { 1. } else { 0.55 }))
+}
+
 impl GridRange {
     fn between(anchor: (usize, usize), end: (usize, usize), order: &[usize]) -> Self {
         let a = order.iter().position(|ix| *ix == anchor.1);
@@ -141,9 +224,6 @@ fn reveal_column(start: f32, width: f32, offset: f32, visible: f32) -> f32 {
         offset.max(start + width - visible)
     }
 }
-
-/// The width a status dot and its gap take in front of the text.
-const STATUS_DOT_ROOM: f32 = 14.;
 
 // Sampling bounds the work done on re-layout, including for large BLOBs and text fields.
 // Reserve a little more space for wide glyphs, and preserve explicit widths on resize.
@@ -183,13 +263,7 @@ fn column_widths(
                 .iter()
                 .take(24)
                 .filter_map(|row| row.get(index))
-                .map(|value| {
-                    let dot = match value {
-                        DbValue::Text(text) if status_color(text).is_some() => STATUS_DOT_ROOM,
-                        _ => 0.,
-                    };
-                    display_width(value) + dot
-                })
+                .map(display_width)
                 .fold(0f32, f32::max);
             (label_width(&col.name) + 47.)
                 .max(data + 29.)
@@ -606,14 +680,31 @@ impl Workspace {
             .enumerate()
             .find(|(_, (field, _))| grid && field == &name);
         let direction = sort.map(|(_, (_, descending))| *descending);
+        let range_column = focused
+            && self
+                .selected_grid_range
+                .as_ref()
+                .is_some_and(|range| range.columns.contains(&index));
+        let active_column = range_column
+            && self
+                .selected_cell
+                .as_ref()
+                .is_some_and(|cell| cell.col == index);
         let order_name = name.clone();
         let resize = div()
             .id(("resize-column", index))
-            .w(px(7.))
+            .absolute()
+            .top_0()
+            .right_0()
+            .w_2()
             .h_full()
             .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_end()
+            .child(div().w(px(1.)).h_4().bg(cx.theme().border))
             .cursor_col_resize()
-            .hover(|s| s.bg(tone(0xb0dfd8, 0x25524c)))
+            .hover(|s| s.bg(Hsla::from(accent()).opacity(0.25)))
             .on_drag(
                 ColumnResizeDrag {
                     column: resize_name,
@@ -641,19 +732,31 @@ impl Workspace {
             .on_click(|_, _, cx| cx.stop_propagation());
         row()
             .id(("result-header", index))
+            .relative()
             .h(px(HEADER))
             .w(px(width))
-            .pl(px(11.))
+            .px(CELL_INSET)
             .gap_1()
             // Over the numbers, which end at the right of the column.
             .when(numeric, |header| header.justify_end())
             .flex_shrink_0()
-            .border_r_1()
             .border_b_1()
-            .border_color(line())
-            .bg(panel())
-            .text_color(subtext())
-            .text_size(px(12.))
+            .border_color(cx.theme().border)
+            .bg(cx.theme().table_head)
+            .when(range_column, |header| header.bg(cx.theme().table_active))
+            .when(active_column, |header| {
+                header.child(
+                    div()
+                        .absolute()
+                        .bottom_0()
+                        .left_0()
+                        .h(TAB_INDICATOR_HEIGHT)
+                        .w_full()
+                        .bg(cx.theme().table_active_border),
+                )
+            })
+            .text_color(cx.theme().table_head_foreground)
+            .text_xs()
             .child(glyph(icon, 13.).text_color(if frozen { accent() } else { soft_icon() }))
             // Not on the row, or the menu below would inherit it.
             .child(
@@ -671,8 +774,7 @@ impl Workspace {
                 .when(self.order_by.len() > 1, |h| h.child((i + 1).to_string()))
             })
             .when(grid, |h| {
-                h.cursor_pointer()
-                    .hover(|s| s.bg(hover()))
+                h.hover(|s| s.bg(hover()))
                     .on_click(cx.listener(move |s, e: &ClickEvent, _, cx| {
                         s.sort_grid(&sort_name, e.modifiers().shift, cx)
                     }))
@@ -940,17 +1042,26 @@ impl Workspace {
                             has_live_result.filter(|_| !icons_only),
                             |t, count| {
                                 t.suffix(
-                                    div()
-                                        .ml_1()
-                                        .rounded(px(4.))
-                                        .px(px(5.))
+                                    row()
+                                        .ml_0p5()
+                                        .h_4()
+                                        .min_w_5()
+                                        .justify_center()
+                                        .rounded_sm()
+                                        .px_1p5()
                                         .bg(if !message && !pinned {
                                             selected()
                                         } else {
                                             panel()
                                         })
-                                        .text_size(px(11.))
-                                        .child(count.to_string()),
+                                        .text_color(if !message && !pinned {
+                                            accent()
+                                        } else {
+                                            muted()
+                                        })
+                                        .text_size(rems(0.6875))
+                                        .font_medium()
+                                        .child(count_text(count)),
                                 )
                             },
                         );
@@ -1310,13 +1421,13 @@ impl Workspace {
                 .collect::<Vec<_>>(),
         );
         let order = Arc::new(column_order(&result.columns, hidden, pins));
-        let selected_range = if focused {
-            self.selected_grid_range.clone()
-        } else {
-            None
-        };
-        let current_row = if focused {
-            self.selected_cell.as_ref().map(|p| p.row)
+        let outline = self
+            .selected_grid_range
+            .as_ref()
+            .filter(|_| focused)
+            .map(|range| SelectionOutline::new(range, &order));
+        let active_cell = if focused {
+            self.selected_cell.as_ref().map(|p| (p.row, p.col))
         } else {
             None
         };
@@ -1412,16 +1523,17 @@ impl Workspace {
                                 .unwrap_or_else(|| grid_cell_label(value))
                         });
                         let is_editing = editing_cell == Some((absolute_row, col_index));
-                        let chosen = selected_range.as_ref().is_some_and(|range| {
-                            (range.first..=range.last).contains(&absolute_row)
-                                && range.columns.contains(&col_index)
-                        });
+                        let edges = outline
+                            .as_ref()
+                            .and_then(|range| range.cell(absolute_row, col_index));
+                        let chosen = edges.is_some();
+                        let active = active_cell == Some((absolute_row, col_index));
                         let cell_color = if row_is_deleted {
                             Some(faint_danger())
                         } else if changed_columns.contains(&col_index) {
-                            Some(tone(0xfff3d2, 0x493b23))
+                            Some(modified_cell())
                         } else if row_is_inserted {
-                            Some(tone(0xe0f5ec, 0x163c30))
+                            Some(inserted_cell())
                         } else if chosen {
                             Some(selected())
                         } else {
@@ -1456,26 +1568,29 @@ impl Workspace {
                             .h(px(grid_row_height as f32))
                             .flex_shrink_0()
                             .overflow_hidden()
-                            .border_r_1()
-                            .border_b_1()
-                            .border_color(hairline())
+                            .when(!chosen, |cell| cell.border_b_1().border_color(hairline()))
                             .when(is_frozen, |c| {
                                 c.bg(base)
                                     .border_color(line())
+                                    .border_r_1()
                                     // It covers the row, and with it the row's own hover.
                                     .when(cell_color.is_none(), |c| {
                                         c.group_hover(ROW_GROUP, |c| c.bg(hover()))
                                     })
                             })
                             .when_some(cell_color, |c, bg| c.bg(bg))
-                            .when(chosen, |c| {
-                                c.border_1().border_color(tone(0x58ab9f, 0x3b978b))
-                            })
+                            .when_some(
+                                edges.filter(|e| {
+                                    !is_editing
+                                        && (active || e.top || e.bottom || e.left || e.right)
+                                }),
+                                |c, edges| c.relative().child(selection_stroke(edges, active)),
+                            )
                             .when(row_is_deleted, |c| {
                                 c.line_through().text_decoration_color(danger())
                             })
-                            .when(!is_editing, |c| c.px(px(11.)))
-                            .text_size(px(13.))
+                            .when(!is_editing, |c| c.px(CELL_INSET))
+                            .text_size(rems(0.8125))
                             .text_color(color)
                             .whitespace_nowrap()
                             // A missing number stands where the number would.
@@ -1484,74 +1599,70 @@ impl Workspace {
                                 |c| c.justify_end(),
                             )
                             .when(!is_editing, |c| {
-                                c.when_some(tag_color, |c, color| c.child(dot(color).mr(px(6.))))
-                                    .child(
-                                        div()
-                                            .min_w_0()
-                                            .truncate()
-                                            .when(
-                                                numeric || matches!(value, DbValue::DateTime(_)),
-                                                |t| t.font_family(mono_font()).text_size(px(12.5)),
-                                            )
-                                            .when(matches!(value, DbValue::Null), |t| {
-                                                t.italic().text_size(px(12.))
-                                            })
-                                            .child(label),
-                                    )
-                                    .on_mouse_down(MouseButton::Right, move |_, _, app| {
-                                        if !chosen {
-                                            context_owner.update(app, |s, cx| {
-                                                if s.editing_cell.is_none()
-                                                    && s.input
-                                                        .as_ref()
-                                                        .is_some_and(|i| i.entity_id() == tab_id)
-                                                {
-                                                    s.pick_cell(&right_selection, false, cx);
-                                                }
-                                            });
-                                        }
-                                    })
-                                    .on_mouse_down(MouseButton::Left, move |event, window, app| {
-                                        owner.update(app, |s, cx| {
-                                            if s.has_overlay()
-                                                || s.input
+                                c.child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .when(
+                                            numeric || matches!(value, DbValue::DateTime(_)),
+                                            |t| t.font_family(mono_font()).text_size(px(12.5)),
+                                        )
+                                        .when(matches!(value, DbValue::Null), |t| {
+                                            t.italic().text_size(px(12.))
+                                        })
+                                        .child(label),
+                                )
+                                .on_mouse_down(MouseButton::Right, move |_, _, app| {
+                                    if !chosen {
+                                        context_owner.update(app, |s, cx| {
+                                            if s.editing_cell.is_none()
+                                                && s.input
                                                     .as_ref()
-                                                    .is_none_or(|i| i.entity_id() != tab_id)
+                                                    .is_some_and(|i| i.entity_id() == tab_id)
                                             {
-                                                return;
-                                            }
-                                            if s.editing_cell.is_some() {
-                                                s.stage_grid_cell_edit(cx);
-                                                if s.editing_cell.is_some() {
-                                                    return;
-                                                }
-                                            }
-                                            s.pick_cell(&selection, event.modifiers.shift, cx);
-                                            if event.click_count >= 2 {
-                                                // The grid takes focus on mouse down by default,
-                                                // which would leave the new editor without it.
-                                                window.prevent_default();
-                                                if allow_edit {
-                                                    s.begin_cell_edit(
-                                                        absolute_row,
-                                                        col_index,
-                                                        window,
-                                                        cx,
-                                                    );
-                                                } else if !s.is_open(DockPlacement::Right, cx) {
-                                                    s.toggle_panel(
-                                                        DockPlacement::Right,
-                                                        window,
-                                                        cx,
-                                                    );
-                                                }
-                                            } else {
-                                                s.grid_drag = Some(tab_id);
-                                                window.focus(&cell_focus, cx);
+                                                s.pick_cell(&right_selection, false, cx);
                                             }
                                         });
-                                    })
-                                    .on_mouse_move(move |event, _, app| {
+                                    }
+                                })
+                                .on_mouse_down(MouseButton::Left, move |event, window, app| {
+                                    owner.update(app, |s, cx| {
+                                        if s.has_overlay()
+                                            || s.input
+                                                .as_ref()
+                                                .is_none_or(|i| i.entity_id() != tab_id)
+                                        {
+                                            return;
+                                        }
+                                        if s.editing_cell.is_some() {
+                                            s.stage_grid_cell_edit(cx);
+                                            if s.editing_cell.is_some() {
+                                                return;
+                                            }
+                                        }
+                                        s.pick_cell(&selection, event.modifiers.shift, cx);
+                                        if event.click_count >= 2 {
+                                            // The grid takes focus on mouse down by default,
+                                            // which would leave the new editor without it.
+                                            window.prevent_default();
+                                            if allow_edit {
+                                                s.begin_cell_edit(
+                                                    absolute_row,
+                                                    col_index,
+                                                    window,
+                                                    cx,
+                                                );
+                                            } else if !s.is_open(DockPlacement::Right, cx) {
+                                                s.toggle_panel(DockPlacement::Right, window, cx);
+                                            }
+                                        } else {
+                                            s.grid_drag = Some(tab_id);
+                                            window.focus(&cell_focus, cx);
+                                        }
+                                    });
+                                })
+                                .on_mouse_move(
+                                    move |event, _, app| {
                                         if event.pressed_button != Some(MouseButton::Left) {
                                             return;
                                         }
@@ -1566,13 +1677,27 @@ impl Workspace {
                                                 s.pick_cell(&drag_selection, true, cx)
                                             });
                                         }
-                                    })
+                                    },
+                                )
                             })
                             .when(is_editing, |c| {
                                 c.bg(paper()).child(
                                     Input::new(&grid_edit_input)
                                         .small()
-                                        .map(|input| rejected(input, edit_rejected))
+                                        .appearance(false)
+                                        .h_full()
+                                        .px(CELL_INSET)
+                                        .border_1()
+                                        .border_color(if edit_rejected {
+                                            danger()
+                                        } else {
+                                            accent()
+                                        })
+                                        .when(numeric || among_numbers, |input| {
+                                            input
+                                                .font_family(mono_font())
+                                                .text_align(TextAlign::Right)
+                                        })
                                         .aria_label(tr("编辑单元格")),
                                 )
                             });
@@ -1598,7 +1723,10 @@ impl Workspace {
                         row = row.child(pinned(&scroll_area, px(left), cell));
                         left += width;
                     }
-                    let row_selected = current_row == Some(absolute_row);
+                    let row_active = active_cell.is_some_and(|(row, _)| row == absolute_row);
+                    let row_in_range = outline
+                        .as_ref()
+                        .is_some_and(|range| range.rows.contains(&absolute_row));
                     let selection = GridPick {
                         order: order.clone(),
                         columns: selected_columns.clone(),
@@ -1624,15 +1752,21 @@ impl Workspace {
                             .justify_center()
                             .text_size(px(11.))
                             .font_family(mono_font())
-                            .bg(if row_selected { selected() } else { panel() })
-                            .text_color(if row_selected { accent() } else { muted() })
-                            .when(!row_selected, |number| {
+                            .bg(if row_active {
+                                selected()
+                            } else if row_in_range {
+                                hover()
+                            } else {
+                                panel()
+                            })
+                            .text_color(if row_active { accent() } else { muted() })
+                            .when(row_active, |number| number.font_semibold())
+                            .when(!row_active, |number| {
                                 number.group_hover(ROW_GROUP, |number| number.bg(hover()))
                             })
                             .border_b_1()
                             .border_r_1()
                             .border_color(line())
-                            .cursor_pointer()
                             .child(if row_is_inserted {
                                 "+".to_owned()
                             } else {
@@ -1890,15 +2024,122 @@ impl Workspace {
             })
     }
 
+    pub(super) fn take_grid_selection(&mut self) -> Option<SavedSelection> {
+        let range = self.selected_grid_range.take()?;
+        let results = self.results.lock();
+        let result = results.get(self.selected_result)?;
+        Some(SavedSelection {
+            rows: Arc::downgrade(&result.rows),
+            result: self.selected_result,
+            page: self.grid_query.then_some(self.page_offset),
+            range,
+            anchor: self.selected_grid_anchor,
+            cursor: self.selected_cell.as_ref().map(|cell| (cell.row, cell.col)),
+        })
+    }
+
+    /// Restore only after this tab's page, columns and draft context are active.
+    /// Do not scroll, change the inspector mode or start a new selection gesture.
+    pub(super) fn restore_grid_selection(&mut self) {
+        let Some(saved) = self
+            .query_tabs
+            .get_mut(self.active_tab_index)
+            .and_then(|tab| tab.presentation.selection.take())
+        else {
+            return;
+        };
+        if self.show_messages
+            || saved.result != self.selected_result
+            || saved.page != self.grid_query.then_some(self.page_offset)
+        {
+            return;
+        }
+        let Some(result) = self
+            .results
+            .lock()
+            .get(saved.result)
+            .filter(|set| {
+                saved
+                    .rows
+                    .upgrade()
+                    .is_some_and(|rows| Arc::ptr_eq(&rows, &set.rows))
+            })
+            .cloned()
+            .map(for_display)
+        else {
+            return;
+        };
+        let order = column_order(&result.columns, &self.hidden_columns, &self.frozen_columns);
+        if self.row_selection(&result, saved.range.last).is_none()
+            || saved.range.columns.iter().any(|&i| {
+                result
+                    .columns
+                    .get(i)
+                    .is_none_or(|col| self.hidden_columns.contains(&col.name))
+            })
+        {
+            return;
+        }
+        if let Some(position) = saved.cursor {
+            let Some(cell) = self.cell_at(&result, order, position) else {
+                return;
+            };
+            self.selected_cell = Some(cell);
+            self.selection_revision = self.selection_revision.wrapping_add(1);
+        }
+        self.selected_grid_anchor = saved.anchor;
+        self.selected_grid_range = Some(saved.range);
+    }
+
+    fn row_selection(&self, set: &QueryResultSet, row: usize) -> Option<GridRowSelection> {
+        let index = if self.grid_query {
+            let local = row.checked_sub(usize::try_from(self.page_offset).ok()?)?;
+            if let Some(edit) = self.staged_row_edits.get(&row) {
+                return Some(GridRowSelection::Owned(edit.updated.clone()));
+            }
+            if let Some(insert) = local.checked_sub(set.rows.len()) {
+                return self
+                    .staged_row_inserts
+                    .get(insert)
+                    .map(|row| GridRowSelection::Owned(row.values.clone()));
+            }
+            local
+        } else {
+            row
+        };
+        set.rows.get(index)?;
+        Some(GridRowSelection::Query {
+            rows: set.rows.clone(),
+            index,
+        })
+    }
+
+    fn cell_at(
+        &self,
+        result: &QueryResultSet,
+        order: Vec<usize>,
+        (row, col): (usize, usize),
+    ) -> Option<GridPick> {
+        if !order.contains(&col) {
+            return None;
+        }
+        let values = self.row_selection(result, row)?;
+        values.values().get(col)?;
+        Some(GridPick {
+            order: Arc::new(order),
+            columns: Arc::new(result.columns.iter().map(|c| c.name.clone()).collect()),
+            values,
+            row,
+            col,
+        })
+    }
+
     pub(super) fn pick_cell(&mut self, pick: &GridPick, extend: bool, cx: &mut Context<Self>) {
         // A click can finish the previous editor and select another field in
         // the same row before GPUI renders the just-staged values. Resolve
         // from the current drafts now, never from the old event closure.
         let mut pick = pick.clone();
         if self.grid_query {
-            let Some(local) = pick.row.checked_sub(self.page_offset as usize) else {
-                return;
-            };
             let results = self.results.lock();
             let Some(set) = results.get(self.selected_result) else {
                 return;
@@ -1906,24 +2147,19 @@ impl Workspace {
             if set.columns.get(pick.col).map(|c| &c.name) != pick.columns.get(pick.col) {
                 return;
             }
-            pick.values = if let Some(edit) = self.staged_row_edits.get(&pick.row) {
-                GridRowSelection::Owned(edit.updated.clone())
-            } else if local < set.rows.len() {
-                GridRowSelection::Query {
-                    rows: set.rows.clone(),
-                    index: local,
-                }
-            } else if let Some(insert) = self.staged_row_inserts.get(local - set.rows.len()) {
-                GridRowSelection::Owned(insert.values.clone())
-            } else {
+            let Some(values) = self.row_selection(set, pick.row) else {
                 return;
             };
+            pick.values = values;
         }
         if pick.col >= pick.values.values().len() {
             return;
         }
+        self.select_pick(pick, extend, cx);
+    }
+
+    fn select_pick(&mut self, pick: GridPick, extend: bool, cx: &mut Context<Self>) {
         self.inspect_results();
-        self.selected_cell = Some(pick.clone());
         self.selection_revision = self.selection_revision.wrapping_add(1);
         if !extend {
             self.selected_grid_anchor = None;
@@ -1931,6 +2167,7 @@ impl Workspace {
         let end = (pick.row, pick.col);
         let anchor = *self.selected_grid_anchor.get_or_insert(end);
         self.selected_grid_range = Some(GridRange::between(anchor, end, &pick.order));
+        self.selected_cell = Some(pick);
         cx.notify();
     }
 
@@ -2203,31 +2440,11 @@ impl Workspace {
         let Some(row) = ri.checked_add(offset) else {
             return;
         };
-        let values = if ri < result.rows.len() {
-            GridRowSelection::Query {
-                rows: result.rows.clone(),
-                index: ri,
-            }
-        } else if self.grid_query
-            && let Some(insert) = self.staged_row_inserts.get(ri - result.rows.len())
-        {
-            GridRowSelection::Owned(insert.values.clone())
-        } else {
+        let Some(pick) = self.cell_at(result, order, (row, ci)) else {
             cx.notify();
             return;
         };
-        // pick_cell resolves pending edits against the latest drafts.
-        self.pick_cell(
-            &GridPick {
-                order: Arc::new(order),
-                columns: Arc::new(result.columns.iter().map(|c| c.name.clone()).collect()),
-                values,
-                row,
-                col: ci,
-            },
-            extend,
-            cx,
-        );
+        self.select_pick(pick, extend, cx);
         self.grid_vertical_scroll
             .scroll_to_item(ri, ScrollStrategy::Nearest);
     }
@@ -2238,8 +2455,8 @@ mod tests {
     use std::sync::Arc;
 
     use super::{
-        GridRange, column_order, for_display, grid_cell_label, holds_decimals, holds_numbers,
-        inspector::inspector_value, preferences::colors::Family, reveal_column,
+        GridRange, SelectionOutline, column_order, for_display, grid_cell_label, holds_decimals,
+        holds_numbers, inspector::inspector_value, preferences::colors::Family, reveal_column,
     };
     use crate::db::{Column, QueryResultSet, value::DbValue};
 
@@ -2317,6 +2534,33 @@ mod tests {
         let range = GridRange::between((8, 2), (2, 3), &order);
         assert_eq!((range.first, range.last), (2, 8));
         assert_eq!(range.columns, [3, 0, 2]);
+    }
+
+    #[test]
+    fn test_should_outline_only_the_outside_edges_even_after_pinning_a_column() {
+        let range = GridRange::between((3, 2), (5, 4), &[0, 2, 3, 4, 5]);
+        let outline = SelectionOutline::new(&range, &[0, 2, 3, 4, 5]);
+        assert!(
+            outline
+                .cell(4, 3)
+                .is_some_and(|e| !e.left && !e.right && !e.top && !e.bottom)
+        );
+        assert!(
+            outline
+                .cell(3, 2)
+                .is_some_and(|e| e.top && e.left && !e.right)
+        );
+        assert!(
+            outline
+                .cell(5, 4)
+                .is_some_and(|e| e.bottom && e.right && !e.left)
+        );
+        assert!(outline.cell(2, 3).is_none());
+        assert!(outline.cell(4, 1).is_none());
+        let pinned = SelectionOutline::new(&range, &[3, 0, 2, 4, 5]);
+        assert!(pinned.cell(4, 3).is_some_and(|e| e.left && e.right));
+        assert!(pinned.cell(4, 2).is_some_and(|e| e.left && !e.right));
+        assert!(pinned.cell(4, 4).is_some_and(|e| !e.left && e.right));
     }
     #[test]
     fn horizontal_navigation_keeps_the_selection_in_view() {

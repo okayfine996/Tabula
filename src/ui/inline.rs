@@ -1,35 +1,51 @@
 //! The assistant beside an editor or a filter.
 //!
-//! It turns a request into a proposal for one place in the text. It never runs SQL and never
-//! changes the text itself: the workspace puts the proposal in place when the user accepts it.
+//! It turns one prompt into reviewable alternatives at one or more selections. It never runs SQL
+//! and never changes the text itself: the workspace puts the proposal in place when the user
+//! accepts it.
 use std::time::Duration;
 
 use dbtools::assistant::{
     Actions, Answer, AnswerState, BuiltIn, Draft, Request, Turn, Update,
-    inline::{LineKind, Merged, Proposal, Scope, Task},
+    inline::{Proposal, Scope, Scopes, Task},
     review::Checker,
     tables::{Context as Clues, Selection, Suggestion, suggest},
 };
-use gpui_kit::{
-    EventEmitter,
-    component::input::{LineDecoration, LineDecorationProvider, Position},
-};
-use tokio::sync::mpsc::channel;
+use gpui_kit::EventEmitter;
+use tokio::sync::{Semaphore, mpsc::channel};
 use tokio_util::sync::{CancellationToken, DropGuard};
 
+mod anchor;
+mod context;
+mod generation;
 mod host;
+mod models;
+mod prompt;
+mod review;
+mod revision;
 mod view;
 
+pub(super) use review::review_keys;
+pub(super) fn bind_keys(cx: &mut App) {
+    review::bind_keys(cx);
+    generation::bind_keys(cx);
+    prompt::bind_keys(cx);
+}
+pub(super) use anchor::anchored;
+use generation::{Batch, Generation, Outcome};
 pub(super) use host::{LastRun, Slot};
+use review::Review;
+use revision::{Previous, Revision};
 
 use super::{
+    ai_input::{Attach, Composer, Mention, files, mention, skills},
     ai_parts::{caption_text, full_text, reader, status},
     *,
 };
 use crate::{
     ai::{EVENT_BUFFER, Finish, Message},
-    config::ai::{self, AiSettings, Consent, Profile, ProfileId},
-    i18n::{tf, tr},
+    config::ai::{self, AiSettings, Consent, InlineSchema, Profile, ProfileId},
+    i18n::{by_locale, tf, tr},
     studio::{self as dbtools, library::Library},
 };
 
@@ -48,23 +64,22 @@ pub(super) enum Place {
 /// What the workspace has to do for the assistant.
 pub(super) enum Ask {
     Close,
-    /// Put this text in place of the part.
-    Accept {
-        scope: Scope,
-        text: String,
-    },
+    /// Apply the active, reviewed changes to the owning editor.
+    Accept,
     /// Read the part again, because the text has changed.
     Renew,
     OpenSettings(ai_settings::Section),
+    QuoteInAgent(String),
     /// The user agreed to send content, which is part of the settings.
-    Saved(AiSettings),
+    Saved(Box<AiSettings>),
 }
 
 /// What an assistant works with. It stays the same while it is open.
 pub(super) struct Setting {
     pub(super) source: dbtools::Source,
-    /// The id and the name of the connection.
-    pub(super) connection: (String, String),
+    pub(super) connection: ConnectionConfig,
+    pub(super) owner: WeakEntity<Workspace>,
+    pub(super) views: BTreeSet<String>,
     pub(super) catalog: Vec<String>,
     pub(super) editor: Entity<EditorState>,
     pub(super) place: Place,
@@ -73,7 +88,7 @@ pub(super) struct Setting {
 /// A task to start with.
 pub(super) struct Order {
     pub(super) task: Task,
-    pub(super) scope: Scope,
+    pub(super) scopes: Scopes,
     pub(super) tables: Vec<String>,
 }
 
@@ -83,13 +98,14 @@ enum State {
     /// The user has not agreed to send content of this connection to this service.
     Consent(Consent),
     Preparing,
-    Preview(Request, Entity<EditorState>),
-    Receiving(Turn),
-    Ended(Ending),
+    Preview(Batch, Entity<EditorState>),
+    Generating(Generation),
+    FromAgent(Box<Ending>),
 }
 
 struct Ending {
-    turn: Arc<Turn>,
+    /// An Agent block can be reviewed locally without making a new model request.
+    turns: Vec<Turn>,
     note: String,
     proposal: Option<Change>,
     /// An explanation in full, to select and copy.
@@ -101,24 +117,37 @@ struct Change {
     text: String,
     /// The text of the editor with both versions, the text that it is for, and a summary. A
     /// filter has none.
-    diff: Option<(Entity<EditorState>, String, String)>,
+    diff: Option<Review>,
 }
 
 pub(super) struct Inline {
     setting: Setting,
     runtime: Arc<AppRuntime>,
+    /// Concurrent candidates share one database. A name check must not block another.
+    name_reader: Arc<Semaphore>,
     models: AiSettings,
     model: Option<ProfileId>,
+    picker: models::Picker,
     actions: Actions,
     task: Task,
-    scope: Scope,
-    prompt: Entity<InputState>,
+    scopes: Scopes,
+    /// The first line of the request in the editor as it is now, counted from 0.
+    line: usize,
+    anchor: Rc<anchor::Anchor>,
+    prompt: Entity<TextareaState>,
+    prompts: prompt::History,
+    mentions: mention::Mentions,
+    files: files::Files,
     tables: Selection,
     /// Counts changes, so that a late result for an older one is dropped.
     revision: u64,
     /// The proposals so far, for more changes to them.
-    history: Vec<Message>,
+    history: Vec<Vec<Message>>,
+    history_recipient: Option<Profile>,
+    compare: bool,
+    compact_actions: bool,
     state: State,
+    previous: Option<Box<Previous>>,
     /// Dropping it ends the request, also when the tab is closed.
     stop: Option<DropGuard>,
     problem: Option<String>,
@@ -127,33 +156,52 @@ pub(super) struct Inline {
     focus: FocusHandle,
 }
 
-impl EventEmitter<Ask> for Inline {}
-
-/// Colors the lines of a comparison.
-struct Marks(Vec<LineKind>);
-
-impl LineDecorationProvider for Marks {
-    fn line_decorations(&self, rows: std::ops::Range<usize>, _: &App) -> Vec<LineDecoration> {
-        rows.filter_map(|row| {
-            let (icon, color) = match self.0.get(row)? {
-                LineKind::Same => return None,
-                LineKind::Added => ("icons/plus.svg", good()),
-                LineKind::Removed => ("icons/minus.svg", danger()),
-            };
-            let color = Hsla::from(color);
-            Some(
-                LineDecoration::new(row)
-                    .with_background(color.opacity(0.14))
-                    .with_gutter_icon(icon, color),
-            )
-        })
-        .collect()
+impl Composer for Inline {
+    fn field(&self) -> &Entity<TextareaState> {
+        &self.prompt
     }
-
-    fn has_gutter_icons(&self) -> bool {
-        true
+    fn runtime(&self) -> &Arc<AppRuntime> {
+        &self.runtime
+    }
+    fn problem(&mut self) -> &mut Option<String> {
+        &mut self.problem
+    }
+    fn target_config(&self) -> &ConnectionConfig {
+        &self.setting.connection
+    }
+    fn owner(&self) -> &WeakEntity<Workspace> {
+        &self.setting.owner
+    }
+    fn models(&self) -> &AiSettings {
+        &self.models
+    }
+    fn mentions(&self) -> &mention::Mentions {
+        &self.mentions
+    }
+    fn mentions_mut(&mut self) -> &mut mention::Mentions {
+        &mut self.mentions
+    }
+    fn files(&self) -> &files::Files {
+        &self.files
+    }
+    fn files_mut(&mut self) -> &mut files::Files {
+        &mut self.files
+    }
+    fn accepts_material(&self) -> bool {
+        matches!(self.state, State::Asking)
+    }
+    fn offers_editor_sql(&self) -> bool {
+        false
+    }
+    fn offers_evidence(&self) -> bool {
+        self.setting.place == Place::Editor
+    }
+    fn source_editor(&self) -> Option<EntityId> {
+        Some(self.setting.editor.entity_id())
     }
 }
+
+impl EventEmitter<Ask> for Inline {}
 
 impl Inline {
     pub(super) fn new(
@@ -164,40 +212,83 @@ impl Inline {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let prompt = cx.new(|cx| InputState::new(w, cx));
+        let prompt = cx.new(|cx| {
+            TextareaState::new(w, cx)
+                .auto_grow(1, 5)
+                .submit_on_enter(true)
+        });
         cx.subscribe_in(&prompt, w, |s, _, event: &InputEvent, w, cx| match event {
             InputEvent::Change => s.suggest_later(cx),
-            InputEvent::PressEnter { .. } => s.submit(w, cx),
+            InputEvent::PressEnter { shift: false, .. } if !s.prompt.read(cx).is_composing() => {
+                s.submit(w, cx)
+            }
             _ => {}
         })
         .detach();
+        cx.observe(&prompt, |s, _, cx| {
+            if matches!(s.state, State::Asking) {
+                s.look_for_mention(cx);
+            }
+        })
+        .detach();
         // The proposal depends on the text of the editor.
-        cx.subscribe(&setting.editor, |_, _, event: &InputEvent, cx| {
+        cx.subscribe(&setting.editor, |s, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
+                s.find_line(cx);
                 cx.notify();
             }
         })
         .detach();
+        let (views, tables) = setting
+            .catalog
+            .iter()
+            .cloned()
+            .partition(|name| setting.views.contains(name));
+        let mut mentions = mention::Mentions::default();
+        mentions.know(mention::Catalog {
+            views,
+            tables,
+            schemas: Vec::new(),
+        });
+        let bare = order.scopes.first.sql().is_none() && order.tables.is_empty();
         let mut inline = Self {
             setting,
             runtime,
             models,
             model: None,
+            picker: models::Picker::new(w, cx),
+            name_reader: Arc::new(Semaphore::new(1)),
             actions: Actions::default(),
             task: Task::Edit,
-            scope: order.scope.clone(),
+            scopes: order.scopes,
+            line: 0,
+            anchor: Rc::default(),
             prompt,
-            tables: Selection::default(),
+            prompts: prompt::History::default(),
+            files: files::Files::default(),
+            mentions,
+            tables: Selection::with(order.tables),
             revision: 0,
             history: Vec::new(),
+            history_recipient: None,
+            compare: true,
+            compact_actions: true,
             state: State::Asking,
+            previous: None,
             stop: None,
             problem: None,
             preview_once: false,
             focus: cx.focus_handle(),
         };
+        inline.find_line(cx);
+        inline.anchor.reveal();
         inline.load_actions(cx);
-        inline.start(order, w, cx);
+        inline.set_task(order.task, w, cx);
+        if inline.task.needs_request() || bare {
+            inline.ask(w, cx);
+        } else {
+            inline.submit(w, cx);
+        }
         inline
     }
 
@@ -218,30 +309,59 @@ impl Inline {
         .detach();
     }
 
-    /// Begins with a new task. Only a task that needs a request waits for the user.
-    pub(super) fn start(&mut self, order: Order, w: &mut Window, cx: &mut Context<Self>) {
-        self.stop = None;
-        self.revision += 1;
-        self.history.clear();
-        self.problem = None;
-        self.preview_once = false;
-        self.tables = Selection::with(order.tables.clone());
-        self.scope = order.scope;
-        let bare = self.scope.sql().is_none() && order.tables.is_empty();
-        self.set_task(order.task, w, cx);
-        self.prompt
-            .update(cx, |input, cx| input.set_value("", w, cx));
-        if self.task.needs_request() || bare {
-            self.ask(w, cx);
-        } else {
-            self.submit(w, cx);
+    /// The action menu may be invoked from a cursor-only writing prompt. Explain and
+    /// transformation actions need the original SQL. Preview any expansion of the scope.
+    fn run_action(&mut self, task: Task, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.models.preferences.enabled || !matches!(self.state, State::Asking) {
+            return;
         }
+        if self.history.is_empty() && self.task == Task::Edit {
+            let scopes = match self.scopes.with_statements() {
+                Ok(scopes) => scopes,
+                Err(error) => return self.fail(error_text(&error), w, cx),
+            };
+            if task == Task::Explain && scopes.iter().any(|scope| scope.sql().is_none()) {
+                self.fail(tr("请将光标放在查询中").to_owned(), w, cx);
+                return;
+            }
+            if scopes != self.scopes {
+                self.preview_once = true;
+                self.scopes = scopes;
+                self.find_line(cx);
+            }
+        }
+        self.set_task(task, w, cx);
+        self.submit(w, cx);
+    }
+
+    /// Follows the request while the text around it changes. The last place stays if the part
+    /// itself was changed.
+    fn find_line(&mut self, cx: &App) {
+        if self.setting.place == Place::Filter {
+            return;
+        }
+        let now = self.setting.editor.read(cx).value();
+        let before = self
+            .scopes
+            .first
+            .locate(&now)
+            .and_then(|range| now.get(..range.start));
+        if let Some(before) = before {
+            self.line = before.matches('\n').count();
+        }
+    }
+
+    /// The line that the panel belongs to, in the editor or in the comparison.
+    fn anchor_line(&self, cx: &App) -> usize {
+        self.review(cx)
+            .and_then(Review::active_row)
+            .unwrap_or(self.line)
     }
 
     fn set_task(&mut self, task: Task, w: &mut Window, cx: &mut Context<Self>) {
         let hint = match &task {
             Task::Filter => tr("描述要筛选的内容，例如“上周注册且未付款”"),
-            Task::Edit if self.scope.sql().is_none() => tr("描述要编写的 SQL"),
+            Task::Edit if self.scopes.first.sql().is_none() => tr("描述要编写的 SQL"),
             Task::Edit => tr("描述要如何修改这段 SQL"),
             _ => tr("补充要求（可不填）"),
         };
@@ -259,26 +379,131 @@ impl Inline {
     }
 
     pub(super) fn offer_models(&mut self, models: AiSettings, cx: &mut Context<Self>) {
+        let options = models.preferences;
+        let database = &self.setting.connection;
+        let guidance_changed =
+            models.inline_guidance(database) != self.models.inline_guidance(database);
+        let schema_changed = options.inline_schema != self.models.preferences.inline_schema;
+        let enabled_changed = options.enabled != self.models.preferences.enabled;
+        let disabled = !options.enabled && enabled_changed;
         self.models = models;
+        if !options.prompt_history {
+            self.prompts = prompt::History::default();
+        }
+        if disabled || guidance_changed {
+            self.stop = None;
+        }
+        // Prepared requests must not retain removed instructions or inferred tables.
+        if (schema_changed || guidance_changed || disabled)
+            && matches!(
+                self.state,
+                State::Preparing | State::Preview(..) | State::Consent(_)
+            )
+        {
+            self.revision = self.revision.wrapping_add(1);
+            self.stop = None;
+            self.state = State::Asking;
+        }
+        if matches!(self.state, State::Asking) && (schema_changed || enabled_changed) {
+            self.tables.suggest(Suggestion::default());
+            self.suggest_later(cx);
+        }
         cx.notify();
     }
 
     fn profile(&self) -> Option<&Profile> {
-        let chosen = self.model.as_ref().and_then(|id| self.models.get(id));
-        chosen.or_else(|| self.models.default_profile())
+        match &self.model {
+            Some(id) => self.models.get(id),
+            None => self
+                .models
+                .inline_model()
+                .or_else(|| self.models.default_profile()),
+        }
+    }
+
+    fn recipients(&self) -> Vec<Profile> {
+        let Some(primary) = self.profile() else {
+            return Vec::new();
+        };
+        let mut profiles = vec![primary.clone()];
+        if self.compare && self.history.is_empty() && self.setting.place == Place::Editor {
+            for profile in self.models.inline_alternatives() {
+                if !profiles.iter().any(|p| p.id == profile.id) {
+                    profiles.push(profile.clone());
+                }
+            }
+        }
+        profiles
+    }
+
+    fn consent_for(&self, profile: &Profile) -> anyhow::Result<Consent> {
+        Ok(Consent::assistant(
+            &self.setting.connection,
+            profile.target()?.endpoint.label(),
+        ))
+    }
+
+    fn still_allowed(&self, profiles: &[Profile]) -> bool {
+        self.models.preferences.enabled
+            && self.recipients() == profiles
+            && profiles.iter().all(|p| {
+                self.consent_for(p)
+                    .is_ok_and(|grant| self.models.allows(&grant))
+            })
     }
 
     fn request_text(&self, cx: &App) -> String {
         self.prompt.read(cx).value().trim().to_owned()
     }
 
+    fn ending(&self) -> Option<&Ending> {
+        match &self.state {
+            State::FromAgent(ending) => Some(ending),
+            State::Generating(group) => group.ending(),
+            _ => None,
+        }
+    }
+
+    fn ending_mut(&mut self) -> Option<&mut Ending> {
+        match &mut self.state {
+            State::FromAgent(ending) => Some(ending),
+            State::Generating(group) => group.ending_mut(),
+            _ => None,
+        }
+    }
+
     /// The comparison to show in place of the editor.
     pub(super) fn diff(&self, cx: &App) -> Option<Entity<EditorState>> {
-        let State::Ended(ending) = &self.state else {
-            return None;
-        };
-        let (view, text, _) = ending.proposal.as_ref()?.diff.as_ref()?;
-        (self.setting.editor.read(cx).value().as_ref() == text).then(|| view.clone())
+        self.review(cx).map(|review| review.view.clone())
+    }
+
+    /// The comparison, as long as it is about the text that the editor has now.
+    fn review(&self, cx: &App) -> Option<&Review> {
+        let review = self.ending()?.proposal.as_ref()?.diff.as_ref()?;
+        (self.setting.editor.read(cx).value().as_ref() == review.patch.original()).then_some(review)
+    }
+
+    /// Bring a waiting draft or review back to the front without resetting it.
+    pub(super) fn refocus(&self, w: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.state, State::Asking) {
+            self.prompt.update(cx, |input, cx| input.focus(w, cx));
+        } else {
+            w.focus(&self.focus, cx);
+        }
+    }
+
+    fn review_agent_sql(&mut self, sql: &str, w: &mut Window, cx: &mut Context<Self>) {
+        let sql = Proposal::fit(sql, self.scopes.first.sql());
+        let change = self.change_for_editor(&[(&self.scopes.first, &sql)], w, cx);
+        self.revision += 1;
+        self.state = State::FromAgent(Box::new(Ending {
+            turns: Vec::new(),
+            note: tr("来自 Agent 对话的 SQL").to_owned(),
+            proposal: Some(change),
+            reader: None,
+        }));
+        self.refocus(w, cx);
+        cx.notify();
     }
 
     /// Whether a part of the text waits for a decision.
@@ -290,14 +515,27 @@ impl Inline {
         let source = &self.setting.source;
         let (kind, namespace) = (source.kind.clone(), source.namespace.clone());
         let catalog = self.setting.catalog.clone();
-        let sql = self.scope.sql().map(str::to_owned);
-        let question = self.request_text(cx);
+        let sql = self
+            .scopes
+            .iter()
+            .filter_map(Scope::sql)
+            .collect::<Vec<_>>()
+            .join(";\n");
+        let mode = self.models.preferences.inline_schema;
+        let question = if mode == InlineSchema::SqlAndPrompt {
+            self.request_text(cx)
+        } else {
+            String::new()
+        };
         move || {
+            if mode == InlineSchema::Manual {
+                return Suggestion::default();
+            }
             suggest(Clues {
                 kind: &kind,
                 namespace: &namespace,
                 catalog: &catalog,
-                sql: sql.as_deref(),
+                sql: (!sql.is_empty()).then_some(sql.as_str()),
                 question: &question,
             })
         }
@@ -309,7 +547,12 @@ impl Inline {
         if self.setting.place == Place::Filter || !matches!(self.state, State::Asking) {
             return;
         }
-        self.revision += 1;
+        self.revision = self.revision.wrapping_add(1);
+        if !self.models.preferences.enabled
+            || self.models.preferences.inline_schema == InlineSchema::Manual
+        {
+            return;
+        }
         let revision = self.revision;
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SUGGEST_AFTER).await;
@@ -328,10 +571,10 @@ impl Inline {
 
     /// Goes on with the request: first the agreement, then the preview if wanted.
     fn submit(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if !matches!(
-            self.state,
-            State::Asking | State::Consent(_) | State::Ended(_)
-        ) {
+        if !self.models.preferences.enabled {
+            return;
+        }
+        if !matches!(self.state, State::Asking | State::Consent(_)) && self.ending().is_none() {
             return;
         }
         self.problem = None;
@@ -339,28 +582,46 @@ impl Inline {
             self.fail(tr("请填写要求").to_owned(), w, cx);
             return;
         }
-        let Some(profile) = self.profile().cloned() else {
-            self.fail(tr("请先在设置中添加模型配置").to_owned(), w, cx);
-            return;
-        };
-        let consent = match profile.target() {
-            Ok(target) => Consent {
-                connection: self.setting.connection.0.clone(),
-                service: target.endpoint.label(),
-                agent: None,
-            },
-            Err(error) => {
-                self.fail(error_text(&error), w, cx);
-                return;
-            }
-        };
-        if !self.models.allows(&consent) {
-            self.state = State::Consent(consent);
-            w.focus(&self.focus, cx);
-            cx.notify();
+        if self.reading_material() {
+            self.fail(tr("正在读取附件…").to_owned(), w, cx);
             return;
         }
-        self.prepare(profile, w, cx);
+        self.mentions.close();
+        self.picker.close();
+        let profiles = self.recipients();
+        if profiles.is_empty() {
+            self.fail(tr("请先在设置中添加模型配置").to_owned(), w, cx);
+            return;
+        }
+        for profile in &profiles {
+            if self.files.has_pictures() && !profile.pictures {
+                self.fail(
+                    tf!(
+                        "模型配置“{}”没有开启图片。如果模型支持，请在设置中开启，或移除图片",
+                        "The model configuration “{}” has pictures turned off. Turn them on in \
+                         the settings if the model supports them, or remove the pictures",
+                        profile.name
+                    ),
+                    w,
+                    cx,
+                );
+                return;
+            }
+            let consent = match self.consent_for(profile) {
+                Ok(consent) => consent,
+                Err(error) => {
+                    self.fail(error_text(&error), w, cx);
+                    return;
+                }
+            };
+            if !self.models.allows(&consent) {
+                self.state = State::Consent(consent);
+                w.focus(&self.focus, cx);
+                cx.notify();
+                return;
+            }
+        }
+        self.prepare(profiles, w, cx);
     }
 
     /// Shows a result that arrives later. The user may be somewhere else by then, so the focus
@@ -392,19 +653,33 @@ impl Inline {
         self.revision += 1;
         let (revision, runtime) = (self.revision, self.runtime.clone());
         cx.spawn_in(w, async move |this, cx| {
-            let saved = runtime.run_blocking(move || ai::allow(&consent)).await;
+            let approved = consent.clone();
+            let saved = runtime.run_blocking(move || ai::allow(&approved)).await;
             let _ = this.update_in(cx, |s, w, cx| {
                 if let Ok(saved) = &saved {
-                    cx.emit(Ask::Saved(saved.clone()));
+                    if saved.older_than(&s.models) {
+                        if s.revision == revision {
+                            s.arrive(w, cx, |s, w, cx| s.ask(w, cx));
+                        }
+                        return;
+                    }
+                    cx.emit(Ask::Saved(Box::new(saved.clone())));
                 }
                 if s.revision != revision {
                     return;
                 }
                 s.arrive(w, cx, |s, w, cx| match saved {
                     Ok(saved) => {
-                        s.models = saved;
+                        // A change to permissions, recipients or inferred data needs a fresh
+                        // submission.
+                        let unchanged = s.models.only_granted(&saved, &consent);
+                        s.offer_models(saved, cx);
                         s.state = State::Asking;
-                        s.submit(w, cx);
+                        if unchanged {
+                            s.submit(w, cx);
+                        } else {
+                            s.ask(w, cx);
+                        }
                     }
                     Err(error) => s.fail(error_text(&error), w, cx),
                 });
@@ -414,23 +689,32 @@ impl Inline {
         cx.notify();
     }
 
-    fn draft(&self, profile: Profile, cx: &App) -> Draft {
-        let sql = self.scope.sql().map(str::to_owned);
-        Draft {
-            model: profile,
-            action: self.task.action().to_owned(),
-            instruction: self
-                .task
-                .instruction(sql.is_some(), !self.history.is_empty()),
-            question: self.request_text(cx),
-            tables: self.tables.tables(),
-            sql,
-            history: self.history.clone(),
-            material: self.task.material(),
-        }
+    fn drafts(&self, profile: &Profile, cx: &App) -> Vec<Draft> {
+        let question = self.request_text(cx);
+        let guidance = self.models.inline_guidance(&self.setting.connection);
+        let material = self.task.material();
+        self.scopes
+            .iter()
+            .enumerate()
+            .map(|(i, scope)| {
+                let sql = scope.sql().map(str::to_owned);
+                let history = self.history.get(i).cloned().unwrap_or_default();
+                Draft {
+                    model: profile.clone(),
+                    action: self.task.action().to_owned(),
+                    instruction: self.task.instruction(sql.is_some(), !history.is_empty()),
+                    guidance: guidance.clone(),
+                    question: question.clone(),
+                    tables: Vec::new(),
+                    sql,
+                    history,
+                    material: material.clone(),
+                }
+            })
+            .collect()
     }
 
-    fn prepare(&mut self, profile: Profile, w: &mut Window, cx: &mut Context<Self>) {
+    fn prepare(&mut self, profiles: Vec<Profile>, w: &mut Window, cx: &mut Context<Self>) {
         self.state = State::Preparing;
         self.revision += 1;
         let revision = self.revision;
@@ -445,32 +729,59 @@ impl Inline {
                 Some(clues) => Some(cx.background_executor().spawn(async move { clues() }).await),
                 None => None,
             };
-            let draft = this.update(cx, |s, cx| {
+            let drafts = this.update(cx, |s, cx| {
                 if s.revision != revision {
                     return None;
                 }
                 if let Some(found) = found {
                     s.tables.suggest(found);
                 }
-                Some(s.draft(profile, cx))
+                Some((s.drafts(profiles.first()?, cx), s.material(cx)))
             });
-            let Ok(Some(draft)) = draft else { return };
+            let Ok(Some((mut drafts, material))) = drafts else {
+                return;
+            };
+            let review_material = material.needs_preview();
+            let skills = material.skill_choices();
             let ready = runtime
-                .run(async move { draft.prepare(&source, &token).await })
+                .run(async move {
+                    material.append(&mut drafts).await?;
+                    Draft::prepare_batch(drafts, &source, &token).await
+                })
                 .await
                 .flatten();
             let _ = this.update_in(cx, |s, w, cx| {
                 if s.revision != revision {
                     return;
                 }
-                s.arrive(w, cx, |s, w, cx| match ready {
-                    Ok(request) if s.models.previews() || s.preview_once => {
-                        let text = reader(request.preview(), "text", w, cx);
-                        s.state = State::Preview(request, text);
+                s.arrive(w, cx, |s, w, cx| {
+                    let requests = match ready {
+                        Ok(requests) => requests,
+                        Err(error) => {
+                            s.fail(error_text(&error), w, cx);
+                            return;
+                        }
+                    };
+                    let preview = s.models.previews()
+                        || review_material
+                        || s.preview_once
+                        || profiles.len() > 1
+                        || requests.len() > 1
+                        || s.history_recipient
+                            .as_ref()
+                            .is_some_and(|p| profiles.first() != Some(p));
+                    let batch = Batch {
+                        profiles,
+                        requests,
+                        skills,
+                    };
+                    if preview {
+                        let text = reader(batch.preview(), "text", w, cx);
+                        s.state = State::Preview(batch, text);
                         cx.notify();
+                    } else {
+                        s.send(batch, w, cx);
                     }
-                    Ok(request) => s.send(request, w, cx),
-                    Err(error) => s.fail(error_text(&error), w, cx),
                 });
             });
         })
@@ -487,159 +798,43 @@ impl Inline {
         }
     }
 
-    fn send(&mut self, request: Request, w: &mut Window, cx: &mut Context<Self>) {
-        let turn = match request.turn() {
-            Ok(turn) => turn,
-            Err(error) => {
-                self.fail(error_text(&error), w, cx);
-                return;
-            }
-        };
-        self.preview_once = false;
-        self.state = State::Receiving(turn);
-        self.revision += 1;
-        let revision = self.revision;
-        let token = CancellationToken::new();
-        self.stop = Some(token.clone().drop_guard());
-        w.focus(&self.focus, cx);
-        let (updates, mut news) = channel::<Update>(EVENT_BUFFER);
-        // The task ends on its own: every request has a time limit, and `stop` holds the token.
-        self.runtime
-            .spawn(async move { request.send(updates, &token).await });
-        cx.spawn_in(w, async move |this, cx| {
-            while let Some(first) = news.recv().await {
-                let mut batch = vec![first];
-                while let Ok(update) = news.try_recv() {
-                    batch.push(update);
-                }
-                let current = this.update(cx, |s, cx| s.receive(revision, batch, cx));
-                if !matches!(current, Ok(true)) {
-                    return;
-                }
-                cx.background_executor().timer(REDRAW).await;
-            }
-            let _ = this.update_in(cx, |s, w, cx| {
-                s.arrive(w, cx, |s, w, cx| s.finish(revision, w, cx));
-            });
-        })
-        .detach();
-        cx.notify();
-    }
-
-    fn receive(&mut self, revision: u64, batch: Vec<Update>, cx: &mut Context<Self>) -> bool {
-        let State::Receiving(turn) = &mut self.state else {
-            return false;
-        };
-        if self.revision != revision {
-            return false;
-        }
-        for update in batch {
-            turn.answer.apply(update);
-        }
-        cx.notify();
-        true
-    }
-
-    fn finish(&mut self, revision: u64, w: &mut Window, cx: &mut Context<Self>) {
-        if self.revision != revision || !matches!(self.state, State::Receiving(_)) {
-            return;
-        }
-        let State::Receiving(mut turn) = std::mem::replace(&mut self.state, State::Preparing)
-        else {
+    /// Check every selection of this candidate in one pass. Each subsequent hunk
+    /// decision gets a new destination. A late result can never overwrite it.
+    fn check_names(&self, ending: &Ending, cx: &mut Context<Self>) {
+        let Some(review) = ending.proposal.as_ref().and_then(|c| c.diff.as_ref()) else {
             return;
         };
-        self.stop = None;
-        turn.close(tr("后台任务中断"));
-        let complete = turn.answer.state == AnswerState::Done(Finish::Complete);
-        let text = turn.answer.body().trim().to_owned();
-        let read = if complete && !self.task.only_explains() {
-            Proposal::read(&text, self.scope.sql())
-        } else {
-            // An incomplete reply can be read, but there is nothing to accept.
-            Proposal {
-                note: text,
-                sql: None,
-            }
+        let Some(turn) = ending.turns.first() else {
+            // Reviewing an Agent block is a local edit, without any new database access.
+            return;
         };
-        let (note, proposal) = match self.change(&read, w, cx) {
-            Ok(proposal) => (read.note, proposal),
-            Err(error) => (error_text(&error), None),
-        };
-        let reader = proposal
-            .is_none()
-            .then(|| reader(note.clone(), "text", w, cx));
-        let turn = Arc::new(turn);
-        if proposal.is_some() && self.setting.place == Place::Editor {
-            self.check_names(turn.clone(), cx);
-        }
-        self.state = State::Ended(Ending {
-            turn,
-            note,
-            proposal,
-            reader,
-        });
-        w.focus(&self.focus, cx);
-        cx.notify();
-    }
-
-    fn change(
-        &self,
-        read: &Proposal,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> anyhow::Result<Option<Change>> {
-        let Some(sql) = &read.sql else {
-            return Ok(None);
-        };
-        if self.setting.place == Place::Filter {
-            let text = read.condition(&self.setting.source.kind)?;
-            return Ok(Some(Change { text, diff: None }));
-        }
-        let now = self.setting.editor.read(cx).value().to_string();
-        let merged = self
-            .scope
-            .locate(&now)
-            .and_then(|range| Merged::within(&now, &range, sql));
-        let diff = merged.map(|merged| {
-            let language = crate::sql_highlighting::language_for(&self.setting.source.kind);
-            let summary = merged.summary();
-            let (first, lines) = (merged.first_change(), merged.lines);
-            let view = cx.new(|cx| {
-                EditorState::new(w, cx)
-                    .language(language.to_owned())
-                    .active_line_only_when_focused(true)
-                    .default_value(merged.text)
-            });
-            view.update(cx, |view, cx| {
-                view.create_line_decorations_collection(Rc::new(Marks(lines)), cx);
-                if let Some(line) = first.and_then(|line| u32::try_from(line).ok()) {
-                    view.set_cursor_position(Position::new(line, 0), w, cx);
-                }
-            });
-            (view, now, summary)
-        });
-        Ok(Some(Change {
-            text: sql.clone(),
-            diff,
-        }))
-    }
-
-    /// Compares the names in the proposal with the database.
-    fn check_names(&self, turn: Arc<Turn>, cx: &mut Context<Self>) {
         let checker = Checker {
             source: self.setting.source.clone(),
             catalog: self.setting.catalog.clone(),
             known: turn.structures.clone(),
         };
-        // It ends on its own: every read has a time limit, and it never waits for the user.
-        let check = self
-            .runtime
-            .spawn(async move { turn.check(&checker).await });
-        cx.spawn(async move |this, cx| {
-            if let Err(error) = check.await {
-                tracing::warn!(%error, "the names of a proposal were not checked");
+        let names = Arc::downgrade(&review.names);
+        let fragments = review.patch.snippets();
+        let reader = self.name_reader.clone();
+        let check = self.runtime.spawn(async move {
+            let Ok(_permit) = reader.acquire().await else {
+                return false;
+            };
+            if names.strong_count() == 0 {
+                return false;
             }
-            let _ = this.update(cx, |_, cx| cx.notify());
+            let (starts, sql): (Vec<_>, Vec<_>) = fragments.into_iter().unzip();
+            let checked = checker.check(sql).await;
+            names
+                .upgrade()
+                .is_some_and(|slot| slot.set(starts.into_iter().zip(checked).collect()).is_ok())
+        });
+        cx.spawn(async move |this, cx| match check.await {
+            Ok(true) => {
+                let _ = this.update(cx, |_, cx| cx.notify());
+            }
+            Ok(false) => {}
+            Err(error) => tracing::warn!(%error, "the names of a proposal were not checked"),
         })
         .detach();
     }
@@ -648,7 +843,7 @@ impl Inline {
     fn cancel(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         match self.state {
             // The task reports the end, and `finish` shows it.
-            State::Receiving(_) => {
+            State::Generating(ref group) if group.busy() && self.stop.is_some() => {
                 self.stop = None;
                 cx.notify();
             }
@@ -656,7 +851,8 @@ impl Inline {
                 self.revision += 1;
                 self.ask(w, cx);
             }
-            State::Asking | State::Ended(_) => cx.emit(Ask::Close),
+            State::Asking if self.previous.is_some() => self.resume_review(w, cx),
+            State::Asking | State::FromAgent(_) | State::Generating(_) => cx.emit(Ask::Close),
         }
     }
 
@@ -666,52 +862,39 @@ impl Inline {
             State::Asking => self.submit(w, cx),
             State::Consent(_) => self.agree(w, cx),
             State::Preview(..) => self.confirm(w, cx),
-            State::Ended(_) => self.accept(cx),
-            State::Preparing | State::Receiving(_) => {}
+            State::FromAgent(_) | State::Generating(_) => self.accept(cx),
+            State::Preparing => {}
         }
     }
 
-    fn accept(&mut self, cx: &mut Context<Self>) {
-        let State::Ended(ending) = &self.state else {
-            return;
-        };
-        let Some(change) = &ending.proposal else {
-            return;
-        };
-        if self.setting.place == Place::Editor && self.diff(cx).is_none() {
-            return;
+    fn acceptable(&self, cx: &App) -> Option<&Change> {
+        let change = self.ending()?.proposal.as_ref()?;
+        if self.setting.place == Place::Filter {
+            return Some(change);
         }
-        cx.emit(Ask::Accept {
-            scope: self.scope.clone(),
-            text: change.text.clone(),
-        });
+        let review = change.diff.as_ref()?;
+        // An identical answer can be acknowledged without an edit. Rejecting every hunk
+        // in a non-empty proposal is a different decision and must not apply anything.
+        (self.diff(cx).is_some()
+            && (review.patch.is_empty() || review.patch.edits().next().is_some()))
+        .then_some(change)
     }
 
-    /// Keeps the proposal in the conversation and asks what to change about it.
-    fn adjust(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let State::Ended(ending) = &self.state else {
-            return;
-        };
-        let answer = &ending.turn.answer;
-        if answer.is_usable() {
-            self.history.push(ending.turn.sent.clone());
-            self.history.push(Message {
-                role: crate::ai::Role::Assistant,
-                content: answer.text.trim().to_owned(),
-            });
+    fn accept(&self, cx: &mut Context<Self>) {
+        if self.acceptable(cx).is_some() {
+            cx.emit(Ask::Accept);
         }
-        if self.setting.place == Place::Editor {
-            self.set_task(Task::Edit, w, cx);
-        }
-        self.prompt
-            .update(cx, |input, cx| input.set_value("", w, cx));
-        self.ask(w, cx);
     }
 
     /// Starts again with the text as it is now.
-    pub(super) fn retry(&mut self, scope: Scope, w: &mut Window, cx: &mut Context<Self>) {
-        self.scope = scope;
-        self.history.clear();
+    pub(super) fn retry(&mut self, scopes: Scopes, w: &mut Window, cx: &mut Context<Self>) {
+        if self.scopes != scopes {
+            self.history.clear();
+            self.history_recipient = None;
+        }
+        self.scopes = scopes;
+        self.find_line(cx);
+        self.anchor.reveal();
         self.submit(w, cx);
     }
 }

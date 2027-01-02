@@ -17,13 +17,13 @@ use gpui_kit::{
         button::{Button, ButtonVariants as _},
         dock::{
             BasePanel as DockBasePanel, DockArea, DockAreaState, DockEvent, DockLayout,
-            DockPlacement, DockSkin, Panel as DockPanel, PanelEvent, PanelId, PanelInfo,
-            PanelState, TabGroup, panel_handle, register_panel,
+            DockPlacement, Panel as DockPanel, PanelEvent, PanelId, PanelInfo, PanelState,
+            TabGroup, panel_handle, register_panel,
         },
         input::{Editor, EditorState, Input, InputEvent, InputState, Textarea, TextareaState},
         menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
         scroll::ScrollableElement,
-        tab::{Tab, TabBar, TabVariant},
+        tab::{Tab, TabBar},
     },
     prelude::FluentBuilder as _,
     *,
@@ -35,6 +35,7 @@ use crate::{
         ai::AgentRules,
         connection::{self, ConnectionConfig, DatabaseKind},
         keyring,
+        settings::DEFAULT_GRID_ROW_HEIGHT,
     },
     db::{
         DatabaseDriver, QueryResultSet,
@@ -63,7 +64,17 @@ mod sessions;
 mod style;
 use session::TabSource;
 mod agent;
-pub(crate) use agent::bind_agent_keys;
+pub(crate) fn bind_agent_keys(cx: &mut App) {
+    agent::bind_agent_keys(cx);
+    inline::bind_keys(cx);
+    #[cfg(target_os = "macos")]
+    cx.bind_keys([KeyBinding::new(
+        "ctrl-enter",
+        editor::InlineAssist,
+        Some("TabulaSqlEditor"),
+    )]);
+}
+mod ai_input;
 mod ai_parts;
 mod ai_settings;
 mod batch;
@@ -79,6 +90,7 @@ pub(crate) mod connections;
 mod ddl;
 mod designer;
 mod diagram;
+mod dock;
 mod editor;
 mod editor_commands;
 mod editor_menu;
@@ -107,6 +119,7 @@ mod profiles;
 mod query;
 mod records;
 mod results;
+mod saved_queries;
 mod scripts;
 mod sidebar;
 mod sql_insight;
@@ -164,6 +177,7 @@ gpui_kit::actions!([
     AddSqlToAgent,
     NewAgent,
     ToggleAgentFocus,
+    FocusAgentThreads,
     CommitGridChanges,
     FindInGrid,
     EditNextCell,
@@ -221,6 +235,7 @@ struct TabPresentation {
     inspect_sql: bool,
     horizontal: ScrollHandle,
     vertical: UniformListScrollHandle,
+    selection: Option<results::SavedSelection>,
     focus: FocusHandle,
     hidden: BTreeSet<String>,
     widths: BTreeMap<String, f32>,
@@ -244,6 +259,7 @@ impl TabPresentation {
             inspect_sql: false,
             horizontal: ScrollHandle::new(),
             vertical: UniformListScrollHandle::new(),
+            selection: None,
             focus: cx.focus_handle(),
             hidden: BTreeSet::new(),
             widths: BTreeMap::new(),
@@ -371,12 +387,13 @@ fn invalidate_plugin_rows_cache(
 }
 struct SqlEditorDockPanel {
     cursor_status: Option<Entity<workbench::CursorStatus>>,
+    saved_query: Option<(i64, String)>,
     script_path: Option<std::path::PathBuf>,
     /// Saved with the layout, so that a restored query keeps its connection.
     connection: Option<String>,
     panel_size: Option<Size<Pixels>>,
-    /// Whether the dock shows a title row for this document instead of a tab strip.
-    alone_in_group: bool,
+    /// The strip shares its width between the tabs of this group only.
+    group_tab_count: usize,
     /// Only the displayed panel is measured when a split is resized.
     visible_peer: Option<WeakEntity<Self>>,
     _group_changes: Option<Subscription>,
@@ -782,7 +799,6 @@ impl Render for SqlEditorDockPanel {
             .test_support()
             .size_full()
             .bg(paper())
-            .when(self.alone_in_group, |c| c.child(dock_title_end()))
             .child(document)
     }
 }
@@ -1594,7 +1610,7 @@ pub struct Workspace {
     plugin_refreshing: bool,
     plugin_manager_error: Option<String>,
     shortcut_draft: crate::shortcuts::Overrides,
-    shortcut_capture: Option<(&'static str, Subscription)>,
+    shortcut_capture: Option<preferences::ShortcutCapture>,
     vim_mode_enabled: bool,
     vim_insert_mode: bool,
     bracket_decorations: Option<gpui_kit::component::input::RangeDecorationCollection>,
@@ -1676,6 +1692,10 @@ pub struct Workspace {
     history_entries: Vec<HistoryEntry>,
     favorite_entries: Vec<HistoryEntry>,
     snippet_entries: Vec<SqlSnippet>,
+    saved_queries: Vec<crate::state::SavedQuery>,
+    requested_saved_queries: Option<(String, String, u64)>,
+    saved_queries_load_revision: Arc<AtomicU64>,
+    saved_query_dialog: Option<saved_queries::SavedQueryDialog>,
     requested_history: Option<(String, u64)>,
     history_load_revision: Arc<AtomicU64>,
     links: links::Links,
@@ -1714,11 +1734,13 @@ pub struct Workspace {
     structure_tab: usize,
     structure_ddl_editor: Option<(String, String, Entity<EditorState>)>,
     palette_open: bool,
-    settings_panel: Option<preferences::Panel>,
     studio: Option<Entity<studio::Studio>>,
     tools: BTreeMap<EntityId, studio::host::Mounted>,
     /// The open conversations. Their tabs own them.
     agents: Vec<WeakEntity<agent::Agent>>,
+    agent_sidebar: bool,
+    /// A drag overrides the configured width only for this workspace session.
+    agent_sidebar_width: Option<Rems>,
     agent_return_focus: Option<FocusHandle>,
     model_drafts: studio::Drafts,
     param_prompt: Option<parameters::Prompt>,
@@ -1734,6 +1756,8 @@ pub struct Workspace {
     ssh_form: connections::SshForm,
     tunnel_form: connections::TunnelForm,
     form_uri_mode: bool,
+    preferences_page: usize,
+    settings_ui: preferences::SettingsUiState,
     /// The status message from before the settings page opened. Only a newer one belongs to it.
     preferences_notice: String,
     overlay_feedback: Option<String>,
@@ -1793,6 +1817,7 @@ impl Workspace {
         // Load small local configuration before the first frame. Deferring this
         // to an async task can leave GPUI parked on the loading view on startup.
         let settings_snapshot = settings.clone();
+        let agent_sidebar = settings.ai.preferences.open_thread_list;
         let runtime = Arc::new(runtime);
         let agent_plugins = Shelf::default();
         let ai_panel = {
@@ -1801,25 +1826,13 @@ impl Workspace {
             cx.new(|cx| ai_settings::AiPanel::new(saved, plugins, runtime, window, cx))
         };
         cx.observe(&ai_panel, |s, _, cx| {
-            if s.settings_page() == Some(preferences::Page::Ai) {
+            if s.settings_ui.is_open() && s.preferences_page == 3 {
                 cx.notify();
             }
         })
         .detach();
-        cx.subscribe_in(
-            &ai_panel,
-            window,
-            |s, _, section: &ai_settings::Section, w, cx| {
-                if s.settings_page() == Some(preferences::Page::Ai) {
-                    s.ai_preferences(*section, w, cx);
-                }
-            },
-        )
-        .detach();
         cx.subscribe(&ai_panel, |s, _, changed: &ai_settings::Changed, cx| {
-            s.settings_snapshot.ai = changed.0.clone();
-            s.offer_ai_models(cx);
-            cx.notify();
+            s.apply_ai_settings(&changed.0, cx);
         })
         .detach();
         cx.subscribe_in(
@@ -1827,6 +1840,14 @@ impl Workspace {
             window,
             |s, _, edit: &ai_settings::EditRules, w, cx| {
                 s.edit_agent_rules(&edit.0, w, cx);
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            &ai_panel,
+            window,
+            |s, _, section: &ai_settings::Section, w, cx| {
+                s.ai_preferences(*section, w, cx);
             },
         )
         .detach();
@@ -1955,6 +1976,10 @@ impl Workspace {
             history_entries: Vec::new(),
             favorite_entries: Vec::new(),
             snippet_entries: Vec::new(),
+            saved_queries: Vec::new(),
+            requested_saved_queries: None,
+            saved_queries_load_revision: Arc::new(AtomicU64::new(0)),
+            saved_query_dialog: None,
             requested_history: None,
             history_load_revision: Arc::new(AtomicU64::new(0)),
             links: Default::default(),
@@ -1993,10 +2018,11 @@ impl Workspace {
             structure_tab: 0,
             structure_ddl_editor: None,
             palette_open: false,
-            settings_panel: None,
             studio: None,
             tools: BTreeMap::new(),
             agents: Vec::new(),
+            agent_sidebar,
+            agent_sidebar_width: None,
             agent_return_focus: None,
             model_drafts: Default::default(),
             param_prompt: None,
@@ -2012,6 +2038,8 @@ impl Workspace {
             ssh_form: connections::SshForm::new(None, window, cx),
             tunnel_form: connections::TunnelForm::new(None, window, cx),
             form_uri_mode: false,
+            preferences_page: 0,
+            settings_ui: preferences::SettingsUiState::new(cx),
             preferences_notice: String::new(),
             overlay_feedback: None,
             invalid_field: None,
@@ -2038,7 +2066,7 @@ impl Workspace {
             editor_font_size: settings.editor_font_size.clamp(10, 18),
             grid_row_height: match settings.grid_row_height {
                 28 | 36 | 44 => settings.grid_row_height,
-                _ => 32,
+                _ => DEFAULT_GRID_ROW_HEIGHT,
             },
             editor_font_family,
             perf_scroll_config,

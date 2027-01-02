@@ -7,14 +7,16 @@ use crate::i18n::{tf, tr};
 
 pub(super) const MAX_FIND_BYTES: usize = 8192;
 
-/// A mark behind text, light enough to read the text through it.
-fn marked(color: Rgba) -> Hsla {
-    Hsla::from(color).opacity(0.28)
+/// Common search grammar and compilation limits for the editor and Agent transcripts.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct FindOptions {
+    pub(super) regex: bool,
+    pub(super) case_sensitive: bool,
+    pub(super) whole_word: bool,
 }
 
-impl Workspace {
-    pub(super) fn find_pattern(&self, cx: &Context<Self>) -> anyhow::Result<Regex> {
-        let query = self.fields.find.read(cx).value().to_string();
+impl FindOptions {
+    pub(super) fn pattern(self, query: &str) -> anyhow::Result<Regex> {
         if query.is_empty() {
             anyhow::bail!(tr("请输入查找内容"));
         }
@@ -25,12 +27,12 @@ impl Workspace {
                 "Search text cannot exceed 8192 bytes"
             )
         );
-        let pattern = if self.find_regex {
-            query
+        let pattern = if self.regex {
+            query.to_owned()
         } else {
-            regex::escape(&query)
+            regex::escape(query)
         };
-        let pattern = if self.find_whole_word {
+        let pattern = if self.whole_word {
             format!(r"\b(?:{pattern})\b")
         } else {
             pattern
@@ -38,9 +40,26 @@ impl Workspace {
         RegexBuilder::new(&pattern)
             .size_limit(10 << 20)
             .dfa_size_limit(2 << 20)
-            .case_insensitive(!self.find_case_sensitive)
+            .case_insensitive(!self.case_sensitive)
             .build()
             .map_err(Into::into)
+    }
+}
+
+/// A mark behind text, light enough to read the text through it.
+fn marked(color: Rgba) -> Hsla {
+    Hsla::from(color).opacity(0.28)
+}
+
+impl Workspace {
+    pub(super) fn find_pattern(&self, cx: &Context<Self>) -> anyhow::Result<Regex> {
+        let query = self.fields.find.read(cx).value().to_string();
+        FindOptions {
+            regex: self.find_regex,
+            case_sensitive: self.find_case_sensitive,
+            whole_word: self.find_whole_word,
+        }
+        .pattern(&query)
     }
 
     /// Selects the next match. From the find field the focus stays there, so that Enter can be
@@ -52,6 +71,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.awaits_review(cx) {
+            return;
+        }
         let Some(input) = self.active_find_editor().cloned() else {
             return;
         };
@@ -148,6 +170,9 @@ impl Workspace {
     }
 
     pub(super) fn replace_current(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.awaits_review(cx) {
+            return;
+        }
         let Some(input) = self.active_find_editor().cloned() else {
             return;
         };
@@ -187,6 +212,9 @@ impl Workspace {
     }
 
     pub(super) fn replace_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.awaits_review(cx) {
+            return;
+        }
         let Some(input) = self.active_find_editor().cloned() else {
             return;
         };
@@ -217,6 +245,7 @@ impl Workspace {
             editor.replace_all(updated, window, cx);
             window.focus(&focus, cx);
         });
+        self.draft_changed(input.entity_id(), cx);
         *self.notice.lock() = tf!("已替换 {count} 处匹配", "Matches replaced: {count}");
         cx.notify();
     }
@@ -245,6 +274,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.awaits_review(cx) {
+            return;
+        }
         let Some(input) = self.input.clone() else {
             return;
         };
@@ -301,6 +333,7 @@ impl Workspace {
                         }
                         window.focus(&focus, cx);
                     });
+                    self.draft_changed(input.entity_id(), cx);
                 }
                 *self.notice.lock() = msg.into();
             }

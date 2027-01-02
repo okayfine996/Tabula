@@ -6,11 +6,10 @@ use std::{collections::BTreeMap, time::Duration};
 
 use dbtools::{
     agent::{
-        Access, Attachment, Brain, Conversation, End, Kept, Limits, News, Question, Setting, Step,
-        StepState,
+        Access, Attachment, Brain, Conversation, End, Kept, Limits, MAX_RETRIES, News, Question,
+        Reference, Setting, Step, StepKind, StepState, TurnControl,
         permission::{Dial, Level, Operation, Verdict},
         run,
-        skill::{self, Skill},
     },
     assistant::service,
     charts::Spec,
@@ -23,48 +22,67 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc::channel, oneshot};
 use tokio_util::sync::{CancellationToken, DropGuard};
 
+mod activity;
 mod chart;
 mod commands;
 mod external;
-mod files;
+mod follow;
 mod guard;
 mod host;
-mod mention;
+mod inquiry;
 mod picker;
 mod plugin;
 mod progress;
 mod queue;
 mod saved;
+mod thought;
 mod thread;
+mod title;
+mod transcript;
+mod usage;
 mod view;
-mod words;
+pub(super) mod words;
+mod work_bar;
 mod write;
 
+use activity::Background;
+use follow::Follow;
 use guard::Guard;
 pub(super) use guard::{Asking, is_agent_asking};
 use progress::Progress;
 use queue::{Draft, Queue};
 pub(crate) use thread::bind_agent_keys;
 
-use super::{ai_parts::reader, ai_settings::Section, *};
+use super::{
+    ai_input::{Attach, Composer, Mention, files, mention, skills},
+    ai_parts::reader,
+    ai_settings::Section,
+    *,
+};
 use crate::{
     ai::{
-        EVENT_BUFFER,
+        EVENT_BUFFER, Effort, GenerationMode,
         external::{Adapter, Kind, Selection},
+        journal::Usage,
     },
     config::{
-        ai::{self, AiSettings, Consent, ExternalAgent, ProfileId, Rule, Target},
-        dirs::skills_dir,
+        ai::{
+            self, AiSettings, Consent, DefaultMode, ExternalAgent, ProfileId, Rule, Target,
+            ToolPermissions, ToolPolicy,
+            agent_profiles::{self, AgentProfile},
+            instructions::Guidance,
+        },
         environment::Environment,
     },
     engine::DataModel,
-    i18n::{tf, tr},
+    i18n::{by_locale, tf, tr},
     state::SavedTitle,
     studio as dbtools,
     studio::agent::plugin::Shelf,
 };
 
 pub(super) const AGENT_PANEL: &str = "tabula_agent";
+pub(super) const TITLE_LIMIT: usize = 80;
 const REDRAW: Duration = Duration::from_millis(50);
 const TITLE_CHARS: usize = 24;
 
@@ -74,15 +92,31 @@ pub(super) enum Ask {
     OpenSettings(Section),
     New(Option<Kind>),
     Switch(EntityId),
+    Archive(EntityId),
     Focused,
+    HistoryChanged,
+    Sidebar(bool),
+    SidebarWidth(Option<Rems>),
     Restore(SavedTitle),
+    Branch(Branch),
+    OpenTranscript,
     Zoom,
     /// Install or turn on an agent of another vendor.
     SetUp(Kind),
     OpenSql(String),
+    InsertSql(String),
+    ReviewSql(String),
     OpenChart(ChartQuery),
     /// The user agreed to send content, which is part of the settings.
     Saved(AiSettings),
+}
+
+/// Where to start a new, independent thread without copying tool decisions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Branch {
+    Latest,
+    Message(u64),
+    Summary,
 }
 
 /// A chart to go on with in the chart tool, which reads the rows again.
@@ -125,6 +159,8 @@ enum Entry {
     Text {
         id: u64,
         text: String,
+        /// Local display metadata. Never enters a save, a quote or the model context.
+        stats: Option<SharedString>,
     },
     Step {
         step: Step,
@@ -132,6 +168,13 @@ enum Entry {
         opened: Option<Entity<EditorState>>,
         /// The chart shows its numbers as a table.
         shows_data: bool,
+    },
+    Thought(thought::Thought),
+    /// An explicit boundary for the model history. Earlier messages are still browsable.
+    Summary {
+        id: u64,
+        text: SharedString,
+        expanded: bool,
     },
     /// A message of the app. The model has no part in it.
     Notice {
@@ -141,10 +184,29 @@ enum Entry {
 }
 
 impl Entry {
+    fn message_id(&self) -> Option<u64> {
+        match self {
+            Self::Question(prompt) => Some(prompt.id),
+            Self::Text { id, .. } => Some(*id),
+            Self::Step { .. } | Self::Notice { .. } | Self::Summary { .. } | Self::Thought(_) => {
+                None
+            }
+        }
+    }
+
     fn reply(text: String) -> Self {
         Self::Text {
             id: next_message_id(),
             text,
+            stats: None,
+        }
+    }
+
+    fn summary(text: String) -> Self {
+        Self::Summary {
+            id: next_message_id(),
+            text: text.into(),
+            expanded: false,
         }
     }
 
@@ -161,7 +223,8 @@ impl Entry {
             Self::Question(prompt) => &prompt.shown,
             Self::Text { text, .. } => text,
             Self::Step { step, .. } => &step.title,
-            Self::Notice { text, .. } => text,
+            Self::Notice { text, .. } | Self::Summary { text, .. } => text,
+            Self::Thought(_) => "",
         }
     }
 }
@@ -188,6 +251,10 @@ enum Waiting {
         affected: u64,
         answer: oneshot::Sender<bool>,
     },
+    Inquiry {
+        card: inquiry::Card,
+        answer: oneshot::Sender<Option<String>>,
+    },
     Plugin {
         card: plugin::Card,
         /// Who gets the result.
@@ -201,18 +268,24 @@ enum Waiting {
 }
 
 impl Waiting {
-    /// What the user would allow. A preview allows nothing.
+    /// What the user would allow. An answer and a preview allow nothing.
     fn operation(&self) -> Option<Operation> {
         match self {
             Self::Confirm { operation, .. } => Some(*operation),
             Self::Write { .. } | Self::Settle { .. } => Some(Operation::Write),
             Self::Plugin { .. } => Some(Operation::Plugin),
-            Self::Preview { .. } => None,
+            Self::Inquiry { .. } | Self::Preview { .. } => None,
         }
     }
 }
 
 struct Work {
+    control: TurnControl,
+    native: bool,
+    title_target: Option<Target>,
+    generating: bool,
+    /// The service was busy, and the same request is sent again after a pause.
+    retrying: bool,
     stop: CancellationToken,
     /// Closing the tab drops this and ends the work.
     _guard: DropGuard,
@@ -238,9 +311,12 @@ enum Phase {
     Idle,
     /// The user has not agreed to send content of this connection to this service.
     Consent(Consent),
+    Title(Box<title::Preview>),
     Saving,
     /// The user has not agreed to keep a copy of the conversation.
-    Keep,
+    Keep {
+        archive: bool,
+    },
     /// The user has not confirmed that a saved copy goes.
     Forget(SavedTitle),
     Working(Box<Work>),
@@ -278,13 +354,19 @@ pub(super) struct Agent {
     known: bool,
     conversation: Conversation,
     level: Dial,
+    /// Snapshot chosen for this native thread. Modified profiles require explicit re-selection.
+    profile: Option<AgentProfile>,
     models: AiSettings,
     /// The tools of the open plugins.
     plugins: Shelf,
     /// What the user has chosen for this conversation.
     chosen: Option<Recipient>,
     history_source: Option<HistorySource>,
+    /// Legacy local saves have no server identity until the user saves again.
+    history_bound: bool,
     vendor: external::Controls,
+    /// For native models that have reasoning enabled in their saved profile.
+    native_effort: Option<Effort>,
     /// The agent that gets the questions as soon as it is set up.
     wanted: Option<Kind>,
     runtime: Arc<AppRuntime>,
@@ -292,23 +374,32 @@ pub(super) struct Agent {
     mentions: mention::Mentions,
     files: files::Files,
     entries: Vec<Entry>,
+    /// The steps with a draft that the user has neither opened nor dismissed.
+    drafts: Vec<usize>,
+    /// The list of drafts and writes is open.
+    shows_work: bool,
+    /// The last answer was cut short, and nothing in the database is unclear.
+    resumable: bool,
+    following: Follow,
     scroller: Entity<MessageScrollerState>,
     phase: Phase,
     queue: Queue,
     picker: picker::Picker,
     thread: thread::Controls,
     slash: commands::Slash,
-    /// The saved conversations about the same database.
-    saved: Vec<SavedTitle>,
     /// The saved copy of this conversation.
     kept: Option<i64>,
     /// Whether that copy lacks something.
     unsaved: bool,
     problem: Option<String>,
     /// The tokens that the service has counted, in and out.
-    usage: (u64, u64),
+    usage: Usage,
+    /// Measured by the same code as the outbound size check. Never inferred from tokens.
+    last_request_chars: Option<usize>,
     focus: FocusHandle,
     guard: Guard,
+    background: Background,
+    title_job: Option<title::Job>,
 }
 
 /// What a question goes to, after the check.
@@ -381,16 +472,53 @@ fn joined(first: InputContent, second: &InputContent) -> InputContent {
     whole
 }
 
-/// The skills that are on and still have the text that the user has agreed to.
-async fn skills(chosen: BTreeMap<String, String>) -> anyhow::Result<Vec<Skill>> {
-    if chosen.is_empty() {
-        return Ok(Vec::new());
+impl Composer for Agent {
+    fn field(&self) -> &Entity<TextareaState> {
+        &self.input
     }
-    let read = tokio::task::spawn_blocking(move || {
-        let folder = skills_dir().context(tr("找不到用户主目录"))?;
-        Ok(skill::enabled(&folder, &chosen))
-    });
-    read.await?
+    fn runtime(&self) -> &Arc<AppRuntime> {
+        &self.runtime
+    }
+    fn problem(&mut self) -> &mut Option<String> {
+        &mut self.problem
+    }
+    fn target_config(&self) -> &ConnectionConfig {
+        self.access.config()
+    }
+    fn owner(&self) -> &WeakEntity<Workspace> {
+        &self.owner
+    }
+    fn models(&self) -> &AiSettings {
+        &self.models
+    }
+    fn mentions(&self) -> &mention::Mentions {
+        &self.mentions
+    }
+    fn mentions_mut(&mut self) -> &mut mention::Mentions {
+        &mut self.mentions
+    }
+    fn files(&self) -> &files::Files {
+        &self.files
+    }
+    fn files_mut(&mut self) -> &mut files::Files {
+        &mut self.files
+    }
+    fn accepts_material(&self) -> bool {
+        true
+    }
+    fn saved_id(&self) -> Option<i64> {
+        self.kept
+    }
+    fn offers_editor_sql(&self) -> bool {
+        true
+    }
+    fn offers_evidence(&self) -> bool {
+        self.external().is_none()
+    }
+    fn offers_schema(&self) -> bool {
+        self.level.get() != Level::Minimal
+            && Operation::Structure.policy(self.tool_permissions()) != ToolPolicy::Deny
+    }
 }
 
 impl EventEmitter<Ask> for Agent {}
@@ -409,7 +537,10 @@ impl Agent {
             TextareaState::new(w, cx)
                 // A plain multiline editor consumes Tab for indentation. This prose layout
                 // lets the root handle Tab and Shift-Tab, including during a guarded approval.
-                .auto_grow(2, 32)
+                .auto_grow(
+                    usize::from(models.preferences.message_editor_min_lines.get()),
+                    32,
+                )
                 .placeholder(tr("发消息…  @ 引用上下文  / 命令"))
                 .submit_on_enter(!models.use_modifier_to_send())
         });
@@ -417,7 +548,7 @@ impl Agent {
             InputEvent::PressEnter {
                 shift: false,
                 secondary,
-            } if *secondary || !s.models.use_modifier_to_send() => s.submit(w, cx),
+            } if *secondary || !s.models.use_modifier_to_send() => s.submit(*secondary, w, cx),
             InputEvent::Focus => {
                 cx.emit(Ask::Focused);
                 cx.notify();
@@ -427,47 +558,60 @@ impl Agent {
         })
         .detach();
         // The list of `@` also follows the cursor.
-        cx.observe_in(&input, w, |s, _, w, cx| {
-            s.look_for_mention(w, cx);
+        cx.observe(&input, |s, _, cx| {
+            s.look_for_mention(cx);
             s.look_for_command(cx);
         })
         .detach();
         cx.observe(owner, |s, workspace, cx| s.follow(&workspace, cx))
             .detach();
-        let level = Dial::new(access.usual_level());
+        let level = Dial::new(match models.default_mode {
+            DefaultMode::Connection => access.usual_level(),
+            DefaultMode::Schema => Level::Schema,
+            DefaultMode::Minimal => Level::Minimal,
+        });
         let mut agent = Self {
             owner: owner.downgrade(),
             access,
             known: true,
             conversation,
             level,
+            profile: None,
             models,
             plugins: Shelf::default(),
             chosen: None,
             history_source: None,
+            history_bound: true,
             vendor: external::Controls::default(),
+            native_effort: None,
             wanted: None,
             runtime,
             input,
             mentions: mention::Mentions::default(),
             files: files::Files::default(),
             entries: Vec::new(),
+            drafts: Vec::new(),
+            shows_work: false,
+            resumable: false,
+            following: Follow::Off,
             scroller: cx.new(|cx| MessageScrollerState::new(0, cx)),
             phase: Phase::Idle,
             queue: Queue::default(),
             picker: picker::Picker::new(w, cx),
             thread: thread::Controls::new(w, cx),
             slash: commands::Slash::default(),
-            saved: Vec::new(),
             kept: None,
             unsaved: true,
             problem: None,
-            usage: (0, 0),
+            usage: Usage::default(),
+            last_request_chars: None,
             focus: cx.focus_handle(),
             guard: Guard::default(),
+            background: Background::default(),
+            title_job: None,
         };
+        agent.observe_activity(w, cx);
         agent.guard_decisions(w, cx);
-        agent.list_saved(w, cx);
         agent
     }
 
@@ -503,7 +647,7 @@ impl Agent {
         let workspace = workspace.read(cx);
         self.learn_names(workspace);
         if self.wanted.is_some()
-            && (workspace.settings_panel.is_none()
+            && (!workspace.settings_ui.is_open()
                 || workspace.agent_return_focus.as_ref() != Some(&self.input.focus_handle(cx)))
         {
             self.wanted = None;
@@ -531,15 +675,57 @@ impl Agent {
             self.level.set_guarded(guarded);
             let now = self.access.usual_level();
             if now < usual || self.access.blocked(self.level.get()).is_some() {
-                self.set_level(now);
+                self.set_level(now.min(self.level.get()));
             }
         }
         if self.models != workspace.settings_snapshot.ai {
             let next = workspace.settings_snapshot.ai.clone();
-            if self.models.use_modifier_to_send() != next.use_modifier_to_send() {
+            let sidebar_open = workspace.agent_sidebar;
+            let options = next.preferences;
+            let previous = self.models.preferences;
+            if self.models.use_modifier_to_send() != next.use_modifier_to_send()
+                || previous.message_editor_min_lines != options.message_editor_min_lines
+            {
                 self.input.update(cx, |input, cx| {
                     input.set_submit_on_enter(!next.use_modifier_to_send(), cx);
+                    input.set_auto_grow(
+                        usize::from(options.message_editor_min_lines.get()),
+                        32,
+                        cx,
+                    );
                 });
+            }
+            if previous.show_turn_stats != options.show_turn_stats {
+                if let Phase::Working(work) = &mut self.phase {
+                    work.progress.show_stats(options.show_turn_stats, cx);
+                }
+                self.scroller.update(cx, |list, cx| {
+                    list.remeasure_items(0..list.item_count(), cx)
+                });
+            }
+            if previous.open_thread_list != options.open_thread_list {
+                self.show_sidebar(sidebar_open, cx);
+            }
+            let disabling = previous.enabled && !options.enabled;
+            if disabling
+                || previous.tool_permissions != options.tool_permissions
+                || (self.profile_current(&self.models) && !self.profile_current(&next))
+                || previous.max_result_rows != options.max_result_rows
+                || self.guidance(&self.models) != self.guidance(&next)
+            {
+                self.cancel_generation();
+                self.dismiss_completions(cx);
+                if matches!(self.phase, Phase::Consent(_)) {
+                    self.phase = Phase::Idle;
+                }
+            }
+            if disabling {
+                self.following = Follow::Off;
+                self.title_job = None;
+                self.vendor = external::Controls::default();
+                if matches!(self.phase, Phase::Title(_)) {
+                    self.phase = Phase::Idle;
+                }
             }
             if self
                 .external()
@@ -547,16 +733,24 @@ impl Agent {
             {
                 self.vendor = external::Controls::default();
             }
+            if let Some(Recipient::Profile(id)) = self.receiver()
+                && self.models.get(&id) != next.get(&id)
+            {
+                self.native_effort = None;
+            }
             self.models = next;
             changed = true;
             self.drop_choice(cx);
             let is_ready = |kind: &mut Kind| self.models.external().contains_key(kind);
             if let Some(kind) = self.wanted.take_if(is_ready) {
                 self.vendor = external::Controls::default();
+                self.profile = None;
                 self.chosen = Some(Recipient::External(kind));
             }
         }
         if changed {
+            self.check_title_target();
+            self.sync_steering();
             cx.notify();
         }
     }
@@ -564,7 +758,20 @@ impl Agent {
     /// Counts from the next step on. What waits for a confirmation and is beyond the new level
     /// does not run.
     fn set_level(&mut self, level: Level) {
+        if (self.level.get() == Level::Minimal) != (level == Level::Minimal) {
+            // The user agreed to a different kind of sharing. No queued or running request
+            // can cross this boundary automatically.
+            self.cancel_generation();
+            self.title_job = None;
+            if matches!(self.phase, Phase::Consent(_) | Phase::Title(_)) {
+                self.phase = Phase::Idle;
+            }
+            self.mentions.close();
+        }
         self.level.set(level);
+        if level == Level::Minimal {
+            self.following = Follow::Off;
+        }
         if let Phase::Working(work) = &mut self.phase
             && let Some(operation) = work.waiting.as_ref().and_then(Waiting::operation)
             && operation.level() > level
@@ -572,6 +779,7 @@ impl Agent {
             // The sender goes with it, which counts as a refusal.
             work.waiting = None;
         }
+        self.sync_steering();
     }
 
     pub(super) fn is_working(&self) -> bool {
@@ -636,13 +844,74 @@ impl Agent {
         }
     }
 
+    /// External agents own their own instructions. Chat-only threads do not identify the database.
+    fn guidance(&self, models: &AiSettings) -> Guidance {
+        if self.external().is_some() {
+            return Guidance::default();
+        }
+        let database = (self.level.get() != Level::Minimal).then_some(self.access.config());
+        models.agent_guidance(database)
+    }
+
     fn setup(&mut self, kind: Kind, cx: &mut Context<Self>) {
         self.wanted = Some(kind);
         cx.emit(Ask::SetUp(kind));
     }
 
+    /// A saved reasoning level is an explicit declaration that this profile supports it.
+    fn configured_effort(&self) -> Option<Effort> {
+        let Recipient::Profile(id) = self.receiver()? else {
+            return None;
+        };
+        match self.models.get(&id)?.parameters.generation {
+            GenerationMode::ReasoningEffort(effort) => Some(effort),
+            GenerationMode::Default | GenerationMode::Temperature(_) => None,
+        }
+    }
+
+    fn effort_label(&self) -> Option<&str> {
+        if self.external().is_some() {
+            self.vendor.effort()
+        } else {
+            self.configured_effort()
+                .map(|default| self.native_effort.unwrap_or(default).name())
+        }
+    }
+
+    fn set_native_effort(&mut self, level: Option<Effort>, cx: &mut Context<Self>) {
+        if self.configured_effort().is_some() {
+            self.native_effort = level;
+            self.check_title_target();
+            self.sync_steering();
+            cx.notify();
+        }
+    }
+
     /// Checks what gets the question. The error is for the user.
+    fn profile_current(&self, settings: &AiSettings) -> bool {
+        self.profile.as_ref().is_none_or(|selected| {
+            settings.agent_profiles.get(&selected.id) == Some(selected)
+                && selected
+                    .model
+                    .as_ref()
+                    .is_none_or(|id| settings.get(id).is_some())
+        })
+    }
+
+    fn tool_permissions(&self) -> ToolPermissions {
+        let global = self.models.preferences.tool_permissions;
+        self.profile
+            .as_ref()
+            .map_or(global, |profile| profile.tools.restrict(global))
+    }
+
     fn target(&self, has_pictures: bool) -> Result<Goal, String> {
+        if !self.models.preferences.enabled {
+            return Err(tr("AI 功能已关闭，可在 Agent 设置中重新启用。").to_owned());
+        }
+        if !self.profile_current(&self.models) {
+            return Err(agent_profiles::missing().to_owned());
+        }
         let profile = match self.receiver() {
             None => return Err(tr("请先在设置中添加模型配置").to_owned()),
             Some(Recipient::External(kind)) => {
@@ -662,7 +931,12 @@ impl Agent {
             Some(Recipient::Profile(id)) => self.models.get(&id),
         };
         let profile = profile.ok_or_else(|| tr("请先在设置中添加模型配置").to_owned())?;
-        let target = profile.target().map_err(|error| error_text(&error))?;
+        let mut target = profile.target().map_err(|error| error_text(&error))?;
+        if let (GenerationMode::ReasoningEffort(_), Some(effort)) =
+            (target.parameters.generation, self.native_effort)
+        {
+            target.parameters.generation = GenerationMode::ReasoningEffort(effort);
+        }
         if has_pictures && !profile.pictures {
             return Err(tf!(
                 "模型配置“{}”没有开启图片。如果模型支持，请在设置中开启，或移除图片",
@@ -692,8 +966,9 @@ impl Agent {
     }
 
     /// Sends the question in the input, after the agreement of the user.
-    fn submit(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        self.submit_to(None, w, cx);
+    fn submit(&mut self, secondary: bool, w: &mut Window, cx: &mut Context<Self>) {
+        let follow = secondary && !self.models.use_modifier_to_send();
+        self.submit_to(None, follow, w, cx);
     }
 
     fn changes_service(&self, consent: &Consent) -> bool {
@@ -701,13 +976,22 @@ impl Agent {
             || {
                 self.entries
                     .iter()
-                    .any(|entry| matches!(entry, Entry::Question(_)))
+                    .any(|entry| !matches!(entry, Entry::Notice { .. }))
             },
             |source| source.service != consent.service,
         )
     }
 
-    fn submit_to(&mut self, confirmed: Option<&Consent>, w: &mut Window, cx: &mut Context<Self>) {
+    fn submit_to(
+        &mut self,
+        confirmed: Option<&Consent>,
+        follow: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.models.preferences.enabled {
+            return;
+        }
         if self.is_working() {
             self.enqueue(w, cx);
             return;
@@ -727,7 +1011,7 @@ impl Agent {
             self.fail(tr("此对话的连接已删除").to_owned(), cx);
             return;
         }
-        if self.files.is_reading() {
+        if self.reading_material() {
             self.fail(tr("附件还没有读取完").to_owned(), cx);
             return;
         }
@@ -738,6 +1022,9 @@ impl Agent {
                 return;
             }
         };
+        if follow && self.can_follow() {
+            self.following = Follow::Waiting;
+        }
         let consent = self.consent_for(&target);
         if !self.models.allows(&consent)
             || (self.changes_service(&consent) && confirmed != Some(&consent))
@@ -751,11 +1038,10 @@ impl Agent {
     }
 
     fn consent_for(&self, target: &Goal) -> Consent {
-        let config = self.access.config();
-        Consent {
-            connection: config.id.clone(),
-            service: target.key(),
-            agent: Some(config.environment.trim().to_owned()),
+        if self.level.get() == Level::Minimal {
+            Consent::chat(self.access.config(), target.key())
+        } else {
+            Consent::agent(self.access.config(), target.key())
         }
     }
 
@@ -768,7 +1054,7 @@ impl Agent {
         // already have permission to receive this connection's schema.
         if self.models.allows(&consent) {
             self.phase = Phase::Idle;
-            self.submit_to(Some(&consent), w, cx);
+            self.submit_to(Some(&consent), false, w, cx);
             return;
         }
         self.phase = Phase::Saving;
@@ -778,10 +1064,19 @@ impl Agent {
             let saved = runtime.run_blocking(move || ai::allow(&accepted)).await;
             let _ = this.update_in(cx, |s, w, cx| match saved {
                 Ok(saved) => {
-                    s.models = saved.clone();
-                    cx.emit(Ask::Saved(saved));
                     s.phase = Phase::Idle;
-                    s.submit_to(Some(&consent), w, cx);
+                    if saved.older_than(&s.models) {
+                        cx.notify();
+                        return;
+                    }
+                    let unchanged = s.models.only_granted(&saved, &consent);
+                    cx.emit(Ask::Saved(saved.clone()));
+                    if unchanged {
+                        s.models = saved;
+                        s.submit_to(Some(&consent), false, w, cx);
+                    } else {
+                        cx.notify();
+                    }
                 }
                 Err(error) => s.fail(error_text(&error), cx),
             });
@@ -793,7 +1088,7 @@ impl Agent {
     fn refuse(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if matches!(
             self.phase,
-            Phase::Consent(_) | Phase::Keep | Phase::Forget(_)
+            Phase::Consent(_) | Phase::Keep { .. } | Phase::Forget(_) | Phase::Title(_)
         ) {
             self.phase = Phase::Idle;
             self.input.update(cx, |input, cx| input.focus(w, cx));
@@ -802,6 +1097,7 @@ impl Agent {
     }
 
     fn begin(&mut self, draft: Draft, target: Goal, w: &mut Window, cx: &mut Context<Self>) {
+        self.title_job = None;
         self.wanted = None;
         self.chosen = self.receiver();
         let previous_source = self.history_source.take();
@@ -810,17 +1106,25 @@ impl Agent {
             service: target.key(),
         });
         self.thread.expanded = false;
+        self.resumable = false;
         let stop = CancellationToken::new();
         let original = draft.typed.clone();
         let text = original.text().trim().to_owned();
         let references = self.mentions.references(&draft.typed);
         let files = draft.files.iter().map(|added| added.file.clone());
         let files = files.collect::<Vec<_>>();
+        let control = TurnControl::from(stop.clone());
+        let native = matches!(target, Goal::Service(..));
         self.phase = Phase::Working(Box::new(Work {
+            control: control.clone(),
+            native,
+            title_target: self.auto_title_target(&target),
+            generating: false,
+            retrying: false,
             stop: stop.clone(),
             _guard: stop.clone().drop_guard(),
             status: tr("正在准备").into(),
-            progress: Progress::new(cx),
+            progress: Progress::new(self.models.preferences.show_turn_stats, cx),
             service: target.label(),
             waiting: None,
             fresh: true,
@@ -830,12 +1134,14 @@ impl Agent {
             answered: false,
             asked: false,
         }));
+        self.sync_steering();
         let names = files.iter().map(Attachment::name).collect::<Vec<_>>();
         let shown = if names.is_empty() {
             text.clone()
         } else {
             tf!("{text}\n附件：{}", "{text}\nAttached: {}", names.join(", "))
         };
+        self.following.next_turn();
         self.push(
             Entry::Question(SentPrompt::new(shown.into(), Some(original))),
             cx,
@@ -846,10 +1152,24 @@ impl Agent {
             list.scroll_to_end(cx);
         });
         let conversation = self.conversation.clone();
-        let (access, level) = (self.access.clone(), self.level.clone());
+        let (access, level) = (
+            self.access.clone(),
+            self.level.with_tools(self.tool_permissions()),
+        );
         let rules = self.models.agent_rules(&self.access.config().id);
-        let preview = self.models.previews();
+        let preview = self.models.previews()
+            || (native
+                && references.iter().any(|item| {
+                    matches!(
+                        item,
+                        Reference::Thread { .. }
+                            | Reference::Skill { .. }
+                            | Reference::Evidence { .. }
+                    )
+                }));
         let pictures = target.sees_pictures();
+        let limits = Limits::from(self.models.preferences);
+        let guidance = self.guidance(&self.models);
         let chosen = self.models.skills().clone();
         let plugins = self.plugins.enabled(self.models.plugins());
         let (sender, mut news) = channel(EVENT_BUFFER);
@@ -867,19 +1187,20 @@ impl Agent {
                 access,
                 brain,
                 level,
+                guidance,
                 rules,
                 preview,
                 pictures,
                 skills,
                 plugins,
-                limits: Limits::default(),
+                limits,
             };
             let question = Question {
                 text,
                 references,
                 files,
             };
-            run(conversation, question, setting, sender, stop).await
+            run(conversation, question, setting, sender, control).await
         });
         cx.spawn_in(w, async move |this, cx| {
             while let Some(first) = news.recv().await {
@@ -916,6 +1237,26 @@ impl Agent {
         .detach();
     }
 
+    /// Goes on after an answer that was cut short. The draft in the input stays where it is.
+    fn resume(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.resumable || !matches!(self.phase, Phase::Idle) {
+            return;
+        }
+        match self.destination(false) {
+            Ok(destination) => {
+                let typed = by_locale("请从中断的地方继续。", "Go on from where you stopped.");
+                let draft = Draft {
+                    typed: InputContent::new(typed),
+                    files: Vec::new(),
+                };
+                self.problem = None;
+                self.begin(draft, destination.goal, w, cx);
+            }
+            Err(problem) => self.problem = Some(problem),
+        }
+        cx.notify();
+    }
+
     fn push(&mut self, entry: Entry, cx: &mut Context<Self>) {
         let index = self.entries.len();
         self.entries.push(entry);
@@ -935,10 +1276,13 @@ impl Agent {
         let Phase::Working(work) = &mut self.phase else {
             return;
         };
+        work.retrying = matches!(news, News::Retrying { .. });
         match news {
-            News::Asking(number) => {
+            News::Asking { number, chars } => {
+                self.last_request_chars = Some(chars);
                 work.fresh = true;
                 work.asked = true;
+                work.generating = true;
                 work.status = tf!(
                     "正在等待模型回复 · 第 {number} 次请求",
                     "Waiting for the model · request {number}"
@@ -961,25 +1305,38 @@ impl Agent {
                     _ => self.push(Entry::reply(piece), cx),
                 }
             }
+            News::Thought(piece) => {
+                work.status = by_locale("正在思考", "Thinking").into();
+                self.think(&piece, cx);
+            }
+            News::Retrying { number, wait } => {
+                let (seconds, retries) = (wait.as_secs(), MAX_RETRIES);
+                work.status = tf!(
+                    "AI 服务繁忙，{seconds} 秒后重试（{number}/{retries}）",
+                    "The AI service is busy. Retrying in {seconds} s ({number}/{retries})"
+                )
+                .into();
+            }
             News::Usage(usage) => {
-                self.usage.0 = self.usage.0.saturating_add(usage.input.unwrap_or_default());
-                self.usage.1 = self
-                    .usage
-                    .1
-                    .saturating_add(usage.output.unwrap_or_default());
+                work.progress.count(usage);
+                self.usage.add_report(usage);
             }
             News::Step(step) => {
                 // The first steps read what the user points at, before the model is asked.
+                work.generating = false;
                 work.answered |= work.asked;
                 work.status = match step.state {
                     // Only a step of a plugin has an input.
                     StepState::Running if step.input.is_some() => tr("正在等待插件"),
                     StepState::Running => tr("正在查看数据库"),
+                    StepState::Asking if step.kind == StepKind::Question => {
+                        by_locale("正在等待你回答", "Waiting for your answer")
+                    }
                     StepState::Asking => tr("正在等待你确认"),
                     _ => tr("正在准备"),
                 }
                 .into();
-                self.show_step(step, cx);
+                self.show_step(step, w, cx);
             }
             News::Compacted => {
                 let text = tr("对话较长，已压缩较早的内容，其中的结果、附件和引用的 SQL \
@@ -1007,6 +1364,16 @@ impl Agent {
                 let draft = write::Draft::new(proposal, w, cx);
                 self.guard.questions += 1;
                 work.waiting = Some(Waiting::Write { draft, answer });
+            }
+            News::AskUser { inquiry, answer } => {
+                let card = inquiry::Card::new(inquiry, w, cx);
+                // Do not take the keyboard away from a message that the user is writing.
+                let input = self.input.read(cx);
+                if input.value().is_empty() && self.input.focus_handle(cx).is_focused(w) {
+                    card.focus(w, cx);
+                }
+                self.guard.questions += 1;
+                work.waiting = Some(Waiting::Inquiry { card, answer });
             }
             News::Plugin { request, answer } => {
                 self.guard.questions += 1;
@@ -1038,7 +1405,10 @@ impl Agent {
                 self.push(Entry::notice(text), cx);
             }
             News::Unanswered => work.answered = false,
-            News::Thinking => work.status = tr("正在等待外部 Agent").into(),
+            News::Thinking => {
+                work.generating = true;
+                work.status = tr("正在等待外部 Agent").into();
+            }
             News::Preview { outbound, answer } => {
                 let text = reader(outbound.transcript(), "text", w, cx);
                 self.guard.questions += 1;
@@ -1047,23 +1417,34 @@ impl Agent {
         }
     }
 
-    fn show_step(&mut self, new: Step, cx: &mut Context<Self>) {
+    fn show_step(&mut self, new: Step, w: &mut Window, cx: &mut Context<Self>) {
         let known = self
             .entries
             .iter()
             .rposition(|entry| matches!(entry, Entry::Step { step, .. } if step.id == new.id));
+        let done = |state: &StepState| !matches!(state, StepState::Running | StepState::Asking);
+        let expand = self.models.preferences.expand_tool_results && done(&new.state);
+        if new.kind == StepKind::Draft && !self.drafts.contains(&new.id) {
+            self.drafts.push(new.id);
+        }
         let Some(index) = known else {
+            let index = self.entries.len();
+            let opened = expand.then(|| reader(new.result.clone(), "text", w, cx));
             self.push(
                 Entry::Step {
                     step: new,
-                    opened: None,
+                    opened,
                     shows_data: false,
                 },
                 cx,
             );
+            self.track_step(index, w, cx);
             return;
         };
-        if let Some(Entry::Step { step, .. }) = self.entries.get_mut(index) {
+        if let Some(Entry::Step { step, opened, .. }) = self.entries.get_mut(index) {
+            if (expand && !done(&step.state)) || (opened.is_some() && step.result != new.result) {
+                *opened = Some(reader(new.result.clone(), "text", w, cx));
+            }
             *step = new;
             self.remeasure(index, cx);
             self.update_search_row(index, cx);
@@ -1132,6 +1513,8 @@ impl Agent {
                 drop(answer.send(typed));
             }
             Waiting::Settle { answer, .. } => drop(answer.send(verdict != Verdict::Refuse)),
+            // An answer has a way of its own, so this skips the question.
+            Waiting::Inquiry { answer, .. } => drop(answer.send(None)),
             Waiting::Plugin { answer, .. } | Waiting::Preview { answer, .. } => {
                 let _ = answer.send(verdict != Verdict::Refuse);
             }
@@ -1140,21 +1523,40 @@ impl Agent {
         cx.notify();
     }
 
+    fn cancel_generation(&mut self) {
+        self.queue.pause();
+        if let Phase::Working(work) = &mut self.phase {
+            work.title_target = None;
+            work.stop.cancel();
+            work.waiting = None;
+            work.status = tr("正在停止").into();
+        }
+    }
+
     fn stop(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         match &mut self.phase {
-            Phase::Working(work) => {
-                self.queue.pause();
-                work.stop.cancel();
-                work.waiting = None;
-                work.status = tr("正在停止").into();
+            Phase::Working(_) => {
+                self.cancel_generation();
                 cx.notify();
             }
-            Phase::Consent(_) | Phase::Keep | Phase::Forget(_) => self.refuse(w, cx),
+            Phase::Consent(_) | Phase::Keep { .. } | Phase::Forget(_) | Phase::Title(_) => {
+                self.refuse(w, cx)
+            }
             Phase::Idle | Phase::Saving => {}
         }
     }
 
     fn finish(&mut self, end: End, w: &mut Window, cx: &mut Context<Self>) {
+        if let Phase::Working(work) = &self.phase
+            && let Some(Entry::Text { stats, .. }) = self.entries.last_mut()
+        {
+            *stats = Some(work.progress.summary());
+            self.remeasure(self.entries.len().saturating_sub(1), cx);
+        }
+        let title_target = match &mut self.phase {
+            Phase::Working(work) if end == End::Done => work.title_target.take(),
+            _ => None,
+        };
         let unanswered = match std::mem::replace(&mut self.phase, Phase::Idle) {
             Phase::Working(work) if !work.answered => Some(work),
             _ => None,
@@ -1162,7 +1564,14 @@ impl Agent {
         let rows = self.entries.len();
         self.scroller
             .update(cx, |list, cx| list.splice(rows..list.item_count(), 0, cx));
+        self.background.finished(&end);
+        let interrupted = end == End::Interrupted;
+        self.resumable = matches!(
+            end,
+            End::Incomplete(_) | End::Limit(_) | End::Failed(_) | End::Stopped { confirmed: true }
+        );
         let problem = match end {
+            End::Interrupted => Some(by_locale("已切换问题", "Switched prompts").to_owned()),
             End::Done => None,
             End::Incomplete(problem) => Some(problem),
             End::Limit(limit) => Some(tf!(
@@ -1176,7 +1585,9 @@ impl Agent {
             End::Failed(error) => Some(error),
         };
         if let Some(problem) = problem {
-            self.queue.pause();
+            if !interrupted {
+                self.queue.pause();
+            }
             let is_question = |entry: &Entry| matches!(entry, Entry::Question(_));
             // A question that nothing came of goes back to the input, with what it points at. It
             // comes before what the user has typed since.
@@ -1184,6 +1595,7 @@ impl Agent {
                 && let Some(asked) = self.entries.iter().rposition(is_question)
             {
                 let Draft { typed, files } = work.draft;
+                self.resumable = false;
                 self.history_source = work.previous_source;
                 let after = self.entries.split_off(asked).into_iter();
                 let notices = after.filter(|entry| matches!(entry, Entry::Notice { .. }));
@@ -1203,8 +1615,11 @@ impl Agent {
             } else {
                 self.push(Entry::notice(problem), cx);
             }
-        } else {
-            self.advance_queue(w, cx);
+        }
+        self.thread.unread = !w.is_window_active() || !self.focus.is_rendered(w);
+        self.advance_queue(w, cx);
+        if let Some(target) = title_target {
+            self.auto_title(target, cx);
         }
         cx.notify();
     }

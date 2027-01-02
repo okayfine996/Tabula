@@ -1,53 +1,47 @@
 //! What the tab of a conversation shows.
 //!
-//! The text of the model is shown as text: links do not open and images do not load, because both
-//! could carry data out.
+//! Model replies are rendered as Markdown with link navigation disabled and image loading blocked
+//! so neither can carry data out.
 use gpui_kit::{
-    base::{POPUP_PRIORITY, layer_priority},
-    component::{ThemeStyled as _, message_scroller::MessageScroller},
+    ClickEvent, ImageCacheError, ImageSource, Overflow, WhiteSpace,
+    component::{
+        ThemeStyled as _,
+        message_scroller::MessageScroller,
+        text::{TextView, TextViewStyle},
+    },
 };
 
 use super::{
     super::ai_parts::{caption_text, full_text, status, status_icon},
+    commands::Command,
     external::Discovery,
     picker::Menu,
     *,
 };
+use crate::ai::{is_sql_language, sql_suggestions};
 
-/// A part of a reply: prose, or the content of a code block.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Segment<'a> {
-    Prose(&'a str),
-    Code { start: usize, sql: &'a str },
-}
-
-/// Splits a reply at the lines with three backticks. A block that has not ended yet goes on to the
-/// end, so that its text does not jump when the last line arrives.
-fn segments(text: &str) -> Vec<Segment<'_>> {
-    let mut found = Vec::new();
-    let (mut start, mut at, mut code) = (0, 0, false);
-    for line in text.split_inclusive('\n') {
-        let next = at + line.len();
-        if line.trim_start().starts_with("```") {
-            found.push((code, start..at));
-            code = !code;
-            start = next;
-        }
-        at = next;
+/// TextView style tuned for the Agent panel: compact paragraph spacing, restrained heading scale
+/// matching Zed's `MarkdownFont::Agent`, horizontal scroll on wide tables/code blocks, and top
+/// padding reserved for code block actions once streaming completes.
+fn agent_markdown_style(arriving: bool) -> TextViewStyle {
+    let mut code_block = StyleRefinement::default();
+    code_block.overflow.x = Some(Overflow::Scroll);
+    code_block.text.white_space = Some(WhiteSpace::Nowrap);
+    if !arriving {
+        code_block.padding.top = Some(px(36.).into());
     }
-    found.push((code, start..text.len()));
-    found
-        .into_iter()
-        .filter_map(|(code, range)| {
-            let start = range.start;
-            let part = text.get(range)?.trim_matches('\n').trim_end();
-            (!part.trim().is_empty()).then_some(if code {
-                Segment::Code { start, sql: part }
-            } else {
-                Segment::Prose(part)
-            })
+    let mut table = StyleRefinement::default();
+    table.overflow.x = Some(Overflow::Scroll);
+    TextViewStyle::default()
+        .paragraph_gap(rems(0.5))
+        .heading_font_size(|level, base| match level {
+            1 => base * 1.25,
+            2 => base * 1.15,
+            3 => base * 1.05,
+            _ => base,
         })
-        .collect()
+        .code_block(code_block)
+        .table(table)
 }
 
 /// Text with one element for each line, so that a longer reply only lays out its last line again.
@@ -56,8 +50,33 @@ pub(super) fn lines(text: &str) -> Div {
     column().children(text.lines().map(line))
 }
 
-fn state_look(state: &StepState) -> (I, Rgba, &'static str) {
-    match state {
+pub(super) fn level_icon(level: Level) -> I {
+    match level {
+        Level::Minimal => I::MessageSquare,
+        Level::Schema => I::TableProperties,
+        Level::Read => I::Search,
+        Level::Write => I::Pencil,
+        Level::Bypass => I::ShieldOff,
+    }
+}
+
+pub(super) fn step_look(step: &Step) -> (I, Rgba, &'static str) {
+    if step.kind == StepKind::Question {
+        match step.state {
+            StepState::Asking => {
+                let state = by_locale("等待回答", "Waiting for an answer");
+                return (I::CircleQuestionMark, warning(), state);
+            }
+            StepState::Done => return (I::CircleCheck, good(), by_locale("已回答", "Answered")),
+            StepState::Refused => return (I::Ban, muted(), by_locale("已跳过", "Skipped")),
+            _ => {}
+        }
+    }
+    if step.kind == StepKind::Draft && step.state == StepState::Done {
+        let state = by_locale("待审阅", "To review");
+        return (I::SquareTerminal, muted(), state);
+    }
+    match step.state {
         StepState::Running => (I::LoaderCircle, muted(), tr("正在执行")),
         StepState::Asking => (I::CircleQuestionMark, warning(), tr("等待确认")),
         StepState::Done => (I::CircleCheck, good(), tr("完成")),
@@ -124,12 +143,22 @@ impl Agent {
                     .aria_label(title.clone())
                     .cursor_pointer()
                     .child(title)
-                    .on_click(cx.listener(|s, click: &ClickEvent, w, cx| {
-                        if click.click_count() == 2 {
-                            s.rename(w, cx);
-                        }
-                    })),
+                    .hover(|title| title.text_color(accent()))
+                    .on_click(cx.listener(|s, _, w, cx| s.rename(w, cx))),
             )
+            .when(self.title_job.is_some(), |bar| {
+                bar.child(
+                    icon_btn(
+                        "agent-stop-title",
+                        I::Square,
+                        by_locale("停止生成标题", "Stop generating title"),
+                    )
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        s.title_job = None;
+                        cx.notify();
+                    })),
+                )
+            })
             .when(!self.entries.is_empty(), |bar| {
                 let current = self.kept.is_some() && !self.unsaved;
                 let name = if current {
@@ -139,7 +168,11 @@ impl Agent {
                 };
                 bar.child(
                     icon_btn("agent-keep", if current { I::Check } else { I::Save }, name)
-                        .disabled(current || !matches!(self.phase, Phase::Idle))
+                        .disabled(
+                            current
+                                || self.title_job.is_some()
+                                || !matches!(self.phase, Phase::Idle),
+                        )
                         .on_click(cx.listener(|s, _, w, cx| s.keep(w, cx))),
                 )
             })
@@ -218,7 +251,7 @@ impl Agent {
         if !self.entries.is_empty() || self.receiver().is_some() || self.thread.welcome_closed {
             return None;
         }
-        let (intro, _) = words::start(self.model(), self.level.get());
+        let (intro, _) = self.introduction();
         Some(
             column()
                 .gap_2()
@@ -269,16 +302,136 @@ impl Agent {
         )
     }
 
+    fn suggestions(&self, cx: &Context<Self>) -> Stateful<Div> {
+        let spacer = column()
+            .id("agent-empty")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .justify_end()
+            .px_3()
+            .pb_2()
+            .gap_0p5();
+        if self.welcome(cx).is_some() {
+            return spacer;
+        }
+        let model = self.model();
+        let (intro, examples) = self.introduction();
+        let cmd_btn = |id: &'static str, icon: I, cmd: Command| {
+            tool(id, icon, cmd.label().1)
+                .w_full()
+                .justify_start()
+                .on_click(cx.listener(move |s, _, w, cx| s.perform_command(cmd, w, cx)))
+        };
+        let mut group = column()
+            .id("agent-suggestions")
+            .test_support()
+            .role(Role::Group)
+            .aria_label(intro)
+            .gap_0p5()
+            .child(
+                div()
+                    .mb_1()
+                    .child(caption_text("agent-suggestions-intro", intro)),
+            );
+        if self.has_editor_sql(cx) {
+            group = group
+                .child(cmd_btn(
+                    "agent-suggest-explain",
+                    I::Sparkles,
+                    Command::Explain,
+                ))
+                .child(cmd_btn("agent-suggest-optimize", I::Zap, Command::Optimize));
+        }
+        if self.offers_schema() && !matches!(model, DataModel::KeyValue | DataModel::Document) {
+            group = group.child(cmd_btn(
+                "agent-suggest-schema",
+                I::TableProperties,
+                Command::Schema,
+            ));
+        }
+        if self.offers_schema() {
+            group = group.child(cmd_btn(
+                "agent-suggest-table",
+                words::icon(model),
+                Command::Table,
+            ));
+        }
+        for (id, text) in examples {
+            let suffix = id.strip_prefix("agent-example-").unwrap_or(id);
+            let btn_id = SharedString::from(format!("agent-suggest-{suffix}"));
+            group = group.child(
+                tool(btn_id, I::MessageSquare, text)
+                    .w_full()
+                    .justify_start()
+                    .on_click(cx.listener(move |s, _, w, cx| s.insert_text(text, w, cx))),
+            );
+        }
+        spacer.child(group)
+    }
+
     fn row(&self, index: usize, cx: &Context<Self>) -> AnyElement {
         match self.entries.get(index) {
             None => div().children(self.progress(cx)).into_any_element(),
             Some(Entry::Question(prompt)) => self.sent_prompt(prompt, cx),
-            Some(Entry::Text { id, text }) => self.answer(index, *id, text, cx),
+            Some(Entry::Text { id, text, stats }) => {
+                let stats = stats
+                    .as_ref()
+                    .filter(|_| self.models.preferences.show_turn_stats);
+                self.answer(index, *id, text, stats, cx)
+            }
             Some(Entry::Step {
                 step,
                 opened,
                 shows_data,
-            }) => self.step(step, opened.as_ref(), *shows_data, cx),
+            }) if step.kind != StepKind::Draft => self.step(step, opened.as_ref(), *shows_data, cx),
+            Some(Entry::Step { step, .. }) => self.draft_card(step, cx),
+            Some(Entry::Thought(thought)) => self.thought(index, thought, cx),
+            Some(Entry::Summary { id, text, expanded }) => {
+                let id = *id;
+                let icon = if *expanded {
+                    I::ChevronDown
+                } else {
+                    I::ChevronRight
+                };
+                let label = if *expanded {
+                    tr("收起对话摘要")
+                } else {
+                    tr("查看对话摘要")
+                };
+                column()
+                    .gap_1()
+                    .child(
+                        row()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(glyph(I::ListCollapse, 15.).text_color(muted()))
+                            .child(caption_text("agent-summary-label", tr("已压缩上下文")))
+                            .child(tool(("agent-summary", id), icon, label).on_click(
+                                cx.listener(move |s, _, _, cx| s.toggle_summary(id, cx)),
+                            )),
+                    )
+                    .when(*expanded, |col| {
+                        col.child(caption_text(
+                            "agent-summary-detail",
+                            tr("后续请求只保留以下问答摘录和新消息。完整记录仍在上方。"),
+                        ))
+                        .child(
+                            div()
+                                .id(("agent-summary-body", id))
+                                .test_support()
+                                .role(Role::Paragraph)
+                                .aria_label(text.clone())
+                                .max_h(rems(15.))
+                                .overflow_y_scroll()
+                                .p_2()
+                                .text_sm()
+                                .bg(hover())
+                                .child(text.clone()),
+                        )
+                    })
+                    .into_any_element()
+            }
             Some(Entry::Notice { id, text }) => row()
                 .id(("agent-notice", *id))
                 .test_support()
@@ -289,6 +442,21 @@ impl Agent {
                 .text_color(warning())
                 .child(glyph(I::TriangleAlert, 14.))
                 .child(div().flex_1().min_w_0().child(text.clone()))
+                .when(
+                    self.resumable
+                        && index + 1 == self.entries.len()
+                        && matches!(self.phase, Phase::Idle),
+                    |notice| {
+                        notice.child(
+                            tool("agent-resume", I::Play, by_locale("继续", "Continue"))
+                                .tooltip(by_locale(
+                                    "让 Agent 从中断的地方继续",
+                                    "Let the agent go on from where it stopped",
+                                ))
+                                .on_click(cx.listener(|s, _, w, cx| s.resume(w, cx))),
+                        )
+                    },
+                )
                 .into_any_element(),
         }
     }
@@ -336,53 +504,105 @@ impl Agent {
             .into_any_element()
     }
 
-    fn answer(&self, index: usize, id: u64, text: &str, cx: &Context<Self>) -> AnyElement {
-        let arriving = self.is_working() && index + 1 == self.entries.len();
-        // A remark before a step is not an answer.
-        let leads_on = matches!(self.entries.get(index + 1), Some(Entry::Step { .. }));
-        let parts = segments(text).into_iter().map(|found| {
-            let (start, sql) = match found {
-                Segment::Prose(text) => return lines(text).into_any_element(),
-                Segment::Code { start, sql } => (start, sql),
-            };
-            let name = |what: &str| SharedString::from(format!("agent-{what}-{id}-{start}"));
-            let (copied, opened) = (sql.to_owned(), sql.to_owned());
-            column()
-                .rounded(px(6.))
-                .border_1()
-                .border_color(line())
-                .bg(panel())
-                .child(
-                    div()
-                        .id(name("sql"))
-                        .px_3()
-                        .py_2()
-                        .overflow_x_scroll()
-                        .whitespace_nowrap()
-                        .font_family(mono_font())
-                        .child(lines(sql)),
-                )
-                .when(!arriving, |block| {
-                    block.child(
-                        row()
-                            .gap_1()
-                            .px_1()
-                            .border_t_1()
-                            .border_color(line())
-                            .child(
-                                tool(name("open"), I::SquareTerminal, tr("在查询中打开")).on_click(
-                                    cx.listener(move |_, _, _, cx| {
-                                        cx.emit(Ask::OpenSql(opened.clone()));
-                                    }),
+    fn render_answer_markdown(
+        &self,
+        id: u64,
+        text: &str,
+        arriving: bool,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let view = TextView::markdown(("agent-md", id), text.to_owned())
+            .style(agent_markdown_style(arriving))
+            .selectable(true)
+            .link(|_, _| None)
+            .on_link_click(|_, _, _, _| {})
+            .image_source(|_| {
+                ImageSource::from(|_: &mut Window, _: &mut App| {
+                    Some(Err(ImageCacheError::Asset("blocked".into())))
+                })
+            });
+        let view = if arriving {
+            view
+        } else {
+            let owner = cx.weak_entity();
+            let blocks = sql_suggestions(text);
+            let editor = self.access.config().kind.is_sql() && self.models.preferences.enabled;
+            let direct = !self.models.preferences.require_sql_review;
+            view.code_block_actions(move |block, _, _| {
+                let sql = block.code().trim_end_matches(['\r', '\n']).to_owned();
+                let lang = block.lang().filter(|lang| !lang.is_empty());
+                let can_edit = editor
+                    && lang.as_ref().is_some_and(|lang| is_sql_language(lang))
+                    && blocks.iter().any(|block| block == sql.trim());
+                let review_owner = owner.clone();
+                let review = sql.trim().to_owned();
+                let (inserted, opened, copied) = (sql.clone(), sql.clone(), sql);
+                let (insert_owner, open_owner) = (owner.clone(), owner.clone());
+                row()
+                    .items_center()
+                    .gap_1()
+                    .when_some(lang, |bar, lang| {
+                        bar.child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(muted())
+                                .pr_1()
+                                .child(lang),
+                        )
+                    })
+                    .when(can_edit, |bar| {
+                        bar.child(
+                            icon_btn("review", I::ListChecks, tr("审阅 SQL 修改")).on_click(
+                                move |_, _, cx| {
+                                    let _ = review_owner.update(cx, |_, cx| {
+                                        cx.emit(Ask::ReviewSql(review.clone()))
+                                    });
+                                },
+                            ),
+                        )
+                        .when(direct, |bar| {
+                            bar.child(
+                                icon_btn("insert", I::CornerDownLeft, tr("填入当前查询")).on_click(
+                                    move |_, _, cx| {
+                                        let _ = insert_owner.update(cx, |_, cx| {
+                                            cx.emit(Ask::InsertSql(inserted.clone()))
+                                        });
+                                    },
                                 ),
                             )
-                            .child(tool(name("copy"), I::Copy, tr("复制")).on_click(
-                                move |_, _, cx| cx.write_to_clipboard(copied.clone().into()),
-                            )),
+                        })
+                        .child(
+                            icon_btn("open", I::SquareTerminal, tr("在查询中打开")).on_click(
+                                move |_, _, cx| {
+                                    let _ = open_owner
+                                        .update(cx, |_, cx| cx.emit(Ask::OpenSql(opened.clone())));
+                                },
+                            ),
+                        )
+                    })
+                    .child(
+                        icon_btn("copy", I::Copy, tr("复制"))
+                            .on_click(move |_, _, cx| cx.write_to_clipboard(copied.clone().into())),
                     )
-                })
-                .into_any_element()
-        });
+            })
+        };
+        view.into_any_element()
+    }
+
+    fn answer(
+        &self,
+        index: usize,
+        id: u64,
+        text: &str,
+        stats: Option<&SharedString>,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let arriving = self.is_working() && index + 1 == self.entries.len();
+        // A remark before a step is not an answer.
+        let leads_on = matches!(
+            self.entries.get(index + 1),
+            Some(Entry::Step { .. } | Entry::Thought(_))
+        );
         let whole = text.to_owned();
         let owner = cx.weak_entity();
         column()
@@ -391,17 +611,77 @@ impl Agent {
             .role(Role::Paragraph)
             .aria_label(whole.clone())
             .gap_2()
-            .children(parts)
+            .child(self.render_answer_markdown(id, text, arriving, cx))
             .when(!arriving && !leads_on, |answer| {
                 answer.child(
-                    row().child(
-                        icon_btn(("agent-copy-answer", id), I::Copy, tr("复制回复"))
-                            .on_click(move |_, _, cx| cx.write_to_clipboard(whole.clone().into())),
-                    ),
+                    row()
+                        .gap_2()
+                        .flex_wrap()
+                        .child(
+                            icon_btn(("agent-copy-answer", id), I::Copy, tr("复制回复")).on_click(
+                                move |_, _, cx| cx.write_to_clipboard(whole.clone().into()),
+                            ),
+                        )
+                        .when_some(stats, |bar, text| {
+                            bar.child(caption_text(("agent-turn-stats", id), text.clone()))
+                        }),
                 )
             })
             .context_menu(move |menu, _, cx| Self::message_menu(&owner, id, menu, cx))
             .into_any_element()
+    }
+
+    /// What the user can do with the statement of a step.
+    pub(super) fn statement_actions(&self, step: &Step, sql: &str, cx: &Context<Self>) -> Div {
+        let id = step.id;
+        let can_edit = self.models.preferences.enabled && self.access.config().kind.is_sql();
+        let (reviewed, inserted, opened) = (sql.to_owned(), sql.to_owned(), sql.to_owned());
+        row()
+            .gap_1()
+            .flex_wrap()
+            .when(can_edit, |bar| {
+                bar.child(
+                    tool(
+                        ("agent-step-review", id),
+                        I::ListChecks,
+                        tr("审阅 SQL 修改"),
+                    )
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.emit(Ask::ReviewSql(reviewed.clone()));
+                    })),
+                )
+            })
+            .when(!self.models.preferences.require_sql_review, |bar| {
+                bar.child(
+                    tool(
+                        ("agent-step-insert", id),
+                        I::CornerDownLeft,
+                        tr("填入当前查询"),
+                    )
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.emit(Ask::InsertSql(inserted.clone()));
+                    })),
+                )
+            })
+            .child(
+                tool(
+                    ("agent-step-open", id),
+                    I::SquareTerminal,
+                    tr("在查询中打开"),
+                )
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    cx.emit(Ask::OpenSql(opened.clone()));
+                })),
+            )
+            .when_some(step.check.clone(), |bar, check| {
+                bar.child(
+                    tool(("agent-step-check", id), I::ListChecks, tr("打开核对查询")).on_click(
+                        cx.listener(move |_, _, _, cx| {
+                            cx.emit(Ask::OpenSql(check.clone()));
+                        }),
+                    ),
+                )
+            })
     }
 
     /// One line for each step. It opens to show the statement and everything that was returned.
@@ -412,7 +692,7 @@ impl Agent {
         shows_data: bool,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let (icon, color, state) = state_look(&step.state);
+        let (icon, color, state) = step_look(step);
         let id = step.id;
         let ended = !matches!(step.state, StepState::Running | StepState::Asking);
         let label = format!("{} · {state}", step.title);
@@ -446,6 +726,21 @@ impl Agent {
             .map(|chart| self.chart(id, chart, step.sql.as_deref(), shows_data, cx));
         column()
             .child(head)
+            .when(
+                step.kind == StepKind::Question && step.state == StepState::Done,
+                |body| {
+                    body.child(
+                        div()
+                            .id(("agent-step-answer", id))
+                            .test_support()
+                            .role(Role::Paragraph)
+                            .aria_label(step.result.clone())
+                            .pl_6()
+                            .pr_2()
+                            .child(lines(&step.result)),
+                    )
+                },
+            )
             .children(chart)
             .when_some(opened, |body, text| {
                 let caption = if step.state == StepState::TooLong {
@@ -470,37 +765,7 @@ impl Agent {
                                         .text_size(px(12.))
                                         .child(lines(sql)),
                                 )
-                                .child(
-                                    row()
-                                        .gap_1()
-                                        .child(
-                                            tool(
-                                                ("agent-step-open", id),
-                                                I::SquareTerminal,
-                                                tr("在查询中打开"),
-                                            )
-                                            .on_click(
-                                                {
-                                                    let sql = sql.clone();
-                                                    cx.listener(move |_, _, _, cx| {
-                                                        cx.emit(Ask::OpenSql(sql.clone()));
-                                                    })
-                                                },
-                                            ),
-                                        )
-                                        .when_some(step.check.clone(), |bar, check| {
-                                            bar.child(
-                                                tool(
-                                                    ("agent-step-check", id),
-                                                    I::ListChecks,
-                                                    tr("打开核对查询"),
-                                                )
-                                                .on_click(cx.listener(move |_, _, _, cx| {
-                                                    cx.emit(Ask::OpenSql(check.clone()));
-                                                })),
-                                            )
-                                        }),
-                                )
+                                .child(self.statement_actions(step, sql, cx))
                         })
                         .when_some(step.input.as_ref(), |body, input| {
                             body.child(caption_text("agent-step-input-caption", tr("全部参数")))
@@ -527,26 +792,25 @@ impl Agent {
             "" => tr("未设置").into(),
             name => environment_label(name),
         };
-        let title = tf!(
-            "允许 Agent 查看“{}”的结构，并发送到 {}？",
-            "Let the agent read the structure of “{}” and send it to {}?",
-            config.name,
-            Kind::by_key(&consent.service).map_or(consent.service.as_str(), |kind| kind.name())
-        );
-        let rules = if crate::config::environment::Environment::is_guarded(&config.environment) {
+        let service =
+            Kind::by_key(&consent.service).map_or(consent.service.as_str(), |kind| kind.name());
+        let title = if consent.minimal {
             tf!(
-                "环境：{environment}，按生产环境处理。每个对话首次读取结构时询问，\
-                 每次读取执行计划和查询数据前都询问。",
-                "Environment: {environment}. It is treated as production: you are asked once per \
-                 conversation before it reads structures, and before every plan and query."
+                "允许向 {service} 发送对话和附件？",
+                "Send messages and attachments to {service}?"
+            )
+        } else if !self.offers_schema() {
+            tf!(
+                "允许向 {service} 发送“{}”的对话及工具结果？",
+                "Share the thread for “{}” and tool results with {service}?",
+                config.name
             )
         } else {
             tf!(
-                "环境：{environment}，按非生产环境处理。读取结构和执行计划时不再询问，\
-                 首次查询数据时询问。如果这不对，请先在连接设置中修改环境。",
-                "Environment: {environment}. It is not treated as production: you are not asked \
-                 again before it reads structures and plans, but before the first query of data. \
-                 If this is wrong, change the environment in the connection settings first."
+                "允许 Agent 查看“{}”的结构，并发送到 {}？",
+                "Let the agent read the structure of “{}” and send it to {}?",
+                config.name,
+                service
             )
         };
         let details = column()
@@ -563,7 +827,14 @@ impl Agent {
                     ),
                 ))
             })
-            .child(caption_text("agent-terms", words::terms(self.model())))
+            .child(caption_text(
+                "agent-terms",
+                if consent.minimal {
+                    words::start(self.model(), Level::Minimal).0
+                } else {
+                    words::terms(self.model())
+                },
+            ))
             .children(
                 matches!(self.receiver(), Some(Recipient::External(_))).then(|| {
                     caption_text(
@@ -575,7 +846,12 @@ impl Agent {
                     )
                 }),
             )
-            .child(caption_text("agent-rules", rules));
+            .when(!consent.minimal, |details| {
+                details.child(caption_text(
+                    "agent-rules",
+                    self.sharing_rules(&environment),
+                ))
+            });
         in_view(
             details,
             row()
@@ -624,14 +900,23 @@ impl Agent {
                 ..
             } => {
                 let config = self.access.config();
-                let question = tf!(
-                    "允许在“{} · {}”上{}？",
-                    "Allow this on “{} · {}”: {}?",
-                    config.name,
-                    config.target_name(),
-                    operation.name()
-                );
+                let question = if *operation == Operation::Skill {
+                    tr("允许 Agent 读取这项技能？").to_owned()
+                } else {
+                    tf!(
+                        "允许在“{} · {}”上{}？",
+                        "Allow this on “{} · {}”: {}?",
+                        config.name,
+                        config.target_name(),
+                        operation.name()
+                    )
+                };
+                let rows = self.models.preferences.max_result_rows.get();
                 let sent = match operation {
+                    Operation::Skill => tf!(
+                        "技能全文会发送到 {service}。Tabula 不会运行技能中的脚本。",
+                        "The full skill text goes to {service}. Tabula does not run its scripts."
+                    ),
                     Operation::Structure => tf!(
                         "名称、类型、键、索引和注释会发送到 {service}。",
                         "Names, types, keys, indexes and comments go to {service}."
@@ -643,13 +928,13 @@ impl Agent {
                     ),
                     // A statement that writes and a plugin have cards of their own.
                     Operation::Query if !self.access.config().kind.is_sql() => tf!(
-                        "这是列表中的读取命令，不会写入。最多 50 行结果会发送到 {service}。",
-                        "This is a reading command from the list and does not write. Up to 50 \
+                        "这是列表中的读取命令，不会写入。最多 {rows} 行结果会发送到 {service}。",
+                        "This is a reading command from the list and does not write. Up to {rows} \
                          rows of the result go to {service}."
                     ),
                     Operation::Write | Operation::Plugin | Operation::Query => tf!(
-                        "以只读方式执行，数据库会拒绝写入。最多 50 行结果会发送到 {service}。",
-                        "It runs read-only: the database refuses writes. Up to 50 rows of the \
+                        "以只读方式执行，数据库会拒绝写入。最多 {rows} 行结果会发送到 {service}。",
+                        "It runs read-only: the database refuses writes. Up to {rows} rows of the \
                          result go to {service}."
                     ),
                 };
@@ -692,6 +977,7 @@ impl Agent {
                 affected,
                 ..
             } => self.settle_card(sql, *expected, *affected, cx),
+            Waiting::Inquiry { card, .. } => self.inquiry_card(card, cx),
             Waiting::Plugin { card, service, .. } => self.plugin_card(card, service, cx),
             Waiting::Preview { text, .. } => {
                 let title = tr("即将发送以下内容");
@@ -731,18 +1017,66 @@ impl Agent {
     fn card(&self, cx: &Context<Self>) -> Option<Div> {
         let body = match &self.phase {
             Phase::Consent(consent) => self.consent(consent, cx),
+            Phase::Title(preview) => {
+                let target = &preview.target;
+                let name = format!("{} · {}", target.model, target.endpoint.label());
+                let title = tf!(
+                    "发送以下摘录给 {name} 生成标题？",
+                    "Send this excerpt to {name} to generate a title?"
+                );
+                let details = column()
+                    .gap_2()
+                    .child(status("agent-title-receiver", I::Eye, ink(), title))
+                    .child(full_text(
+                        "agent-title-preview",
+                        tr("将发送的全文"),
+                        &preview.text,
+                    ));
+                let actions = row()
+                    .gap_2()
+                    .child(
+                        action_btn(
+                            "agent-generate-title",
+                            I::Sparkles,
+                            by_locale("生成标题", "Generate title"),
+                        )
+                        .disabled(!self.takes_yes())
+                        .on_click(cx.listener(|s, click, w, cx| {
+                            if s.is_from_user(click, w, cx) {
+                                s.confirm_title(w, cx);
+                            }
+                        })),
+                    )
+                    .child(
+                        tool("agent-title-cancel", I::X, tr("取消"))
+                            .on_click(cx.listener(|s, _, w, cx| s.refuse(w, cx))),
+                    );
+                in_view(details, actions)
+            }
             Phase::Working(work) => self.waiting(work.waiting.as_ref()?, cx),
-            Phase::Keep => Self::question(
-                tr("把此对话保存到这台电脑？"),
+            Phase::Keep { archive } => Self::question(
+                if *archive {
+                    tr("将对话保存到本机并关闭？")
+                } else {
+                    tr("把此对话保存到这台电脑？")
+                },
                 tr("保存的内容包括问题、回复、SQL \
                     和查询结果，其中可能有数据库中的数据。内容不加密，也不会同步。"),
-                action_btn("agent-keep-yes", I::Save, tr("保存对话"))
-                    .disabled(!self.takes_yes())
-                    .on_click(cx.listener(|s, click, w, cx| {
-                        if s.is_from_user(click, w, cx) {
-                            s.keep(w, cx);
-                        }
-                    })),
+                action_btn(
+                    "agent-keep-yes",
+                    I::Save,
+                    if *archive {
+                        tr("保存并归档")
+                    } else {
+                        tr("保存对话")
+                    },
+                )
+                .disabled(!self.takes_yes() || (*archive && !self.archive_ready(cx)))
+                .on_click(cx.listener(|s, click, w, cx| {
+                    if s.is_from_user(click, w, cx) {
+                        s.keep(w, cx);
+                    }
+                })),
                 cx,
             ),
             Phase::Forget(saved) => Self::question(
@@ -817,14 +1151,54 @@ impl Agent {
         self.menu(Menu::Models, toggle, cx).into_any_element()
     }
 
+    fn profile_button(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        if self.external().is_some()
+            || (self.profile.is_none() && self.models.agent_profiles.entries().is_empty())
+        {
+            return None;
+        }
+        let name = self.profile.as_ref().map_or_else(
+            || by_locale("标准方案", "Standard"),
+            |profile| profile.name.as_str(),
+        );
+        let hint = tf!("Agent 方案：{name}", "Agent profile: {name}");
+        let label = if name.chars().count() > 12 {
+            format!("{}…", name.chars().take(11).collect::<String>())
+        } else {
+            name.to_owned()
+        };
+        let button = tool("agent-profile", I::SlidersHorizontal, label)
+            .disabled(!matches!(self.phase, Phase::Idle))
+            .text_size(rems(0.8))
+            .accessibility_label(hint.clone())
+            .tooltip(hint)
+            .child(glyph(I::ChevronDown, 12.));
+        Some(self.menu(Menu::Profiles, button, cx).into_any_element())
+    }
+
     fn send_buttons(&self, cx: &Context<Self>) -> Div {
         let empty = self.input.read(cx).value().trim().is_empty();
-        let blocked = empty || self.files.is_reading() || !self.known;
+        let blocked = empty
+            || self.reading_material()
+            || !self.known
+            || !self.models.preferences.enabled
+            || !self.profile_current(&self.models);
         let send = if let Phase::Working(work) = &self.phase {
             row()
                 .gap_1()
                 .when(!empty && work.waiting.is_none(), |r| {
-                    r.child(
+                    r.when(self.can_interrupt(), |r| {
+                        r.child(
+                            icon_btn(
+                                "agent-send-now",
+                                I::Send,
+                                by_locale("中断回复并立即发送", "Interrupt and send now"),
+                            )
+                            .disabled(blocked)
+                            .on_click(cx.listener(|s, _, w, cx| s.send_immediately(w, cx))),
+                        )
+                    })
+                    .child(
                         icon_btn("agent-enqueue", I::ListPlus, tr("加入队列"))
                             .disabled(blocked || work.stop.is_cancelled())
                             .on_click(cx.listener(|s, _, w, cx| s.enqueue(w, cx))),
@@ -841,12 +1215,16 @@ impl Agent {
                 icon_btn("agent-send", I::Send, tr("发送"))
                     .disabled(!can_send)
                     .when(can_send, |b| b.text_color(accent()))
-                    .on_click(cx.listener(|s, _, w, cx| s.submit(w, cx))),
+                    .on_click(cx.listener(|s, click: &ClickEvent, w, cx| {
+                        s.submit(click.modifiers().secondary(cx), w, cx)
+                    })),
             )
         };
         let mode = self.level.get();
-        let level = tool("agent-level", I::ShieldCheck, mode.name())
+        let level = tool("agent-level", level_icon(mode), mode.name())
             .text_size(rems(0.8))
+            .when(mode == Level::Write, |b| b.text_color(warning()))
+            .when(mode == Level::Bypass, |b| b.text_color(danger()))
             .child(glyph(I::ChevronDown, 12.))
             .accessibility_label(tf!("权限：{}", "Permission: {}", mode.name()))
             .tooltip(tf!("权限：{}", "Permission: {}", mode.explanation()));
@@ -854,8 +1232,9 @@ impl Agent {
             .gap_0p5()
             .flex_wrap()
             .justify_end()
+            .children(self.profile_button(cx))
             .child(self.menu(Menu::Modes, level, cx))
-            .when_some(self.vendor.effort(), |bar, name| {
+            .when_some(self.effort_label(), |bar, name| {
                 let hint = tf!("思考强度：{name}", "Reasoning effort: {name}");
                 let button = Button::new("agent-effort")
                     .ghost()
@@ -872,14 +1251,12 @@ impl Agent {
     }
 
     fn footer(&self, cx: &Context<Self>) -> Div {
-        let usage = (self.usage != (0, 0)).then(|| {
-            let (input, output) = self.usage;
-            let hint = tf!(
-                "此对话已用：输入 {input} token，输出 {output} token",
-                "Used in this conversation: {input} input and {output} output tokens"
-            );
-            icon_btn("agent-usage", I::ChartPie, hint)
-                .on_click(cx.listener(|_, _, _, cx| cx.emit(Ask::OpenSettings(Section::Journal))))
+        let usage = self.last_request_chars.map(|chars| {
+            self.menu(
+                Menu::Usage,
+                icon_btn("agent-usage", I::ChartPie, self.usage_hint(chars)),
+                cx,
+            )
         });
         row()
             .flex_shrink_0()
@@ -895,6 +1272,7 @@ impl Agent {
                         icon_btn("agent-context", I::Plus, tr("添加上下文")),
                         cx,
                     ))
+                    .when(self.can_follow(), |r| r.child(self.follow_button(cx)))
                     .child(self.target_label())
                     .children(usage),
             )
@@ -919,48 +1297,12 @@ impl Agent {
             .on_mouse_down_out(cx.listener(|s, _, _, cx| {
                 s.dismiss_completions(cx);
             }));
-        let input = self.input.downgrade();
-        let menu = canvas(
-            move |_, w, cx| {
-                let input = input.upgrade()?;
-                if !input.focus_handle(cx).is_focused(w) {
-                    return None;
-                }
-                let geometry = input.read(cx).prepaint_caret_geometry()?;
-                let mut caret = geometry.cursor_bounds();
-                caret.origin.y += geometry.scroll_offset().y;
-                caret.size.height = geometry.line_height();
-                let gap = w.rem_size() * 0.25;
-                // Keep the controls below a compact composer clear. GPUI flips
-                // the menu to the other side if the preferred side is full.
-                let (anchor, edge, dy) = if fills {
-                    (Anchor::TopLeft, Anchor::BottomLeft, gap)
-                } else {
-                    (Anchor::BottomLeft, Anchor::TopLeft, -gap)
-                };
-                let mut popup = anchored()
-                    .anchor(anchor)
-                    .attach(caret, edge)
-                    .offset(point(-gap, dy))
-                    .snap_to_window_with_margin(gap)
-                    .child(list)
-                    .into_any_element();
-                let space = w.viewport_size().map(AvailableSpace::Definite);
-                popup.prepaint_as_root(Point::default(), space, w, cx);
-                Some(popup)
-            },
-            |_, popup, w, cx| {
-                if let Some(mut popup) = popup {
-                    popup.paint(w, cx);
-                }
-            },
-        )
-        .absolute();
-        Some(deferred(menu).with_priority(layer_priority(POPUP_PRIORITY)))
+        Some(ai_input::completion_popup(&self.input, list, fills))
     }
 
     fn composer(&self, fills: bool, cx: &Context<Self>) -> Div {
-        let textarea = Textarea::new(&self.input)
+        let textarea = self
+            .reference_field(cx)
             .appearance(false)
             .bordered(false)
             .font_family(mono_font())
@@ -977,7 +1319,14 @@ impl Agent {
         let editor = row()
             .items_start()
             .min_h_0()
-            .map(|r| if fills { r.flex_1() } else { r.h(rems(4.6)) })
+            .map(|r| {
+                if fills {
+                    r.flex_1()
+                } else {
+                    let lines = f32::from(self.models.preferences.message_editor_min_lines.get());
+                    r.h(rems(1.6 + lines * 1.5))
+                }
+            })
             .child(self.with_completion_keys(field, cx))
             .when(!self.entries.is_empty(), |r| {
                 r.child(
@@ -990,34 +1339,62 @@ impl Agent {
                 )
             });
         column()
+            .when(!self.slash.is_open() && !self.picker.is_open(), |body| {
+                self.with_preview_keys(body, cx)
+            })
             .gap_1()
             .px_2()
             .pb_2()
             .pt_1()
             .min_h_0()
             .when(fills, |c| c.flex_1())
-            .when(!self.entries.is_empty(), |c| {
-                c.border_t_1().border_color(line())
-            })
+            .when(!fills, |c| c.border_t_1().border_color(line()))
             .children(
                 self.problem
                     .clone()
                     .map(|text| status("agent-problem", I::TriangleAlert, danger(), text)),
             )
+            .when(!self.models.preferences.enabled, |c| {
+                c.child(caption_text(
+                    "agent-disabled",
+                    tr("AI 功能已关闭，可在 Agent 设置中重新启用。"),
+                ))
+            })
+            .when(!self.profile_current(&self.models), |body| {
+                body.child(status(
+                    "agent-profile-stale",
+                    I::TriangleAlert,
+                    warning(),
+                    agent_profiles::missing().to_owned(),
+                ))
+            })
             .when(fills, |c| c.children(self.progress(cx)))
+            .when_some(self.guidance(&self.models).label(), |c, label| {
+                let hint = tf!("将发送：{label}", "Sends: {label}");
+                c.child(
+                    row().child(
+                        tool("agent-instructions", I::BookOpen, hint)
+                            .tooltip(tr("管理常驻指令"))
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                cx.emit(Ask::OpenSettings(Section::Instructions))
+                            })),
+                    ),
+                )
+            })
+            .children(self.work_bar(cx))
             .children(self.pending_messages(cx))
-            .children(self.attached(cx))
-            .children(self.file_list(cx))
+            .children(self.context_area(cx))
             .child(editor)
             .child(self.footer(cx))
     }
 }
 
 impl Render for Agent {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let card = self.card(cx);
+        let editing = self.edit_bar(cx);
         let empty = self.entries.is_empty();
-        let fills = (empty || self.thread.expanded) && card.is_none();
+        let fills = !empty && self.thread.expanded && card.is_none();
         let owner = cx.entity();
         let body = self
             .with_dropped_files(column(), cx)
@@ -1026,10 +1403,14 @@ impl Render for Agent {
             .bg(paper())
             .text_color(ink())
             .child(self.header(cx))
-            .children(self.edit_bar(cx))
+            .when(!fills && card.is_none() && editing.is_none(), |page| {
+                page.children(self.follow_bar(cx))
+            })
+            .children(editing)
             .when(empty && card.is_none(), |page| {
                 page.children(self.welcome(cx))
                     .children(self.closed_plugins())
+                    .child(self.suggestions(cx))
             })
             .when(!empty && !fills, |page| {
                 let rows =
@@ -1057,6 +1438,21 @@ impl Render for Agent {
             .when(empty && card.is_some(), |page| page.child(div().flex_1()))
             .children(card)
             .child(self.composer(fills, cx));
+        let body = match self.models.preferences.content_width {
+            ai::ContentWidth::Full => body,
+            width => {
+                let limit = if width == ai::ContentWidth::Standard {
+                    54.
+                } else {
+                    70.
+                };
+                div()
+                    .size_full()
+                    .bg(paper())
+                    .child(body.max_w(rems(limit)).mx_auto())
+            }
+        };
+        let body = self.with_sidebar(body, w, cx);
         self.with_thread_keys(body, cx)
             .id("agent")
             .test_support()
@@ -1068,35 +1464,38 @@ impl Render for Agent {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        Segment::{Code, Prose},
-        segments,
-    };
+    use gpui_kit::{Overflow, WhiteSpace, px, rems};
+
+    use super::agent_markdown_style;
 
     #[test]
-    fn test_should_tell_prose_from_code() {
+    fn test_should_scale_agent_markdown_headings_and_reserve_action_space() {
+        let settled = agent_markdown_style(false);
+        let arriving = agent_markdown_style(true);
+
+        assert_eq!(settled.paragraph_gap, rems(0.5));
+        assert_eq!(settled.code_block.overflow.x, Some(Overflow::Scroll));
         assert_eq!(
-            segments("看这里：\n```sql\nSELECT 1;\n\nSELECT 2;\n```\n\n完。\n"),
-            [
-                Prose("看这里："),
-                Code {
-                    start: "看这里：\n```sql\n".len(),
-                    sql: "SELECT 1;\n\nSELECT 2;"
-                },
-                Prose("完。")
-            ]
+            settled.code_block.text.white_space,
+            Some(WhiteSpace::Nowrap)
         );
-        assert_eq!(
-            segments("a\n  ```\nSELECT"),
-            [
-                Prose("a"),
-                Code {
-                    start: "a\n  ```\n".len(),
-                    sql: "SELECT"
-                }
-            ]
+        assert_eq!(settled.code_block.padding.top, Some(px(36.).into()));
+        assert_eq!(arriving.code_block.padding.top, None);
+        assert_eq!(settled.table.overflow.x, Some(Overflow::Scroll));
+
+        let Some(resolve) = settled.heading_font_size.as_ref() else {
+            panic!("heading_font_size should be set");
+        };
+        let base = px(14.);
+        let (h1, h2, h3, h4, h5) = (
+            resolve(1, base),
+            resolve(2, base),
+            resolve(3, base),
+            resolve(4, base),
+            resolve(5, base),
         );
-        assert_eq!(segments("用 ``` 表示"), [Prose("用 ``` 表示")]);
-        assert!(segments("\n```\n").is_empty());
+        assert!(h1 > h2 && h2 > h3 && h3 > h4);
+        assert_eq!(h4, base);
+        assert_eq!(h5, base);
     }
 }

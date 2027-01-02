@@ -105,6 +105,7 @@ enum Group {
     View,
     Index,
     Function,
+    Query,
 }
 impl Group {
     fn icon(self) -> I {
@@ -113,6 +114,7 @@ impl Group {
             Self::View => table_icon(true),
             Self::Index => I::ListTree,
             Self::Function => I::SquareFunction,
+            Self::Query => I::SquareTerminal,
         }
     }
     fn label(self) -> &'static str {
@@ -121,6 +123,7 @@ impl Group {
             Self::View => by_locale("视图", "Views"),
             Self::Index => by_locale("索引", "Indexes"),
             Self::Function => by_locale("函数", "Functions"),
+            Self::Query => by_locale("查询", "Queries"),
         }
     }
 }
@@ -132,7 +135,10 @@ enum Node {
 
 impl Node {
     fn can_open(&self) -> bool {
-        matches!(self, Self::Object(Group::Table | Group::View, _))
+        matches!(
+            self,
+            Self::Object(Group::Table | Group::View | Group::Query, _)
+        )
     }
 }
 
@@ -174,8 +180,9 @@ struct TreeKey {
     grouped: bool,
     membership: u64,
     loading: bool,
-    expanded: [bool; 4],
+    expanded: [bool; 5],
     filter: String,
+    saved_queries: Vec<String>,
 }
 
 #[derive(Default)]
@@ -200,7 +207,10 @@ impl TreeCache {
         }
         self.revealed = now;
         let row = self.nodes.iter().position(|node| {
-            node.can_open() && matches!(node, Node::Object(_, name) if Some(name.as_str()) == table)
+            matches!(
+                node,
+                Node::Object(Group::Table | Group::View, name) if Some(name.as_str()) == table
+            )
         })?;
         Some(row_past(row, self.nodes.len(), scroll))
     }
@@ -221,8 +231,14 @@ impl TreeCache {
                 workspace.session.views_expanded,
                 workspace.session.indexes_expanded,
                 workspace.session.functions_expanded,
+                workspace.session.queries_expanded,
             ],
             filter,
+            saved_queries: workspace
+                .saved_queries
+                .iter()
+                .map(|q| q.name.clone())
+                .collect(),
         };
         if self.key.as_ref() != Some(&key) {
             let objects = workspace.session.objects.lock();
@@ -252,6 +268,7 @@ impl TreeCache {
                         &functions,
                         workspace.session.functions_loaded,
                     ),
+                    (Group::Query, &key.saved_queries, true),
                 ],
             ));
             self.key = Some(key);
@@ -264,14 +281,15 @@ impl TreeKey {
     fn project(
         &self,
         views: &BTreeSet<String>,
-        groups: [(Group, &[String], bool); 4],
+        groups: [(Group, &[String], bool); 5],
     ) -> Vec<Node> {
         let model = self.kind.as_ref().map(|kind| kind.info().model);
         let query = self.filter.trim();
         let mut nodes = Vec::new();
         for ((group, items, loaded), expanded) in groups.into_iter().zip(self.expanded) {
             if self.grouped && !matches!(group, Group::Table | Group::View)
-                || model == Some(DataModel::KeyValue) && !matches!(group, Group::Table)
+                || model == Some(DataModel::KeyValue)
+                    && !matches!(group, Group::Table | Group::Query)
                 || model == Some(DataModel::Document) && matches!(group, Group::Function)
             {
                 continue;
@@ -294,7 +312,7 @@ impl TreeKey {
                     nodes.push(Node::Object(group, name.clone()));
                 }
             }
-            if count == 0 && (!query.is_empty() || self.grouped) {
+            if count == 0 && (!query.is_empty() || self.grouped || matches!(group, Group::Query)) {
                 nodes.pop();
                 continue;
             }
@@ -414,7 +432,7 @@ impl Workspace {
                                 &owner,
                                 tr("导入、导出与同步"),
                                 I::ArrowLeftRight,
-                                |s, w, cx| s.preferences(preferences::Page::Connections, w, cx),
+                                |s, w, cx| s.preferences(2, w, cx),
                             ))
                             .item(item(
                                 &owner,
@@ -544,7 +562,6 @@ impl Workspace {
                             .gap_1p5()
                             .when(current, |r| r.bg(hover()).font_medium())
                             .when(!current, |r| r.hover(|s| s.bg(hover())))
-                            .cursor_pointer()
                             .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
                             .child(engine_icon(&c.kind))
                             .child(div().flex_1().min_w_0().truncate().child(c.name.clone()))
@@ -726,7 +743,9 @@ impl Workspace {
                                         else {
                                             return;
                                         };
-                                        if modifiers.shift {
+                                        if matches!(group, Group::Query) {
+                                            s.open_saved_query_by_name(name, window, cx);
+                                        } else if modifiers.shift {
                                             s.open_structure_tab(
                                                 name,
                                                 matches!(group, Group::View),
@@ -752,7 +771,7 @@ impl Workspace {
                 )
                 .child(
                     row()
-                        .h(rems(1.875))
+                        .h(TAB_STRIP_HEIGHT)
                         .flex_shrink_0()
                         .pl_3()
                         .pr_1()
@@ -770,38 +789,64 @@ impl Workspace {
                         .when(config.kind.is_sql(), |r| {
                             r.child(self.database_file_menu(cx))
                         })
-                        .child(
-                            icon_btn(
-                                "new-table",
-                                I::Plus,
-                                match config.kind.info().model {
-                                    DataModel::Document => tr("新建集合"),
-                                    DataModel::KeyValue => tr("新建键"),
-                                    _ => tr("新建表"),
+                        .child({
+                            let menu_owner = cx.entity();
+                            let model = config.kind.info().model;
+                            let read_only = config.read_only;
+                            let new_object_label = match model {
+                                DataModel::Document => tr("新建集合"),
+                                DataModel::KeyValue => tr("新建键"),
+                                _ => tr("新建表"),
+                            };
+                            icon_btn("new-table", I::Plus, tr("新建")).dropdown_menu(
+                                move |menu, _, _| {
+                                    menu.min_w(px(164.))
+                                        .item(item(
+                                            &menu_owner,
+                                            tr("新建查询"),
+                                            I::SquareTerminal,
+                                            |s, w, cx| s.new_query_tab(w, cx),
+                                        ))
+                                        .item(
+                                            item(
+                                                &menu_owner,
+                                                new_object_label,
+                                                object_icon(Some(model), false),
+                                                move |s, w, cx| {
+                                                    if model == DataModel::Document {
+                                                        s.show_tool(
+                                                            studio::Page::Documents,
+                                                            None,
+                                                            w,
+                                                            cx,
+                                                        );
+                                                        if let Some(p) = &s.studio {
+                                                            p.update(cx, |s, cx| {
+                                                                s.create_collection_form(cx)
+                                                            });
+                                                        }
+                                                    } else if model == DataModel::KeyValue {
+                                                        s.show_tool(
+                                                            studio::Page::Redis,
+                                                            None,
+                                                            w,
+                                                            cx,
+                                                        );
+                                                        if let Some(p) = &s.studio {
+                                                            p.update(cx, |s, cx| {
+                                                                s.new_key_form(w, cx)
+                                                            });
+                                                        }
+                                                    } else {
+                                                        s.open_ddl_designer(true, w, cx)
+                                                    }
+                                                },
+                                            )
+                                            .disabled(read_only),
+                                        )
                                 },
                             )
-                            .disabled(config.read_only)
-                            .on_click(cx.listener(|s, _, w, cx| {
-                                let model = s
-                                    .session
-                                    .active
-                                    .as_ref()
-                                    .map(|a| a.config.kind.info().model);
-                                if model == Some(DataModel::Document) {
-                                    s.show_tool(studio::Page::Documents, None, w, cx);
-                                    if let Some(p) = &s.studio {
-                                        p.update(cx, |s, cx| s.create_collection_form(cx));
-                                    }
-                                } else if model == Some(DataModel::KeyValue) {
-                                    s.show_tool(studio::Page::Redis, None, w, cx);
-                                    if let Some(p) = &s.studio {
-                                        p.update(cx, |s, cx| s.new_key_form(w, cx));
-                                    }
-                                } else {
-                                    s.open_ddl_designer(true, w, cx)
-                                }
-                            })),
-                        ),
+                        }),
                 )
                 .child(list)
                 .children(card)
@@ -938,6 +983,17 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Div {
         let selected_table = self.open_object().map(ToOwned::to_owned);
+        let active_saved_query = self
+            .query_tabs
+            .get(self.active_tab_index)
+            .filter(|tab| tab.is_sql())
+            .and_then(|tab| {
+                tab.panel
+                    .read(cx)
+                    .saved_query
+                    .as_ref()
+                    .map(|(_, n)| n.clone())
+            });
         let owner = cx.entity();
         let model = self
             .session
@@ -1012,6 +1068,10 @@ impl Workspace {
                                                 ObjectCatalogCategory::Functions,
                                                 cx,
                                             ),
+                                            Group::Query => {
+                                                s.session.queries_expanded =
+                                                    !s.session.queries_expanded;
+                                            }
                                         }
                                         cx.notify();
                                     })
@@ -1065,6 +1125,14 @@ impl Workspace {
                                                 cx,
                                             );
                                         }
+                                        Group::Query => {
+                                            return menu.item(item(
+                                                &header_owner,
+                                                tr("新建查询"),
+                                                I::Plus,
+                                                |s, w, cx| s.new_query_tab(w, cx),
+                                            ));
+                                        }
                                     }
                                     if menu.is_empty() {
                                         return menu.item(item(
@@ -1086,7 +1154,13 @@ impl Workspace {
                     }
                     Node::Object(group, name) => {
                         let pointed = cursor == Some(ix);
-                        let current = cursor.is_none() && selected_table.as_ref() == Some(name);
+                        let is_saved_query = matches!(group, Group::Query);
+                        let current = cursor.is_none()
+                            && if is_saved_query {
+                                active_saved_query.as_ref() == Some(name)
+                            } else {
+                                selected_table.as_ref() == Some(name)
+                            };
                         let is_view = matches!(group, Group::View);
                         let materialized =
                             is_view && owner.read(app).session.materialized_views.contains(name);
@@ -1096,58 +1170,119 @@ impl Workspace {
                         let owner = owner.clone();
                         let menu_owner = owner.clone();
                         let key = format!("{}-{name}", *group as usize);
-                        let row = row()
-                            .id(SharedString::from(format!("db-object-{key}")))
-                            .test_support()
-                            .role(Role::TreeItem)
-                            .aria_label(name.clone())
-                            .aria_selected(current)
-                            .h(rems(1.625))
-                            .w_full()
-                            .pl(rems(1.875))
-                            .pr_2()
-                            .gap_1p5()
-                            .rounded_sm()
-                            .text_size(px(13.))
-                            .text_color(if current { accent() } else { subtext() })
-                            .when(current, |r| r.bg(selected()).font_medium())
-                            .when(pointed, |r| r.bg(hover()).text_color(ink()).font_medium())
-                            .child(
-                                glyph(
-                                    match (model, group) {
-                                        (_, Group::Table) => object_icon(model, false),
-                                        (_, Group::View) if materialized => I::Layers,
-                                        _ => group.icon(),
-                                    },
-                                    14.,
+                        let row =
+                            row()
+                                .id(SharedString::from(format!("db-object-{key}")))
+                                .test_support()
+                                .role(Role::TreeItem)
+                                .aria_label(name.clone())
+                                .aria_selected(current)
+                                .h(rems(1.625))
+                                .w_full()
+                                .pl(rems(0.875))
+                                .pr_2()
+                                .gap_1p5()
+                                .rounded_sm()
+                                .text_size(rems(0.8125))
+                                .text_color(if current { accent() } else { subtext() })
+                                .when(current, |r| r.bg(selected()).font_medium())
+                                .when(pointed, |r| r.bg(hover()).text_color(ink()).font_medium())
+                                .child(
+                                    div()
+                                        .w(rems(1.25))
+                                        .h_full()
+                                        .flex_shrink_0()
+                                        .border_l_1()
+                                        .border_color(line()),
                                 )
-                                .text_color(if current {
-                                    accent()
-                                } else {
-                                    muted()
-                                }),
-                            )
-                            .child(readable(
-                                div().truncate().flex_1().child(name.clone()),
-                                ("object-name", key),
-                                &name,
-                                155.,
-                            ))
-                            .when(
-                                clickable
-                                    && owner
-                                        .read(app)
-                                        .session
-                                        .collections
-                                        .saved
-                                        .data
-                                        .stars
-                                        .contains(&name),
-                                |b| b.child(glyph(I::Star, 13.).text_color(warning())),
-                            )
-                            .when(pointed, |r| {
-                                r.child(glyph(I::CornerDownLeft, 13.).text_color(accent()))
-                            });
+                                .child(
+                                    div().w(rems(1.125)).flex_shrink_0().child(
+                                        glyph(
+                                            match (model, group) {
+                                                (_, Group::Table) => object_icon(model, false),
+                                                (_, Group::View) if materialized => I::Layers,
+                                                _ => group.icon(),
+                                            },
+                                            14.,
+                                        )
+                                        .text_color(if current { accent() } else { muted() }),
+                                    ),
+                                )
+                                .child(readable(
+                                    div().truncate().flex_1().child(name.clone()),
+                                    ("object-name", key),
+                                    &name,
+                                    155.,
+                                ))
+                                .when(
+                                    clickable
+                                        && owner
+                                            .read(app)
+                                            .session
+                                            .collections
+                                            .saved
+                                            .data
+                                            .stars
+                                            .contains(&name),
+                                    |b| b.child(glyph(I::Star, 13.).text_color(warning())),
+                                )
+                                .when(pointed, |r| {
+                                    r.child(glyph(I::CornerDownLeft, 13.).text_color(accent()))
+                                });
+                        if is_saved_query {
+                            let open_name = name.clone();
+                            let menu_owner = menu_owner.clone();
+                            let query_id = owner
+                                .read(app)
+                                .saved_queries
+                                .iter()
+                                .find(|q| q.name == name)
+                                .map(|q| q.id);
+                            return row
+                                .hover(move |s| {
+                                    if current {
+                                        s.bg(selected()).text_color(accent())
+                                    } else {
+                                        s.bg(hover()).text_color(ink())
+                                    }
+                                })
+                                .on_click(move |_, w, app| {
+                                    owner.update(app, |s, cx| {
+                                        s.open_saved_query_by_name(&open_name, w, cx);
+                                    });
+                                })
+                                .context_menu(move |menu, _, _| {
+                                    let Some(id) = query_id else {
+                                        return menu;
+                                    };
+                                    menu.min_w(px(164.))
+                                        .item(item(
+                                            &menu_owner,
+                                            tr("打开查询"),
+                                            I::SquareTerminal,
+                                            move |s, w, cx| s.open_saved_query(id, w, cx),
+                                        ))
+                                        .item(item(
+                                            &menu_owner,
+                                            tr("重命名查询…"),
+                                            I::Pencil,
+                                            move |s, w, cx| s.prompt_rename_saved_query(id, w, cx),
+                                        ))
+                                        .separator()
+                                        .item(
+                                            item(
+                                                &menu_owner,
+                                                tr("删除查询"),
+                                                I::Trash,
+                                                move |s, w, cx| {
+                                                    s.prompt_delete_saved_query(id, w, cx)
+                                                },
+                                            )
+                                            .danger(),
+                                        )
+                                })
+                                .into_any_element();
+                        }
                         if !clickable {
                             let ty = if matches!(group, Group::Function) {
                                 Kind::Function
@@ -1165,7 +1300,6 @@ impl Workspace {
                             }
                             return row
                                 .map(reachable)
-                                .cursor_pointer()
                                 .hover(|r| r.bg(hover()).text_color(ink()))
                                 .on_click(move |_, w, app| {
                                     owner.update(app, |s, cx| {
@@ -1177,7 +1311,7 @@ impl Workspace {
                                 })
                                 .into_any_element();
                         }
-                        row.cursor_pointer()
+                        row
                             // Set in both states, as in `choice_chip`, so that no old hover color
                             // stays.
                             .hover(move |s| {
@@ -1364,6 +1498,7 @@ impl Workspace {
                     w.focus(&focus, cx);
                 }
             });
+            self.draft_changed(input.entity_id(), cx);
             *self.notice.lock() = tr("已插入代码片段").into();
             cx.notify();
         } else {
@@ -1834,11 +1969,12 @@ mod tests {
         items.push("订单汇总".into());
         let views = BTreeSet::from(["订单汇总".into()]);
         let indexes = ["by_order_id".into()];
-        let groups: [(Group, &[String], bool); 4] = [
+        let groups: [(Group, &[String], bool); 5] = [
             (Group::Table, &items, true),
             (Group::View, &items, true),
             (Group::Index, &indexes, true),
             (Group::Function, &[], true),
+            (Group::Query, &[], true),
         ];
         let mut key = TreeKey {
             grouped: false,
@@ -1846,8 +1982,9 @@ mod tests {
             kind: None,
             revision: 1,
             loading: false,
-            expanded: [false; 4],
+            expanded: [false; 5],
             filter: String::new(),
+            saved_queries: Vec::new(),
         };
         assert!(matches!(
             key.project(&views, groups).as_slice(),
@@ -1875,6 +2012,23 @@ mod tests {
         assert!(matches!(
             key.project(&views, groups).as_slice(),
             [Node::Hint("没有匹配的对象")]
+        ));
+
+        key.filter.clear();
+        key.saved_queries.push("monthly_revenue".into());
+        key.expanded[Group::Query as usize] = true;
+        let mut saved_queries = groups;
+        saved_queries[Group::Query as usize].1 = &key.saved_queries;
+        assert!(matches!(
+            key.project(&views, saved_queries).as_slice(),
+            [
+                Node::Header(Group::Table, false, Some(500)),
+                Node::Header(Group::View, false, Some(1)),
+                Node::Header(Group::Index, false, Some(1)),
+                Node::Header(Group::Function, false, Some(0)),
+                Node::Header(Group::Query, true, Some(1)),
+                Node::Object(Group::Query, name),
+            ] if name == "monthly_revenue"
         ));
     }
 

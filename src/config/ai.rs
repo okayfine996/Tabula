@@ -14,14 +14,27 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
+pub(crate) mod agent_profiles;
+pub(crate) mod instructions;
+mod preferences;
+mod sharing;
+
+pub(crate) use preferences::{
+    AgentDock, AgentSound, Amount, ContentWidth, DefaultMode, InlineSchema, Preferences,
+    ToolPermissions, ToolPolicy, change_preferences,
+};
+pub(crate) use sharing::{Consent, allow, reset_consent, revoke};
+
 use super::{connection::ConnectionConfig, keyring, settings};
 use crate::{
-    ai::{Endpoint, ModelName, external::Kind},
+    ai::{Endpoint, ModelName, ModelParameters, external::Kind},
     db::value::hex_bytes,
     i18n::tr,
 };
 
 const MAX_PROFILES: usize = 20;
+/// Extra simultaneous recipients for one inline request. The primary is separate.
+pub const MAX_INLINE_ALTERNATIVES: usize = 2;
 const MAX_NAME_CHARS: usize = 40;
 const MAX_ALLOWED: usize = 1_000;
 /// Every request carries their descriptions.
@@ -64,6 +77,8 @@ pub struct Profile {
     /// Whether the model can see pictures. Services do not say so, so the user does.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pictures: bool,
+    #[serde(default, skip_serializing_if = "ModelParameters::is_default")]
+    pub(crate) parameters: ModelParameters,
 }
 
 /// A valid configuration, ready for a request.
@@ -73,6 +88,7 @@ pub struct Target {
     pub model: ModelName,
     /// The account of the key, or `None` to send no key.
     pub account: Option<String>,
+    pub(crate) parameters: ModelParameters,
 }
 
 impl Profile {
@@ -80,11 +96,13 @@ impl Profile {
     /// Returns an error if the address or the model name is not valid.
     pub fn target(&self) -> Result<Target> {
         let endpoint = Endpoint::try_from(self.endpoint.as_str())?;
+        self.parameters.validate(&endpoint)?;
         let account = (!self.keyless || !endpoint.is_local()).then(|| endpoint.account());
         Ok(Target {
             model: ModelName::try_from(self.model.as_str())?,
             endpoint,
             account,
+            parameters: self.parameters,
         })
     }
 
@@ -114,23 +132,62 @@ pub enum DefaultAgent {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct AiSettings {
+    /// Assigned under the settings write lock. Late callbacks cannot roll back a newer decision.
+    #[serde(skip)]
+    pub(super) write_order: u64,
+    #[serde(skip_serializing_if = "Preferences::is_default")]
+    pub(crate) preferences: Preferences,
+    #[serde(
+        deserialize_with = "agent_profiles::read",
+        skip_serializing_if = "agent_profiles::Profiles::is_empty"
+    )]
+    pub(crate) agent_profiles: agent_profiles::Profiles,
+    #[serde(
+        deserialize_with = "instructions::read",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub(crate) instructions: BTreeMap<instructions::Scope, instructions::Instruction>,
     #[serde(rename = "default", skip_serializing_if = "Option::is_none")]
     chosen: Option<ProfileId>,
     profiles: Vec<Profile>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    inline_model: Option<ProfileId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thread_summary_model: Option<ProfileId>,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    inline_alternatives: BTreeSet<ProfileId>,
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     favorites: BTreeSet<ProfileId>,
     default_agent: DefaultAgent,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    schema_only: bool,
+    #[serde(
+        alias = "schemaOnly",
+        deserialize_with = "DefaultMode::read",
+        skip_serializing_if = "DefaultMode::is_default"
+    )]
+    pub(crate) default_mode: DefaultMode,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     use_modifier_to_send: bool,
+    #[serde(
+        alias = "openAsTab",
+        deserialize_with = "AgentDock::read",
+        skip_serializing_if = "AgentDock::is_default"
+    )]
+    pub(crate) dock: AgentDock,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
-    open_as_tab: bool,
+    prevent_idle_sleep: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    auto_generate_thread_titles: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    notify_when_agent_waiting: bool,
     /// Whether to show every request before it is sent. It is missing until the user decides.
     #[serde(skip_serializing_if = "Option::is_none")]
     preview: Option<bool>,
     /// The connections and services for which the user has agreed to what is sent.
-    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "sharing::read",
+        skip_serializing_if = "BTreeSet::is_empty"
+    )]
     allowed: BTreeSet<Consent>,
     /// What the user has chosen for the agent, by the id of the connection. It stays here and not
     /// with the connection, so that an imported connection never brings its own rules.
@@ -193,19 +250,11 @@ pub struct AgentRules {
     pub query: Option<Rule>,
 }
 
-/// The agreement to send the structure of one connection to one service.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Consent {
-    pub connection: String,
-    pub service: String,
-    /// The environment that the user confirmed for the agent. The assistant has none. Another
-    /// name of the environment needs another agreement, because other rules can follow from it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent: Option<String>,
-}
-
 impl AiSettings {
+    pub(crate) fn older_than(&self, other: &Self) -> bool {
+        self.write_order < other.write_order
+    }
+
     pub fn profiles(&self) -> &[Profile] {
         &self.profiles
     }
@@ -220,6 +269,86 @@ impl AiSettings {
             .as_ref()
             .and_then(|id| self.get(id))
             .or(self.profiles.first())
+    }
+
+    /// An explicit inline default. An absent choice follows the global default.
+    pub fn inline_model(&self) -> Option<&Profile> {
+        self.inline_model.as_ref().and_then(|id| self.get(id))
+    }
+
+    /// The optional title model uses an existing profile without moving the thread to it.
+    pub(crate) fn thread_summary_model(&self) -> Option<&Profile> {
+        self.thread_summary_model
+            .as_ref()
+            .and_then(|id| self.get(id))
+    }
+
+    /// Naming a thread must never introduce a second service, route or key.
+    pub(crate) fn title_target(&self, thread: Target) -> Result<Target> {
+        let Some(profile) = self.thread_summary_model() else {
+            return Ok(thread);
+        };
+        let title = profile.target()?;
+        if title.endpoint == thread.endpoint && title.account == thread.account {
+            Ok(title)
+        } else {
+            Ok(thread)
+        }
+    }
+
+    pub(crate) fn choose_title(&mut self, id: Option<&ProfileId>) -> Result<()> {
+        if let Some(id) = id {
+            self.get(id).context(tr("此配置已被删除"))?.target()?;
+        }
+        self.thread_summary_model = id.cloned();
+        Ok(())
+    }
+
+    /// Entries in profile order. Ignore stale references and bound edited settings files.
+    pub fn inline_alternatives(&self) -> impl Iterator<Item = &Profile> {
+        let primary = self.inline_model().or_else(|| self.default_profile());
+        self.profiles
+            .iter()
+            .filter(move |p| {
+                primary.is_none_or(|first| first.id != p.id)
+                    && self.inline_alternatives.contains(&p.id)
+            })
+            .take(MAX_INLINE_ALTERNATIVES)
+    }
+
+    fn normalize_alternatives(&mut self) {
+        self.inline_alternatives = self.inline_alternatives().map(|p| p.id.clone()).collect();
+    }
+
+    pub(crate) fn choose_inline(&mut self, id: Option<&ProfileId>) -> Result<()> {
+        if let Some(id) = id {
+            ensure!(self.get(id).is_some(), tr("此配置已被删除"));
+        }
+        self.inline_model = id.cloned();
+        self.normalize_alternatives();
+        Ok(())
+    }
+
+    pub(crate) fn compare_inline(&mut self, id: &ProfileId, enabled: bool) -> Result<()> {
+        if enabled {
+            self.normalize_alternatives();
+            ensure!(self.get(id).is_some(), tr("此配置已被删除"));
+            ensure!(
+                self.inline_model()
+                    .or_else(|| self.default_profile())
+                    .is_none_or(|p| &p.id != id),
+                tr("该模型已是行内助手的首选模型")
+            );
+            ensure!(
+                self.inline_alternatives.contains(id)
+                    || self.inline_alternatives.len() < MAX_INLINE_ALTERNATIVES,
+                tr("最多可同时比较两个额外模型")
+            );
+            self.inline_alternatives.insert(id.clone());
+        } else {
+            self.inline_alternatives.remove(id);
+        }
+        Ok(())
     }
 
     pub fn favorite(&self, id: &ProfileId) -> bool {
@@ -241,18 +370,24 @@ impl AiSettings {
         }
     }
 
-    pub fn schema_only(&self) -> bool {
-        self.schema_only
-    }
-
     /// Whether Enter inserts a newline until the user also holds Cmd or Ctrl.
     pub fn use_modifier_to_send(&self) -> bool {
         self.use_modifier_to_send
     }
 
-    /// Whether a new thread should share the query tab bar even on a wide screen.
-    pub fn open_as_tab(&self) -> bool {
-        self.open_as_tab
+    /// Whether a new native thread can request a title without an additional preview.
+    pub fn auto_generate_thread_titles(&self) -> bool {
+        self.preferences.enabled && self.auto_generate_thread_titles && !self.previews()
+    }
+
+    /// Whether an active Agent turn may prevent the system from idling to sleep.
+    pub fn prevent_idle_sleep(&self) -> bool {
+        self.prevent_idle_sleep
+    }
+
+    /// Whether to notify the user when a background thread needs attention.
+    pub fn notify_when_agent_waiting(&self) -> bool {
+        self.notify_when_agent_waiting
     }
 
     fn mark_favorite(&mut self, id: &ProfileId, favorite: bool) -> Result<()> {
@@ -269,14 +404,6 @@ impl AiSettings {
     /// it stays that way for their users.
     pub fn previews(&self) -> bool {
         self.preview.unwrap_or(!self.profiles.is_empty())
-    }
-
-    pub fn has_consent(&self) -> bool {
-        !self.allowed.is_empty()
-    }
-
-    pub fn allows(&self, consent: &Consent) -> bool {
-        self.allowed.contains(consent)
     }
 
     pub fn agent_rules(&self, connection: &str) -> AgentRules {
@@ -346,16 +473,26 @@ impl AiSettings {
     }
 
     fn remove(&mut self, id: &ProfileId) {
+        self.agent_profiles.remove_model(id);
         self.favorites.remove(id);
+        self.inline_alternatives.remove(id);
+        if self.inline_model.as_ref() == Some(id) {
+            self.inline_model = None;
+        }
+        if self.thread_summary_model.as_ref() == Some(id) {
+            self.thread_summary_model = None;
+        }
         self.profiles.retain(|profile| profile.id != *id);
         if self.chosen.as_ref() == Some(id) {
             self.chosen = None;
         }
+        self.normalize_alternatives();
     }
 
     fn choose(&mut self, id: &ProfileId) -> Result<()> {
         ensure!(self.get(id).is_some(), tr("此配置已被删除"));
         self.chosen = Some(id.clone());
+        self.normalize_alternatives();
         Ok(())
     }
 }
@@ -400,6 +537,7 @@ impl From<LegacyAi> for AiSettings {
                 model: old.ai_model,
                 keyless: old.ai_keyless,
                 pictures: false,
+                parameters: ModelParameters::default(),
             }],
             ..Self::default()
         }
@@ -449,6 +587,7 @@ fn save_with(
     key: &str,
 ) -> Result<AiSettings> {
     let endpoint = Endpoint::try_from(profile.endpoint.as_str())?;
+    profile.parameters.validate(&endpoint)?;
     let account = endpoint.account();
     let key = key.trim();
     if key.is_empty() {
@@ -531,6 +670,27 @@ pub fn choose_default(id: &ProfileId) -> Result<AiSettings> {
     settings::update_ai(&mut |ai| ai.choose(id))
 }
 
+/// Override the default model for inline edits, or follow the global default again.
+///
+/// # Errors
+/// Returns an error if the model was removed or settings cannot be written.
+pub fn set_inline_model(id: Option<&ProfileId>) -> Result<AiSettings> {
+    settings::update_ai(&mut |ai| ai.choose_inline(id))
+}
+
+/// Select a same-service model for thread titles, or follow the current thread again.
+pub(crate) fn set_thread_summary_model(id: Option<&ProfileId>) -> Result<AiSettings> {
+    settings::update_ai(&mut |ai| ai.choose_title(id))
+}
+
+/// Include a model in the explicitly previewed inline comparison.
+///
+/// # Errors
+/// Returns an error for invalid choices, too many alternatives or a failed save.
+pub fn set_inline_alternative(id: &ProfileId, enabled: bool) -> Result<AiSettings> {
+    settings::update_ai(&mut |ai| ai.compare_inline(id, enabled))
+}
+
 /// Updates one model in the favorites shown first by the picker.
 ///
 /// # Errors
@@ -553,13 +713,10 @@ pub fn set_default_agent(agent: DefaultAgent) -> Result<AiSettings> {
     })
 }
 
-/// Limits new conversations to schema access until the user chooses a higher level.
-///
-/// # Errors
-/// Returns an error if the settings cannot be written.
-pub fn set_schema_only(enabled: bool) -> Result<AiSettings> {
+/// Set the access ceiling for a newly opened thread.
+pub(crate) fn set_default_mode(mode: DefaultMode) -> Result<AiSettings> {
     settings::update_ai(&mut |ai| {
-        ai.schema_only = enabled;
+        ai.default_mode = mode;
         Ok(())
     })
 }
@@ -579,20 +736,42 @@ pub fn set_use_modifier_to_send(enabled: bool) -> Result<AiSettings> {
 ///
 /// # Errors
 /// Returns an error if the settings cannot be written.
-pub fn set_open_as_tab(enabled: bool) -> Result<AiSettings> {
+pub(crate) fn set_dock(dock: AgentDock) -> Result<AiSettings> {
     settings::update_ai(&mut |ai| {
-        ai.open_as_tab = enabled;
+        ai.dock = dock;
         Ok(())
     })
 }
 
-/// Ask again before sending content on subsequent requests.
+/// Enable or disable a naming request after the first complete native reply.
 ///
 /// # Errors
 /// Returns an error if the settings cannot be written.
-pub fn reset_consent() -> Result<AiSettings> {
+pub fn set_auto_generate_thread_titles(enabled: bool) -> Result<AiSettings> {
     settings::update_ai(&mut |ai| {
-        ai.allowed.clear();
+        ai.auto_generate_thread_titles = enabled;
+        Ok(())
+    })
+}
+
+/// Change the sleep policy for running Agent turns.
+///
+/// # Errors
+/// Returns an error if the settings cannot be written.
+pub fn set_prevent_idle_sleep(enabled: bool) -> Result<AiSettings> {
+    settings::update_ai(&mut |ai| {
+        ai.prevent_idle_sleep = enabled;
+        Ok(())
+    })
+}
+
+/// Enable or disable generic desktop alerts from background Agent threads.
+///
+/// # Errors
+/// Returns an error if the settings cannot be written.
+pub fn set_notify_when_agent_waiting(enabled: bool) -> Result<AiSettings> {
+    settings::update_ai(&mut |ai| {
+        ai.notify_when_agent_waiting = enabled;
         Ok(())
     })
 }
@@ -666,20 +845,6 @@ pub fn set_skill(
     })
 }
 
-/// Keeps the agreement to send the structure of a connection to a service. This blocks.
-///
-/// # Errors
-/// Returns an error if the settings cannot be written.
-pub fn allow(consent: &Consent) -> Result<AiSettings> {
-    settings::update_ai(&mut |ai| {
-        if ai.allowed.len() >= MAX_ALLOWED {
-            ai.allowed.clear();
-        }
-        ai.allowed.insert(consent.clone());
-        Ok(())
-    })
-}
-
 /// Keeps what the user has chosen for the agent on a connection. Without `production`, the choice
 /// about writes in production stays with the target it was made for. This blocks.
 ///
@@ -712,7 +877,7 @@ pub fn set_agent(
 
 /// Tells one server and user from another. It is a hash, so that the settings do not repeat the
 /// address.
-fn target_of(config: &ConnectionConfig) -> String {
+pub(crate) fn target_of(config: &ConnectionConfig) -> String {
     let target = json!([
         config.kind,
         config.host,
@@ -740,6 +905,7 @@ pub mod testing {
             model: model.to_owned(),
             keyless: true,
             pictures: false,
+            parameters: ModelParameters::default(),
         }
     }
 
@@ -751,13 +917,21 @@ pub mod testing {
     }
 
     impl AiSettings {
+        pub fn auto_titles(mut self) -> Self {
+            self.auto_generate_thread_titles = true;
+            self
+        }
+
+        pub fn background_activity(mut self, enabled: bool) -> Self {
+            self.prevent_idle_sleep = enabled;
+            self.notify_when_agent_waiting = enabled;
+            self
+        }
+
         /// With the agreement to send the structure of a connection to a service.
-        pub fn agreed(mut self, connection: &str, service: &str) -> Self {
-            self.allowed.insert(Consent {
-                connection: connection.to_owned(),
-                service: service.to_owned(),
-                agent: None,
-            });
+        pub fn agreed(mut self, config: &ConnectionConfig, service: &str) -> Self {
+            self.allowed
+                .insert(Consent::assistant(config, service.to_owned()));
             self
         }
 
@@ -774,12 +948,9 @@ pub mod testing {
         }
 
         /// With the agreement for the agent in an environment.
-        pub fn agreed_agent(mut self, connection: &str, service: &str, environment: &str) -> Self {
-            self.allowed.insert(Consent {
-                connection: connection.to_owned(),
-                service: service.to_owned(),
-                agent: Some(environment.to_owned()),
-            });
+        pub fn agreed_agent(mut self, config: &ConnectionConfig, service: &str) -> Self {
+            self.allowed
+                .insert(Consent::agent(config, service.to_owned()));
             self
         }
     }
@@ -802,10 +973,77 @@ mod tests {
     use super::{testing::local, *};
 
     #[test]
+    fn test_should_use_a_title_override_only_with_the_same_service_and_credentials() -> Result<()> {
+        let chat = local("chat", "http://localhost:11434/v1", "large");
+        let title = local("titles", "http://localhost:11434/v1/", "small");
+        let target = chat.target()?;
+        let mut ai = testing::settings(vec![chat.clone(), title.clone()]);
+        assert_eq!(ai.title_target(target.clone())?, target);
+        ai.choose_title(Some(&title.id))?;
+        let mut ai: AiSettings = toml::from_str(&toml::to_string(&ai)?)?;
+        assert_eq!(ai.title_target(target.clone())?, title.target()?);
+        let mut keyed = chat.clone();
+        keyed.keyless = false;
+        for different in [
+            keyed,
+            local("route", "http://localhost:11434/other", "chat"),
+            local("other", "http://localhost:11311/v1", "chat"),
+        ] {
+            let thread = different.target()?;
+            assert_eq!(ai.title_target(thread.clone())?, thread);
+        }
+        ai.remove(&title.id);
+        assert!(ai.thread_summary_model().is_none());
+        assert!(ai.choose_title(Some(&title.id)).is_err());
+        assert_eq!(ai.title_target(target.clone())?, target);
+        Ok(())
+    }
+
+    #[test]
+    fn test_should_keep_inline_choices_separate_and_bound_recipients() -> Result<()> {
+        let models = ["one", "two", "three", "four"]
+            .map(|name| local(name, "http://localhost:11434/v1", name));
+        let [one, two, three, four] = models.clone().map(|model| model.id);
+        let mut ai = testing::settings(models.into());
+        assert!(ai.inline_model().is_none());
+        assert_eq!(ai.inline_alternatives().count(), 0);
+        ai.choose_inline(Some(&two))?;
+        assert_eq!(ai.default_profile().map(|p| &p.id), Some(&one));
+        assert!(ai.compare_inline(&two, true).is_err());
+        ai.compare_inline(&one, true)?;
+        ai.compare_inline(&three, true)?;
+        assert!(ai.compare_inline(&four, true).is_err());
+        let mut ai: AiSettings = toml::from_str(&toml::to_string(&ai)?)?;
+        assert_eq!(ai.inline_model().map(|p| &p.id), Some(&two));
+        assert_eq!(ai.inline_alternatives().count(), 2);
+        ai.choose_inline(None)?;
+        assert_eq!(
+            ai.inline_alternatives().map(|p| &p.id).collect::<Vec<_>>(),
+            [&three]
+        );
+        ai.compare_inline(&four, true)?;
+        ai.choose(&four)?;
+        assert_eq!(
+            ai.inline_alternatives().map(|p| &p.id).collect::<Vec<_>>(),
+            [&three]
+        );
+        ai.choose_inline(Some(&two))?;
+        ai.remove(&three);
+        ai.remove(&two);
+        assert!(ai.inline_model().is_none());
+        ai.choose_inline(Some(&one))?;
+        assert_eq!(ai.inline_alternatives().count(), 0);
+        Ok(())
+    }
+
+    #[test]
     fn test_should_preserve_old_defaults_and_bind_favorites_to_profile_ids() -> Result<()> {
         let mut ai: AiSettings = toml::from_str("")?;
         assert!(!ai.use_modifier_to_send());
-        assert!(!ai.open_as_tab());
+        assert_eq!(ai.dock, AgentDock::Right);
+        assert!(!ai.auto_generate_thread_titles());
+        assert!(!ai.notify_when_agent_waiting());
+        assert!(!ai.prevent_idle_sleep());
         ai.external.insert(Kind::Codex, ExternalAgent::default());
         assert_eq!(ai.starting_external(), Some(Kind::Codex));
         let model = local("local", "http://localhost:11434/v1", "small");
@@ -814,12 +1052,24 @@ mod tests {
         assert_eq!(ai.starting_external(), None);
         ai.default_agent = DefaultAgent::External(Kind::Codex);
         ai.use_modifier_to_send = true;
-        ai.open_as_tab = true;
+        ai.dock = AgentDock::Tab;
+        ai.auto_generate_thread_titles = true;
+        ai.preview = Some(true);
+        ai.notify_when_agent_waiting = true;
+        ai.prevent_idle_sleep = true;
         ai.mark_favorite(&id, true)?;
         let mut saved: AiSettings = toml::from_str(&toml::to_string(&ai)?)?;
         assert_eq!(saved.starting_external(), Some(Kind::Codex));
         assert!(saved.use_modifier_to_send());
-        assert!(saved.open_as_tab());
+        assert_eq!(saved.dock, AgentDock::Tab);
+        assert!(
+            !saved.auto_generate_thread_titles(),
+            "preview suppresses automatic requests"
+        );
+        saved.preview = Some(false);
+        assert!(saved.auto_generate_thread_titles());
+        assert!(saved.notify_when_agent_waiting());
+        assert!(saved.prevent_idle_sleep());
         assert!(saved.favorite(&id));
         saved.remove(&id);
         assert!(!saved.favorite(&id));

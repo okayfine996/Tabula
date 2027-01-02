@@ -1,4 +1,4 @@
-use gpui_kit::component::{TitleBar, tooltip::Tooltip};
+use gpui_kit::component::{ActiveTheme as _, Icon, TitleBar, kbd::Kbd, tooltip::Tooltip};
 
 use super::*;
 use crate::{
@@ -10,8 +10,43 @@ fn brand(size: f32) -> Svg {
     svg()
         .path("tabula-mark.svg")
         .flex_shrink_0()
-        .size(px(size))
+        .size(rems(size / 16.))
         .text_color(accent())
+}
+
+fn welcome_row(
+    id: impl Into<ElementId>,
+    icon: Icon,
+    label: impl Into<SharedString>,
+    trailing: impl IntoElement,
+) -> Button {
+    let label = label.into();
+    Button::new(id)
+        .ghost()
+        .small()
+        .w_full()
+        .h_8()
+        .px_2()
+        .accessibility_label(label.clone())
+        .child(
+            row()
+                .flex_1()
+                .min_w_0()
+                .gap_2()
+                .child(icon)
+                .child(div().flex_1().truncate().child(label))
+                .child(trailing),
+        )
+}
+
+fn welcome_detail(detail: &'static str) -> Div {
+    row()
+        .max_w(relative(0.54))
+        .gap_2()
+        .text_xs()
+        .text_color(muted())
+        .child(div().min_w_0().truncate().child(detail))
+        .child(glyph(I::ArrowRight, 14.))
 }
 
 impl SqlEditorDockPanel {
@@ -24,11 +59,14 @@ impl SqlEditorDockPanel {
             .or(self.connection.as_deref())
     }
 
-    /// The connection that the tab runs on, and whether it is open. The name shows only when the
-    /// tabs or the active connection leave a choice; repeated on every tab it only takes room.
-    fn connection_label(workspace: &Workspace, config: &ConnectionConfig, show_name: bool) -> Div {
+    /// Keep disconnections, production and user colors visible even when
+    /// all tabs use the same target. Only disambiguate names across targets.
+    fn connection_label(
+        workspace: &Workspace,
+        config: &ConnectionConfig,
+        show_name: bool,
+    ) -> Option<Div> {
         let id = &config.id;
-        let color = connection_color(config);
         let ambiguous = workspace
             .query_tabs
             .iter()
@@ -41,40 +79,42 @@ impl SqlEditorDockPanel {
                     .map(|active| active.config.id.as_str()),
             )
             .any(|other| other != id);
-        row()
-            .gap(px(5.))
-            .flex_shrink_0()
-            .text_size(px(11.))
-            .text_color(muted())
-            .child(if workspace.session_for(id).is_some() {
-                dot(color)
-            } else {
-                // Hollow as well as gray, so the state does not depend on telling colors apart.
-                dot(transparent_black())
-                    .border_1()
-                    .border_color(soft_icon())
-            })
-            .when(ambiguous && show_name, |label| {
-                label.child(
-                    div()
-                        .max_w(rems(5.625))
-                        .truncate()
-                        .child(config.name.clone()),
-                )
-            })
+        let connected = workspace.session_for(id).is_some();
+        if connected && !ambiguous && !production(&config.environment) && config.color.is_none() {
+            return None;
+        }
+        Some(
+            row()
+                .gap_1()
+                .flex_shrink_0()
+                .text_size(rems(0.6875))
+                .text_color(muted())
+                .when(connected, |label| {
+                    label.child(dot(connection_color(config)))
+                })
+                .when(!connected, |label| label.child(glyph(I::Unplug, 13.)))
+                .when(ambiguous && show_name, |label| {
+                    label.child(
+                        div()
+                            .max_w(rems(5.625))
+                            .truncate()
+                            .child(config.name.clone()),
+                    )
+                }),
+        )
     }
 
     pub(super) fn note_group_size(&mut self, group: &Entity<TabGroup>, cx: &mut Context<Self>) {
         let group = group.read(cx);
-        let alone = group.panels().len() == 1;
+        let count = group.panels().len();
         let peer = group
             .panels()
             .get(group.active_ix())
             .and_then(|panel| panel.view().downcast::<Self>().ok())
             .filter(|panel| panel.entity_id() != cx.entity_id())
             .map(|panel| panel.downgrade());
-        if self.alone_in_group != alone || self.visible_peer != peer {
-            self.alone_in_group = alone;
+        if self.group_tab_count != count || self.visible_peer != peer {
+            self.group_tab_count = count;
             self.visible_peer = peer;
             cx.notify();
         }
@@ -95,6 +135,8 @@ impl SqlEditorDockPanel {
                     schema.source.qualified_title(&schema.table)
                 ),
             )
+        } else if let Some((_, name)) = &self.saved_query {
+            (I::SquareTerminal, name.clone())
         } else if let Some(name) = self.script_path.as_ref().and_then(|p| p.file_name()) {
             (I::FileCode, name.to_string_lossy().into_owned())
         } else if self.title == "Welcome" {
@@ -104,22 +146,34 @@ impl SqlEditorDockPanel {
         }
     }
 
-    /// Compact captions and pane controls together so a query, a table and
-    /// a second query fit beside both docks at the minimum window width.
-    pub(super) fn compact_title(&self, window: &Window, cx: &App) -> bool {
-        let threshold = if self.alone_in_group { 14. } else { 26. };
-        self.visible_peer
+    /// Width in rems when pane controls and captions need to compact together.
+    pub(super) fn compact_strip_width(&self, window: &Window, cx: &App) -> Option<f32> {
+        let size = self
+            .visible_peer
             .as_ref()
             .and_then(WeakEntity::upgrade)
             .and_then(|peer| peer.read(cx).panel_size)
-            .or(self.panel_size)
-            .is_some_and(|size| size.width < rems(threshold).to_pixels(window.rem_size()))
+            .or(self.panel_size)?;
+        let width = f32::from(size.width) / f32::from(window.rem_size());
+        let threshold = if self.group_tab_count == 1 { 14. } else { 26. };
+        (width < threshold).then_some(width)
     }
 
     pub(super) fn tab_caption(&self, window: &Window, cx: &App) -> impl IntoElement + use<> {
         let (icon, title) = self.document_label();
-        let compact = self.compact_title(window, cx);
-        let show_name = !self.alone_in_group
+        let strip = self.compact_strip_width(window, cx);
+        let compact = strip.is_some();
+        // Keep the same close slot in every tab, including inactive previews.
+        // A second click must still land on the title. Reserve 4 rem each for
+        // pane controls and Kit's trailing drop target. Where titles can fit,
+        // share the remaining width, leaving Kit's inset and side borders.
+        let fitted = strip
+            .filter(|_| self.group_tab_count > 1)
+            .and_then(|width| {
+                let slot = (width - 8.) / self.group_tab_count as f32;
+                (slot >= 4.75).then(|| rems((slot - 0.625).min(5.5)))
+            });
+        let show_name = self.group_tab_count != 1
             || self
                 .panel_size
                 .is_none_or(|size| size.width >= rems(20.).to_pixels(window.rem_size()));
@@ -152,32 +206,28 @@ impl SqlEditorDockPanel {
         let id = self.editor.entity_id();
         row()
             .id(("tab-caption", id))
-            // Opening a second document must not move the first one.
-            .map(|tab| {
-                if self.alone_in_group {
-                    in_dock_title(tab)
-                } else if compact {
-                    tab
-                } else {
-                    tab.pl_3()
-                }
-            })
-            .gap_1p5()
-            .when(compact, |tab| tab.gap_1())
-            .when(!compact, |tab| tab.pr_1())
             .h(rems(1.75))
-            .max_w(if compact { rems(4.75) } else { rems(18.75) })
-            .text_size(rems(0.8125))
-            .when(current, |tab| tab.font_medium().text_color(ink()))
-            .when(!current, |tab| tab.text_color(muted()))
+            .map(|tab| match fitted {
+                Some(width) => tab.mx(rems(-0.5)).gap_0().text_xs().max_w(width),
+                // The overflow button appears after the first layout. Keep
+                // the close target clear of its leading edge.
+                None => tab
+                    .text_size(rems(0.8125))
+                    .gap_1p5()
+                    .when(compact, |tab| tab.gap_1())
+                    .pr_2()
+                    .max_w(if compact { rems(5.5) } else { rems(18.75) }),
+            })
+            .when(current && !compact, |tab| tab.font_medium())
+            .text_color(if current { ink() } else { muted() })
             .when(!compact || self.structure_context.is_some(), |tab| {
-                tab.child(
-                    glyph(icon, 15.).text_color(if self.structure_context.is_some() {
-                        info()
-                    } else {
-                        accent()
-                    }),
-                )
+                tab.child(glyph(icon, 15.).text_color(if !current {
+                    muted()
+                } else if self.structure_context.is_some() {
+                    info()
+                } else {
+                    accent()
+                }))
             })
             .child(
                 div()
@@ -191,9 +241,11 @@ impl SqlEditorDockPanel {
                     .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
                     .child(title),
             )
-            .when_some(
-                state.zip(connection).filter(|_| !compact),
-                |tab, (state, config)| tab.child(Self::connection_label(state, config, show_name)),
+            .children(
+                state
+                    .zip(connection)
+                    .filter(|_| !compact)
+                    .and_then(|(state, config)| Self::connection_label(state, config, show_name)),
             )
             .when(self.title != "Welcome", |tab| {
                 tab.child(
@@ -546,8 +598,20 @@ impl Workspace {
                     .h(rems(1.75))
                     .accessibility_label(name.clone())
                     .tooltip(name.clone())
-                    .child(dot(active.map(connection_color).unwrap_or_else(soft_icon)))
-                    .child(div().ml_1().min_w_0().truncate().child(name))
+                    .when_some(
+                        active.filter(|config| {
+                            production(&config.environment) || config.color.is_some()
+                        }),
+                        |button, config| button.child(dot(connection_color(config))),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .font_medium()
+                            .text_color(cx.theme().foreground)
+                            .child(name),
+                    )
                     .child(glyph(I::ChevronsUpDown, 13.).text_color(muted()))
                     .on_click(
                         cx.listener(|this, _, window, cx| this.open_palette(true, window, cx)),
@@ -621,82 +685,10 @@ impl Workspace {
 
     fn titlebar(&self, window: &mut Window, cx: &mut Context<Self>) -> TitleBar {
         let compact = window.viewport_size().width < rems(62.).to_pixels(window.rem_size());
-        let focus = self.focus_layout.is_some();
-        let scope = self.tool_scope();
-        let actions = row()
-            .gap_1()
-            .flex_shrink_0()
-            .pr_2()
-            .child(
-                Button::new("palette-toggle")
-                    .ghost()
-                    .small()
-                    .h(rems(1.75))
-                    .accessibility_label(tr("搜索命令"))
-                    .tooltip(format!(
-                        "{}  {}",
-                        tr("命令面板"),
-                        self.shortcut_hint("command_palette", cx)
-                    ))
-                    .icon(glyph(I::Search, 15.))
-                    .when(!compact, |button| button.label(tr("搜索命令")))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted())
-                            .child(self.shortcut_hint("command_palette", cx)),
-                    )
-                    .on_click(cx.listener(|s, _, w, cx| s.open_palette(false, w, cx))),
-            )
-            .child(separator())
-            .map(|bar| {
-                let owner = cx.weak_entity();
-                let button = if compact {
-                    icon_btn("studio", I::LayoutGrid, tr("数据库工具"))
-                } else {
-                    tool("studio", I::LayoutGrid, tr("工具"))
-                };
-                bar.child(
-                    button
-                        .dropdown_caret(!compact)
-                        .dropdown_menu(move |menu, w, cx| {
-                            let owner = owner.clone();
-                            studio::host::tool_menu(
-                                menu,
-                                w,
-                                cx,
-                                &scope,
-                                None,
-                                move |page, w, cx| {
-                                    let _ = owner.update(cx, |s, cx| s.launch_tool(page, w, cx));
-                                },
-                            )
-                        }),
-                )
-            })
-            .child(self.layout_menu(cx))
-            .when(focus, |bar| {
-                bar.child(
-                    switched(tool("focus-window", I::Minimize2, tr("退出专注")), true)
-                        .tooltip(tf!(
-                            "切换专注模式  {}",
-                            "Toggle focus mode  {}",
-                            self.shortcut_hint("focus_mode", cx)
-                        ))
-                        .on_click(cx.listener(|s, _, w, cx| s.toggle_focus(w, cx))),
-                )
-            })
-            .child(
-                icon_btn("preferences", I::Settings2, tr("设置")).on_click(cx.listener(
-                    |this, _, window, cx| {
-                        this.preferences(preferences::Page::Appearance, window, cx)
-                    },
-                )),
-            );
         TitleBar::new()
             .h(WINDOW_TITLE_HEIGHT)
-            .bg(panel())
-            .border_color(line())
+            .bg(cx.theme().title_bar)
+            .border_color(cx.theme().title_bar_border)
             .on_close_window(cx.listener(|s, _, w, cx| {
                 if s.request_close(w, cx) {
                     w.remove_window();
@@ -706,12 +698,10 @@ impl Workspace {
                 row()
                     .pl_2()
                     .gap_1()
-                    .child(brand(19.))
+                    .child(brand(18.))
                     .child(self.navigation_buttons(cx))
-                    .child(separator())
                     .child(self.title_connection(compact, cx)),
             )
-            .child(actions)
     }
 
     pub(super) fn desktop(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
@@ -731,9 +721,9 @@ impl Workspace {
             .relative()
             .size_full()
             .overflow_hidden()
-            .bg(paper())
-            .text_color(ink())
-            .text_size(px(13.))
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
+            .text_size(rems(0.8125))
             .child(self.titlebar(window, cx))
             .when(prod_h > px(0.05), |root| {
                 root.child(
@@ -778,27 +768,15 @@ impl Workspace {
 
     fn start_actions(&self, connected: bool, cx: &Context<Self>) -> Div {
         let action = |id: &'static str, icon, label: &'static str, shortcut| {
-            Button::new(id)
-                .ghost()
-                .small()
-                .w_full()
-                .h(rems(2.))
-                .px_2()
-                .accessibility_label(label)
-                .child(
-                    row()
-                        .flex_1()
-                        .min_w_0()
-                        .gap_2()
-                        .child(glyph(icon, 15.).text_color(muted()))
-                        .child(div().flex_1().truncate().child(label))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(muted())
-                                .child(self.shortcut_hint(shortcut, cx)),
-                        ),
-                )
+            let hint = self.shortcut_hint(shortcut, cx);
+            welcome_row(
+                id,
+                glyph(icon, 15.).text_color(muted()),
+                label,
+                div().max_w(relative(0.5)).when(!hint.is_empty(), |end| {
+                    end.child(Kbd::label(hint).outline().max_w_full().truncate())
+                }),
+            )
         };
         column()
             .mt_1()
@@ -884,22 +862,20 @@ impl Workspace {
                 .child(
                     row()
                         .gap_2()
-                        .text_color(good())
-                        .child(dot(good()))
-                        .child(tf!(
+                        .child(engine_icon(&config.kind))
+                        .child(
+                            div()
+                                .flex_1()
+                                .truncate()
+                                .text_size(rems(1.25))
+                                .font_semibold()
+                                .child(config.name.clone()),
+                        )
+                        .child(div().text_xs().text_color(muted()).child(tf!(
                             "已连接 · {}",
                             "Connected · {}",
                             config.kind.info().name
-                        )),
-                )
-                .child(
-                    row().gap_2().child(engine_icon(&config.kind)).child(
-                        div()
-                            .truncate()
-                            .text_size(rems(1.25))
-                            .font_semibold()
-                            .child(config.name.clone()),
-                    ),
+                        ))),
                 )
                 .child(
                     div()
@@ -943,25 +919,16 @@ impl Workspace {
                     let table = name.clone();
                     let is_view = views.contains(name);
                     content = content.child(
-                        chip(format!("quick-object-{name}"))
-                            .h(px(30.))
-                            .w_full()
-                            .child(glyph(object_icon(model, is_view), 15.))
-                            .child(div().truncate().flex_1().child(name.clone()))
+                        welcome_row(
+                            format!("quick-object-{name}"),
+                            glyph(object_icon(model, is_view), 15.).text_color(muted()),
+                            name.clone(),
                             // The icons of a table and a view look alike at this size.
-                            .when(is_view, |r| {
-                                r.child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .text_xs()
-                                        .text_color(muted())
-                                        .child(tr("视图")),
-                                )
-                            })
-                            .child(glyph(I::ArrowRight, 14.))
-                            .on_click(
-                                cx.listener(move |s, _, w, cx| s.open_sidebar_table(&table, w, cx)),
-                            ),
+                            welcome_detail(if is_view { tr("视图") } else { "" }),
+                        )
+                        .on_click(
+                            cx.listener(move |s, _, w, cx| s.open_sidebar_table(&table, w, cx)),
+                        ),
                     );
                 }
             }
@@ -1011,35 +978,22 @@ impl Workspace {
             })
             .children(recent.into_iter().take(4).map(|i| {
                 let config = &self.configs[i];
-                chip(format!("welcome-{}", config.id))
-                    .w_full()
-                    .h(px(32.))
-                    .child(engine_icon(&config.kind))
-                    .child(div().truncate().flex_1().child(config.name.clone()))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted())
-                            .child(config.kind.info().name),
-                    )
-                    .child(glyph(I::ArrowRight, 14.))
-                    .on_click(cx.listener(move |s, _, _, cx| s.connect(i, cx)))
+                welcome_row(
+                    format!("welcome-{}", config.id),
+                    engine_icon(&config.kind),
+                    config.name.clone(),
+                    welcome_detail(config.kind.info().name),
+                )
+                .on_click(cx.listener(move |s, _, _, cx| s.connect(i, cx)))
             }))
             .child(
-                chip("welcome-demo")
-                    .h(px(36.))
-                    .text_color(accent())
-                    .child(glyph(I::Database, 16.))
-                    .child(tr("打开示例商店"))
-                    .child(div().flex_1())
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted())
-                            .child(tr("SQLite · 仅保存在内存中")),
-                    )
-                    .child(glyph(I::ArrowRight, 14.))
-                    .on_click(cx.listener(|s, _, w, cx| s.open_demo(w, cx))),
+                welcome_row(
+                    "welcome-demo",
+                    glyph(I::Database, 16.).text_color(accent()),
+                    tr("打开示例商店"),
+                    welcome_detail(tr("SQLite · 仅保存在内存中")),
+                )
+                .on_click(cx.listener(|s, _, w, cx| s.open_demo(w, cx))),
             )
     }
 }

@@ -1,6 +1,6 @@
-# Study — Zed 的 Agent 面板如何把会话、模型和工具权限分开
+# Study — Zed 的 Agent 与编辑器行内助手如何协作
 
-已完成 · Tabula · 2026-12-29 · macOS，Zed 1.33.0 · `vendors/zed` @ [3b41dc26161f439597e42a189131869c46775d8c](https://github.com/zed-industries/zed/tree/3b41dc26161f439597e42a189131869c46775d8c)
+已完成 · Tabula · 2026-12-29 调研，2027-01-02 复核 · macOS，Zed 1.33.0 · `vendors/zed` @ [3b41dc26161f439597e42a189131869c46775d8c](https://github.com/zed-industries/zed/tree/3b41dc26161f439597e42a189131869c46775d8c)
 
 ## 问题与方法
 
@@ -97,3 +97,139 @@ Zed 在 [macOS 键位表](https://github.com/zed-industries/zed/blob/3b41dc26161
 - 历史中可以切回仍打开的草稿，落盘由用户明确选择。恢复对话只恢复材料，不沿用批准。停止、失败、配置或授权发生变化时，排队的消息需要重新检查目标。针对有副作用的操作，保留数据库客户端的预览、确认、提交和回滚路径。
 - 对照 [Zed 的消息编辑和上下文菜单](https://zed.dev/docs/ai/agent-panel#editing-messages)，可以点问题重新起草。已经执行的数据库操作不能靠编辑消息撤销，因此修改后沿用当前对话、另发一条追问，保留先前的操作和回复。只在同一个打开的对话里复用引用标记，不留存文件内容供再次发送。右键菜单只复制可见文字和工具标题，避免把未展开的结果行带入剪贴板。
 - 模型和思考强度的变更从下一次发送起生效。进行中的一轮继续使用启动时的模型，已排队的请求会重新核对目标。
+
+## 2026-12-31 结合数据库业务的对齐记录
+
+- **模式图标与风险区分**：权限模式切换按钮及菜单按 `Schema` / `Read` / `Write` 使用独立图标，处于读写模式时以警告色突出提示。
+- **空白会话建议与紧凑输入区**：新会话不再把整个面板拉伸成输入框，而是在底部保留紧凑输入区（以分隔线区分），上方空白区域靠底展示静默的建议列表：当前模式说明、编辑器有 SQL 时的解释/优化建议、关系型库的结构梳理、`@` 引用对象，以及引擎/权限相关的两条示例提问。所有建议仅填入草稿并聚焦编辑器，绝不自动发送；发送第一条消息后自动收起，输入草稿期间保持稳定不跳动。
+- **SQL 代码块回填当前查询**：在回复与展开步骤的 SQL 块中新增“填入当前查询”（`Ask::InsertSql`），在当前 SQL 标签原地替换并触发自动保存，否则回退为新建查询标签。
+- **数据库斜杠命令**：新增 `/explain`、`/optimize`、`/schema` 和 `/table`，分别用于插入解释/优化/结构梳理提示（前两者在存在编辑器 SQL 时自动附加引用）或打开 `@` 对象引用列表，同样不自动发送。
+- **回复 Markdown 渲染**：参考 Zed 的 `MarkdownStyle::themed(MarkdownFont::Agent)`（克制的标题字号梯度、紧凑段落间距、可选择复制、语法高亮代码块与自适应 GFM 表格），在 `src/ui/agent/view.rs` 使用 `gpui_kit::component::text::TextView::markdown` 渲染模型回复；通过 `install_text_view_defaults` 自动复用当前深浅色主题与 tree-sitter 高亮。流式输出结束前不挂载代码块操作栏；完成后通过 `code_block_actions` 在右上角提供语言标识、`填入当前查询`、`在查询中打开` 和 `复制`。同时保留安全不变量：`.link(|_, _| None)` + `.on_link_click(|_, _, _, _| {})` 禁用外链跳转，`.image_source(...)` 返回 `ImageCacheError::Asset("blocked".into())` 阻止加载远程、本地及 data-URI 图片，防止模型输出外带数据。
+
+## 2027-01-01 补充调研
+
+这次要回答的是，从对话中找到线索之后，怎样把线索带回原查询、并行尝试多种修改，再只留下用户认可的部分？基线选用 [稳定版 1.33.0](https://zed.dev/releases/stable/1.33.0) 和上面的固定提交。核对了 [Inline Assistant](https://zed.dev/docs/ai/inline-assistant)、[Agent Panel](https://zed.dev/docs/ai/agent-panel)、[Parallel Agents](https://zed.dev/docs/ai/parallel-agents) 和 [Agent Settings](https://zed.dev/docs/ai/agent-settings)。以下源码行号均指该提交。本文的“助手”指用户主动发起的行内请求。按输入轨迹自动预测下一次编辑是另一个功能，见 `vendors/zed/docs/src/ai/inline-assistant.md:96`。
+
+### 行内请求的所有权
+
+```text
+┌─ Workspace ───────────────────────────────────────────────────────────┐
+│ Editor ── 选区与缓冲区快照 ──▶ InlineAssistant                        │
+│  ▲                            ├─ 同组 PromptEditor 共享起始提示       │
+│  │                            ├─ MentionSet ──▶ 线程存储 / 附件      │
+│  │                            └─ 每个区间一个 BufferCodegen          │
+│  │                                     ├─ 主模型 CodegenAlternative │
+│  └─ 活动候选的事务和行差异 ◀────────────┴─ 其他候选，各有独立流与状态  │
+└─────────────────────────────────────────────────┬────────────────────┘
+                                    模型注册表和服务商，异步调用
+```
+
+1. `vendors/zed/crates/agent_ui/src/inline_assistant.rs:204` 在工作区定位目标并检查模型。已有行内任务覆盖当前选区时恢复焦点。298–394 行把选区展开到行，排除终点正好在下一行开头的那一行，合并重叠范围，再按缓冲区划分。429–519 行为这些范围共享提示缓冲区和会话 ID，单独保留每个范围的生成状态。对已按位置排列的 n 个选区，合并只需一次遍历。
+2. 同文件 1218–1257 行在开始时解开链接，按范围发出请求。相同提示先去重再放到队尾，最多留 20 条（80 行）。`vendors/zed/crates/agent_ui/src/inline_prompt_editor.rs:784` 的上、下键走到末尾会还原尚未发出的草稿。556–607 行把 Esc 分成停止和关闭，Enter 在提示改变后重新生成，未改变时接受。
+3. `vendors/zed/crates/language_model/src/registry.rs:433` 优先用助手自己的模型，缺省时使用全局默认。外部 ACP 对话不会自动接收行内请求。`vendors/zed/crates/agent_ui/src/buffer_codegen.rs:143` 循环切换候选，175–221 行把同一个异步上下文任务分给多个候选。每个位置使用 m 个模型时，n 个独立位置至多产生 n × m 次模型请求。切换无需重新请求，停止覆盖整个组。
+4. 同文件 363–384、654–731、968–1013 行在切换候选时撤销旧事务，按锚点和快照重放新事务。接收任务单独持有流和共享累积字符串，先按行显示，完成后再做完整比较。首个事务与此前的手工编辑分开，后续修改合入该事务。收到一部分后停止在 Zed 仍可能得到可选的变更。SQL 被截断可能改变条件范围，因此 Tabula 只允许采用已经完整结束的结果。
+5. `vendors/zed/crates/agent_ui/src/inline_prompt_editor.rs:452` 在模型支持图片时截获粘贴，1243 行列出可用引用。面板编辑器按会话能力选择候选，见 `vendors/zed/crates/agent_ui/src/message_editor.rs:100`。线程引用经 `vendors/zed/crates/agent_ui/src/mention_set.rs:638` 解析为摘要，未直接传递线程实体、权限或未发送的输入。Zed 可能为摘要另发模型请求，见 `vendors/zed/crates/agent/src/thread.rs:4299`。
+
+### 会话和审阅边界
+
+```text
+用户             Agent 对话               编辑器助手                模型服务
+ │ 1. 选择对话 ───▶│                         │                          │
+ │ 2. 引用或审阅 ─▶│─ 有界文本，限定数据库 ─▶│                          │
+ │                 │                         ├─ 直接审阅已有 SQL        │
+ │                 │                         └─ 有新要求时校验接收方   │
+ │ 3. 查看全文 ◀──────────────────────────────┤                          │
+ │ 4. 确认生成 ──────────────────────────────▶│── 每个位置、模型 ──────▶│
+ │                 │                         │◀── 独立流或错误 ────────│
+ │ 5. 切换候选并取舍差异 ────────────────────▶│                          │
+ │ 6. 接受 ──────────────────────────────────▶│ 复核范围，一次可撤销编辑 │
+ │    放弃或内容冲突 ◀────────────────────────┘ 原文保持不变              │
+```
+
+| 任务 | Zed 源码依据 | Tabula 调研时的差距与采用原则 |
+| --- | --- | --- |
+| 查找和切换 | `vendors/zed/crates/sidebar/src/thread_switcher.rs:191`、252、313、359 行维护最近顺序、预选、确认与松键。`vendors/zed/docs/src/ai/parallel-agents.md:34` 区分归档与删除 | 已有可搜索的会话选择器和独立的后台任务。补齐反向切换与状态导航。只允许用户明确保存的内容落盘，关闭未保存的对话不能伪装成归档 |
+| 切换模型 | `vendors/zed/docs/src/ai/agent-panel.md:170`、`vendors/zed/crates/agent_ui/src/model_selector.rs:251` | 将临时选择、重置和设为默认分开。数据库操作能力另由连接与权限决定，选择模型永远不能提权 |
+| 添加材料 | `vendors/zed/crates/agent_ui/src/message_editor.rs:739`、1579 行，`vendors/zed/crates/agent_ui/src/mention_set.rs:1149` | 原来只有 Agent 能选表、片段和文件。需要两端都能选取同一目标的对话摘录和显式材料。摘录只来自可见问答，排除步骤、结果行、草稿、图片字节及全部授权。回复文字仍可能包含数据值 |
+| 压缩和分支 | `vendors/zed/crates/agent/src/thread.rs:2856`、4860 行，`vendors/zed/crates/agent_ui/src/conversation_view/thread_view.rs:2403`、5360 行 | 压缩影响后续请求，原有时间线仍可查。依据服务返回的用量和容量判断是否自动压缩。Tabula 的发送层有字符上限，原有自动压缩见 `src/studio/agent/run.rs` 的 `Run::compact`。手工压缩应留在原对话，保留尾随草稿。从摘要新建另有入口。缺少可靠容量时不能伪造 token 占比 |
+| 查看改动 | `vendors/zed/crates/agent_ui/src/agent_diff.rs:137`、270–319 行按区间或整体保留和拒绝。`vendors/zed/crates/agent_ui/src/conversation_view/thread_view.rs:5521` 提供汇总入口 | 原来的“填入当前查询”会覆盖全文。另设审阅路径，针对选区或当前语句，在只读差异中取舍。它只能改编辑器文本，不能提交、撤回或重放数据库操作 |
+| 快捷键 | `vendors/zed/assets/keymaps/default-macos.json:234`、285、343、1013–1024 行 | 保留 Tabula 的 SQL 执行键，给助手单独的按键上下文。输入法组合、补全列表、提示历史、审阅分别处理按键，Escape 从最上层退出 |
+| 工具边界 | `vendors/zed/docs/src/ai/tools.md:20`、66、100 行，`vendors/zed/docs/src/ai/tool-permissions.md:120` | 文件搜索、Git 工作树、终端执行和任意项目写入属于 IDE。对应的数据库任务由结构、查询、图表、SQL 审阅和已授权插件承担。保留 `src/studio/agent/session.rs` 的独立连接和 `src/ui/agent/guard.rs` 的防误确认机制 |
+
+### 桌面组件复核
+
+项目当前固定的 `vendors/gpui-kit` 为 `418ca9386eed10fc33e1d2bf778fb987180366b5`（1.2.0）。[编辑器 API](https://gpui-kit.com/component/editor/) 和 `vendors/gpui-kit/crates/base/src/input/base/state.rs:4550` 表明首项是活动选区，其余按文本顺序排列。19128 行的 `replace_ranges` 把相对原文的多个字节区间合为一次撤销，并拒绝重叠区间。SQL 的边界仍由已连接的方言决定。沿用[行内差异验证](spike-inline-diff.md)的只读副本，可以使未确认内容完全避开草稿自动保存与查询执行路径。
+
+## AI 设置的业务映射（2027-01-01）
+
+[Zed 的设置说明](https://zed.dev/docs/ai/agent-settings)把模型提供商、外部 Agent 和 MCP 分成独立页面。固定版本的 `crates/settings_ui/src/page_data.rs` 约 9214–9733 行还列出技能、沙箱、工具权限和会话行为。面板布局在 7075–7150 行，字体在 1186 行。对照 `assets/settings/default.json` 1183–1441 行和 `crates/agent_settings/src/agent_settings.rs` 154–267、825–832 行，可区分原始配置、可视设置与运行时默认值。以下路径均以 `vendors/zed` 为根。
+
+| 使用者要决定的事 | Zed 设置或行为 | 在 Tabula 中的落点 |
+| --- | --- | --- |
+| 哪些功能能发请求 | [关闭 AI](https://zed.dev/docs/ai/quick-start#turn-ai-off)、`agent.button` | 总开关与状态栏入口分开。关闭后保留模型和草稿，停止新的发送、队列推进和自动命名。已经发出的材料无法收回 |
+| 使用哪个服务 | 默认 Agent、默认模型、收藏、`inline_assistant_model`、`inline_alternatives` | 新对话默认值与已打开会话分开。行内设置单列，比较模型先核对所有接收方。标题模型限定在对话的同一服务地址与凭据范围内，避免把数据库摘录转交给另一家服务 |
+| 编辑器读什么 | [行内助手](https://zed.dev/docs/ai/inline-assistant)以光标和选区为锚点，可明确附加材料 | SQL 可以按当前语句或在光标处插入。查询结构的推断分为 SQL 和问题、仅 SQL、手动添加。显式选择的表和筛选对象始终显示。生成、审阅、采用均不执行 SQL |
+| 如何排布对话 | `threads_sidebar`、`message_editor_min_lines`、`use_modifier_to_send`、`show_turn_stats`、`expand_terminal_card` | 遵循已有的停靠布局，窄视图改为上下排列。统计按轮显示服务报告的用量和本地耗时。工具结果默认收起，避免在共享屏幕上意外显示数据行 |
+| 如何处理长会话 | Zed 默认在模型上下文的 90% 压缩，支持百分比和已用、剩余 token 阈值 | 兼容服务通常没有可靠的上下文窗口。使用 Tabula 自身的 64,000 字符请求预算，图片和工具按发送层的相同规则计入预算。阈值按该预算计，关闭时保留硬上限并提示手动压缩。已有的本地压缩不另发请求 |
+| 可以消耗多少资源 | 空闲线程数、工具输出大小、后台保活、通知 | 数据库查询有服务器成本。每轮请求数和单步查询超时只在保守上限内选择。后台提醒不含库名、SQL 或记录值。内存中的草稿和未保存历史不可静默回收 |
+| 可以做什么 | [工具授权](https://zed.dev/docs/ai/tool-permissions)、[Agent 配置](https://zed.dev/docs/ai/agent-profiles)、技能和 MCP | 用连接权限、环境限制、按工具类别确认、显式启用的技能和插件管理数据访问。新增偏好不能放宽生产写入、绕过确认、开启任意命令或扩展外部适配器权限 |
+
+校验分四层。旧设置需要保留此前行为，双语搜索要能直达相应页面，改动要影响真实会话或请求载荷，跨连接和切换接收方时仍要经过权限检查。验证时仅使用临时数据库和本地模拟服务。IDE 的 Git 提交、终端初始化、合并冲突、云端训练反馈和持续编辑预测没有直接的数据库操作对应项。
+
+### 模型参数与共享权限
+
+Zed 在 `crates/agent_settings/src/agent_settings.rs:270–289` 倒序查找匹配提供商和模型的温度。Tabula 允许同一个模型保存多份不同用途的配置，所以参数跟随模型配置。更改默认模型不改写打开的对话，正在执行的一轮和已经预览的候选都按接收方快照校验。协议参数需要与内容、密钥分开存储。
+
+- [OpenAI Chat Completions](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create) 与 [Ollama 的兼容接口](https://docs.ollama.com/api/openai-compatibility)均列出 `temperature`、`reasoning_effort` 和 `max_completion_tokens`。推理强度因模型而异，有些推理模型会拒绝采样温度。温度与推理强度在界面上互斥，使用服务默认值时不附加对应字段。只提供跨模型常用的低、中、高三档推理强度。
+- [Anthropic 的 effort 文档](https://platform.claude.com/docs/en/build-with-claude/effort)使用 `output_config.effort`。[Messages 接口](https://platform.claude.com/docs/en/api/messages/create)需要 `max_tokens`。保留现有 16,000 默认值，不向这个接口发送采样温度。无论哪种协议，输出额度都包括推理消耗，截断的 SQL 不允许采用。外部程序继续使用各自适配器报告的选项。
+- `threads_sidebar.default_width` 和 `max_content_width` 使用随字号缩放的宽度。停靠方向适配 Tabula 已存在的中心分栏，横向空间不足时可在底部显示或退回标签栏。不会为了应用一项偏好而搬动现有工作区。
+- 数据共享授权以连接、实际服务器和账号、数据库及命名空间、环境、服务来源与入口为边界。授权列表通过本地指纹找当前显示名，授权记录无需另存服务器地址或数据库名。旧版本只记录了连接 ID，无法判定当时的实际数据库，升级后需重新确认。单项撤回、全部撤回和停用 AI 分别对应下次发送重新授权、全部服务重新授权和立即停止生成。
+
+## 权限、指令与审阅（2027-01-02）
+
+结合 [Agent 配置](https://zed.dev/docs/ai/agent-profiles)、[权限优先级](https://zed.dev/docs/ai/tool-permissions)、[个人与项目指令](https://zed.dev/docs/ai/instructions)和 [Agent 面板](https://zed.dev/docs/ai/agent-panel)复核了默认行为。以下源码位置沿用上文的 Zed 固定版本。
+
+- `docs/src/ai/tool-permissions.md` 第 120–131 行说明单项规则优先于全局默认。数据库客户端需要先受引擎能力、只读连接、生产写入开关和当前会话权限约束。在这些边界内，Tabula 提供沿用连接与会话规则、每次询问、禁止。读取结构、执行计划、数据查询、写入、技能和插件都在提供工具目录与实际调度时分别检查。仅对话模式不提供工具。模型主动读取技能和用户通过 `@` 直接附加材料是两条路径。
+- `docs/src/ai/instructions.md` 根据项目合并个人和工作区指令，冲突时工作区优先。Tabula 的工作对象是正在使用的数据库。用户在设置中明确填写指令，数据库指令沿用发送授权的目标指纹。对话和行内助手可以分别选择，预览与实际请求共用同一份内容。仅对话模式省略数据库指令，外部程序和自动命名不接收常驻指令。避开隐式读取项目目录中的文件。
+- `crates/settings_ui/src/page_data.rs` 第 9328、9393、9645 行注册了单文件审阅、完成提示音和分轮统计。把当前查询作为审阅单位，Agent 的 SQL 代码块和工具步骤都可在原编辑器里按处取舍。要求审阅时关闭直接替换入口。接受只影响编辑器文本，结果区和原文在取消后恢复。
+- 面板宽高按已有工作区分栏和字号换算。桌面提醒区分前台可见的对话和后台任务，等待确认时释放保活。统计将服务报告的 token 和本机请求字符预算分别显示。查询可限制实际发给模型的数据行数，图表仍使用本地数据。
+- 端到端复核覆盖原生模型桩和真实 ACP 适配器接入本地模拟服务。仅结构模式下，外部适配器不会获得行查询工具。验证接收端的实际工具集合后，还需在允许查询的模式下验证用户拒绝确实阻止了数据返回。
+- [分功能模型](https://zed.dev/docs/ai/agent-settings#feature-specific-settings)里，`agent.thread_summary_model` 负责对话标题。Zed 的 `crates/language_model/src/registry.rs` 第 456–465 行依次查找指定模型、快捷模型和默认模型，`crates/agent/src/agent.rs` 第 914–920 行将它交给线程。Tabula 允许在同一服务上单独选择成本较低的标题模型。服务地址（包含路径）或凭据配置不一致时仍使用当前对话模型。手动命名会显示目标和摘录，自动命名需要主动开启。更改标题模型会使旧目标的待发送请求失效。压缩仍在本机执行。
+
+
+## 方案、授权与上下文引用（2027-01-02）
+
+[Zed 的 Agent Profiles](https://zed.dev/docs/ai/agent-profiles)按任务组织可用工具，[工具权限](https://zed.dev/docs/ai/tool-permissions)控制调用时的确认方式。核对固定版本的 `crates/agent_settings/src/agent_settings.rs` 与 `docs/src/ai/agent-profiles.md` 后，在 Tabula 分开处理以下决定。
+
+- 方案记录可用工具和可选的起始模型。标准方案沿用已有行为。切换方案只影响当前 Tabula Agent 对话，新对话可指定默认方案。恢复与分支延续原方案，明确选过的标准方案也会保留。方案允许的工具还要符合全局规则、当前模式、连接保护和引擎能力。方案变化后校验快照，旧队列不能自动沿用新权限。
+- 数据共享按实际数据库目标、服务和入口授权，和模型是否有权调用工具分开。独立页面可以用连接名、数据库、服务或入口筛选并撤销单项授权，避免把高频操作放在所有工具规则之后。
+
+[Agent 面板的上下文](https://zed.dev/docs/ai/agent-panel#adding-context)包含文件、符号、历史对话、技能和诊断。[行内助手](https://zed.dev/docs/ai/inline-assistant#adding-context)也能引用对话。固定版本的 `docs/src/ai/agent-panel.md` 第 138–158 行和 `docs/src/ai/inline-assistant.md` 第 26–33 行说明了引用与附件的关系。数据库客户端有独立的 SQL 草稿、查询结果和执行证据，需要让用户决定发送哪一类材料。
+
+- Zed 的 `crates/agent_ui/src/completion_provider.rs` 第 1359–1409 行根据来源和当前选择组织分类。Tabula 在空的 `@` 菜单直接提供可用的编辑器内容和诊断，再按数据库对象、查询标签、对话、片段和技能分组。只有一个数据库对象时可一步选中。直接输入关键词仍可跨分类查找。片段和已保存对话只列名称，选中后异步读取，切换目标、修改草稿或关闭候选都会终止插入。
+- 查询标签对应开放文件。输入 `@query:` 可按名称找同一连接的 SQL 标签。只读取选中的标签，有非空选区时只取选区。多光标按文档顺序处理，跳过空光标和未选中的片段。确认引用后保留快照，预览、发送和移除操作面向同一份材料。文件选择器保留原有的大小、格式和凭据检查。
+- 可引用打开的对话和已保存的历史记录。只从同一目标读取，旧历史缺少目标信息时不自动加入候选。选择已保存对话时复查目标和标题，只取可见问答，排除工具详情、附件和未发送内容。
+- SQL 诊断沿用当前编辑器已有的检查结果。错误信息与执行计划必须来自当前语句对应的运行记录。只有用户显式选择后才附加，先审阅再发送。不会读取结果表格或为获取上下文再次执行 SQL。数据库返回的文本一律作为参考资料。
+
+## 跟随工具步骤（2027-01-02）
+
+[Zed 的跟随功能](https://zed.dev/docs/ai/agent-panel#following-the-agent)（固定版本的 `docs/src/ai/agent-panel.md` 第 94–99 行）让编辑器跳到 Agent 正在读写的文件，按住 `cmd` 或 `ctrl` 发送时自动开启。数据库客户端的编辑器里是用户自己的 SQL 草稿，跳转会打断编辑。
+
+- Tabula 在对话顶部固定最近一个工具步骤的状态和只读 SQL，查询编辑器保持原样。等待确认时收起跟随条，把空间留给确认卡。
+- 跟随按对话单独开关，新对话默认关闭。切到“仅对话”或停用 AI 时一并关闭。结果行需要用户在原步骤里展开。
+- 修饰键发送沿用 Zed 的约定。已把 `⌘ Enter` 设为发送键的用户保留原有行为。
+
+## 草稿、提问与行内锚定（2027-01-02）
+
+沿用固定版本，重新对照了改动审阅、输入区上方的活动栏、思考块、重试和行内助手的位置。实现细节见[设计文档](../../specs/ai-agent-handoff-design.md)。
+
+| Zed | 数据库客户端的差别 | Tabula 的做法 |
+| --- | --- | --- |
+| Agent 直接改文件，用户事后逐处保留或拒绝 | 编辑器里是用户的草稿，数据库写入提交后不能撤销 | Agent 提交 SQL 草稿，用户在编辑器中审阅后才改动 |
+| 活动栏列出改过的文件 | 用户关心还有什么要看、数据改了多少 | 列出待审阅的草稿、写入次数和影响行数，以及需要核对的写入 |
+| 行内助手显示在选区旁边的编辑器行间 | SQL 语句较短，面板不能遮住语句 | 面板位于语句上方，审阅时位于当前改动上方，滚动离开后停在边缘 |
+| 思考内容可折叠 | 思考内容可能复述查询到的数据 | 默认收起，只在当前窗口显示，不保存也不复制 |
+| 服务繁忙时自动重试 | 逐次预览时，用户只同意了一次发送 | 最多重试 2 次并显示等待时间，开启预览时不重试 |
+| 从编辑器粘贴的代码变成引用 | 引用不能跨连接 | 只有与当前连接选区一致的多行 SQL 会变成引用 |
+
+Zed 自带的工具目录没有任务计划工具，计划来自外部 ACP Agent，因此没有照搬。Tabula 另外加入了向用户提问的工具，因为指标口径这类信息在表结构里查不到。回答不代表授权。

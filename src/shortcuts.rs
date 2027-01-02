@@ -1,13 +1,17 @@
 //! Settings, displayed shortcut hints, and GPUI bindings share this registry.
 use std::{
+    any::TypeId,
     collections::{BTreeMap, HashSet},
     rc::Rc,
 };
 
-use gpui_kit::{Action, App, KeyBinding, KeyBindingContextPredicate, Keystroke, OperatingSystem};
+use gpui_kit::{
+    Action, App, Context, FocusHandle, Global, KeyBinding, KeyBindingContextPredicate, Keystroke,
+    OperatingSystem, Subscription, Window,
+};
 
 use crate::{
-    i18n::{tf, tr},
+    i18n::{by_locale, tf, tr},
     ui,
 };
 
@@ -18,6 +22,65 @@ pub const TOOL_CONTEXT: &str = "TabulaStudio";
 const ESCAPE: &str = "escape";
 
 pub type Overrides = BTreeMap<String, String>;
+
+/// A binding stores a name only. Resolve it against the current local library on use.
+#[derive(Clone, Debug, PartialEq, gpui_kit::Action)]
+#[action(no_json)]
+pub(crate) struct PrefillPrompt(pub(crate) String);
+
+#[derive(Default)]
+struct Installed {
+    global: Overrides,
+    prompts: Overrides,
+}
+impl Global for Installed {}
+
+/// The interceptor must stop as soon as this control loses focus.
+#[derive(Debug)]
+pub(crate) struct Recording {
+    _keys: Subscription,
+    _blur: Subscription,
+}
+
+pub(crate) fn record<T: 'static>(
+    focus: &FocusHandle,
+    w: &mut Window,
+    cx: &mut Context<T>,
+    accept: impl Fn(&mut T, String, &mut Context<T>) + 'static,
+    cancel: fn(&mut T),
+) -> Recording {
+    w.focus(focus, cx);
+    let window = w.window_handle();
+    let owner = cx.weak_entity();
+    let active = focus.clone();
+    let keys = cx.intercept_keystrokes(move |event, w, cx| {
+        if w.window_handle() != window || !active.is_focused(w) {
+            return;
+        }
+        let _ = owner.update(cx, |s, cx| {
+            cx.stop_propagation();
+            w.prevent_default();
+            let key = &event.keystroke;
+            if key.is_modifier_key() {
+                return;
+            }
+            if key.key == "escape" {
+                cancel(s);
+            } else {
+                accept(s, key.unparse(OperatingSystem::Mac), cx);
+            }
+            cx.notify();
+        });
+    });
+    let blur = cx.on_blur(focus, w, move |s, _, cx| {
+        cancel(s);
+        cx.notify();
+    });
+    Recording {
+        _keys: keys,
+        _blur: blur,
+    }
+}
 
 pub struct Shortcut {
     pub id: &'static str,
@@ -186,6 +249,13 @@ pub const SHORTCUTS: &[Shortcut] = &[
         "ctrl-?"
     ),
     binding!(
+        "focus_agent_threads",
+        "聚焦 Agent 对话列表",
+        FocusAgentThreads,
+        "cmd-alt-;",
+        "ctrl-alt-;"
+    ),
+    binding!(
         "new_agent",
         "新建 Agent 对话",
         NewAgent,
@@ -233,17 +303,21 @@ impl Shortcut {
         let key = overrides
             .get(self.id)
             .map_or(self.defaults[primary], String::as_str);
-        let label = Keystroke::parse_with_os(key, os)
-            .map(|stroke| stroke.display(os).to_string())
-            .unwrap_or_default();
-        if os == OperatingSystem::Mac {
-            label
-                .replace("enter", "↵")
-                .replace("space", tr("空格"))
-                .replace("backspace", "⌫")
-        } else {
-            label.replace("enter", "Enter")
-        }
+        display_key(key, os)
+    }
+}
+
+pub(crate) fn display_key(key: &str, os: OperatingSystem) -> String {
+    let label = Keystroke::parse_with_os(key, os)
+        .map(|stroke| stroke.display(os).to_string())
+        .unwrap_or_default();
+    if os == OperatingSystem::Mac {
+        label
+            .replace("enter", "↵")
+            .replace("space", tr("空格"))
+            .replace("backspace", "⌫")
+    } else {
+        label.replace("enter", "Enter")
     }
 }
 
@@ -251,7 +325,7 @@ fn parse(key: &str) -> Result<Keystroke, String> {
     // Settings always spell the platform modifier as 'cmd', even if recorded
     // on Windows or Linux. No multi-stroke or unmodified text bindings.
     let unsupported = || tr("请使用组合键或 F1 到 F24 功能键").to_owned();
-    if key.split_whitespace().count() != 1 || key.trim() != key {
+    if key.len() > 64 || key.split_whitespace().count() != 1 || key.trim() != key {
         return Err(unsupported());
     }
     let stroke = Keystroke::parse_with_os(key, OperatingSystem::Mac).map_err(|_| unsupported())?;
@@ -285,6 +359,10 @@ fn parse(key: &str) -> Result<Keystroke, String> {
 }
 
 pub fn validate(overrides: &Overrides) -> Result<(), String> {
+    validate_all(overrides, &Overrides::new())
+}
+
+fn validate_all(overrides: &Overrides, prompts: &Overrides) -> Result<(), String> {
     if overrides
         .keys()
         .any(|key| !SHORTCUTS.iter().any(|entry| entry.id == key))
@@ -333,13 +411,71 @@ pub fn validate(overrides: &Overrides) -> Result<(), String> {
             }
         }
     }
+    if prompts.len() > 64 {
+        return Err(by_locale(
+            "最多为 64 个助手操作设置快捷键",
+            "Assign shortcuts to at most 64 assistant actions.",
+        )
+        .into());
+    }
+    for (name, key) in prompts {
+        let normalized = parse(key)?.unparse(OperatingSystem::Mac);
+        if let Some(previous) = used.insert(normalized, name.as_str()) {
+            return Err(tf!(
+                "「{name}」与「{previous}」的快捷键冲突",
+                "“{name}” and “{previous}” have the same shortcut."
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_global(overrides: &Overrides, cx: &App) -> Result<(), String> {
+    match cx.try_global::<Installed>() {
+        Some(installed) => validate_all(overrides, &installed.prompts),
+        None => validate(overrides),
+    }
+}
+
+pub(crate) fn validate_prompts(prompts: &Overrides, cx: &App) -> Result<(), String> {
+    match cx.try_global::<Installed>() {
+        Some(installed) => validate_all(&installed.global, prompts),
+        None => validate_all(&Overrides::new(), prompts),
+    }
+}
+
+/// Install SQL-only bindings without replacing unrelated editor or plugin commands.
+pub(crate) fn install_prompts(prompts: &Overrides, cx: &mut App) -> anyhow::Result<()> {
+    validate_prompts(prompts, cx).map_err(anyhow::Error::msg)?;
+    if cx.default_global::<Installed>().prompts == *prompts {
+        return Ok(());
+    }
+    let editor: Rc<KeyBindingContextPredicate> =
+        KeyBindingContextPredicate::parse("TabulaSqlEditor")?.into();
+    let mut bindings = Vec::with_capacity(prompts.len());
+    for (name, key) in prompts {
+        bindings.push(KeyBinding::load(
+            key,
+            Box::new(PrefillPrompt(name.clone())),
+            Some(editor.clone()),
+            false,
+            None,
+            cx,
+        )?);
+    }
+    replace(
+        &HashSet::from([TypeId::of::<PrefillPrompt>()]),
+        bindings,
+        cx,
+    );
+    cx.default_global::<Installed>().prompts.clone_from(prompts);
     Ok(())
 }
 
 /// Replace only the global Tabula shortcuts. Keep GPUI Kit editor bindings,
 /// component contexts and any plugin keymaps registered since startup.
 pub fn install(overrides: &Overrides, cx: &mut App) -> anyhow::Result<()> {
-    validate(overrides).map_err(anyhow::Error::msg)?;
+    validate_global(overrides, cx).map_err(anyhow::Error::msg)?;
     // A binding without a context goes before the bindings of every component. That is right for a
     // key combination, but Escape has to close an open menu or picker first.
     let outermost: Rc<KeyBindingContextPredicate> =
@@ -350,6 +486,15 @@ pub fn install(overrides: &Overrides, cx: &mut App) -> anyhow::Result<()> {
     for entry in SHORTCUTS {
         ours.insert((entry.action)().as_any().type_id());
         for key in entry.keys(overrides) {
+            // On macOS the SQL editor uses Ctrl-Enter for inline assistance. A global
+            // execution fallback would win over the editor's scoped key binding.
+            if cx.platform_info().os == OperatingSystem::Mac
+                && entry.id == "execute_query"
+                && key == "ctrl-enter"
+                && !overrides.contains_key(entry.id)
+            {
+                continue;
+            }
             bindings.push(KeyBinding::load(
                 key,
                 (entry.action)(),
@@ -360,6 +505,16 @@ pub fn install(overrides: &Overrides, cx: &mut App) -> anyhow::Result<()> {
             )?);
         }
     }
+    replace(&ours, bindings, cx);
+    cx.default_global::<Installed>()
+        .global
+        .clone_from(overrides);
+    #[cfg(target_os = "macos")]
+    crate::app_menu::refresh(cx);
+    Ok(())
+}
+
+fn replace(ours: &HashSet<TypeId>, bindings: Vec<KeyBinding>, cx: &mut App) {
     let inherited = cx
         .key_bindings()
         .borrow()
@@ -369,9 +524,6 @@ pub fn install(overrides: &Overrides, cx: &mut App) -> anyhow::Result<()> {
         .collect::<Vec<_>>();
     cx.clear_key_bindings();
     cx.bind_keys(inherited.into_iter().chain(bindings));
-    #[cfg(target_os = "macos")]
-    crate::app_menu::refresh(cx);
-    Ok(())
 }
 
 #[cfg(test)]
@@ -392,6 +544,8 @@ mod tests {
             "cmd-shift-enter",
             "cmd-?",
             "ctrl-?",
+            "cmd-alt-;",
+            "ctrl-alt-;",
             "cmd->",
             "ctrl->",
             "cmd-shift-1",
@@ -403,7 +557,7 @@ mod tests {
             let map = Overrides::from([("new_query".into(), candidate.into())]);
             assert!(validate(&map).is_err(), "{candidate}");
         }
-        assert_eq!(SHORTCUTS.len(), 28);
+        assert_eq!(SHORTCUTS.len(), 29);
     }
     #[test]
     fn never_capture_plain_typing_or_invalid_bindings() {

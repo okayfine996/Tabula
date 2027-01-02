@@ -16,35 +16,6 @@ impl Inline {
             .on_click(cx.listener(|_, _, _, cx| cx.emit(Ask::Close)))
     }
 
-    /// The model that gets the request, and a choice if there are several.
-    fn receiver(&self, cx: &Context<Self>) -> AnyElement {
-        let Some(current) = self.profile() else {
-            return tool("inline-add-model", I::Plus, tr("添加模型配置"))
-                .on_click(cx.listener(|_, _, _, cx| {
-                    cx.emit(Ask::OpenSettings(ai_settings::Section::Providers))
-                }))
-                .into_any_element();
-        };
-        let label = format!("{} · {}", current.name, current.host());
-        let trigger = Button::new("inline-model")
-            .ghost()
-            .small()
-            .text_size(rems(0.8))
-            .label(label)
-            .tooltip(tr("接收内容的模型"));
-        ai_parts::model_dropdown(
-            trigger,
-            &self.models,
-            &current.id,
-            |s, id, _, cx| {
-                s.model = Some(id);
-                cx.notify();
-            },
-            |_, _, cx| cx.emit(Ask::OpenSettings(ai_settings::Section::Providers)),
-            cx,
-        )
-    }
-
     /// The actions that come with the app and those of the user, the pinned ones first.
     fn action_menu(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let owner = cx.entity();
@@ -65,6 +36,7 @@ impl Inline {
         Button::new("inline-actions")
             .ghost()
             .small()
+            .disabled(!self.models.preferences.enabled)
             .icon(glyph(I::Zap, 15.))
             .accessibility_label(tr("选择操作"))
             .tooltip(tr("选择操作"))
@@ -74,8 +46,7 @@ impl Inline {
                     let title = Actions::title(task.action()).to_owned();
                     menu.item(PopupMenuItem::new(title).on_click(move |_, w, cx| {
                         owner.update(cx, |s, cx| {
-                            s.set_task(task.clone(), w, cx);
-                            s.submit(w, cx);
+                            s.run_action(task.clone(), w, cx);
                         });
                     }))
                 });
@@ -103,7 +74,7 @@ impl Inline {
                 .test_support()
                 .aria_label(label)
                 .h(px(22.))
-                .text_size(px(12.))
+                .text_size(rems(0.75))
                 .bg(hover())
                 .child(table.clone())
                 .child(glyph(I::X, 12.))
@@ -118,7 +89,22 @@ impl Inline {
 
     fn sent_kinds(&self) -> String {
         let mut kinds = vec![tr("要求").to_owned()];
-        if let Some((first, last)) = self.scope.lines().filter(|_| self.scope.sql().is_some()) {
+        if let Some(label) = self
+            .models
+            .inline_guidance(&self.setting.connection)
+            .label()
+        {
+            kinds.push(label.to_owned());
+        }
+        if self.scopes.len() > 1 {
+            let count = self.scopes.len();
+            kinds.push(tf!("{count} 个选区", "{count} selections"));
+        } else if let Some((first, last)) = self
+            .scopes
+            .first
+            .lines()
+            .filter(|_| self.scopes.first.sql().is_some())
+        {
             kinds.push(if first == last {
                 tf!("第 {first} 行的 SQL", "SQL on line {first}")
             } else {
@@ -147,29 +133,42 @@ impl Inline {
                 row()
                     .gap_2()
                     .child(glyph(I::Sparkles, 16.).text_color(accent()))
+                    .child(self.prompt_field(cx))
                     .child(
-                        div().flex_1().min_w_0().child(
-                            Input::new(&self.prompt)
-                                .small()
-                                .h(px(30.))
-                                .aria_label(tr("AI 要求")),
-                        ),
+                        icon_btn("inline-context", I::AtSign, tr("添加上下文"))
+                            .on_click(cx.listener(|s, _, w, cx| s.add_context(w, cx))),
+                    )
+                    .child(
+                        icon_btn("inline-attach", I::Paperclip, tr("附加文件或图片…"))
+                            .on_click(cx.listener(|s, _, _, cx| s.choose_files(cx))),
                     )
                     .when(self.setting.place == Place::Editor, |bar| {
                         bar.child(self.action_menu(cx))
                     })
                     .child(
                         action_btn("inline-send", I::ArrowUp, tr("生成"))
+                            .disabled(self.reading_material() || !self.models.preferences.enabled)
                             .on_click(cx.listener(|s, _, w, cx| s.submit(w, cx))),
                     )
                     .child(self.close_button(cx)),
             )
+            .children(self.context_area(cx))
             .child(
                 row()
                     .flex_wrap()
                     .gap_2()
-                    .text_size(px(12.))
+                    .text_size(rems(0.75))
                     .text_color(muted())
+                    .when(self.previous.is_some(), |line| {
+                        line.child(
+                            tool(
+                                "inline-back-to-review",
+                                I::ArrowLeft,
+                                by_locale("返回上一版", "Back to previous reply"),
+                            )
+                            .on_click(cx.listener(|s, _, w, cx| s.resume_review(w, cx))),
+                        )
+                    })
                     .when(!self.task.needs_request(), |line| {
                         let name = Actions::title(self.task.action()).to_owned();
                         line.child(
@@ -182,14 +181,16 @@ impl Inline {
                         )
                     })
                     .child(self.receiver(cx))
+                    .children(self.compare_toggle(cx))
                     .child(caption_text(
                         "inline-contents",
                         tf!("将发送：{}", "Sends: {}", self.sent_kinds()),
                     ))
                     .children(self.table_tags(cx))
                     .child(
-                        tool("inline-full", I::Eye, tr("查看全文"))
-                            .text_size(px(12.))
+                        compact_tool("inline-full", I::Eye, tr("查看全文"), self.compact_actions)
+                            .disabled(!self.models.preferences.enabled)
+                            .text_size(rems(0.75))
                             .on_click(cx.listener(|s, _, w, cx| {
                                 s.preview_once = true;
                                 s.submit(w, cx);
@@ -199,7 +200,7 @@ impl Inline {
     }
 
     fn consent(&self, consent: &Consent, cx: &Context<Self>) -> Div {
-        let (connection, service) = (&self.setting.connection.1, &consent.service);
+        let (connection, service) = (&self.setting.connection.name, &consent.service);
         let title = tf!(
             "允许将“{connection}”的结构发送到 {service}？",
             "Send the structure of “{connection}” to {service}?"
@@ -207,6 +208,10 @@ impl Inline {
         column()
             .gap_2()
             .child(status("inline-consent", I::ShieldCheck, ink(), title))
+            .child(caption_text(
+                "inline-consent-contents",
+                tf!("将发送：{}", "Sends: {}", self.sent_kinds()),
+            ))
             .child(caption_text(
                 "inline-terms",
                 tr("每次请求会发送你的要求、当前 SQL \
@@ -227,14 +232,42 @@ impl Inline {
             )
     }
 
-    fn preview(&self, request: &Request, text: &Entity<EditorState>, cx: &Context<Self>) -> Div {
-        let receiver = tf!(
-            "发送到 {} · {} · {}",
-            "To {} · {} · {}",
-            request.receiver.name,
-            request.receiver.target.endpoint.label(),
-            request.receiver.target.model
-        );
+    fn compare_toggle(&self, cx: &Context<Self>) -> Option<Button> {
+        if self.setting.place != Place::Editor || !self.history.is_empty() {
+            return None;
+        }
+        let primary = self.profile()?;
+        let names = self
+            .models
+            .inline_alternatives()
+            .filter(|p| p.id != primary.id)
+            .map(|p| p.name.as_str())
+            .collect::<Vec<_>>();
+        if names.is_empty() {
+            return None;
+        }
+        let count = names.len();
+        let hint = names.join(tr("、"));
+        let label = tf!("比较 +{count}", "Compare +{count}");
+        Some(
+            switched(
+                Button::new("inline-compare")
+                    .small()
+                    .ghost()
+                    .label(label)
+                    .tooltip(hint),
+                self.compare,
+            )
+            .on_click(cx.listener(|s, _, w, cx| {
+                s.compare = !s.compare;
+                s.refocus(w, cx);
+                cx.notify();
+            })),
+        )
+    }
+
+    fn preview(&self, request: &Batch, text: &Entity<EditorState>, cx: &Context<Self>) -> Div {
+        let receiver = request.recipients();
         column()
             .gap_2()
             .child(status("inline-receiver", I::Eye, subtext(), receiver))
@@ -291,18 +324,112 @@ impl Inline {
                         .max_h(rems(9.))
                         .overflow_hidden()
                         .justify_end()
-                        .text_size(px(13.))
+                        .text_size(rems(0.8125))
                         .child(shown),
                 )
             })
+    }
+
+    fn generation(&self, group: &Generation, cx: &Context<Self>) -> Div {
+        let Some(current) = group.current() else {
+            return column();
+        };
+        let body = match &current.outcome {
+            Outcome::Ready(ending) => self.ended(ending, cx),
+            Outcome::Receiving { turns, pending } => {
+                let answer = turns
+                    .iter()
+                    .find(|turn| turn.answer.is_running())
+                    .or_else(|| turns.last());
+                self.busy(answer.map(|turn| &turn.answer), cx)
+                    .when(turns.len() > 1, |body| {
+                        let total = turns.len();
+                        let done = total.saturating_sub(*pending);
+                        body.child(caption_text(
+                            "inline-completed",
+                            tf!(
+                                "已完成 {done}/{total} 个选区",
+                                "{done}/{total} selections complete"
+                            ),
+                        ))
+                    })
+            }
+        };
+        if group.candidates.len() == 1 {
+            return body;
+        }
+        let choices = group.candidates.iter().map(|candidate| {
+            let profile = &candidate.profile;
+            let id = profile.id.clone();
+            let label = profile.name.clone();
+            let active = current.profile.id == id;
+            let hint = format!("{} · {}", profile.model, profile.host());
+            let icon = match &candidate.outcome {
+                Outcome::Receiving { .. } => I::LoaderCircle,
+                Outcome::Ready(ending)
+                    if ending.turns.iter().any(|t| t.answer.problem().is_some()) =>
+                {
+                    I::TriangleAlert
+                }
+                Outcome::Ready(_) => I::CircleCheck,
+            };
+            switched(
+                tool(
+                    SharedString::from(format!("inline-candidate-{id}")),
+                    icon,
+                    label,
+                )
+                .tooltip(hint),
+                active,
+            )
+            .on_click(cx.listener(move |s, _, w, cx| s.select_candidate(&id, w, cx)))
+        });
+        column()
+            .gap_1()
+            .child(
+                row()
+                    .flex_wrap()
+                    .gap_1()
+                    .child(
+                        icon_btn("inline-previous-model", I::ChevronLeft, tr("上一个模型"))
+                            .on_click(cx.listener(|s, _, w, cx| s.cycle(false, w, cx))),
+                    )
+                    .children(choices)
+                    .child(
+                        icon_btn("inline-next-model", I::ChevronRight, tr("下一个模型"))
+                            .on_click(cx.listener(|s, _, w, cx| s.cycle(true, w, cx))),
+                    )
+                    .when(group.busy() && group.ending().is_some(), |bar| {
+                        bar.child(
+                            tool("inline-stop", I::Square, tr("停止生成"))
+                                .on_click(cx.listener(|s, _, w, cx| s.cancel(w, cx))),
+                        )
+                    }),
+            )
+            .child(body)
     }
 
     fn ended(&self, ending: &Ending, cx: &Context<Self>) -> Div {
         let filter = self.setting.place == Place::Filter;
         let stale = ending.proposal.is_some() && !filter && self.diff(cx).is_none();
         let ready = ending.proposal.is_some() && !stale;
-        let explained = ending.proposal.is_none() && self.task.only_explains();
-        let problem = answer_problem(&ending.turn.answer);
+        let local = ending.turns.is_empty();
+        let busy = matches!(&self.state, State::Generating(group) if group.busy());
+        let unchanged = ready
+            && ending
+                .proposal
+                .as_ref()
+                .and_then(|p| p.diff.as_ref())
+                .is_some_and(|review| review.patch.is_empty());
+        let partial = ending
+            .proposal
+            .as_ref()
+            .and_then(|p| p.diff.as_ref())
+            .is_some_and(|review| review.patch.edits().count() < review.patch.len());
+        let problem = ending
+            .turns
+            .iter()
+            .find_map(|turn| answer_problem(&turn.answer));
         let failed = problem.is_some();
         let copied = ending
             .proposal
@@ -311,6 +438,17 @@ impl Inline {
         column()
             .gap_2()
             .children(problem)
+            .when(unchanged, |body| {
+                body.child(status(
+                    "inline-unchanged",
+                    I::Info,
+                    muted(),
+                    by_locale(
+                        "建议与原文相同，SQL 没有改动。",
+                        "The suggestion matches the original SQL. No changes to apply.",
+                    ),
+                ))
+            })
             .when(stale, |body| {
                 body.child(status(
                     "inline-stale",
@@ -328,7 +466,7 @@ impl Inline {
                         .aria_label(ending.note.clone())
                         .max_h(rems(6.))
                         .overflow_y_scroll()
-                        .text_size(px(13.))
+                        .text_size(rems(0.8125))
                         .child(ending.note.clone()),
                 )
             })
@@ -344,63 +482,133 @@ impl Inline {
                             .test_support()
                             .aria_label(change.text.clone())
                             .font_family(mono_font())
-                            .text_size(px(13.))
+                            .text_size(rems(0.8125))
                             .child(change.text.clone()),
                     )
                 },
             )
-            .when(ready && !filter, |body| {
-                body.children(name_checks(&ending.turn))
-            })
+            .children(
+                ending
+                    .proposal
+                    .as_ref()
+                    .filter(|_| ready)
+                    .and_then(|c| c.diff.as_ref())
+                    .and_then(name_checks),
+            )
+            .children(
+                ending
+                    .proposal
+                    .as_ref()
+                    .and_then(|c| c.diff.as_ref())
+                    .filter(|_| ready)
+                    .and_then(|review| review.bar(cx)),
+            )
             .child(
                 row()
-                    .gap_2()
+                    .flex_wrap()
+                    .gap_1()
                     .when(ready, |bar| {
-                        let label = if filter {
+                        let label = if unchanged {
+                            tr("返回编辑器")
+                        } else if filter {
                             tr("填入条件")
                         } else {
                             tr("接受")
                         };
                         bar.child(
                             action_btn("inline-accept", I::Check, label)
+                                .disabled(self.acceptable(cx).is_none())
                                 .on_click(cx.listener(|s, _, _, cx| s.accept(cx))),
                         )
                     })
-                    .when(!failed && !stale && !explained, |bar| {
+                    .when(!stale && !local, |bar| {
                         bar.child(
-                            tool("inline-adjust", I::MessageSquare, tr("继续调整"))
-                                .on_click(cx.listener(|s, _, w, cx| s.adjust(w, cx))),
+                            compact_tool(
+                                "inline-edit-prompt",
+                                I::Pencil,
+                                by_locale("修改要求", "Edit prompt"),
+                                self.compact_actions,
+                            )
+                            .disabled(busy)
+                            .on_click(
+                                cx.listener(|s, _, w, cx| s.revise(Revision::EditPrompt, w, cx)),
+                            ),
                         )
                     })
-                    .when(failed || stale, |bar| {
+                    .when(!failed && !stale && !local, |bar| {
                         bar.child(
-                            tool("inline-retry", I::RefreshCw, tr("重新生成"))
-                                .on_click(cx.listener(|_, _, _, cx| cx.emit(Ask::Renew))),
+                            compact_tool(
+                                "inline-adjust",
+                                I::MessageSquare,
+                                tr("继续调整"),
+                                self.compact_actions,
+                            )
+                            .disabled(busy)
+                            .on_click(
+                                cx.listener(|s, _, w, cx| s.revise(Revision::FollowUp, w, cx)),
+                            ),
+                        )
+                    })
+                    .when(!local, |bar| {
+                        bar.child(
+                            compact_tool(
+                                "inline-retry",
+                                I::RefreshCw,
+                                tr("重新生成"),
+                                self.compact_actions,
+                            )
+                            .disabled(busy)
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(Ask::Renew))),
+                        )
+                    })
+                    .when(!filter && !local && !failed && !copied.is_empty(), |bar| {
+                        bar.child(
+                            icon_btn(
+                                "inline-quote-reply",
+                                I::Bot,
+                                by_locale(
+                                    "引用回复到新 Agent 对话",
+                                    "Quote reply in a new Agent draft",
+                                ),
+                            )
+                            .on_click(cx.listener(|s, _, _, cx| s.quote_reply(cx))),
                         )
                     })
                     .when(!copied.is_empty(), |bar| {
                         bar.child(
-                            tool("inline-copy", I::Copy, tr("复制")).on_click(cx.listener(
+                            compact_tool(
+                                "inline-copy",
+                                I::Copy,
+                                if partial {
+                                    tr("复制完整建议")
+                                } else {
+                                    tr("复制")
+                                },
+                                self.compact_actions && !local,
+                            )
+                            .on_click(cx.listener(
                                 move |_, _, _, cx| cx.write_to_clipboard(copied.clone().into()),
                             )),
                         )
                     })
-                    .child(
-                        tool(
-                            "inline-discard",
-                            I::X,
-                            if ready { tr("放弃") } else { tr("关闭") },
+                    .when(!unchanged, |bar| {
+                        bar.child(
+                            tool(
+                                "inline-discard",
+                                I::X,
+                                if ready { tr("放弃") } else { tr("关闭") },
+                            )
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(Ask::Close))),
                         )
-                        .on_click(cx.listener(|_, _, _, cx| cx.emit(Ask::Close))),
-                    )
+                    })
                     .child(div().flex_1())
                     .when_some(
                         ending
                             .proposal
                             .as_ref()
                             .and_then(|c| c.diff.as_ref())
-                            .filter(|_| ready),
-                        |bar, diff| bar.child(caption_text("inline-changes", diff.2.clone())),
+                            .filter(|_| ready && !unchanged),
+                        |bar, diff| bar.child(caption_text("inline-changes", diff.summary.clone())),
                     ),
             )
     }
@@ -409,14 +617,37 @@ impl Inline {
 impl Render for Inline {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let body = match &self.state {
-            State::Asking => self.asking(cx),
+            State::Asking => {
+                self.with_preview_keys(self.with_dropped_files(self.asking(cx), cx), cx)
+            }
             State::Consent(consent) => self.consent(consent, cx),
             State::Preparing => self.busy(None, cx),
             State::Preview(request, text) => self.preview(request, text, cx),
-            State::Receiving(turn) => self.busy(Some(&turn.answer), cx),
-            State::Ended(ending) => self.ended(ending, cx),
+            State::Generating(group) => self.generation(group, cx),
+            State::FromAgent(ending) => self.ended(ending, cx),
         };
-        column()
+        let frame = if self.is_reviewing(cx) {
+            review_keys(column(), &cx.entity())
+        } else {
+            generation::with_keys(column(), &cx.entity(), false)
+        };
+        let owner = cx.weak_entity();
+        let compact = self.compact_actions;
+        frame
+            .on_children_prepainted(move |bounds, w, cx| {
+                if let Some(body) = bounds.last() {
+                    let narrow = body.size.width < w.rem_size() * 45.;
+                    if narrow != compact {
+                        let owner = owner.clone();
+                        w.defer(cx, move |_, cx| {
+                            let _ = owner.update(cx, |s, cx| {
+                                s.compact_actions = narrow;
+                                cx.notify();
+                            });
+                        });
+                    }
+                }
+            })
             .id("inline-assistant")
             .test_support()
             .role(Role::Group)
@@ -429,8 +660,16 @@ impl Render for Inline {
             .py_2()
             .gap_2()
             .bg(panel())
-            .border_b_1()
-            .border_color(line())
+            // Between the lines of an editor, the band around the panel has the borders.
+            .when(self.setting.place == Place::Filter, |body| {
+                body.border_b_1().border_color(line())
+            })
+            .when(!self.models.preferences.enabled, |body| {
+                body.child(caption_text(
+                    "inline-disabled",
+                    tr("AI 功能已关闭，可在 Agent 设置中重新启用。"),
+                ))
+            })
             .children(
                 self.problem
                     .clone()
@@ -457,7 +696,7 @@ fn answer_problem(answer: &Answer) -> Option<AnyElement> {
             .py_1()
             .gap_2()
             .flex_shrink_0()
-            .text_size(px(12.))
+            .text_size(rems(0.75))
             .text_color(color)
             .child(glyph(I::TriangleAlert, 14.))
             .child(div().flex_1().min_w_0().child(text))
@@ -467,21 +706,23 @@ fn answer_problem(answer: &Answer) -> Option<AnyElement> {
 
 /// Says whether the names in the SQL of a reply exist, with one line for each piece of SQL.
 /// The wrong names come first, and a long list scrolls so that the reply keeps its room.
-fn name_checks(turn: &Turn) -> Option<impl IntoElement> {
-    let reviews = turn.reviews.get()?;
+fn name_checks(review: &Review) -> Option<impl IntoElement> {
+    let reviews = review.names.get()?;
     let many = reviews.len() > 1;
     let mut results = reviews
         .iter()
         .enumerate()
-        .filter_map(|(index, review)| review.summary().map(|result| (index, result)))
+        .filter_map(|(index, (start, review))| {
+            review.summary().map(|result| (*start, index, result))
+        })
         .collect::<Vec<_>>();
     if results.is_empty() {
         return None;
     }
-    results.sort_by_key(|(_, (verdict, _))| *verdict);
+    results.sort_by_key(|(_, _, (verdict, _))| *verdict);
     let rows = results
         .into_iter()
-        .map(|(index, (verdict, text))| {
+        .map(|(start, index, (verdict, text))| {
             let text = if many {
                 format!("SQL {} · {text}", index + 1)
             } else {
@@ -493,7 +734,7 @@ fn name_checks(turn: &Turn) -> Option<impl IntoElement> {
                 Verdict::Missing => (I::TriangleAlert, warning()),
             };
             row()
-                .id(("ai-names", index))
+                .id(("ai-names", start))
                 .test_support()
                 .role(Role::Status)
                 .aria_label(text.clone())
@@ -502,7 +743,7 @@ fn name_checks(turn: &Turn) -> Option<impl IntoElement> {
                 .py_1()
                 .gap_2()
                 .flex_shrink_0()
-                .text_size(px(12.))
+                .text_size(rems(0.75))
                 .text_color(color)
                 .child(glyph(icon, 14.))
                 .child(div().flex_1().min_w_0().child(text))
@@ -514,7 +755,7 @@ fn name_checks(turn: &Turn) -> Option<impl IntoElement> {
             .flex()
             .flex_col()
             .flex_shrink_0()
-            .max_h(px(84.))
+            .max_h(rems(5.25))
             .overflow_y_scroll()
             .children(rows),
     )

@@ -32,19 +32,15 @@ impl Workspace {
     }
 
     pub(in crate::ui) fn show_sql_outline(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if !self
-            .session
-            .active
-            .as_ref()
-            .is_some_and(|a| a.dialect().is_sql())
+        if self
+            .query_tabs
+            .get(self.active_tab_index)
+            .and_then(|tab| self.editor_dialect(tab))
+            .is_none()
         {
             return;
         }
-        let Some(tab) = self
-            .query_tabs
-            .get_mut(self.active_tab_index)
-            .filter(|t| t.is_sql())
-        else {
+        let Some(tab) = self.query_tabs.get_mut(self.active_tab_index) else {
             return;
         };
         tab.presentation.inspect_sql = true;
@@ -85,12 +81,7 @@ impl Workspace {
             }
             return None;
         }
-        let sql = tab.is_sql()
-            && self
-                .session
-                .active
-                .as_ref()
-                .is_some_and(|a| a.dialect().is_sql());
+        let sql = self.editor_dialect(tab).is_some();
         let plan = tab
             .execution_plan
             .lock()
@@ -177,9 +168,7 @@ impl CellInspectorDockPanel {
                         .get(s.selected_result)
                         .is_some_and(|r| !r.columns.is_empty());
                 let has_plan = tab.execution_plan.lock().is_some();
-                (tab.is_sql()
-                    && s.session.active.as_ref()?.dialect().is_sql()
-                    && (has_result || has_plan))
+                (s.editor_dialect(tab).is_some() && (has_result || has_plan))
                     .then_some((tab.presentation.inspect_sql, has_plan))
             })
             .ok()

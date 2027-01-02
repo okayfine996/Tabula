@@ -3,7 +3,6 @@ use gpui_kit::component::Side;
 
 use super::*;
 use crate::{
-    config::settings::set_vim_mode_enabled,
     db::sql_splitter::FormatProfile,
     i18n::{tf, tr},
     studio::assistant::inline::Task,
@@ -18,6 +17,9 @@ pub(super) struct EditorMenu {
     pub(super) format: bool,
     /// The editor holds SQL, and not the commands of Redis or MongoDB.
     pub(super) sql: bool,
+    pub(super) ai: bool,
+    /// The draft has a known SQL dialect, even before reconnecting.
+    pub(super) navigate: bool,
     /// The database has tables that its queries name.
     pub(super) tables: bool,
     /// The query builder and the refactoring tool write this database's SQL.
@@ -87,16 +89,14 @@ impl EditorMenu {
 
     fn places(&self, menu: PopupMenu) -> PopupMenu {
         let owner = &self.owner;
-        menu.when(self.sql, |m| {
+        menu.when(self.navigate, |m| {
             m.item(item(
                 owner,
                 tf!("SQL 大纲", "SQL outline"),
                 I::ListTree,
                 Workspace::show_sql_outline,
             ))
-        })
-        .when(self.tables, |m| {
-            m.item(item(
+            .item(item(
                 owner,
                 tf!("查看定义", "Go to definition"),
                 I::SquareArrowOutUpRight,
@@ -144,8 +144,20 @@ impl EditorMenu {
                 Workspace::new_parameter_query,
             ))
         })
-        .when(self.sql, |m| {
+        .when(self.ai, |m| {
             m.item(item(
+                owner,
+                tr("用 AI 编写或修改 SQL"),
+                I::Sparkles,
+                Workspace::edit_with_ai,
+            ))
+            .item(item(
+                owner,
+                tr("在 Agent 中引用 SQL"),
+                I::Bot,
+                Workspace::quote_sql_in_agent,
+            ))
+            .item(item(
                 owner,
                 tr("用 AI 解释语句"),
                 I::Sparkles,
@@ -191,6 +203,9 @@ impl EditorMenu {
             I::FolderOpen,
             |s, w, cx| s.open_script(w, cx),
         ))
+        .item(item(owner, tr("保存查询"), I::Save, |s, w, cx| {
+            s.save_active_query(w, cx)
+        }))
         .item(item(
             owner,
             tr("另存 SQL 脚本…"),
@@ -203,7 +218,7 @@ impl EditorMenu {
         let owner = &self.owner;
         menu.item(
             item(owner, tr("Vim 模式"), I::Keyboard, |s, _, cx| {
-                s.set_vim(!s.vim_mode_enabled, cx)
+                s.toggle_vim(cx)
             })
             .checked(self.vim),
         )
@@ -211,7 +226,7 @@ impl EditorMenu {
             owner,
             tr("编辑器设置"),
             I::SlidersHorizontal,
-            |s, w, cx| s.preferences(preferences::Page::Editor, w, cx),
+            |s, w, cx| s.preferences(0, w, cx),
         ))
     }
 }
@@ -238,25 +253,14 @@ impl Workspace {
         self.open_sql_copy(sql, window, cx)
     }
 
-    pub(super) fn set_vim(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        match set_vim_mode_enabled(enabled) {
-            Ok(()) => {
-                self.vim_mode_enabled = enabled;
-                self.settings_snapshot.vim_mode_enabled = enabled;
-                self.vim_insert_mode = false;
-                self.overlay_feedback = None;
-            }
-            Err(error) => {
-                let reason = tf!(
-                    "无法保存 Vim 设置 · {error}",
-                    "Could not save the Vim setting · {error}"
-                );
-                if self.settings_page().is_some() {
-                    self.overlay_feedback = Some(reason);
-                } else {
-                    *self.notice.lock() = reason;
-                }
-            }
+    pub(super) fn toggle_vim(&mut self, cx: &mut Context<Self>) {
+        self.vim_mode_enabled = !self.vim_mode_enabled;
+        self.vim_insert_mode = false;
+        if let Err(error) = crate::config::settings::set_vim_mode_enabled(self.vim_mode_enabled) {
+            *self.notice.lock() = tf!(
+                "无法保存 Vim 设置 · {error}",
+                "Could not save the Vim setting · {error}"
+            );
         }
         cx.notify();
     }

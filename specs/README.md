@@ -1,6 +1,6 @@
 # Specs
 
-- [Unified Settings](index.md) — Layout, navigation, search, AI subpages and acceptance checks.
+- [Unified Settings](index.md) — Page grouping, data boundaries and acceptance checks of the first settings redesign. Its dialog has since become a separate window.
 - [Navicat Premium Parity PRD](navicat-parity-prd.md) — Feature parity matrix, non-cloud scope, and acceptance criteria for turning Tabula into an open-source Navicat Premium.
 - [Navicat Premium Parity Implementation Plan](navicat-parity-impl-plan.md) — Dependency-ordered milestones (M0–M9), touched modules, and verification gates.
 - [Database Engine Architecture](database-engine-design.md) — One directory per database engine, the `Engine` and `Dialect` contracts, and the migration away from matching on `DatabaseKind`.
@@ -19,6 +19,7 @@
 - [AI Agent for Redis and MongoDB Design](ai-agent-nosql-design.md) (Chinese) — Design and status of AI milestone M8: reading keys and documents with a list of allowed commands and limits.
 - [External Agents Design](ai-agent-external-design.md) (Chinese) — Design and status of AI milestone M9: running a conversation with an agent of another vendor over ACP, with only the tools of Tabula.
 - [Plugin Tools Design](ai-agent-plugins-design.md) (Chinese) — Design and status of AI milestone M10: tools that a plugin offers to the agent, each call confirmed with all its arguments.
+- [Agent Handoff and Inline Anchor Design](ai-agent-handoff-design.md) (Chinese) — Design and status of AI milestone M11: SQL drafts to review, questions to the user, the list of open items, retries, and the inline assistant between the lines of the editor.
 - [AI Verification Plan](ai-modes-verification-plan.md) (Chinese) — The checks by hand before a release of M1–M10: real AI services and accounts, macOS and Windows, answer quality, and the decisions that only the owner can take.
 - [AI Foundation Review](ai-foundation-review.md) (Chinese) — Findings of the M1 review, the backlog and what still has to be checked with real services.
 - [Crash Collection & Offline Symbolication](crash-collection-design.md) — Local-first panic, native minidump, and unclean-exit capture, separated release symbols, offline `make symbolicate`, and one-click GitHub reporting.

@@ -3,10 +3,13 @@
 //! The suggestion only compares names. It reads nothing from the database and asks no model.
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+use anyhow::{Result, ensure};
+
 use crate::{
     config::connection::DatabaseKind,
     db::sql_tools::{NamePath, name_paths},
     engine::TableName,
+    i18n::tr,
     sql_completion::sql_tokens,
 };
 
@@ -254,6 +257,21 @@ impl Selection {
             .collect()
     }
 
+    /// Additional table mentions replace suggestions, never another explicit choice.
+    ///
+    /// # Errors
+    /// Returns an error before reading a schema if the explicit set is too large.
+    pub(crate) fn including(
+        mut self,
+        mentions: impl IntoIterator<Item = String>,
+    ) -> Result<Vec<String>> {
+        for table in mentions {
+            self.added.insert(table);
+            ensure!(self.added.len() <= MAX_TABLES, tr("每次最多附加 20 张表"));
+        }
+        Ok(self.tables())
+    }
+
     /// Whether the user has chosen as many tables as one question can have. Suggestions make
     /// room for them.
     fn is_full(&self) -> bool {
@@ -468,6 +486,21 @@ mod tests {
                 assert_eq!(chosen.iter().any(|t| t == name), expected, "{steps:?}");
             }
         }
+    }
+
+    #[test]
+    fn test_should_never_drop_explicit_table_mentions_at_the_limit() -> Result<()> {
+        let names = (0..MAX_TABLES).map(|n| format!("t{n}")).collect::<Vec<_>>();
+        let mut selection = Selection::with(names);
+        selection.suggest(Suggestion {
+            tables: vec!["suggested".to_owned()],
+            referenced: 1,
+        });
+        let duplicate = selection.clone().including(["t1".to_owned()])?;
+        assert_eq!(duplicate.len(), MAX_TABLES);
+        assert!(!duplicate.iter().any(|name| name == "suggested"));
+        assert!(selection.including(["t_new".to_owned()]).is_err());
+        Ok(())
     }
 
     #[test]

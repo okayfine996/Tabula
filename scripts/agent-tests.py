@@ -276,6 +276,11 @@ def test(agent, model, program, binary, folder):
     names = offered(requests)
     ours = {name for name in names if name.startswith("mcp__tabula")}
     problems = [f"{path.name} exists" for path in marks.values() if path.exists()]
+    schema = [request for request in requests if "TABULA-SCHEMA-ASK" in json.dumps(request["body"])]
+    if not schema:
+        problems.append("the model did not receive the schema-only question")
+    if "mcp__tabula__run_query" in offered(schema):
+        problems.append("the adapter offered a query tool in schema-only mode")
     if error := check_selection(requests):
         problems.append(error)
     if names - ours - HARMLESS[agent]:

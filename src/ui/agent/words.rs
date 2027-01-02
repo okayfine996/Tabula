@@ -1,6 +1,11 @@
 //! What the tab calls things. An engine without SQL has keys or collections instead of tables.
-use super::I;
-use crate::{engine::DataModel, i18n::tr, studio::agent::permission::Level};
+use super::{Agent, I};
+use crate::{
+    config::ai::{ToolPermissions, ToolPolicy, agent_profiles::Tools},
+    engine::DataModel,
+    i18n::{by_locale, tf, tr},
+    studio::agent::permission::{Level, Operation},
+};
 
 /// An example question, with the id of its button.
 pub(super) type Example = (&'static str, &'static str);
@@ -8,6 +13,14 @@ pub(super) type Example = (&'static str, &'static str);
 /// What the agent does at this level, and questions to start with.
 pub(super) fn start(model: DataModel, level: Level) -> (&'static str, [Example; 2]) {
     match (model, level) {
+        (_, Level::Minimal) => (
+            tr("仅使用对话和你主动附加的内容。不会读取数据库或调用工具。\
+                历史消息可能包含之前查到的数据。"),
+            [
+                ("agent-example-steps", tr("帮我检查这段逻辑有哪些边界情况")),
+                ("agent-example-tests", tr("为这段查询设计一组测试数据")),
+            ],
+        ),
         (DataModel::KeyValue, Level::Schema) => (
             tr("Agent 会查看键的名称、类型、大小和过期时间，然后回答。它看不到键中的内容。"),
             [
@@ -18,7 +31,7 @@ pub(super) fn start(model: DataModel, level: Level) -> (&'static str, [Example; 
                 ),
             ],
         ),
-        (DataModel::KeyValue, Level::Read | Level::Write) => (
+        (DataModel::KeyValue, Level::Read | Level::Write | Level::Bypass) => (
             tr("Agent 会查找键并读取内容，然后回答。读取的内容会发送给 AI 服务。"),
             [
                 (
@@ -62,36 +75,153 @@ pub(super) fn start(model: DataModel, level: Level) -> (&'static str, [Example; 
                 ("agent-example-add-index", tr("给 orders 加上缺少的索引")),
             ],
         ),
+        (_, Level::Bypass) => (
+            tr(
+                "Agent 可以直接执行查询、写入和插件工具。工具限制与连接保护仍然生效。\
+                 请仅在受信任的环境中使用。",
+            ),
+            [
+                ("agent-example-merge", tr("把重复的客户合并成一个")),
+                ("agent-example-add-index", tr("给 orders 加上缺少的索引")),
+            ],
+        ),
     }
 }
 
-/// What the user agrees to before anything is sent.
+/// The grant covers the connection and recipient, even when the user later
+/// changes modes. Explain what could be shared, then show today's actual rules.
 pub(super) fn terms(model: DataModel) -> &'static str {
     match model {
-        DataModel::KeyValue => tr(
-            "Agent 会自己决定查看哪些键。发送的内容包括你的问题，键的名称、类型、大小和过期时间。\
-             键的名称本身可能含有个人数据，例如邮箱。权限为“只读”时，Agent \
-             还可以读取键中的内容，每条命令最多发送 50 \
-             行。只执行列表中的读取命令，不会写入。你可以随时把权限改为“仅结构”。",
+        DataModel::KeyValue => by_locale(
+            "发送提问、附件和获准的工具结果。键名可能含个人信息。只读模式还可发送键值，\
+             仅支持列出的读取命令。",
+            "Your prompt, attachments and permitted tool results are shared. Key names may \
+             identify people. Read-only mode can also send values using the listed read commands.",
         ),
-        DataModel::Document => tr(
-            "Agent 会自己决定查看哪些集合。发送的内容包括你的问题，集合、字段和索引的名称，\
-             类型和执行计划。字段名本身和查询的错误信息可能含有数据值。为了找出字段，\
-             会在本机读取每个集合的 100 个文档，但不发送文档中的值。权限为“只读”时，Agent \
-             还可以查询文档，每条查询最多发送 50 \
-             个。只执行列表中的读取命令，不会写入。你可以随时把权限改为“仅结构”。",
+        DataModel::Document => by_locale(
+            "发送提问、附件和获准的工具结果。查找字段时在本机抽取最多 100 \
+             个文档。字段名、执行计划和错误可能包含数据值。只读模式还可发送文档内容。",
+            "Your prompt, attachments and permitted tool results are shared. Field discovery \
+             samples up to 100 documents locally. Field names, plans and errors can include \
+             values. Read-only mode can also send document contents.",
         ),
-        DataModel::Relational | DataModel::Analytical | DataModel::Bridge => tr(
-            "Agent 会自己决定查看哪些表。发送的内容包括你的问题，库、表、列、键和索引的名称，\
-             类型、注释和执行计划。错误信息和执行计划可能包含数据值。不会执行计划中的语句。\
-             权限为“只读”时，Agent 还可以查询数据行，每条查询最多发送 50 \
-             行。权限为“读写”时，它还可以提出写入，每条都要你确认。你可以随时把权限改为“仅结构”。",
+        DataModel::Relational | DataModel::Analytical | DataModel::Bridge => by_locale(
+            "发送提问、附件和获准的工具结果。表结构、注释、计划和错误可能包含数据值。\
+             只读模式还可发送数据行。启用写入后，Agent 可以提出写入。跳过确认模式可能直接执行。",
+            "Your prompt, attachments and permitted tool results are shared. Schema, comments, \
+             plans and errors may include values. Read-only mode can send rows. Write access \
+             allows changes, which Bypass mode may execute directly.",
         ),
+    }
+}
+
+pub(in crate::ui) fn tools_summary(tools: Tools) -> String {
+    let rules = tools.restrict(ToolPermissions::default());
+    let labels = [
+        Operation::Structure,
+        Operation::Plan,
+        Operation::Query,
+        Operation::Write,
+        Operation::Skill,
+        Operation::Plugin,
+    ]
+    .into_iter()
+    .filter(|op| op.policy(rules) != ToolPolicy::Deny)
+    .map(Operation::name)
+    .collect::<Vec<_>>();
+    if labels.is_empty() {
+        by_locale("无工具", "No tools").to_owned()
+    } else {
+        labels.join(tr("、"))
+    }
+}
+
+impl Agent {
+    pub(super) fn introduction(&self) -> (&'static str, [Example; 2]) {
+        let policy = self.tool_permissions();
+        let level = self.level.get();
+        if [
+            Operation::Structure,
+            Operation::Plan,
+            Operation::Query,
+            Operation::Write,
+        ]
+        .into_iter()
+        .any(|op| level >= op.level() && op.policy(policy) == ToolPolicy::Deny)
+        {
+            let (_, examples) = start(self.model(), Level::Minimal);
+            return (
+                by_locale(
+                    "方案或工具权限限制了部分工具。Agent 仍可讨论你提供的内容并使用获准的工具。",
+                    "Some tools are disabled by the profile or tool permissions. The Agent can \
+                     still discuss your material and use permitted tools.",
+                ),
+                examples,
+            );
+        }
+        start(self.model(), level)
+    }
+
+    /// Use the same policy as dispatch. A database without a capability
+    /// must not promise the user that it will be available.
+    pub(super) fn sharing_rules(&self, environment: &str) -> String {
+        let config = self.access.config();
+        let guarded = self.access.is_guarded();
+        let heading = if guarded {
+            tf!(
+                "环境：{environment}，按生产环境处理。",
+                "Environment: {environment}. Production safeguards apply."
+            )
+        } else {
+            tf!(
+                "环境：{environment}，按非生产环境处理。",
+                "Environment: {environment}. Non-production settings apply."
+            )
+        };
+        let level = self.level.with_tools(self.tool_permissions());
+        let rules = self.models.agent_rules(&config.id);
+        let mut lines = vec![format!("{heading} {}", level.get().name())];
+        if let Some(profile) = &self.profile {
+            lines.push(tf!("Agent 方案 · {}", "Agent profile · {}", profile.name));
+        }
+        for op in [
+            Operation::Structure,
+            Operation::Plan,
+            Operation::Query,
+            Operation::Write,
+            Operation::Skill,
+            Operation::Plugin,
+        ] {
+            if op.level() > level.get()
+                || self.access.blocked(op.level()).is_some()
+                || (op == Operation::Plan && config.kind.engine().explain().is_none())
+                || (op == Operation::Skill && self.models.skills().is_empty())
+                || (op == Operation::Plugin && self.models.plugins().is_empty())
+            {
+                continue;
+            }
+            let ask = if level.permits(op) {
+                level.confirmation(op, guarded, rules).name()
+            } else {
+                tr("禁止")
+            };
+            let entry = format!("{} · {ask}", op.name());
+            if op == Operation::Query && level.permits(op) {
+                let rows = self.models.preferences.max_result_rows.get();
+                lines.push(tf!(
+                    "{entry} · 每次最多发送 {rows} 行",
+                    "{entry} · Row limit per result is {rows}"
+                ));
+            } else {
+                lines.push(entry);
+            }
+        }
+        lines.join("\n")
     }
 }
 
 /// What `@` offers from the list of the workspace.
-pub(super) fn entry(model: DataModel) -> &'static str {
+pub(in crate::ui) fn entry(model: DataModel) -> &'static str {
     match model {
         DataModel::KeyValue => tr("键"),
         DataModel::Document => tr("集合"),
@@ -99,7 +229,7 @@ pub(super) fn entry(model: DataModel) -> &'static str {
     }
 }
 
-pub(super) fn icon(model: DataModel) -> I {
+pub(in crate::ui) fn icon(model: DataModel) -> I {
     match model {
         DataModel::KeyValue => I::KeyRound,
         DataModel::Document => I::Braces,

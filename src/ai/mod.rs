@@ -7,6 +7,7 @@ pub mod external;
 pub mod journal;
 mod models;
 mod outbound;
+mod parameters;
 pub mod picture;
 mod sse;
 mod stream;
@@ -15,6 +16,10 @@ pub mod testing;
 mod tools;
 mod wire;
 
+pub(crate) use parameters::{
+    Effort, Generation as GenerationMode, ModelParameters, OutputLimit, Temperature,
+};
+
 pub use self::{
     endpoint::{Endpoint, ModelName},
     models::list,
@@ -22,9 +27,17 @@ pub use self::{
         Item, Message, Outbound, OutboundError, Part, PartSource, Role, Say, contains_credential,
     },
     picture::Picture,
-    stream::{EVENT_BUFFER, Event, Finish, Reply, Service, complete, converse, stream},
+    stream::{Busy, EVENT_BUFFER, Event, Finish, Reply, Service, complete, converse, stream},
     tools::{Call, Original, PLUGIN_PREFIX, Tool},
 };
+
+/// Languages whose fenced code can be offered for SQL review.
+pub fn is_sql_language(language: &str) -> bool {
+    matches!(
+        language.trim().to_ascii_lowercase().as_str(),
+        "sql" | "mysql" | "pgsql" | "postgresql" | "sqlite" | "tsql" | "plsql"
+    )
+}
 
 /// Only explicit SQL fences become editor actions. A prose mention of a
 /// fence or an incomplete block never becomes executable text.
@@ -36,11 +49,7 @@ pub fn sql_suggestions(response: &str) -> Vec<String> {
         let Some(delim) = ["```", "~~~"].into_iter().find(|d| line.starts_with(d)) else {
             continue;
         };
-        let tag = line[delim.len()..].trim().to_ascii_lowercase();
-        let sql = matches!(
-            tag.as_str(),
-            "sql" | "mysql" | "pgsql" | "postgresql" | "sqlite" | "tsql" | "plsql"
-        );
+        let sql = line.strip_prefix(delim).is_some_and(is_sql_language);
         let mut code = String::new();
         for line in lines.by_ref() {
             if line.trim() == delim {

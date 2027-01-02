@@ -89,52 +89,35 @@ impl AiPanel {
             .as_ref()
             .filter(|(open, _)| *open == name);
         column()
-            .gap_1()
-            .py_1()
-            .border_b_1()
-            .border_color(hairline())
-            .child(
-                row()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .font_medium()
-                            .child(name.clone()),
+            .child(setting_item(
+                name.clone(),
+                skill.description.clone(),
+                Some(
+                    icon_btn(
+                        format!("ai-skill-view-{name}"),
+                        I::Eye,
+                        tf!("查看技能“{name}”", "View the skill “{name}”"),
                     )
-                    .child(
-                        icon_btn(
-                            SharedString::from(format!("ai-skill-view-{name}")),
-                            I::Eye,
-                            tf!("查看技能“{name}”", "View the skill “{name}”"),
-                        )
-                        .on_click(cx.listener(move |s, _, w, cx| s.view_skill(&viewed, w, cx))),
-                    )
-                    .child(
-                        preferences::setting_switch(format!("ai-skill-{name}"), name.clone(), on)
-                            .disabled(self.writing)
-                            .on_change(cx.listener(move |s, &enabled: &bool, w, cx| {
-                                let (name, digest) = (toggled.clone(), digest.clone());
-                                let digest = enabled.then_some(digest);
-                                let found = s.skills.found.iter();
-                                let usable = found.filter(|one| one.skill.is_ok());
-                                let usable = usable.map(|one| one.name.clone()).collect();
-                                s.write(
-                                    move || ai::set_skill(&name, digest.as_deref(), &usable),
-                                    w,
-                                    cx,
-                                );
-                            })),
-                    ),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(muted())
-                    .child(skill.description.clone()),
-            )
+                    .on_click(cx.listener(move |s, _, w, cx| s.view_skill(&viewed, w, cx)))
+                    .into_any_element(),
+                ),
+                Switch::new(format!("ai-skill-{name}"))
+                    .accessibility_label(name.clone())
+                    .checked(on)
+                    .disabled(self.writing)
+                    .on_change(cx.listener(move |s, enabled: &bool, _, cx| {
+                        let name = toggled.clone();
+                        let digest = enabled.then(|| digest.clone());
+                        let usable = s
+                            .skills
+                            .found
+                            .iter()
+                            .filter(|one| one.skill.is_ok())
+                            .map(|one| one.name.clone())
+                            .collect();
+                        s.write(move || ai::set_skill(&name, digest.as_deref(), &usable), cx);
+                    })),
+            ))
             .when(agreed.is_some() && !on, |line| {
                 let changed = tr("内容已改变，因此已停用。请查看后重新启用。");
                 line.child(
@@ -152,29 +135,37 @@ impl AiPanel {
     }
 
     pub(super) fn skill_list(&self, cx: &Context<Self>) -> Div {
-        let list = column()
-            .gap_2()
-            .child(
-                tool_row().child(
-                    tool("ai-skills-reload", I::RefreshCw, tr("重新读取技能"))
-                        .on_click(cx.listener(|s, _, _, cx| s.load_skills(cx))),
-                ),
-            )
-            .children(self.skills.problem.clone().map(problem));
         let lines = self.skills.found.iter().map(|one| self.skill_line(one, cx));
-        list.child(
-            div()
-                .text_xs()
-                .text_color(muted())
-                .child(tr("技能是给 Agent 的说明，放在 ~/.agents/skills \
-                           中，每项一个文件夹。启用后，描述会随 Agent \
-                           的请求发送，全文在 Agent 需要时发送。Tabula 只读取 \
-                           SKILL.md，不运行脚本。更改对新对话生效。")),
-        )
-        .when(
-            self.skills.found.is_empty() && self.skills.problem.is_none(),
-            |list| list.child(div().text_color(muted()).child(tr("还没有安装技能。"))),
-        )
-        .children(lines)
+        column()
+            .child(section_header(by_locale("本机技能", "Local Skills")))
+            .child(setting_item(
+                "~/.agents/skills",
+                by_locale(
+                    "每项技能放在 ~/.agents/skills 下的独立文件夹中。允许读取技能时，Agent \
+                     会先收到描述，按需请求全文。你用 @ 附加的技能会直接发送全文。Tabula 只读 \
+                     SKILL.md，不运行脚本。",
+                    "Keep each skill in its own folder under ~/.agents/skills. If skill access is \
+                     allowed, the Agent gets descriptions and can request full instructions. An @ \
+                     attachment includes the full text. Tabula reads only SKILL.md and runs no \
+                     scripts.",
+                ),
+                None,
+                setting_button("ai-skills-reload", tr("重新读取技能"))
+                    .on_click(cx.listener(|s, _, _, cx| s.load_skills(cx))),
+            ))
+            .children(self.skills.problem.clone().map(problem))
+            .when(
+                self.skills.found.is_empty() && self.skills.problem.is_none(),
+                |list| {
+                    list.child(
+                        div()
+                            .pt_4()
+                            .text_sm()
+                            .text_color(muted())
+                            .child(tr("还没有安装技能。")),
+                    )
+                },
+            )
+            .children(lines)
     }
 }

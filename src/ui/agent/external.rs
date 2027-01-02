@@ -80,6 +80,9 @@ impl Agent {
     }
 
     pub(super) fn read_options(&mut self, cx: &mut Context<Self>) {
+        if !self.models.preferences.enabled {
+            return;
+        }
         let Some(kind) = self.external() else { return };
         let Some(settings) = self.models.external().get(&kind) else {
             return;

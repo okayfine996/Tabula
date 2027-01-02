@@ -3,7 +3,12 @@
 use std::path::Path;
 
 use super::*;
-use crate::{config::settings::AppSettings, i18n::tr};
+use crate::{
+    config::settings::AppSettings,
+    i18n::{by_locale, tr},
+};
+
+const SETTINGS_SEARCH_BYTES: usize = 256;
 
 #[derive(Debug)]
 pub(super) struct Fields {
@@ -42,6 +47,7 @@ pub(super) struct Fields {
     pub(super) ddl_default: Entity<InputState>,
     pub(super) ddl_index: Entity<InputState>,
     pub(super) palette: Entity<InputState>,
+    pub(super) settings_search: Entity<InputState>,
 }
 
 impl Fields {
@@ -102,6 +108,11 @@ impl Fields {
             ddl_default: input(tr("文本需加单引号"), "", false),
             ddl_index: input("", "", false),
             palette: input(tr("搜索命令、连接、表或 SQL 片段"), "", false),
+            settings_search: cx.new(|cx| {
+                InputState::new(w, cx)
+                    .placeholder(by_locale("搜索设置…", "Search settings…"))
+                    .validate(|value, _| value.len() <= SETTINGS_SEARCH_BYTES)
+            }),
         }
     }
 }

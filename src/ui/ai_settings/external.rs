@@ -23,7 +23,7 @@ const DRAW_EVERY: Duration = Duration::from_millis(200);
 pub(super) struct ExternalAgents {
     refresh_generation: u64,
     /// The agent that has the page for itself.
-    pub(super) alone: Option<Kind>,
+    alone: Option<Kind>,
     /// Only one at a time.
     work: Option<Work>,
     problem: Option<String>,
@@ -95,9 +95,16 @@ impl AiPanel {
     /// The page of the agent that the user wants to set up.
     pub(super) fn agent_page(&self, cx: &Context<Self>) -> Option<Div> {
         let kind = self.external.alone?;
+        let title = kind.name();
+        let back = tool("ai-external-back", I::ArrowLeft, tr("返回 AI 设置"));
         Some(
             column()
                 .gap_3()
+                .child(tool_row().child(back.on_click(cx.listener(|s, _, _, cx| {
+                    s.external.alone = None;
+                    cx.notify();
+                }))))
+                .child(div().font_semibold().child(title))
                 .child(about_agents())
                 .children(self.external.problem.clone().map(problem))
                 .child(self.external_line(kind, cx)),
@@ -141,24 +148,18 @@ impl AiPanel {
 
     /// Turns an agent on after its version was checked, so that it works when a question needs
     /// it.
-    fn turn_on(
-        &mut self,
-        kind: Kind,
-        path: Option<PathBuf>,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn turn_on(&mut self, kind: Kind, path: Option<PathBuf>, cx: &mut Context<Self>) {
         if !self.start_work(kind, Task::Check, cx) {
             return;
         }
         let runtime = self.runtime.clone();
-        cx.spawn_in(w, async move |this, cx| {
+        cx.spawn(async move |this, cx| {
             let chosen = path.clone();
             let checked = runtime
                 .run(async move { check(&adapter(kind, chosen).await?).await })
                 .await
                 .flatten();
-            let _ = this.update_in(cx, |s, w, cx| {
+            let _ = this.update(cx, |s, cx| {
                 if !s.end_work(checked, cx) {
                     return;
                 }
@@ -167,14 +168,14 @@ impl AiPanel {
                     return;
                 }
                 let agent = ExternalAgent { path };
-                s.write(move || ai::set_external(kind, Some(agent)), w, cx);
+                s.write(move || ai::set_external(kind, Some(agent)), cx);
             });
         })
         .detach();
     }
 
     /// Installs an agent and turns it on.
-    fn install_agent(&mut self, kind: Kind, w: &mut Window, cx: &mut Context<Self>) {
+    fn install_agent(&mut self, kind: Kind, cx: &mut Context<Self>) {
         let start = Progress::Loading {
             done: 0,
             all: managed::size(kind).unwrap_or_default(),
@@ -187,7 +188,7 @@ impl AiPanel {
         let install = self
             .runtime
             .spawn(async move { managed::install(kind, &tell, &stop).await });
-        cx.spawn_in(w, async move |this, cx| {
+        cx.spawn(async move |this, cx| {
             // It ends together with the installation, which owns the other side.
             while progress.changed().await.is_ok() {
                 let now = *progress.borrow_and_update();
@@ -207,9 +208,9 @@ impl AiPanel {
                 cx.background_executor().timer(DRAW_EVERY).await;
             }
             let installed = install.await.context(tr("后台任务中断")).flatten();
-            let _ = this.update_in(cx, |s, w, cx| {
+            let _ = this.update(cx, |s, cx| {
                 if s.end_work(installed, cx) {
-                    s.turn_on(kind, None, w, cx);
+                    s.turn_on(kind, None, cx);
                 }
             });
         })
@@ -217,18 +218,18 @@ impl AiPanel {
     }
 
     /// Removes what Tabula has installed, and turns the agent off if it used that.
-    fn remove_agent(&mut self, kind: Kind, w: &mut Window, cx: &mut Context<Self>) {
+    fn remove_agent(&mut self, kind: Kind, cx: &mut Context<Self>) {
         if !self.start_work(kind, Task::Remove, cx) {
             return;
         }
         let runtime = self.runtime.clone();
-        cx.spawn_in(w, async move |this, cx| {
+        cx.spawn(async move |this, cx| {
             let removed = runtime.run(managed::remove(kind)).await.flatten();
-            let _ = this.update_in(cx, |s, w, cx| {
+            let _ = this.update(cx, |s, cx| {
                 let agent = s.saved.external().get(&kind);
                 let was_used = agent.is_some_and(|agent| agent.path.is_none());
                 if s.end_work(removed, cx) && was_used {
-                    s.write(move || ai::set_external(kind, None), w, cx);
+                    s.write(move || ai::set_external(kind, None), cx);
                 }
             });
         })
@@ -253,19 +254,19 @@ impl AiPanel {
         .detach();
     }
 
-    fn choose_program(&mut self, kind: Kind, w: &mut Window, cx: &mut Context<Self>) {
+    fn choose_program(&mut self, kind: Kind, cx: &mut Context<Self>) {
         let receiver = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
             multiple: false,
             prompt: Some(tr("选择程序").into()),
         });
-        cx.spawn_in(w, async move |this, cx| {
+        cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(paths))) = receiver.await else {
                 return;
             };
             if let Some(path) = paths.into_iter().next() {
-                let _ = this.update_in(cx, |s, w, cx| s.turn_on(kind, Some(path), w, cx));
+                let _ = this.update(cx, |s, cx| s.turn_on(kind, Some(path), cx));
             }
         })
         .detach();
@@ -277,22 +278,24 @@ impl AiPanel {
         let is_busy = self.writing || self.external.work.is_some();
         // There is a line for each agent, so every text needs its own id.
         let id = |part: &str| line_id(kind, part);
-        let is_locked = is_busy && !on;
         let work = self.external.work.as_ref();
         let task = work.filter(|work| work.kind == kind).map(|work| &work.task);
-        let toggle =
-            preferences::setting_switch(format!("ai-external-{}", kind.key()), kind.name(), on)
-                .disabled(is_locked || self.writing)
-                .on_change(cx.listener(move |s, &enabled, w, cx| {
-                    if enabled {
-                        s.turn_on(kind, None, w, cx);
-                    } else {
-                        s.write(move || ai::set_external(kind, None), w, cx);
-                    }
-                }));
+        let toggle = Switch::new(format!("ai-external-{}", kind.key()))
+            .accessibility_label(kind.name())
+            .checked(on)
+            .disabled(self.writing || self.external.work.is_some() && !on)
+            .on_change(cx.listener(move |s, enabled: &bool, _, cx| {
+                if *enabled {
+                    s.turn_on(kind, None, cx);
+                } else {
+                    s.write(move || ai::set_external(kind, None), cx);
+                }
+            }));
         column()
-            .gap_1()
-            .py_1()
+            .py_2()
+            .gap_2()
+            .border_b_1()
+            .border_color(hairline())
             .child(
                 row()
                     .gap_2()
@@ -300,9 +303,7 @@ impl AiPanel {
                     .child(
                         tool(id("path"), I::FolderOpen, tr("选择程序…"))
                             .disabled(is_busy)
-                            .on_click(
-                                cx.listener(move |s, _, w, cx| s.choose_program(kind, w, cx)),
-                            ),
+                            .on_click(cx.listener(move |s, _, _, cx| s.choose_program(kind, cx))),
                     )
                     .child(toggle),
             )
@@ -359,8 +360,8 @@ impl AiPanel {
                         row.child(
                             tool(id("install"), I::Download, install)
                                 .disabled(is_busy)
-                                .on_click(cx.listener(move |s, _, w, cx| {
-                                    s.install_agent(kind, w, cx);
+                                .on_click(cx.listener(move |s, _, _, cx| {
+                                    s.install_agent(kind, cx);
                                 })),
                         )
                     })
@@ -377,8 +378,8 @@ impl AiPanel {
                         row.child(
                             tool(id("remove"), I::Trash, label)
                                 .disabled(is_busy)
-                                .on_click(cx.listener(move |s, _, w, cx| {
-                                    s.remove_agent(kind, w, cx);
+                                .on_click(cx.listener(move |s, _, _, cx| {
+                                    s.remove_agent(kind, cx);
                                 })),
                         )
                     }),
@@ -388,6 +389,7 @@ impl AiPanel {
     pub(super) fn external_list(&self, cx: &Context<Self>) -> Div {
         column()
             .gap_3()
+            .child(section_header(by_locale("本机程序", "Local Programs")))
             .child(about_agents())
             .children(self.external.problem.clone().map(problem))
             .children(Kind::ALL.map(|kind| self.external_line(kind, cx)))

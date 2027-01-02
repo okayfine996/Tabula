@@ -6,11 +6,12 @@ use gpui_kit::{
     component::{
         Icon, Selectable as _, Theme, ThemeColor, ThemeMode,
         input::{IndentInline, OutdentInline},
+        kbd::Kbd,
         tooltip::Tooltip,
     },
 };
 
-use super::*;
+use super::{motion::mix_rgba, *};
 use crate::{
     config::environment::Environment,
     engine::DataModel,
@@ -28,17 +29,22 @@ pub(super) fn tone(light: u32, dark: u32) -> Rgba {
 pub(super) fn paper() -> Rgba {
     tone(0xffffff, 0x1b1e24)
 }
+/// Use one neutral ramp for the whole window. In both modes the editor and
+/// data sit on paper, the dock recedes one step and the window edges two.
+fn neutral(amount: f32) -> Rgba {
+    mix_rgba(paper(), ink(), amount)
+}
 pub(super) fn panel() -> Rgba {
-    tone(0xf5f7f9, 0x171a20)
+    neutral(0.05)
 }
 pub(super) fn stripe() -> Rgba {
-    tone(0xf9fafb, 0x1e222a)
+    neutral(0.018)
 }
 pub(super) fn line() -> Rgba {
-    tone(0xdfe3e8, 0x343942)
+    neutral(0.165)
 }
 pub(super) fn hairline() -> Rgba {
-    tone(0xebeef1, 0x2b3038)
+    neutral(0.075)
 }
 pub(super) fn ink() -> Rgba {
     tone(0x1f2936, 0xe6e9ef)
@@ -47,22 +53,22 @@ pub(super) fn subtext() -> Rgba {
     tone(0x485569, 0xbbc4d1)
 }
 pub(super) fn muted() -> Rgba {
-    tone(0x647184, 0x98a4b7)
+    mix_rgba(tone(0x647184, 0x98a4b7), ink(), 0.15)
 }
 pub(super) fn soft_icon() -> Rgba {
-    tone(0x7e8997, 0x8693a5)
+    neutral(0.59)
 }
 pub(super) fn hover() -> Rgba {
-    tone(0xe9edf2, 0x2b313c)
+    neutral(0.13)
 }
 pub(super) fn selected() -> Rgba {
     tone(0xd9efeb, 0x193e3b)
 }
 pub(super) fn accent() -> Rgba {
-    tone(0x007769, 0x60d6bf)
+    mix_rgba(tone(0x007769, 0x60d6bf), ink(), 0.12)
 }
 pub(super) fn primary() -> Rgba {
-    tone(0x007f70, 0x4cc9b2)
+    mix_rgba(tone(0x007f70, 0x4cc9b2), ink(), 0.07)
 }
 /// Text on a `primary` fill. The dark theme uses a bright fill, so its text is dark.
 pub(super) fn on_primary() -> Rgba {
@@ -73,19 +79,25 @@ fn track() -> Rgba {
     tone(0xe9edf2, 0x0e1014)
 }
 pub(super) fn danger() -> Rgba {
-    tone(0xba3d39, 0xff938d)
+    mix_rgba(tone(0xba3d39, 0xff938d), ink(), 0.09)
 }
 pub(super) fn warning() -> Rgba {
-    tone(0x96600b, 0xf3c47a)
+    mix_rgba(tone(0x96600b, 0xf3c47a), ink(), 0.13)
 }
 pub(super) fn good() -> Rgba {
-    tone(0x158053, 0x6ed9a7)
+    mix_rgba(tone(0x158053, 0x6ed9a7), ink(), 0.18)
 }
 pub(super) fn info() -> Rgba {
-    tone(0x3867ae, 0x91bafa)
+    mix_rgba(tone(0x3867ae, 0x91bafa), ink(), 0.09)
 }
 pub(super) fn faint_danger() -> Rgba {
     tone(0xffebe9, 0x462a2d)
+}
+pub(super) fn modified_cell() -> Rgba {
+    tone(0xfff3d2, 0x493b23)
+}
+pub(super) fn inserted_cell() -> Rgba {
+    tone(0xe0f5ec, 0x163c30)
 }
 /// The name of an environment in the language of the app. Any other text stays as it was typed.
 pub(super) fn environment_label(env: &str) -> SharedString {
@@ -159,13 +171,13 @@ pub(super) fn apply_theme(light: bool, cx: &mut App) {
         cx,
     );
     Theme::update(cx, |theme| {
-        theme.radius = px(6.);
-        theme.radius_lg = px(12.);
+        theme.radius = px(5.);
+        theme.radius_lg = px(10.);
         let editor = &mut Arc::make_mut(&mut theme.highlight_theme).style;
         editor.editor_background = Some(paper().into());
         editor.editor_gutter_background = Some(paper().into());
         editor.editor_foreground = Some(ink().into());
-        editor.editor_active_line = Some(tone(0xf2f6fa, 0x252b35).into());
+        editor.editor_active_line = Some(mix_rgba(paper(), selected(), 0.39).into());
         editor.editor_line_number = Some(muted().into());
         editor.editor_active_line_number = Some(accent().into());
         // ThemeStyle is deserialized from the Kit theme format.
@@ -173,13 +185,15 @@ pub(super) fn apply_theme(light: bool, cx: &mut App) {
             serde_json::from_value(serde_json::json!({"color":Hsla::from(color)})).ok()
         };
         editor.syntax.comment = syntax(muted());
-        editor.syntax.keyword = syntax(tone(0x2455b5, 0x87bafa));
+        editor.syntax.keyword = syntax(info());
         // The SQL grammar marks ASC and DESC as attributes.
-        editor.syntax.attribute = syntax(tone(0x2455b5, 0x87bafa));
+        editor.syntax.attribute = editor.syntax.keyword;
         editor.syntax.number = syntax(tone(0x8650ab, 0xd0a9ff));
         editor.syntax.function = syntax(tone(0x006878, 0x8ad5d1));
         editor.syntax.string = syntax(tone(0x097458, 0x86d6ac));
-        editor.syntax.variable = syntax(tone(0x824197, 0xd4a8f2));
+        editor.syntax.variable = syntax(mix_rgba(tone(0x824197, 0xd4a8f2), ink(), 0.27));
+        editor.syntax.type_ = syntax(accent());
+        editor.syntax.property = syntax(ink());
         let c = &mut theme.colors;
         c.background = paper().into();
         c.foreground = ink().into();
@@ -210,8 +224,15 @@ pub(super) fn apply_theme(light: bool, cx: &mut App) {
         c.tab_active_foreground = ink().into();
         c.sidebar = panel().into();
         c.sidebar_border = line().into();
-        c.title_bar = panel().into();
-        c.title_bar_border = line().into();
+        c.title_bar = neutral(0.10).into();
+        c.title_bar_border = c.border;
+        c.status_bar = c.title_bar;
+        c.status_bar_border = c.border;
+        c.overlay = if light {
+            c.foreground.opacity(0.23)
+        } else {
+            Hsla::black().opacity(0.48)
+        };
         c.popover = paper().into();
         c.popover_foreground = ink().into();
         c.list_active = selected().into();
@@ -246,8 +267,15 @@ fn apply_control_colors(c: &mut ThemeColor) {
     c.sidebar_foreground = subtext().into();
     c.sidebar_accent = selected().into();
     c.sidebar_accent_foreground = accent().into();
-    c.status_bar = panel().into();
-    c.status_bar_border = line().into();
+    c.table_head = c.sidebar;
+    c.table_head_foreground = c.secondary_foreground;
+    c.table_foot = c.background;
+    c.table_foot_foreground = c.muted_foreground;
+    c.table_active = c.list_active;
+    c.table_active_border = c.ring;
+    c.table_even = stripe().into();
+    c.table_hover = c.list_hover;
+    c.table_row_border = hairline().into();
     c.switch = tone(0xcbd2db, 0x434b58).into();
     c.progress_bar = accent().into();
     c.slider_bar = accent().into();
@@ -266,13 +294,13 @@ pub(super) fn column() -> Div {
     div().flex().flex_col().min_h_0().min_w_0()
 }
 pub(super) fn separator() -> Div {
-    div().w(px(1.)).h(px(16.)).mx_1().flex_shrink_0().bg(line())
+    div().w(px(1.)).h_4().mx_1().flex_shrink_0().bg(line())
 }
 pub(super) fn rule() -> Div {
     div().w_full().h(px(1.)).flex_shrink_0().bg(line())
 }
 pub(super) fn glyph(name: I, size: f32) -> Icon {
-    Icon::new(name).size(px(size)).flex_shrink_0()
+    Icon::new(name).size(rems(size / 16.)).flex_shrink_0()
 }
 /// What a command reported. The icon tells success from failure without the color.
 pub(super) fn remark(icon: I, color: Rgba, message: impl IntoElement) -> Div {
@@ -326,7 +354,7 @@ pub(super) const GRID_FOOTER_HEIGHT: Rems = rems(2.125);
 pub(super) const TAB_STRIP_HEIGHT: Pixels = px(32.);
 /// The height of the selection line, which a tab keeps free below its caption.
 pub(super) const TAB_INDICATOR_HEIGHT: Pixels = px(2.);
-/// The height of the row that the dock draws for a document with no neighbors.
+/// The height of a single tool's title in GPUI Kit's automatic dock style.
 pub(super) const DOCK_TITLE_HEIGHT: Pixels = px(30.);
 
 /// An underlined tab strip. Its tabs are as tall as the strip, which puts the selection line on
@@ -387,10 +415,10 @@ pub(super) fn width_probe<T: 'static>(
 pub(super) fn dock_title(icon: I, title: &'static str) -> Div {
     in_dock_title(row())
         .gap_2()
-        .h(px(28.))
+        .h_7()
         .font_medium()
-        .text_size(px(13.))
-        .child(glyph(icon, 15.).text_color(accent()))
+        .text_size(rems(0.8125))
+        .child(glyph(icon, 15.).text_color(subtext()))
         .child(title)
 }
 /// Extends a dock title row to the height of a tab strip and closes it with the same hairline.
@@ -520,7 +548,7 @@ impl RenderOnce for SideList {
 pub(super) fn dot(color: impl Into<Hsla>) -> Div {
     div()
         .flex_shrink_0()
-        .size(px(7.))
+        .size_1p5()
         .rounded_full()
         .bg(color.into())
 }
@@ -596,15 +624,14 @@ fn tinted_chip(id: impl Into<ElementId>, current: bool, fill: Rgba, text: Rgba) 
     row()
         .id(id)
         .map(pressable)
-        .h(px(28.))
+        .h_7()
         .px_2()
-        .gap(px(6.))
+        .gap_1p5()
         .flex_shrink_0()
-        .rounded(px(6.))
-        .text_size(px(13.))
+        .rounded_md()
+        .text_size(rems(0.8125))
         .font_medium()
         .whitespace_nowrap()
-        .cursor_pointer()
         .text_color(if current { text } else { subtext() })
         .when(current, |b| b.bg(fill))
         // Both states set a hover style: GPUI only follows the pointer on an element that has one,
@@ -659,13 +686,23 @@ fn checked(chip: Stateful<Div>, label: SharedString, state: Toggled) -> Stateful
         .child(glyph(icon, 14.).when(state == Toggled::Mixed, |icon| icon.text_color(accent())))
         .child(label)
 }
+/// Keep a long custom binding from displacing the next command. The button
+/// tooltip also includes the complete binding.
+pub(super) fn key_hint(shortcut: String) -> Div {
+    div()
+        .max_w(rems(7.))
+        .truncate()
+        .text_xs()
+        .child(Kbd::label(shortcut).appearance(false))
+}
+
 pub(super) fn tool(id: impl Into<ElementId>, icon: I, label: impl Into<SharedString>) -> Button {
     Button::new(id)
         .ghost()
         .small()
-        .h(px(28.))
+        .h_7()
         .px_2()
-        .text_size(px(13.))
+        .text_size(rems(0.8125))
         .icon(glyph(icon, 15.))
         .label(label)
 }
@@ -701,7 +738,7 @@ pub(super) fn icon_btn(id: impl Into<ElementId>, icon: I, hint: impl Into<Shared
     Button::new(id)
         .ghost()
         .small()
-        .size(px(28.))
+        .size_7()
         .icon(glyph(icon, 16.))
         .accessibility_label(hint.clone())
         .tooltip(hint)
@@ -771,9 +808,9 @@ pub(super) fn action_btn(
     Button::new(id)
         .primary()
         .small()
-        .h(px(30.))
-        .px(px(11.))
-        .text_size(px(13.))
+        .h(rems(1.875))
+        .px(rems(0.6875))
+        .text_size(rems(0.8125))
         .icon(glyph(icon, 15.))
         .label(label)
 }
