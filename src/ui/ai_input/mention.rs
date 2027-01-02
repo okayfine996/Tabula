@@ -126,6 +126,11 @@ impl Choice {
         }
     }
 
+    /// Whether the choice stands for SQL as it was when the list opened.
+    fn is_snapshot(&self) -> bool {
+        matches!(self, Self::Query(_) | Self::Editor(_))
+    }
+
     /// What the user looks for.
     fn name(&self) -> &str {
         match self {
@@ -521,7 +526,7 @@ pub(in crate::ui) trait Mention: Composer {
         let Some(typed) = self.mentions().list.as_ref().map(|list| list.typed.clone()) else {
             return;
         };
-        let (choices, hidden) = match &typed.schema {
+        let (mut choices, hidden) = match &typed.schema {
             Some(schema) if self.offers_schema() => {
                 matching(self.choices_in(schema), &typed.needle)
             }
@@ -529,6 +534,13 @@ pub(in crate::ui) trait Mention: Composer {
             None => self.choices(&typed.needle, cx),
         };
         if let Some(list) = &mut self.mentions_mut().list {
+            // What was offered stays offered. A changed source is refused on selection, so a late
+            // refresh cannot turn a selection into the whole query before the user picks it.
+            for choice in choices.iter_mut().filter(|choice| choice.is_snapshot()) {
+                if let Some(offered) = list.choices.iter().find(|old| old.key() == choice.key()) {
+                    choice.clone_from(offered);
+                }
+            }
             // Saved titles and snippets arrive asynchronously. Keep the highlighted item
             // stable when they add a section before it.
             let selected = list.choices.get(list.chosen).map(Choice::key);

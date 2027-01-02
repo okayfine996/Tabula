@@ -11,7 +11,7 @@ use gpui_kit::{
 };
 use rusqlite::Connection;
 
-use super::{App, click_position, with_cities};
+use super::{App, click_position, in_object_browser, with_cities};
 use crate::ui::Direction;
 
 #[gpui_kit::test]
@@ -1877,9 +1877,7 @@ async fn test_should_reuse_clean_previews_and_keep_the_edited_table(cx: &mut Tes
             app.workspace.update(cx, |s, cx| s.refresh_objects(cx))
         })?;
         app.wait("second table", cx, |w, _| {
-            w.within("object-browser")
-                .try_find_by_label("river")
-                .is_some()
+            in_object_browser(w, "river").is_some()
         })?;
         app.write_query("SELECT 1", cx)?;
         app.open_table("city", cx)?;
@@ -2657,9 +2655,7 @@ async fn test_should_ask_for_alignment_when_different_tables_share_a_key_name(
             app.workspace.update(cx, |s, cx| s.refresh_objects(cx))
         })?;
         app.wait("station table", cx, |w, _| {
-            w.within("object-browser")
-                .try_find_by_label("station")
-                .is_some()
+            in_object_browser(w, "station").is_some()
         })?;
         app.write_query("SELECT * FROM city", cx)?;
         for table in ["city", "station"] {
@@ -2962,9 +2958,7 @@ async fn test_should_follow_a_join_foreign_key_with_a_modifier_click_and_switch_
             app.workspace.update(cx, |s, cx| s.refresh_objects(cx))
         })?;
         app.wait("visit table", cx, |w, _| {
-            w.within("object-browser")
-                .try_find_by_label("visit")
-                .is_some()
+            in_object_browser(w, "visit").is_some()
         })?;
         let sql = "SELECT '🍵', v.city_id, c.name FROM visit v JOIN city c ON c.id = v.city_id";
         app.write_query(sql, cx)?;
@@ -3041,9 +3035,7 @@ async fn test_should_reuse_same_table_tab_and_open_different_tables_in_new_tabs_
             app.workspace.update(cx, |s, cx| s.refresh_objects(cx))
         })?;
         app.wait("second table", cx, |w, _| {
-            w.within("object-browser")
-                .try_find_by_label("river")
-                .is_some()
+            in_object_browser(w, "river").is_some()
         })?;
         app.write_query("SELECT 1", cx)?;
         let before = app.workspace.read_with(cx, |s, _| s.query_tabs.len());
@@ -3213,9 +3205,7 @@ async fn saved_queries_round_trip(cx: &mut TestAppContext) -> anyhow::Result<()>
     })?;
     app.click("confirm-saved-query", cx)?;
     app.wait("saved query in sidebar", cx, |w, _| {
-        w.within("object-browser")
-            .try_find_by_label("月度城市统计")
-            .is_some()
+        in_object_browser(w, "月度城市统计").is_some()
     })?;
     let saved_id = app
         .workspace
@@ -3266,10 +3256,7 @@ async fn saved_queries_round_trip(cx: &mut TestAppContext) -> anyhow::Result<()>
     })?;
     reopened.wait("saved query after restart", cx, |w, cx| {
         let s = reopened.workspace.read(cx);
-        s.session.active.is_some()
-            && w.within("object-browser")
-                .try_find_by_label("月度城市统计")
-                .is_some()
+        s.session.active.is_some() && in_object_browser(w, "月度城市统计").is_some()
     })?;
 
     // Clicking opens the saved query without executing it; clicking again reuses the tab.
@@ -3327,9 +3314,7 @@ async fn saved_queries_round_trip(cx: &mut TestAppContext) -> anyhow::Result<()>
             .document_label()
             .1
             == "城市清单"
-            && w.within("object-browser")
-                .try_find_by_label("城市清单")
-                .is_some()
+            && in_object_browser(w, "城市清单").is_some()
     })?;
 
     // Delete removes from sidebar while preserving the open tab's SQL text.
@@ -3341,10 +3326,7 @@ async fn saved_queries_round_trip(cx: &mut TestAppContext) -> anyhow::Result<()>
     reopened.click("confirm-saved-query", cx)?;
     reopened.wait("deleted query", cx, |w, cx| {
         let s = reopened.workspace.read(cx);
-        s.saved_queries.is_empty()
-            && w.within("object-browser")
-                .try_find_by_label("城市清单")
-                .is_none()
+        s.saved_queries.is_empty() && in_object_browser(w, "城市清单").is_none()
     })?;
     reopened.workspace.read_with(cx, |s, cx| {
         assert_eq!(

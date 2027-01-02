@@ -19,10 +19,10 @@ use anyhow::Context as _;
 #[cfg(target_os = "macos")]
 use gpui_kit::OwnedMenuItem;
 use gpui_kit::{
-    AnyWindowHandle, AppContext as _, Bounds, Entity, Focusable, InputEvent as _, MouseButton,
-    Pixels, Point, Role, ScrollDelta, ScrollEvent, SharedString, Task, TestAppContext, Window,
-    WindowBounds, WindowOptions, point, px, size,
-    test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _},
+    AnyWindowHandle, AppContext as _, Bounds, ElementId, Entity, Focusable, InputEvent as _,
+    MouseButton, Pixels, Point, Role, ScrollDelta, ScrollEvent, SharedString, Task, TestAppContext,
+    Window, WindowBounds, WindowOptions, point, px, size,
+    test::{ElementSnapshot, TestEventExt as _, TestQueryExt as _, TestWindowExt as _},
 };
 use rusqlite::Connection;
 use tempfile::TempDir;
@@ -361,10 +361,7 @@ impl App {
 
     fn open_table(&self, name: &'static str, cx: &mut TestAppContext) -> anyhow::Result<()> {
         self.wait(name, cx, |window, _| {
-            window
-                .within("object-browser")
-                .try_find_by_label(name)
-                .is_some_and(|row| row.visible())
+            in_object_browser(window, name).is_some_and(|row| row.visible())
         })?;
         self.act(cx, |window, cx| {
             let row = window
@@ -430,6 +427,14 @@ async fn with_cities(
     if let Err(error) = result {
         panic!("{error:#}");
     }
+}
+
+/// An object in the sidebar. `within` panics while the list has no rows, which is normal during
+/// loading.
+fn in_object_browser(window: &Window, label: &str) -> Option<ElementSnapshot> {
+    let list = ElementId::from("object-browser");
+    let mut elements = window.elements().into_iter();
+    elements.find(|e| e.label() == Some(label) && e.path().contains(&list))
 }
 
 /// Clicks a place that was found by its label.

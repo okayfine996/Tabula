@@ -20,7 +20,7 @@ use tokio::sync::oneshot;
 use super::{
     super::{
         agent::{Agent, Ask},
-        ai_input::Attach,
+        ai_input::{Attach, Mention as _},
     },
     App,
     ai_settings::shows,
@@ -3159,6 +3159,10 @@ async fn test_should_reject_a_query_when_the_selection_or_connection_changes_bef
         app.act(cx, |_, cx| {
             editor.update(cx, |editor, cx| editor.set_selected_range(0..0, cx))
         })?;
+        // Names that arrive late must not replace the selection by the whole query.
+        let agent = app.agent(cx)?;
+        app.act(cx, |_, cx| agent.update(cx, |s, cx| s.refresh_mentions(cx)))?;
+        app.wait_for("查询选区", cx)?;
         app.keys(&["tab"], cx)?;
         app.wait_for("查询标签或选区已更改", cx)?;
         assert_eq!(app.agent_input(cx)?, "引用 @query:");
