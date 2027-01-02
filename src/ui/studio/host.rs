@@ -8,7 +8,6 @@ use crate::i18n::{tf, tr};
 pub(in crate::ui) mod dock;
 pub(in crate::ui) mod layout;
 mod presentation;
-pub(in crate::ui) use presentation::tool_menu;
 
 const PANEL_NAME: &str = "tabula_studio";
 

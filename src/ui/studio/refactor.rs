@@ -205,6 +205,7 @@ impl Studio {
                 state.set_selected_range(start..start + length, cx);
                 w.focus(&state.presentation().focus_handle().clone(), cx);
             });
+            ws.draft_changed(editor.entity_id(), cx);
             *ws.notice.lock() = tr("已替换选中语句，可撤销").into();
             Ok(())
         });

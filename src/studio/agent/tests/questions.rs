@@ -378,6 +378,7 @@ async fn ask_model<'a>(stage: &Stage, brain: Brain, ask: &'a Ask) -> Result<Line
         pictures: false,
         skills: Vec::new(),
         plugins: Vec::new(),
+        guidance: Default::default(),
         limits: Limits::default(),
     };
     let conversation = Conversation::new(&setting.access)?;
@@ -395,7 +396,7 @@ async fn ask_model<'a>(stage: &Stage, brain: Brain, ask: &'a Ask) -> Result<Line
         while let Some(news) = received.recv().await {
             match news {
                 // What it says between the steps is not the answer.
-                News::Asking(_) => {
+                News::Asking { .. } => {
                     answer.clear();
                     requests += 1;
                 }

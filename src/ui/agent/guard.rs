@@ -99,11 +99,12 @@ impl Agent {
         }
     }
 
-    /// Whether the focus is in the text field, or in the one for the name of an object.
+    /// Whether the focus is in the text field, or in the one of the open question.
     fn is_typing(&self, focused: Option<&FocusHandle>, cx: &App) -> bool {
         let name = match &self.phase {
             Phase::Working(work) => match &work.waiting {
                 Some(Waiting::Write { draft, .. }) => Some(draft.field(cx)),
+                Some(Waiting::Inquiry { card, .. }) => Some(card.field(cx)),
                 _ => None,
             },
             _ => None,
@@ -115,7 +116,7 @@ impl Agent {
     /// Notices that a question appears, goes or takes the place of another.
     fn note_question(&mut self, cx: &mut Context<Self>) {
         let is_asking = match &self.phase {
-            Phase::Consent(_) | Phase::Keep | Phase::Forget(_) => true,
+            Phase::Consent(_) | Phase::Keep { .. } | Phase::Forget(_) | Phase::Title(_) => true,
             Phase::Working(work) => work.waiting.is_some(),
             Phase::Idle | Phase::Saving => false,
         };

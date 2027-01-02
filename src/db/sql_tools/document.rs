@@ -78,7 +78,9 @@ impl Document {
             .map(|(at, _)| at)
             .collect::<Vec<_>>();
         for range in statements.into_iter().take(MAX_STATEMENTS) {
-            let Some(text) = doc.sql.get(range.clone()) else {
+            let (Some(text), Some(parsed)) =
+                (doc.sql.get(range.clone()), masked.get(range.clone()))
+            else {
                 continue;
             };
             let start = range.start;
@@ -92,8 +94,7 @@ impl Document {
             // side of it. Use the engine's statement boundaries for both
             // diagnostics and links, including dialect-specific batches.
             if let Some(rules) = rules
-                && let Some(masked) = masked.get(range.clone())
-                && let Ok(names) = names::resolve(masked, dialect, rules, namespace)
+                && let Ok(names) = names::resolve(parsed, dialect, rules, namespace)
             {
                 append_names(
                     &mut doc.names,
@@ -126,12 +127,8 @@ impl Document {
                 .unwrap_or_default()
                 .iter()
                 .take_while(|p| p.start < range.end);
-            if named.clone().next().is_none()
-                && let Some(mut issue) = warning(text, dialect)
-            {
+            if let Some(issue) = statement_issue(text, parsed, dialect, start) {
                 if doc.issues.len() < MAX_ISSUES {
-                    issue.bytes = shifted(&issue.bytes, start);
-                    issue.remove = issue.remove.map(|r| shifted(&r, start));
                     doc.issues.push(issue);
                 } else {
                     doc.limited = true;
@@ -164,6 +161,24 @@ impl Document {
         }
         doc
     }
+}
+
+/// Never report a parser error on a stand-in literal or suggest an edit
+/// that would touch a parameter. The unchanged spans retain their byte offsets.
+fn statement_issue(
+    text: &str,
+    parsed: &str,
+    dialect: &DatabaseKind,
+    start: usize,
+) -> Option<Issue> {
+    let mut issue = warning(parsed, dialect)?;
+    let original = |range: Range<usize>| {
+        let source = text.get(range.clone())?;
+        (parsed.get(range.clone())? == source).then(|| shifted(&range, start))
+    };
+    issue.bytes = original(issue.bytes)?;
+    issue.remove = issue.remove.and_then(original);
+    Some(issue)
 }
 
 /// Translate both byte ranges and the resolver's statement-local table indices.
@@ -385,6 +400,30 @@ mod tests {
             table_at("c.id"),
             Some(("city", sql.find("city c").unwrap()))
         );
+    }
+
+    #[test]
+    fn test_should_fix_an_operator_without_rewriting_named_parameters() {
+        let sql = "SELECT '🍵';\nWITH chosen AS (SELECT id FROM city WHERE name = :城市)\nSELECT \
+                   id + FROM chosen WHERE id BETWEEN @low AND {{upper}} AND id <> $skip";
+        let doc = Document::analyze(sql.into(), &DatabaseKind::Sqlite, "main");
+        assert_eq!(doc.issues.len(), 1);
+        let issue = &doc.issues[0];
+        let remove = issue.remove.clone().unwrap();
+        assert_eq!(issue.bytes, remove);
+        assert_eq!(&sql[remove.clone()], "+");
+        let mut edited = sql.to_owned();
+        edited.replace_range(remove, "");
+        assert_eq!(edited, sql.replace('+', ""));
+        let fixed = Document::analyze(edited, &DatabaseKind::Sqlite, "main");
+        assert!(fixed.issues.is_empty());
+        let parameters = fixed
+            .outline
+            .iter()
+            .filter(|item| item.kind == Kind::Parameter)
+            .map(|item| &fixed.sql[item.range.clone()])
+            .collect::<Vec<_>>();
+        assert_eq!(parameters, [":城市", "@low", "{{upper}}", "$skip"]);
     }
 
     #[test]

@@ -43,6 +43,7 @@ pub(super) struct Session {
     pub(super) views_expanded: bool,
     pub(super) indexes_expanded: bool,
     pub(super) functions_expanded: bool,
+    pub(super) queries_expanded: bool,
     pub(super) completion_provider: Rc<SqlCompletionProvider>,
     pub(super) is_running: bool,
     pub(super) query_cancel: Option<CancellationToken>,
@@ -81,6 +82,7 @@ impl Default for Session {
             views_expanded: false,
             indexes_expanded: false,
             functions_expanded: false,
+            queries_expanded: true,
             is_running: false,
             query_cancel: None,
             running_editor: None,
@@ -340,6 +342,7 @@ impl Workspace {
                 tab.presentation.batch = None;
                 tab.presentation.comparison = None;
                 tab.presentation.source = None;
+                tab.presentation.selection = None;
                 tab.selected_result = 0;
                 if index == self.active_tab_index {
                     self.selected_result = 0;
@@ -792,6 +795,14 @@ impl Workspace {
             self.wanted_connection = None;
         }
         self.retire(id, cx);
+        if self
+            .query_tabs
+            .get(self.active_tab_index)
+            .and_then(QueryTab::connection)
+            == Some(id)
+        {
+            self.analyze_editor(cx);
+        }
         *self.notice.lock() = tr("已断开连接").into();
         cx.notify();
     }
@@ -802,6 +813,7 @@ impl Workspace {
         self.connection_errors.remove(id);
         for tab in &mut self.query_tabs {
             if tab.connection.as_deref() == Some(id) {
+                tab.detach_catalog(cx);
                 tab.connection = None;
                 tab.panel.update(cx, |panel, cx| {
                     panel.connection = None;
@@ -883,6 +895,7 @@ impl QueryTab {
         self.selected_result = 0;
         let view = &mut self.presentation;
         view.schema = None;
+        view.selection = None;
         view.messages = false;
         view.batch = None;
         view.pins.clear();

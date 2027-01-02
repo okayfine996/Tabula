@@ -22,6 +22,7 @@ mod reference;
 mod run;
 mod session;
 pub mod skill;
+mod talk;
 mod tools;
 
 pub use self::{
@@ -29,10 +30,11 @@ pub use self::{
     chart::Chart,
     reference::{MAX_SQL, MAX_TABLES, Reference},
     run::{
-        Brain, Conversation, DECISION_WAIT, End, Kept, Limits, News, Proposal, Question, Setting,
-        Step, StepState, run,
+        Brain, Conversation, DECISION_WAIT, End, Kept, Limits, MAX_RETRIES, News, Proposal,
+        Question, Setting, Step, StepKind, StepState, TurnControl, run,
     },
     session::Access,
+    talk::Inquiry,
 };
 
 #[cfg(test)]

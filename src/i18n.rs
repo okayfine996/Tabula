@@ -77,8 +77,13 @@ static ENGLISH: LazyLock<HashMap<String, String>> =
 pub fn tr(text: &str) -> &str {
     match current() {
         Locale::ZhCn => text,
-        Locale::EnUs => ENGLISH.get(text).map_or(text, String::as_str),
+        Locale::EnUs => english(text),
     }
+}
+
+/// Looks up a search term in English without changing the application's locale.
+pub(crate) fn english(text: &str) -> &str {
+    ENGLISH.get(text).map_or(text, String::as_str)
 }
 
 /// Picks a value by locale, for what is not a sentence: a width, a plural heading, a separator.

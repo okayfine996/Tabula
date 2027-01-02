@@ -123,7 +123,7 @@ impl Workspace {
         match self.ddl_form.suggest {
             Suggest::Idle => {
                 if self.settings_snapshot.ai.profiles().is_empty() {
-                    self.ai_preferences(ai_settings::Section::Providers, w, cx);
+                    self.preferences(3, w, cx);
                     return;
                 }
                 self.ddl_form.suggest = Suggest::Confirm;

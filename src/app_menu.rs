@@ -156,6 +156,7 @@ pub fn refresh(cx: &App) {
             Item::action(tr("切换查询历史"), ui::ToggleHistory),
             Item::action(label("menu.toggle_inspector"), ui::ToggleInspector),
             Item::action(tr("在工作区和 Agent 之间切换"), ui::ToggleAgentFocus),
+            Item::action(tr("聚焦 Agent 对话列表"), ui::FocusAgentThreads),
             Item::action(tr("查看 SQL 大纲"), ui::ShowOutline),
             Item::action(tr("查看诊断"), ui::ShowProblems),
             Item::action(label("menu.toggle_query_log"), ui::ToggleQueryLog),

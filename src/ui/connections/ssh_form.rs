@@ -1,4 +1,9 @@
 //! SSH forwarding and TLS settings for the network connection dialog.
+use gpui_kit::{
+    base::{Tab as PageTab, Tabs as PageTabs},
+    component::{ActiveTheme as _, badge::Badge, tooltip::Tooltip},
+};
+
 use super::*;
 use crate::{
     config::{
@@ -164,6 +169,7 @@ impl SshForm {
                 .gap_2()
                 .child(
                     check_chip("ssh-enabled", tr("启用 SSH 隧道"), enabled)
+                        .test_support()
                         .ml_neg_2()
                         .on_click(cx.listener(|s, _, w, cx| {
                             s.ssh_form.enabled = !s.ssh_form.enabled;
@@ -297,6 +303,17 @@ fn file_field(
         )
 }
 
+fn tls_label(mode: u8) -> &'static str {
+    match mode {
+        0 => tr("协议默认"),
+        1 => tr("强制 TLS"),
+        2 => tr("校验 CA"),
+        3 => tr("完整校验"),
+        4 => tr("禁用 TLS"),
+        _ => tr("跳过证书校验"),
+    }
+}
+
 impl Workspace {
     pub(in crate::ui) fn clear_connection_secrets(
         &self,
@@ -316,84 +333,140 @@ impl Workspace {
         cx.notify();
     }
 
-    /// The pages other than the general one are only for connections over a network, except for
-    /// the rules of the agent.
-    pub(super) fn connection_tabs(&self, network: bool, cx: &mut Context<Self>) -> Div {
+    /// The selected page is one keyboard stop. The tab list keeps focus
+    /// when a field on the previous page leaves the element tree.
+    pub(super) fn connection_tabs(&self, network: bool, cx: &mut Context<Self>) -> PageTabs {
         let relational = self.connection_form_kind.is_relational();
-        row()
-            .px_4()
-            .gap_1()
-            .min_h(px(43.))
+        let pages = [
+            (
+                ConnectionPage::General,
+                "connection-page-general",
+                I::Database,
+                tr("常规"),
+                tr("常规"),
+                None,
+            ),
+            (
+                ConnectionPage::Ssh,
+                "connection-page-ssh",
+                I::Network,
+                tr("SSH 隧道"),
+                "SSH",
+                self.ssh_form
+                    .enabled
+                    .then_some(by_locale("已启用", "Enabled")),
+            ),
+            (
+                ConnectionPage::Tls,
+                "connection-page-tls",
+                I::ShieldCheck,
+                "SSL / TLS",
+                "TLS",
+                (self.connection_ssl_mode != 0).then(|| tls_label(self.connection_ssl_mode)),
+            ),
+            (
+                ConnectionPage::Tunnel,
+                "connection-page-tunnel",
+                I::Globe,
+                tr("隧道与代理"),
+                by_locale("隧道", "Tunnel"),
+                self.tunnel_form
+                    .has_transport()
+                    .then_some(by_locale("已启用", "Enabled")),
+            ),
+            (
+                ConnectionPage::Advanced,
+                "connection-page-advanced",
+                I::SlidersHorizontal,
+                tr("高级"),
+                tr("高级"),
+                self.tunnel_form
+                    .has_custom_color(cx)
+                    .then_some(by_locale("自定义连接颜色", "Custom connection color")),
+            ),
+            (
+                ConnectionPage::Agent,
+                "connection-page-agent",
+                I::Bot,
+                tr("Agent 权限"),
+                "Agent",
+                (self.agent_production || self.agent_rules != AgentRules::default())
+                    .then_some(by_locale("自定义", "Custom")),
+            ),
+        ];
+        let visible = pages.into_iter().filter(move |(page, ..)| match page {
+            ConnectionPage::General => true,
+            ConnectionPage::Agent => relational,
+            _ => network,
+        });
+        let count = visible.clone().count();
+        PageTabs::new("connection-pages")
+            .flex()
+            .items_center()
+            .min_w_0()
+            .px_3()
             .py_1p5()
-            .flex_wrap()
+            .gap_0p5()
             .flex_shrink_0()
             .border_b_1()
-            .border_color(line())
-            .children(
-                [
-                    (ConnectionPage::General, I::Database, tr("常规"), false),
-                    (
-                        ConnectionPage::Ssh,
-                        I::Network,
-                        by_locale(tr("SSH 隧道"), "SSH"),
-                        self.ssh_form.enabled,
-                    ),
-                    (
-                        ConnectionPage::Tls,
-                        I::ShieldCheck,
-                        "SSL / TLS",
-                        matches!(self.connection_ssl_mode, 1..=3 | 5),
-                    ),
-                    (
-                        ConnectionPage::Tunnel,
-                        I::Globe,
-                        tr("隧道与代理"),
-                        self.tunnel_form.has_transport(),
-                    ),
-                    (
-                        ConnectionPage::Advanced,
-                        I::SlidersHorizontal,
-                        tr("高级"),
-                        self.tunnel_form.has_custom_color(cx),
-                    ),
-                    (
-                        ConnectionPage::Agent,
-                        I::Bot,
-                        tr("Agent 权限"),
-                        self.agent_production || self.agent_rules != AgentRules::default(),
-                    ),
-                ]
-                .into_iter()
-                .enumerate()
-                .filter(move |(_, (page, ..))| match page {
-                    ConnectionPage::General => true,
-                    ConnectionPage::Agent => relational,
-                    _ => network,
-                })
-                .map(|(ix, (page, icon, label, on))| {
+            .border_color(cx.theme().border)
+            .children(visible.enumerate().map(
+                |(position, (page, id, icon, label, short_label, detail))| {
                     let active = page == self.connection_page;
-                    choice_chip(("connection-page", ix), active)
-                        .test_support()
-                        .role(Role::Tab)
-                        .aria_label(label)
-                        .aria_selected(active)
-                        .child(glyph(icon, 15.))
-                        .child(label)
-                        .when(on, |chip| {
-                            chip.child(dot(
-                                if page == ConnectionPage::Tls && self.connection_ssl_mode == 5 {
-                                    warning()
-                                } else {
-                                    accent()
-                                },
-                            ))
+                    let warn =
+                        page == ConnectionPage::Tls && matches!(self.connection_ssl_mode, 4 | 5);
+                    let hint = detail.map_or_else(
+                        || SharedString::from(label),
+                        |state| SharedString::from(format!("{label} · {state}")),
+                    );
+                    // The badge overlays the reserved inset, so changing a
+                    // setting cannot move the keyboard or pointer targets.
+                    let caption = Badge::new()
+                        .when(detail.is_some(), |badge| {
+                            badge.dot().color(if warn { warning() } else { accent() })
                         })
+                        .child(
+                            row()
+                                .px_2()
+                                .gap_1()
+                                .child(glyph(if warn { I::TriangleAlert } else { icon }, 14.))
+                                .child(
+                                    div()
+                                        .text_size(rems(0.8125))
+                                        .whitespace_nowrap()
+                                        .child(short_label),
+                                ),
+                        );
+                    PageTab::new(id)
+                        .set_position(position + 1, count)
+                        .accessibility_label(hint.clone())
+                        .selected(active)
+                        .rounded_md()
+                        .border_1()
+                        .border_color(cx.theme().transparent)
+                        .font_medium()
+                        .text_color(cx.theme().secondary_foreground)
+                        .when(active, |tab| {
+                            tab.bg(cx.theme().list_active).text_color(cx.theme().ring)
+                        })
+                        .when(!active, |tab| {
+                            tab.hover(|style| {
+                                style
+                                    .bg(cx.theme().list_hover)
+                                    .text_color(cx.theme().foreground)
+                            })
+                        })
+                        .focus_visible(|tab| tab.border_color(cx.theme().ring))
+                        .tooltip(move |window, cx| Tooltip::new(hint.clone()).build(window, cx))
+                        .flex_grow(1.)
+                        .h(rems(1.875))
+                        .child(caption)
                         .on_click(cx.listener(move |s, _, _, cx| {
                             s.connection_page = page;
                             cx.notify();
                         }))
-                }),
-            )
+                },
+            ))
     }
 
     pub(super) fn tls_fields(&self, cx: &mut Context<Self>) -> Div {
@@ -411,14 +484,6 @@ impl Workspace {
             4 => tr("此连接将不使用 TLS。在不可信网络上可能泄露数据。"),
             _ => tr("加密传输但跳过证书校验，仅应用于可控的测试环境。"),
         };
-        let label = |ix: u8| match ix {
-            0 => tr("协议默认"),
-            1 => tr("强制 TLS"),
-            2 => tr("校验 CA"),
-            3 => tr("完整校验"),
-            4 => tr("禁用 TLS"),
-            _ => tr("跳过证书校验"),
-        };
         column()
             .px_5()
             .py_4()
@@ -434,7 +499,7 @@ impl Workspace {
                             .small()
                             .label(format!(
                                 "{} · {}",
-                                label(mode),
+                                tls_label(mode),
                                 TLS_MODES
                                     .get(usize::from(mode))
                                     .copied()
@@ -448,7 +513,7 @@ impl Workspace {
                                     }
                                     menu = menu.item(item(
                                         &owner,
-                                        label(ix),
+                                        tls_label(ix),
                                         I::LockKeyhole,
                                         move |s, _, cx| {
                                             s.connection_ssl_mode = ix;

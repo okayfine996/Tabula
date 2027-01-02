@@ -9,7 +9,7 @@ use std::{
 use anyhow::{Context, Result};
 use chrono::{Local, NaiveDateTime};
 use parking_lot::Mutex;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::{
     ai::contains_credential,
@@ -20,7 +20,7 @@ use crate::{
 };
 
 mod conversations;
-pub(crate) use conversations::{SavedConversation, SavedTitle};
+pub(crate) use conversations::{ConversationTarget, SavedConversation, SavedTitle, SavedTitles};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum QueryOutcome {
@@ -126,6 +126,16 @@ fn bounded(sql: &str) -> String {
     } else {
         sql.to_owned()
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedQuery {
+    pub id: i64,
+    pub connection_id: String,
+    pub database_name: String,
+    pub name: String,
+    pub sql: String,
+    pub updated_at: String,
 }
 
 #[derive(Debug, Clone)]
@@ -246,6 +256,19 @@ impl AppState {
                 updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             );",
         )?;
+        connection.execute_batch(
+            "CREATE TABLE IF NOT EXISTS saved_queries(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                connection_id TEXT NOT NULL,
+                database_name TEXT NOT NULL DEFAULT '',
+                name TEXT NOT NULL,
+                sql TEXT NOT NULL,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(connection_id, database_name, name)
+            );
+            CREATE INDEX IF NOT EXISTS saved_queries_scope
+                ON saved_queries(connection_id, database_name, name COLLATE NOCASE);",
+        )?;
         Ok(connection)
     }
 
@@ -342,6 +365,35 @@ impl AppState {
         Ok(())
     }
 
+    /// List local context choices without loading the SQL bodies. This blocks.
+    pub(crate) fn snippet_names(&self) -> Result<Vec<String>> {
+        let db = self.open_history_database()?;
+        let mut query = db.prepare(
+            "SELECT name FROM sql_snippets WHERE length(CAST(name AS BLOB)) BETWEEN 1 AND 480 \
+             ORDER BY name COLLATE NOCASE LIMIT 200",
+        )?;
+        Ok(query
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Read one complete, bounded snippet at selection time. This blocks.
+    pub(crate) fn referenced_snippet(
+        &self,
+        name: &str,
+        max_bytes: usize,
+    ) -> Result<Option<String>> {
+        let db = self.open_history_database()?;
+        Ok(db
+            .query_row(
+                "SELECT sql FROM sql_snippets WHERE name=?1 AND length(CAST(sql AS BLOB)) BETWEEN \
+                 1 AND ?2",
+                params![name, i64::try_from(max_bytes)?],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
     pub fn search_snippets(&self, query: &str, limit: u32) -> Result<Vec<SqlSnippet>> {
         let c = self.open_history_database()?;
         let mut stmt = c.prepare(
@@ -382,6 +434,134 @@ impl AppState {
         c.execute("DELETE FROM sql_snippets WHERE name=?1", [name])?;
         Ok(())
     }
+
+    pub fn list_saved_queries(
+        &self,
+        connection_id: &str,
+        database_name: &str,
+    ) -> Result<Vec<SavedQuery>> {
+        let c = self.open_history_database()?;
+        let mut stmt = c.prepare(
+            "SELECT id,connection_id,database_name,name,sql,updated_at
+             FROM saved_queries
+             WHERE connection_id=?1 AND database_name=?2
+             ORDER BY name COLLATE NOCASE",
+        )?;
+        Ok(stmt
+            .query_map(params![connection_id, database_name], saved_query_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn save_query(
+        &self,
+        id: Option<i64>,
+        connection_id: &str,
+        database_name: &str,
+        name: &str,
+        sql: &str,
+    ) -> Result<SavedQuery> {
+        let name = validate_saved_query_name(name)?;
+        validate_saved_query_sql(sql)?;
+        let c = self.open_history_database()?;
+        let target_id = if let Some(id) = id {
+            let changed = c
+                .execute(
+                    "UPDATE saved_queries SET name=?1,sql=?2,updated_at=CURRENT_TIMESTAMP WHERE \
+                     id=?3",
+                    params![name, sql, id],
+                )
+                .map_err(map_saved_query_error)?;
+            anyhow::ensure!(changed > 0, tr("未找到已保存查询"));
+            id
+        } else {
+            c.execute(
+                "INSERT INTO saved_queries(connection_id,database_name,name,sql,updated_at)
+                 VALUES(?1,?2,?3,?4,CURRENT_TIMESTAMP)",
+                params![connection_id, database_name, name, sql],
+            )
+            .map_err(map_saved_query_error)?;
+            c.last_insert_rowid()
+        };
+        let saved = c.query_row(
+            "SELECT id,connection_id,database_name,name,sql,updated_at
+             FROM saved_queries WHERE id=?1",
+            [target_id],
+            saved_query_row,
+        )?;
+        self.history_revision.fetch_add(1, Ordering::Relaxed);
+        Ok(saved)
+    }
+
+    pub fn rename_saved_query(&self, id: i64, name: &str) -> Result<SavedQuery> {
+        let name = validate_saved_query_name(name)?;
+        let c = self.open_history_database()?;
+        let changed = c
+            .execute(
+                "UPDATE saved_queries SET name=?1,updated_at=CURRENT_TIMESTAMP WHERE id=?2",
+                params![name, id],
+            )
+            .map_err(map_saved_query_error)?;
+        anyhow::ensure!(changed > 0, tr("未找到已保存查询"));
+        let saved = c.query_row(
+            "SELECT id,connection_id,database_name,name,sql,updated_at
+             FROM saved_queries WHERE id=?1",
+            [id],
+            saved_query_row,
+        )?;
+        self.history_revision.fetch_add(1, Ordering::Relaxed);
+        Ok(saved)
+    }
+
+    pub fn delete_saved_query(&self, id: i64) -> Result<()> {
+        let c = self.open_history_database()?;
+        c.execute("DELETE FROM saved_queries WHERE id=?1", [id])?;
+        self.history_revision.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+fn validate_saved_query_name(name: &str) -> Result<&str> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > 120 {
+        anyhow::bail!(tr("查询名称需为 1–120 个字符"));
+    }
+    if name.chars().any(|c| c == '\0' || c.is_control()) {
+        anyhow::bail!(tr("查询名称不能包含控制字符"));
+    }
+    Ok(name)
+}
+
+fn validate_saved_query_sql(sql: &str) -> Result<()> {
+    if sql.contains('\0') {
+        anyhow::bail!(tr("查询 SQL 不能包含空字符"));
+    }
+    if sql.len() > 1024 * 1024 {
+        anyhow::bail!(tr("查询 SQL 超过大小上限"));
+    }
+    Ok(())
+}
+
+fn map_saved_query_error(error: rusqlite::Error) -> anyhow::Error {
+    if matches!(
+        error,
+        rusqlite::Error::SqliteFailure(err, _)
+            if err.code == rusqlite::ErrorCode::ConstraintViolation
+    ) {
+        anyhow::anyhow!(tr("已存在同名查询，请换一个名称"))
+    } else {
+        error.into()
+    }
+}
+
+fn saved_query_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SavedQuery> {
+    Ok(SavedQuery {
+        id: row.get(0)?,
+        connection_id: row.get(1)?,
+        database_name: row.get(2)?,
+        name: row.get(3)?,
+        sql: row.get(4)?,
+        updated_at: local_time(&row.get::<_, String>(5)?),
+    })
 }
 
 #[cfg(test)]
@@ -391,6 +571,24 @@ mod tests {
 
     use super::{AppState, QueryOutcome, SENSITIVE};
     use crate::runtime::AppRuntime;
+
+    #[test]
+    fn test_should_read_only_the_selected_bounded_snippet_for_a_reference() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let state = AppState::in_folder(dir.path());
+        let sql = "SELECT '城市'";
+        state.save_snippet("Report", sql)?;
+        state.save_snippet("Unrelated", "SELECT 1")?;
+        assert_eq!(state.snippet_names()?, ["Report", "Unrelated"]);
+        assert_eq!(
+            state.referenced_snippet("Report", sql.len())?.as_deref(),
+            Some(sql)
+        );
+        assert!(state.referenced_snippet("Report", sql.len() - 1)?.is_none());
+        state.delete_snippet("Report")?;
+        assert!(state.referenced_snippet("Report", sql.len())?.is_none());
+        Ok(())
+    }
 
     #[test]
     fn test_should_hide_sensitive_text_in_both_logs() -> Result<()> {
@@ -451,5 +649,39 @@ mod tests {
         assert!(large.sql.starts_with("-- "));
         assert!(!large.sql.contains("secret") && !large.sql.contains("敏感"));
         assert!(large.detail.as_ref().unwrap().len() <= 8195);
+    }
+
+    #[test]
+    fn saved_queries_persist_and_isolate_by_connection_and_database() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let state = AppState::in_folder(dir.path());
+        let first = state.save_query(None, "conn-a", "shop", "月度统计", "SELECT 1;")?;
+        let other_db = state.save_query(None, "conn-a", "archive", "月度统计", "SELECT 2;")?;
+        let other_conn = state.save_query(None, "conn-b", "shop", "月度统计", "SELECT 3;")?;
+        assert_ne!(first.id, other_db.id);
+        assert_ne!(first.id, other_conn.id);
+        assert!(
+            state
+                .save_query(None, "conn-a", "shop", "月度统计", "SELECT 4;")
+                .is_err()
+        );
+        let updated =
+            state.save_query(Some(first.id), "conn-a", "shop", "月度统计", "SELECT 10;")?;
+        assert_eq!(updated.sql, "SELECT 10;");
+        let renamed = state.rename_saved_query(first.id, "城市汇总")?;
+        assert_eq!(renamed.name, "城市汇总");
+
+        let reopened = AppState::in_folder(dir.path());
+        let shop = reopened.list_saved_queries("conn-a", "shop")?;
+        assert_eq!(shop.len(), 1);
+        assert_eq!(shop[0].name, "城市汇总");
+        assert_eq!(shop[0].sql, "SELECT 10;");
+        assert_eq!(reopened.list_saved_queries("conn-a", "archive")?.len(), 1);
+        assert_eq!(reopened.list_saved_queries("conn-b", "shop")?.len(), 1);
+
+        reopened.delete_saved_query(first.id)?;
+        assert!(reopened.list_saved_queries("conn-a", "shop")?.is_empty());
+        assert_eq!(reopened.list_saved_queries("conn-a", "archive")?.len(), 1);
+        Ok(())
     }
 }

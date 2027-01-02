@@ -28,6 +28,7 @@ impl DockPanel for Agent {
             .child(glyph(I::Bot, 14.).text_color(accent()))
             .child(div().max_w(rems(12.)).truncate().child(title))
             .when(waits, |tab| tab.child(dot(warning())))
+            .when(!waits && self.thread.unread, |tab| tab.child(dot(accent())))
             .child(
                 Button::new("agent-close")
                     .ghost()
@@ -107,19 +108,40 @@ impl Workspace {
         cx.notify();
     }
 
+    /// From a query, reveal the latest matching thread or open an empty one.
+    /// A focused agent handles the same action locally on its own target.
+    pub(in crate::ui) fn focus_agent_threads(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.has_overlay() {
+            return;
+        }
+        if !self.offers_agent() {
+            self.ai_preferences(Section::General, w, cx);
+            return;
+        }
+        match self.resume_agent(w, cx) {
+            Ok(thread) => thread.update(cx, |agent, cx| agent.focus_sidebar(w, cx)),
+            Err(error) => *self.notice.lock() = error_text(&error),
+        }
+        cx.notify();
+    }
+
     /// Capture the selection before activating any other dock tab. Only add context,
     /// leaving the SQL editor and any existing text in the composer untouched.
     pub(in crate::ui) fn quote_sql_in_agent(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.has_overlay() {
             return;
         }
-        if let Some(sql) = self.sql_for_agent(cx) {
-            match self.resume_agent(w, cx) {
-                Ok(agent) => agent.update(cx, |s, cx| s.append_editor_sql(sql, w, cx)),
-                Err(error) => *self.notice.lock() = error_text(&error),
-            }
-        } else {
-            *self.notice.lock() = tr("此连接没有可引用的 SQL，请先在查询中选择语句").into();
+        if !self.offers_agent() {
+            self.ai_preferences(Section::General, w, cx);
+            return;
+        }
+        let quote = self.sql_for_agent(cx).and_then(|sql| {
+            let agent = self.resume_agent(w, cx)?;
+            agent.update(cx, |s, cx| s.append_editor_sql(sql, w, cx));
+            Ok(())
+        });
+        if let Err(error) = quote {
+            *self.notice.lock() = error_text(&error);
         }
         cx.notify();
     }
@@ -205,27 +227,37 @@ impl Workspace {
         let (owner, runtime) = (cx.entity(), self.runtime.clone());
         let agent = cx.new(|cx| {
             let mut agent = Agent::new(access, conversation, &owner, models, runtime, w, cx);
-            if agent.models.schema_only() {
-                agent.set_level(Level::Schema);
+            if let Some(kind) = kind {
+                agent.chosen = Some(Recipient::External(kind));
+            } else {
+                agent.profile = agent.models.agent_profiles.starting().cloned();
+                agent.chosen = agent
+                    .profile
+                    .as_ref()
+                    .and_then(|profile| profile.model.clone())
+                    .or_else(|| agent.models.default_profile().map(|p| p.id.clone()))
+                    .map(Recipient::Profile);
             }
-            agent.chosen = kind.map(Recipient::External).or_else(|| {
-                agent
-                    .models
-                    .default_profile()
-                    .map(|p| Recipient::Profile(p.id.clone()))
-            });
             agent.plugins = self.agent_plugins.clone();
+            agent.show_sidebar(self.agent_sidebar, cx);
             agent
         });
         cx.subscribe_in(&agent, w, |s, agent, ask: &Ask, w, cx| {
             s.answer_agent(agent, ask, w, cx);
         })
         .detach();
-        let placement = if self.settings_snapshot.ai.open_as_tab() {
-            dock::Position::Tab
-        } else {
-            dock::Position::Agent
-        };
+        // A chunk of streamed text shouldn't redraw every other panel. Observe only the
+        // small subset of state that actually changes the list of threads.
+        let mut previous = agent.read(cx).navigation_state(cx);
+        cx.observe(&agent, move |s, source, cx| {
+            let next = source.read(cx).navigation_state(cx);
+            if previous != next {
+                previous = next;
+                s.refresh_thread_lists(source.entity_id(), cx);
+            }
+        })
+        .detach();
+        let placement = dock::Position::Agent(self.settings_snapshot.ai.dock);
         dock::place(self, &agent, placement, w, cx)?;
         self.agents.retain(|agent| agent.upgrade().is_some());
         self.agents.push(agent.downgrade());
@@ -239,6 +271,14 @@ impl Workspace {
         Ok(agent)
     }
 
+    fn refresh_thread_lists(&self, source: EntityId, cx: &mut Context<Self>) {
+        for tab in self.agents.iter().filter_map(WeakEntity::upgrade) {
+            if tab.entity_id() != source && tab.read(cx).shows_thread_list() {
+                tab.update(cx, |_, cx| cx.notify());
+            }
+        }
+    }
+
     fn answer_agent(
         &mut self,
         agent: &Entity<Agent>,
@@ -248,8 +288,46 @@ impl Workspace {
     ) {
         match ask {
             Ask::Close => {
+                self.agents.retain(|entry| {
+                    entry.entity_id() != agent.entity_id() && entry.upgrade().is_some()
+                });
                 if let Some(area) = &self.dock_area {
                     area.update(cx, |area, cx| area.remove_panel(agent.clone(), w, cx));
+                }
+                self.refresh_thread_lists(agent.entity_id(), cx);
+            }
+            Ask::Sidebar(open) => {
+                self.agent_sidebar = *open;
+                for tab in self.agents.iter().filter_map(WeakEntity::upgrade) {
+                    tab.update(cx, |s, cx| {
+                        s.show_sidebar(*open, cx);
+                        cx.notify();
+                    });
+                }
+            }
+            Ask::SidebarWidth(width) => {
+                if self.agent_sidebar_width != *width {
+                    self.agent_sidebar_width = *width;
+                    // The sidebar belongs to the workspace, even when moving to another
+                    // thread. A drag must not refresh the whole database browser.
+                    for tab in self.agents.iter().filter_map(WeakEntity::upgrade) {
+                        if tab.read(cx).shows_thread_list() {
+                            tab.update(cx, |_, cx| cx.notify());
+                        }
+                    }
+                }
+                return;
+            }
+            Ask::HistoryChanged => {
+                for entry in self.agents.iter().filter_map(WeakEntity::upgrade) {
+                    if entry
+                        .read(cx)
+                        .access
+                        .config()
+                        .is_same_target(agent.read(cx).access.config())
+                    {
+                        entry.update(cx, |s, cx| s.refresh_history(cx));
+                    }
                 }
             }
             Ask::OpenSettings(section) => self.settings_for_agent(agent, *section, w, cx),
@@ -257,6 +335,19 @@ impl Workspace {
                 let access = agent.read(cx).access.clone();
                 if let Err(error) = self.mount_agent(access, *kind, None, w, cx) {
                     *self.notice.lock() = error_text(&error);
+                }
+            }
+            Ask::OpenTranscript => self.open_transcript(agent, w, cx),
+            Ask::Branch(at) => {
+                let source = agent.read(cx);
+                let Some(branch) = source.branch_start(*at) else {
+                    return;
+                };
+                let access = source.access.clone();
+                let kind = source.external();
+                match self.mount_agent(access, kind, None, w, cx) {
+                    Ok(tab) => tab.update(cx, |s, cx| s.start_branch(branch, w, cx)),
+                    Err(error) => *self.notice.lock() = error_text(&error),
                 }
             }
             Ask::Restore(saved) => {
@@ -267,18 +358,26 @@ impl Workspace {
                     Err(error) => *self.notice.lock() = error_text(&error),
                 }
             }
-            Ask::Switch(id) => {
+            Ask::Switch(id) | Ask::Archive(id) => {
                 let open = self
                     .agents
                     .iter()
                     .find(|tab| tab.entity_id() == *id)
                     .and_then(WeakEntity::upgrade);
                 if let Some(tab) = open {
+                    let archive = matches!(ask, Ask::Archive(_));
+                    if archive && !tab.read(cx).can_archive(cx) {
+                        return;
+                    }
                     self.focus_thread(&tab, w, cx);
+                    if archive {
+                        tab.update(cx, |s, cx| s.archive(w, cx));
+                    }
                 }
             }
             Ask::Focused => {
                 self.remember_thread(agent.entity_id());
+                self.refresh_thread_lists(agent.entity_id(), cx);
                 return;
             }
             Ask::Zoom => {
@@ -303,8 +402,41 @@ impl Workspace {
             }
             Ask::Saved(settings) => self.keep_ai_settings(settings, cx),
             Ask::OpenSql(sql) => {
-                if self.go_to_target(agent, cx) {
+                if self.go_to_target(agent, cx) && self.editing_cell.is_none() {
                     self.open_sql_copy(sql, w, cx);
+                    agent.update(cx, |s, cx| s.settle_drafts(sql, cx));
+                }
+            }
+            Ask::ReviewSql(sql) => {
+                if self.go_to_target(agent, cx) && self.review_agent_sql(sql, w, cx) {
+                    agent.update(cx, |s, cx| s.settle_drafts(sql, cx));
+                }
+            }
+            Ask::InsertSql(sql) => {
+                if self.go_to_target(agent, cx) && !self.awaits_review(cx) {
+                    if self.settings_snapshot.ai.preferences.require_sql_review {
+                        if !self.review_agent_sql(sql, w, cx) {
+                            cx.notify();
+                            return;
+                        }
+                    } else if let Some(tab) = self
+                        .query_tabs
+                        .get(self.active_tab_index)
+                        .filter(|tab| tab.is_sql())
+                    {
+                        let editor = tab.state.clone();
+                        let sql = sql.clone();
+                        self.select_tab(self.active_tab_index, w, cx);
+                        editor.update(cx, |state, cx| {
+                            state.replace_all(sql, w, cx);
+                            state.focus(w, cx);
+                        });
+                        self.draft_changed(editor.entity_id(), cx);
+                        *self.notice.lock() = tr("已填入当前查询").into();
+                    } else {
+                        self.open_sql_copy(sql, w, cx);
+                    }
+                    agent.update(cx, |s, cx| s.settle_drafts(sql, cx));
                 }
             }
             Ask::OpenChart(chart) => {
@@ -327,26 +459,34 @@ impl Workspace {
         self.ai_preferences(page, w, cx);
     }
 
-    /// Resolve the profile of the thread that opened settings. Never substitute the
-    /// sidebar selection when that thread or its connection has gone away.
-    pub(in crate::ui) fn agent_rules_target(&self, cx: &App) -> Option<&ConnectionConfig> {
-        let id = if let Some(focus) = &self.agent_return_focus {
+    /// Use the thread's actual database, including a database selected after connecting.
+    /// Never substitute the sidebar selection when that thread is unavailable.
+    pub(in crate::ui) fn ai_settings_target(&self, cx: &App) -> Option<ConnectionConfig> {
+        if let Some(focus) = &self.agent_return_focus {
             let agent = self
                 .agents
                 .iter()
                 .filter_map(WeakEntity::upgrade)
                 .find(|agent| &agent.read(cx).input.focus_handle(cx) == focus)?;
-            agent.read(cx).access.config().id.clone()
+            Some(agent.read(cx).access.config().clone())
         } else {
-            self.session.id()?.to_owned()
-        };
+            self.session
+                .active
+                .as_ref()
+                .map(|active| active.config.clone())
+        }
+    }
+
+    /// Resolve the editable connection profile for these permissions.
+    pub(in crate::ui) fn agent_rules_target(&self, cx: &App) -> Option<&ConnectionConfig> {
+        let id = self.ai_settings_target(cx)?.id;
         self.configs
             .iter()
             .find(|config| config.id == id && !config.is_demo && config.kind.is_relational())
     }
 
     /// The open connection to this database, in front or not.
-    pub(super) fn session_at(&self, target: &ConnectionConfig) -> Option<&Session> {
+    pub(in crate::ui) fn session_at(&self, target: &ConnectionConfig) -> Option<&Session> {
         self.open_sessions().find(|session| {
             let active = session.active.as_ref();
             active.is_some_and(|active| active.config.is_same_target(target))
@@ -354,7 +494,7 @@ impl Workspace {
     }
 
     /// Whether the workspace shows the database of this connection.
-    pub(super) fn is_at(&self, target: &ConnectionConfig) -> bool {
+    pub(in crate::ui) fn is_at(&self, target: &ConnectionConfig) -> bool {
         self.session
             .active
             .as_ref()

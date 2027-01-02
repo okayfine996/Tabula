@@ -61,19 +61,19 @@ impl Access {
     /// Why nobody can choose this level for the connection.
     pub fn blocked(&self, level: Level) -> Option<&'static str> {
         match level {
-            Level::Schema => None,
+            Level::Minimal | Level::Schema => None,
             _ if !self.config.kind.engine().read_only() => {
                 Some(tr("尚未验证这种数据库能阻止写入，只能查看结构"))
             }
             Level::Read => None,
-            Level::Write if self.config.kind.engine().writes().is_none() => {
+            Level::Write | Level::Bypass if self.config.kind.engine().writes().is_none() => {
                 Some(tr("尚未验证这种数据库的写入，最高为“只读”"))
             }
-            Level::Write if self.config.read_only => Some(tr("此连接是只读的")),
-            Level::Write if !self.production && self.is_guarded() => {
+            Level::Write | Level::Bypass if self.config.read_only => Some(tr("此连接是只读的")),
+            Level::Write | Level::Bypass if !self.production && self.is_guarded() => {
                 Some(tr("生产库默认不能写入。可以编辑连接，在“Agent 权限”中开启"))
             }
-            Level::Write => None,
+            Level::Write | Level::Bypass => None,
         }
     }
 

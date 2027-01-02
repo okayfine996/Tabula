@@ -156,6 +156,12 @@ pub fn text(piece: &str) -> Step {
     Step::Send(format!("data: {data}\n\n").into_bytes())
 }
 
+/// One event with a piece of what the model thinks.
+pub fn thought(piece: &str) -> Step {
+    let data = json!({"choices": [{"delta": {"reasoning_content": piece}}]});
+    Step::Send(format!("data: {data}\n\n").into_bytes())
+}
+
 /// One event with a whole call of a tool.
 pub fn call(index: usize, name: &str, arguments: &str) -> Step {
     let function = json!({"name": name, "arguments": arguments});

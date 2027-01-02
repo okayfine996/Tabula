@@ -569,6 +569,9 @@ impl Workspace {
     }
 
     pub(super) fn run_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.awaits_review(cx) {
+            return;
+        }
         let (Some(active), Some(input)) = (self.session.active.as_ref(), self.input.as_ref())
         else {
             return;

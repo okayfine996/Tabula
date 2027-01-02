@@ -89,6 +89,7 @@ impl Run {
         step: &Step,
     ) -> (StepState, String) {
         self.touched = false;
+        self.affected = None;
         if self.unclear {
             let text = tr("未执行：此问题中有一条写入的结果未知。请先让用户核对。");
             return (StepState::Refused, text.to_owned());
@@ -128,32 +129,34 @@ impl Run {
                 return (StepState::Failed, tf!("失败：{text}", "Failed: {text}"));
             }
         };
-        self.tell(News::Step(Step {
-            state: StepState::Asking,
-            ..step.clone()
-        }))
-        .await;
-        let (answer, answered) = oneshot::channel();
-        self.tell(News::Write {
-            proposal: proposal.clone(),
-            answer,
-        })
-        .await;
-        let typed = self.answered(answered).await.flatten();
-        if self.stop.is_cancelled() {
-            return (StepState::Stopped, stopped_text());
-        }
-        // The user may have lowered the level instead of answering.
-        if let Some(refusal) = self.beyond_level(operation) {
-            return refusal;
-        }
-        let is_confirmed = typed.is_some_and(|typed| {
-            let name = proposal.name.as_deref();
-            name.is_none_or(|name| typed.trim() == name)
-        });
-        if !is_confirmed {
-            self.conversation.decisions.refuse(operation, &change.sql);
-            return refused();
+        if !self.setting.level.skips_confirmation(operation) {
+            self.tell(News::Step(Step {
+                state: StepState::Asking,
+                ..step.clone()
+            }))
+            .await;
+            let (answer, answered) = oneshot::channel();
+            self.tell(News::Write {
+                proposal: proposal.clone(),
+                answer,
+            })
+            .await;
+            let typed = self.answered(answered).await.flatten();
+            if self.stop.is_cancelled() {
+                return (StepState::Stopped, stopped_text());
+            }
+            // The user may have lowered the level instead of answering.
+            if let Some(refusal) = self.beyond_level(operation) {
+                return refusal;
+            }
+            let is_confirmed = typed.is_some_and(|typed| {
+                let name = proposal.name.as_deref();
+                name.is_none_or(|name| typed.trim() == name)
+            });
+            if !is_confirmed {
+                self.conversation.decisions.refuse(operation, &change.sql);
+                return refused();
+            }
         }
         self.tell(News::Step(step.clone())).await;
         let started = Instant::now();
@@ -265,6 +268,10 @@ impl Run {
         self.touched =
             !matches!(state, StepState::Failed | StepState::Stopped) || !proposal.can_roll_back;
         self.unclear |= state == StepState::Unknown;
+        self.affected = match outcome {
+            QueryOutcome::Success(affected) if proposal.data => Some(affected),
+            _ => None,
+        };
         (state, text, outcome)
     }
 
@@ -307,6 +314,9 @@ impl Run {
     async fn settle(&self, proposal: &Proposal, affected: u64) -> Option<Cut> {
         if self.stop.is_cancelled() {
             return Some(Cut::Stopped);
+        }
+        if self.setting.level.skips_confirmation(Operation::Write) {
+            return None;
         }
         if !proposal.data || proposal.expected == Some(affected) {
             return None;

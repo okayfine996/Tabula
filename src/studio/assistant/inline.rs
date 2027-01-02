@@ -2,30 +2,30 @@
 //!
 //! Nothing here runs SQL. A proposal is text that takes the place of the text it is about, and only
 //! if that text is still the same.
-use std::{ops::Range, time::Duration};
+use std::{ops::Range, sync::Arc};
 
-use similar::{Algorithm, ChangeTag, TextDiff};
+use anyhow::{Result, ensure};
+
+mod patch;
+
+pub use patch::{LineKind, Patch};
 
 use super::BuiltIn;
 use crate::{
-    ai::{Part, PartSource, sql_suggestions},
+    ai::{Part, sql_suggestions},
     config::connection::DatabaseKind,
     db::{
         FailedStatement,
         sql_splitter::{statement_range, statement_ranges, validate_where_fragment},
     },
-    i18n::{tf, tr},
+    i18n::tr,
+    studio::evidence::Evidence,
 };
-
-const MAX_FAILURE_CHARS: usize = 2_000;
-const MAX_PLAN_CHARS: usize = 16_000;
-/// A longer comparison stops and shows larger changes than necessary.
-const DIFF_TIME: Duration = Duration::from_millis(200);
 
 /// The part of a text that a request is about, with the text as it was.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Scope {
-    text: String,
+    text: Arc<str>,
     range: Range<usize>,
     kind: DatabaseKind,
 }
@@ -34,6 +34,15 @@ impl Scope {
     /// The selection, or the statement at the cursor. It is empty in a blank place, where new SQL
     /// goes.
     pub fn at(text: String, selection: Range<usize>, cursor: usize, kind: &DatabaseKind) -> Self {
+        Self::at_shared(text.into(), selection, cursor, kind)
+    }
+
+    fn at_shared(
+        text: Arc<str>,
+        selection: Range<usize>,
+        cursor: usize,
+        kind: &DatabaseKind,
+    ) -> Self {
         let range = match text.get(selection.clone()) {
             Some(selected) if !selected.trim().is_empty() => {
                 let start = selection.start + selected.len() - selected.trim_start().len();
@@ -56,8 +65,13 @@ impl Scope {
         Self {
             kind: kind.clone(),
             range: 0..text.len(),
-            text,
+            text: text.into(),
         }
+    }
+
+    /// Original buffer for rejecting a stale error or plan before quoting it.
+    pub(crate) fn source_text(&self) -> &str {
+        &self.text
     }
 
     pub fn sql(&self) -> Option<&str> {
@@ -94,7 +108,7 @@ impl Scope {
     /// Where the part is now. `None` if it was changed, or if it is no longer certain where it is.
     pub fn locate(&self, now: &str) -> Option<Range<usize>> {
         let Range { start, end } = self.range;
-        if self.text == now {
+        if self.text.as_ref() == now {
             return Some(start..end);
         }
         if start == end {
@@ -130,7 +144,7 @@ impl Scope {
     pub fn renew(&self, now: &str) -> Option<Self> {
         Some(Self {
             range: self.locate(now)?,
-            text: now.to_owned(),
+            text: now.into(),
             kind: self.kind.clone(),
         })
     }
@@ -150,6 +164,127 @@ impl Scope {
             return Self::all(text, kind);
         }
         near
+    }
+}
+
+/// Each selection can create a request per model. Limit work before parsing any SQL.
+pub const MAX_SELECTIONS: usize = 8;
+
+/// Disjoint targets sharing a single editor snapshot and a single instruction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Scopes {
+    pub first: Scope,
+    remaining: Vec<Scope>,
+}
+
+impl From<Scope> for Scopes {
+    fn from(first: Scope) -> Self {
+        Self {
+            first,
+            remaining: Vec::new(),
+        }
+    }
+}
+
+impl Scopes {
+    /// Resolve cursors with the active SQL dialect and coalesce overlapping statements.
+    ///
+    /// # Errors
+    /// Rejects invalid UTF-8 ranges and selections that exceed the request limit.
+    pub fn selections(
+        text: String,
+        selections: Vec<(Range<usize>, bool)>,
+        kind: &DatabaseKind,
+        insert_at_cursor: bool,
+    ) -> Result<Self> {
+        ensure!(
+            selections.len() <= MAX_SELECTIONS,
+            tr("行内助手一次最多处理 8 个选区")
+        );
+        let text: Arc<str> = text.into();
+        let mut scopes = Vec::with_capacity(selections.len());
+        for (range, reversed) in selections {
+            ensure!(
+                text.get(range.clone()).is_some(),
+                tr("请将光标放在查询中或选中一段 SQL")
+            );
+            let cursor = if reversed { range.start } else { range.end };
+            let scope = if insert_at_cursor && range.is_empty() {
+                Scope {
+                    text: text.clone(),
+                    range,
+                    kind: kind.clone(),
+                }
+            } else {
+                Scope::at_shared(text.clone(), range, cursor, kind)
+            };
+            scopes.push(scope);
+        }
+        Self::grouped(scopes)
+    }
+
+    /// Resolve empty insertion targets before changing a writing prompt to a SQL action.
+    /// Keep the original text snapshot, even if the editor has since changed.
+    pub(crate) fn with_statements(&self) -> Result<Self> {
+        let scopes = self.iter().map(|scope| {
+            if scope.range.is_empty() {
+                Scope::at_shared(
+                    scope.text.clone(),
+                    scope.range.clone(),
+                    scope.range.start,
+                    &scope.kind,
+                )
+            } else {
+                scope.clone()
+            }
+        });
+        Self::grouped(scopes.collect())
+    }
+
+    fn grouped(mut scopes: Vec<Scope>) -> Result<Self> {
+        scopes.sort_by_key(|scope| scope.range.start);
+        let mut scopes = scopes.into_iter();
+        let Some(first) = scopes.next() else {
+            anyhow::bail!(tr("请将光标放在查询中或选中一段 SQL"));
+        };
+        let mut group = Self::from(first);
+        for scope in scopes {
+            let last = group.remaining.last_mut().unwrap_or(&mut group.first);
+            if scope.range.start < last.range.end || scope.range.start == last.range.start {
+                last.range.end = last.range.end.max(scope.range.end);
+            } else {
+                group.remaining.push(scope);
+            }
+        }
+        Ok(group)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &Scope> {
+        std::iter::once(&self.first).chain(&self.remaining)
+    }
+
+    pub fn len(&self) -> usize {
+        1 + self.remaining.len()
+    }
+
+    /// Renew every target or none, so a retry cannot silently drop part of a request.
+    pub fn renew(&self, now: &str) -> Option<Self> {
+        let text: Arc<str> = now.into();
+        let renew = |scope: &Scope| {
+            Some(Scope {
+                text: text.clone(),
+                range: scope.locate(now)?,
+                kind: scope.kind.clone(),
+            })
+        };
+        Some(Self {
+            first: renew(&self.first)?,
+            remaining: self
+                .remaining
+                .iter()
+                .map(renew)
+                .collect::<Option<Vec<_>>>()?,
+        })
     }
 }
 
@@ -249,22 +384,12 @@ impl Task {
 
     /// The error or the plan that goes with the SQL.
     pub fn material(&self) -> Vec<Part> {
-        let (source, text, limit, heading) = match self {
-            Self::Fix(error) => (
-                PartSource::Failure,
-                error,
-                MAX_FAILURE_CHARS,
-                tr("\n\n错误信息\n"),
-            ),
-            Self::Optimize(plan) => (PartSource::Plan, plan, MAX_PLAN_CHARS, tr("\n\n执行计划\n")),
+        let (kind, text) = match self {
+            Self::Fix(error) => (Evidence::Failure, error),
+            Self::Optimize(plan) => (Evidence::Plan, plan),
             Self::Edit | Self::Explain | Self::Filter | Self::Action { .. } => return Vec::new(),
         };
-        let mut text = text.clone();
-        if let Some((end, _)) = text.char_indices().nth(limit) {
-            text.truncate(end);
-            text.push_str(tr("\n（后面的内容已省略）"));
-        }
-        vec![Part::new(source, text).after(heading)]
+        vec![kind.part(kind.excerpt(text))]
     }
 }
 
@@ -279,24 +404,28 @@ pub struct Proposal {
 impl Proposal {
     /// Reads a complete reply. The SQL is made to fit in the place of `old`.
     pub fn read(reply: &str, old: Option<&str>) -> Self {
-        let Some(sql) = sql_suggestions(reply).into_iter().next() else {
+        let blocks = sql_suggestions(reply);
+        let [sql] = blocks.as_slice() else {
             return Self {
                 note: reply.trim().to_owned(),
                 sql: None,
             };
         };
+        Self {
+            note: without_block(reply, sql),
+            sql: Some(Self::fit(sql, old)),
+        }
+    }
+
+    /// A delimiter outside a selected statement must stay outside the replacement.
+    pub fn fit(sql: &str, old: Option<&str>) -> String {
         let ends = |sql: &str| sql.trim_end().ends_with(';');
-        let fitted = match old {
-            // The separator of a statement stays in the script, so it must not be there twice.
-            Some(old) if !ends(old) && ends(&sql) => {
+        match old {
+            Some(old) if !ends(old) && ends(sql) => {
                 sql.trim_end().trim_end_matches(';').trim_end().to_owned()
             }
-            Some(old) if ends(old) && !ends(&sql) => format!("{sql};"),
-            _ => sql.clone(),
-        };
-        Self {
-            note: without_block(reply, &sql),
-            sql: Some(fitted),
+            Some(old) if ends(old) && !ends(sql) => format!("{sql};"),
+            _ => sql.to_owned(),
         }
     }
 
@@ -350,83 +479,9 @@ fn without_block(reply: &str, sql: &str) -> String {
         .join("\n\n")
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LineKind {
-    Same,
-    Removed,
-    Added,
-}
-
-/// Two versions of a text in one, line by line.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Merged {
-    pub text: String,
-    pub lines: Vec<LineKind>,
-}
-
-impl Merged {
-    pub fn new(old: &str, new: &str) -> Self {
-        let diff = TextDiff::configure()
-            .algorithm(Algorithm::Patience)
-            .timeout(DIFF_TIME)
-            .diff_lines(old, new);
-        let mut text = String::with_capacity(old.len() + new.len());
-        let mut lines = Vec::new();
-        for change in diff.iter_all_changes() {
-            text.push_str(change.value().trim_end_matches(['\n', '\r']));
-            text.push('\n');
-            lines.push(match change.tag() {
-                ChangeTag::Equal => LineKind::Same,
-                ChangeTag::Delete => LineKind::Removed,
-                ChangeTag::Insert => LineKind::Added,
-            });
-        }
-        text.pop();
-        Self { text, lines }
-    }
-
-    /// A text with a proposal in place of `range`. Only the lines around it are compared.
-    pub fn within(text: &str, range: &Range<usize>, proposal: &str) -> Option<Self> {
-        let (before, rest) = text.split_at_checked(range.start)?;
-        let (old, after) = rest.split_at_checked(range.end.checked_sub(range.start)?)?;
-        let start = before.rfind('\n').map_or(0, |at| at + 1);
-        let end = after.find('\n').unwrap_or(after.len());
-        let (above, head) = before.split_at_checked(start)?;
-        let (tail, below) = after.split_at_checked(end)?;
-        let changed = Self::new(
-            &format!("{head}{old}{tail}"),
-            &format!("{head}{proposal}{tail}"),
-        );
-        let mut lines = vec![LineKind::Same; above.matches('\n').count()];
-        lines.extend(changed.lines);
-        lines.extend(vec![LineKind::Same; below.matches('\n').count()]);
-        Some(Self {
-            text: format!("{above}{}{below}", changed.text),
-            lines,
-        })
-    }
-
-    pub fn first_change(&self) -> Option<usize> {
-        self.lines.iter().position(|kind| *kind != LineKind::Same)
-    }
-
-    pub fn count(&self, kind: LineKind) -> usize {
-        self.lines.iter().filter(|line| **line == kind).count()
-    }
-
-    /// The changes in words, for people who cannot see the colors.
-    pub fn summary(&self) -> String {
-        let (added, removed) = (self.count(LineKind::Added), self.count(LineKind::Removed));
-        tf!(
-            "增加 {added} 行，删除 {removed} 行",
-            "Lines added: {added}, removed: {removed}"
-        )
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use anyhow::{Context, Result, anyhow};
+    use anyhow::{Result, anyhow};
 
     use super::*;
 
@@ -453,6 +508,50 @@ mod tests {
         assert_eq!(at(9..11, 10), None);
         assert_eq!(at(0..0, 10), None);
         assert_eq!(at(0..0, 999), None);
+    }
+
+    #[test]
+    fn test_should_combine_cursors_in_the_same_statement_and_keep_disjoint_selections() -> Result<()>
+    {
+        let text = "SELECT 1;\nSELECT 2;\nSELECT 3;";
+        let scopes = Scopes::selections(
+            text.into(),
+            vec![
+                (21..21, false),
+                (0..0, false),
+                (7..7, false),
+                (17..18, true),
+            ],
+            &KIND,
+            false,
+        )?;
+        assert_eq!(
+            scopes.iter().filter_map(Scope::sql).collect::<Vec<_>>(),
+            ["SELECT 1", "2", "SELECT 3"]
+        );
+        assert!(scopes.renew("SELECT 1;").is_none());
+        let cursor = Scopes::selections(
+            text.into(),
+            vec![(7..7, false), (17..18, true)],
+            &KIND,
+            true,
+        )?;
+        assert_eq!(cursor.first.range, 7..7);
+        assert_eq!(
+            cursor.iter().map(Scope::sql).collect::<Vec<_>>(),
+            [None, Some("2")]
+        );
+        assert!(Scopes::selections("一".into(), vec![(1..3, true)], &KIND, false).is_err());
+        assert!(
+            Scopes::selections(
+                text.into(),
+                vec![(0..0, false); MAX_SELECTIONS + 1],
+                &KIND,
+                false
+            )
+            .is_err()
+        );
+        Ok(())
     }
 
     #[test]
@@ -534,6 +633,8 @@ mod tests {
         let read = Proposal::read("无法修复。\n```sql\nSELECT", None);
         assert_eq!(read.sql, None);
         assert!(read.note.starts_with("无法修复。"));
+        let alternatives = "```sql\nSELECT 1\n```\n```sql\nSELECT 2\n```";
+        assert_eq!(Proposal::read(alternatives, None).sql, None);
     }
 
     #[test]
@@ -552,26 +653,8 @@ mod tests {
     }
 
     #[test]
-    fn test_should_merge_two_versions_line_by_line() -> Result<()> {
-        let merged = Merged::new("SELECT a\nFROM t\n", "SELECT a\nFROM u\nLIMIT 1\n");
-        assert_eq!(merged.text, "SELECT a\nFROM t\nFROM u\nLIMIT 1");
-        use LineKind::{Added, Removed, Same};
-        assert_eq!(merged.lines, [Same, Removed, Added, Added]);
-        assert_eq!(merged.first_change().context("no change")?, 1);
-        assert_eq!(merged.text.split('\n').count(), merged.lines.len());
-        assert_eq!(Merged::new("a", "a").first_change(), None);
-        let text = "-- 一\nSELECT 1;\nSELECT 2;\n\n";
-        let merged = Merged::within(text, &(7..15), "SELECT 0").context("no text")?;
-        assert_eq!(merged.text, "-- 一\nSELECT 1;\nSELECT 0;\nSELECT 2;\n\n");
-        assert_eq!(merged.lines, [Same, Removed, Added, Same, Same, Same]);
-        let added = Merged::within("a\n\nb", &(2..2), "x\ny").context("no text")?;
-        assert_eq!(added.text.split('\n').count(), added.lines.len());
-        Ok(())
-    }
-
-    #[test]
     fn test_should_shorten_long_material() {
-        let long = Task::Fix("错".repeat(MAX_FAILURE_CHARS + 1)).material();
+        let long = Task::Fix("错".repeat(Evidence::Failure.limit() + 1)).material();
         assert_eq!(long.len(), 1);
         assert!(Task::Edit.material().is_empty());
         assert!(

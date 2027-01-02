@@ -5,6 +5,7 @@ pub mod changes;
 
 pub mod debugger;
 pub mod dictionary;
+pub(crate) mod evidence;
 pub(crate) mod graphics;
 pub mod jobs;
 pub mod library;

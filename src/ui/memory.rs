@@ -55,6 +55,12 @@ struct SavedTab {
     table: Option<Filter>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     structure: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    script_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    saved_query_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    saved_query_name: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -128,6 +134,8 @@ impl SavedTab {
                 .all(|name| name_ok(name))
             && layout.widths.values().all(|w| (60.0..=1000.0).contains(w))
             && self.structure.is_none_or(|n| n <= 5)
+            && self.script_path.as_deref().is_none_or(name_ok)
+            && self.saved_query_name.as_deref().is_none_or(name_ok)
             && self.table.as_ref().is_none_or(|f| {
                 matches!(f.page_size, 50 | 100 | 200 | 500 | 1000)
                     && valid_filter(&f.text)
@@ -196,11 +204,32 @@ impl SavedTab {
                 t.structure_tab
             }
         });
+        let script_path = tab
+            .is_sql()
+            .then(|| {
+                tab.panel
+                    .read(cx)
+                    .script_path
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned())
+            })
+            .flatten();
+        let (saved_query_id, saved_query_name) = if tab.is_sql() {
+            match tab.panel.read(cx).saved_query.as_ref() {
+                Some((id, name)) => (Some(*id), Some(name.clone())),
+                None => (None, None),
+            }
+        } else {
+            (None, None)
+        };
         Self {
             caret: tab.is_sql().then(|| Caret::capture(tab.state.read(cx))),
             layout,
             table,
             structure,
+            script_path,
+            saved_query_id,
+            saved_query_name,
         }
     }
 
@@ -222,10 +251,20 @@ impl SavedTab {
             if let Some(index) = self.structure {
                 object.structure_tab = index;
             }
-        } else if tab.is_sql()
-            && let Some(caret) = self.caret
-        {
-            tab.state.update(cx, |e, cx| caret.restore(e, cx));
+        } else if tab.is_sql() {
+            if let Some(caret) = self.caret {
+                tab.state.update(cx, |e, cx| caret.restore(e, cx));
+            }
+            if let Some(path) = self.script_path {
+                tab.panel.update(cx, |p, _| {
+                    p.script_path = Some(std::path::PathBuf::from(path));
+                });
+            }
+            if let (Some(id), Some(name)) = (self.saved_query_id, self.saved_query_name) {
+                tab.panel.update(cx, |p, _| {
+                    p.saved_query = Some((id, name));
+                });
+            }
         }
         tab.presentation.hidden = self.layout.hidden;
         tab.presentation.widths = self.layout.widths;

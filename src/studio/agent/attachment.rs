@@ -269,7 +269,7 @@ impl Attachment {
     }
 
     /// What the model gets. Without `sees`, it only hears that there is a picture.
-    pub(super) fn part(&self, sees: bool) -> Part {
+    pub(crate) fn part(&self, sees: bool) -> Part {
         match &self.content {
             Content::Picture(picture) => shown(picture, sees),
             Content::Text(excerpt) => {

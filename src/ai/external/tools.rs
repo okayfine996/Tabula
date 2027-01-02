@@ -47,6 +47,7 @@ const MAX_REQUESTS: usize = 1000;
 #[derive(Debug)]
 pub(super) struct Meter {
     text: AtomicUsize,
+    thoughts: AtomicUsize,
     calls: AtomicUsize,
     requests: AtomicUsize,
     /// The calls that wait for a result.
@@ -60,6 +61,7 @@ impl Meter {
     pub(super) fn new() -> Self {
         Self {
             text: AtomicUsize::new(0),
+            thoughts: AtomicUsize::new(0),
             calls: AtomicUsize::new(0),
             requests: AtomicUsize::new(0),
             open: AtomicUsize::new(0),
@@ -75,6 +77,12 @@ impl Meter {
     /// Counts text. Returns whether there is still room for it.
     pub(super) fn text(&self, length: usize) -> bool {
         self.count(&self.text, length, MAX_TEXT) <= MAX_TEXT
+    }
+
+    /// Counts thoughts. Too many of them are not shown, but they do not end the work.
+    pub(super) fn thought(&self, length: usize) -> bool {
+        let before = self.thoughts.fetch_add(length, Ordering::Relaxed);
+        before.saturating_add(length) <= MAX_TEXT
     }
 
     /// Counts a message to our tools. This has to happen when it arrives: a task for it can wait

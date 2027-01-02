@@ -143,6 +143,7 @@ async fn live_agent_reads_without_sql() -> Result<()> {
         pictures: false,
         skills: Vec::new(),
         plugins: Vec::new(),
+        guidance: Default::default(),
         limits: Limits::default(),
     };
     let conversation = Conversation::new(&setting.access)?;

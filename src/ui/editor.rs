@@ -1,4 +1,6 @@
 use gpui_kit::component::{
+    ActiveTheme as _,
+    button::ButtonCustomVariant,
     input::{Escape, Position, Replace, Search},
     tooltip::Tooltip,
 };
@@ -8,13 +10,35 @@ use super::{
 };
 use crate::{
     db::explain::can_profile,
-    i18n::{count_text, tf, tr},
+    i18n::{by_locale, count_text, tf, tr},
+    shortcuts::PrefillPrompt,
 };
+
+gpui_kit::actions!([InlineAssist]);
 
 /// The longest text, in bytes, whose matches are counted on every redraw.
 const COUNTED_TEXT: usize = 1024 * 1024;
 const EDITOR_LINE_HEIGHT: f32 = 1.6;
 const RESIZE_HANDLE_HEIGHT: f32 = 5.;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RunLabel {
+    Icon,
+    Text,
+    TextAndShortcut,
+}
+
+impl RunLabel {
+    fn for_width(width: f32) -> Self {
+        if width < 210. {
+            Self::Icon
+        } else if width < 620. {
+            Self::Text
+        } else {
+            Self::TextAndShortcut
+        }
+    }
+}
 
 /// Keep the two inputs editable when a query shares the center with other panes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,6 +76,9 @@ impl Workspace {
     }
 
     pub(super) fn set_find_open(&mut self, open: bool, w: &mut Window, cx: &mut Context<Self>) {
+        if open && self.awaits_review(cx) {
+            return;
+        }
         self.clear_found(cx);
         let Some(input) = &self.input else {
             return;
@@ -243,14 +270,15 @@ impl Workspace {
             .border_color(line())
     }
 
-    fn run_button(&self, running: bool, compact: bool, cx: &Context<Self>) -> Button {
+    fn run_button(&self, running: bool, label: RunLabel, cx: &Context<Self>) -> Button {
+        let compact = label == RunLabel::Icon;
         if running {
             return Button::new("stop")
                 .danger()
                 .small()
                 .h(rems(1.625))
                 .px_2()
-                .text_size(px(13.))
+                .text_size(rems(0.8125))
                 .icon(glyph(I::Square, 15.))
                 .accessibility_label(tr("停止"))
                 .tooltip(tr("停止"))
@@ -260,19 +288,31 @@ impl Workspace {
                     cx.notify();
                 }));
         }
-        let run = if compact {
-            icon_btn("dock-sql-run-current", I::Play, tr("运行")).primary()
-        } else {
-            action_btn("dock-sql-run-current", I::Play, tr("运行"))
-                .h(rems(1.625))
-                .px_2()
-        };
-        run.tooltip(tf!(
-            "执行选区或当前语句  {}",
-            "Run selection or current statement  {}",
-            self.shortcut_hint("execute_query", cx)
-        ))
-        .on_click(cx.listener(|s, _, w, cx| s.run_current_query(w, cx)))
+        let shortcut = self.shortcut_hint("execute_query", cx);
+        let tint = cx.theme().primary;
+        Button::new("dock-sql-run-current")
+            .custom(
+                ButtonCustomVariant::new(cx)
+                    .color(tint.opacity(0.64))
+                    .foreground(cx.theme().ring)
+                    .hover(tint.opacity(0.20))
+                    .active(tint.opacity(0.28)),
+            )
+            .small()
+            .h(rems(1.625))
+            .px_2()
+            .icon(glyph(I::Play, 15.))
+            .accessibility_label(tr("运行"))
+            .tooltip(tf!(
+                "执行选区或当前语句  {shortcut}",
+                "Run selection or current statement  {shortcut}"
+            ))
+            .when(!compact, |b| b.label(tr("运行")))
+            .when(
+                label == RunLabel::TextAndShortcut && !shortcut.is_empty(),
+                |b| b.child(key_hint(shortcut).ml_1()),
+            )
+            .on_click(cx.listener(|s, _, w, cx| s.run_current_query(w, cx)))
     }
 
     fn editor_bar(
@@ -306,11 +346,11 @@ impl Workspace {
                 .px_1()
                 .gap_0p5()
                 .child(if active.is_some() || running {
-                    self.run_button(running, true, cx)
+                    self.run_button(running, RunLabel::Icon, cx)
                 } else {
                     self.connect_button(tab, width, cx)
                 })
-                .when(width >= 300., |bar| {
+                .when(width >= 300. && !self.configs.is_empty(), |bar| {
                     bar.child(self.connection_picker(tab, width, true, cx))
                 })
                 .child(editor.h_full())
@@ -327,7 +367,8 @@ impl Workspace {
                 .explain()
                 .is_some_and(|plan| a.config.kind == *a.dialect() || !plan.needs_driver())
         });
-        let sql_editor = active.is_none_or(|a| a.config.kind.is_sql());
+        let dialect = self.editor_dialect(tab);
+        let sql_editor = dialect.is_some() || tab.connection().is_none();
         let profile = active.is_some_and(|a| can_profile(a.dialect()));
         // Keep the primary row stable across widths. Secondary execution commands
         // live together in the menu. An open transaction stays within reach.
@@ -340,6 +381,8 @@ impl Workspace {
             begin: can_begin,
             format: !can_format,
             sql: sql_editor,
+            ai: sql_editor && self.settings_snapshot.ai.preferences.enabled,
+            navigate: dialect.is_some(),
             tables,
             tools,
             running,
@@ -358,6 +401,8 @@ impl Workspace {
             .h(DOCUMENT_TOOLBAR_HEIGHT)
             .px_2()
             .gap_0p5()
+            .border_b_1()
+            .border_color(hairline())
             .overflow_hidden()
             .flex_shrink_0()
             .when(active.is_none(), |bar| {
@@ -376,32 +421,35 @@ impl Workspace {
                 )
             })
             .when(active.is_some() || running, |bar| {
-                bar.child(self.run_button(running, false, cx))
+                bar.child(self.run_button(running, RunLabel::for_width(width), cx))
             })
-            .child(
-                self.connection_picker(
-                    tab,
-                    width,
-                    width < 320.
-                        || (active_transaction.is_some() && width < 520.)
-                        || (active.is_some()
-                            && self.session.id() == tab.connection()
-                            && self
-                                .query_tabs
-                                .iter()
-                                .filter_map(QueryTab::connection)
-                                .all(|id| Some(id) == tab.connection())),
-                    cx,
-                ),
-            )
+            .when(!self.configs.is_empty(), |bar| {
+                let compact = width < 390. || (active_transaction.is_some() && width < 600.);
+                bar.when(width >= 520., |bar| bar.child(separator()))
+                    .child(self.connection_picker(tab, width, compact, cx))
+            })
             .when_some(
                 active_transaction.filter(|_| width >= 340.),
                 |bar, session| bar.child(self.transaction_menu("editor-transaction", session, cx)),
             )
             .child(div().flex_1().min_w_0())
             .when(can_format, |bar| bar.child(format))
+            .when(sql_editor && width > 360., |bar| {
+                bar.child(
+                    icon_btn("save-sql", I::Save, tr("保存查询"))
+                        .tooltip(tf!(
+                            "保存查询  {}",
+                            "Save query  {}",
+                            self.shortcut_hint("commit_grid", cx)
+                        ))
+                        .on_click(cx.listener(|s, _, w, cx| s.save_active_query(w, cx))),
+                )
+            })
             .when(
-                width > 430. && active.is_some_and(|a| a.config.kind.is_sql()),
+                width > 430.
+                    && self.settings_snapshot.ai.preferences.enabled
+                    && self.settings_snapshot.ai.preferences.inline_button
+                    && active.is_some_and(|a| a.config.kind.is_sql()),
                 |bar| {
                     bar.child(
                         icon_btn("edit-with-ai", I::Sparkles, tr("用 AI 编写或修改 SQL"))
@@ -426,6 +474,7 @@ impl Workspace {
                         }),
                 )
             })
+            .when(width >= 520., |bar| bar.child(separator()))
             .child(find)
             .child(extra)
     }
@@ -436,8 +485,10 @@ impl Workspace {
             if width < 320. {
                 icon_btn("connect-editor", I::Plug, title).primary()
             } else {
-                action_btn("connect-editor", I::Plug, title.clone())
-                    .max_w(px((width * 0.36).min(260.)))
+                action_btn("connect-editor", I::Plug, by_locale(tr("连接"), "Connect"))
+                    .h(rems(1.625))
+                    .px_2()
+                    .accessibility_label(title.clone())
                     .tooltip(title)
             }
         };
@@ -496,16 +547,33 @@ impl Workspace {
             .collect::<Vec<_>>();
         let name = current.map_or_else(|| tr("选择连接").to_owned(), |config| config.name.clone());
         let hint = tf!("查询连接：{name}", "Query connection: {name}");
+        // With a single live target its name is already in the title bar.
+        // Disambiguate by name whenever the target can differ across panes.
+        let label = current
+            .filter(|config| {
+                self.configs.len() == 1 && self.session.id() == Some(config.id.as_str())
+            })
+            .map_or(name, |config| config.kind.info().name.to_owned());
         Button::new("editor-connection")
             .ghost()
             .small()
-            .h(px(28.))
+            .h_7()
             .max_w(px((width * 0.32).clamp(72., 190.)))
-            .icon(glyph(I::Database, 14.).text_color(current.map_or_else(muted, connection_color)))
+            .icon(
+                glyph(I::Database, 14.).text_color(
+                    current
+                        .filter(|config| {
+                            self.configs.len() > 1
+                                || config.color.is_some()
+                                || production(&config.environment)
+                        })
+                        .map_or_else(muted, connection_color),
+                ),
+            )
             .dropdown_caret(!compact)
             .accessibility_label(hint.clone())
             .tooltip(hint)
-            .when(!compact, |button| button.label(name))
+            .when(!compact, |button| button.label(label))
             .dropdown_menu(move |menu, _, _| {
                 let mut menu = menu
                     .min_w(px(210.))
@@ -554,7 +622,7 @@ impl Workspace {
             .w_full()
             .flex_shrink_0()
             .cursor_row_resize()
-            .bg(panel())
+            .bg(cx.theme().background)
             .border_b_1()
             .border_color(line())
             .hover(|s| s.bg(selected()).border_color(accent()))
@@ -594,6 +662,56 @@ impl Workspace {
             )
     }
 
+    /// Keep the destination and cancellation available without offering commands on the
+    /// hidden original. Review never changes the saved split, search or result presentation.
+    fn review_bar(&self, tab: &QueryTab, width: f32, cx: &Context<Self>) -> Div {
+        let session = tab.connection().and_then(|id| self.session_for(id));
+        let running = session.is_some_and(|s| s.is_running);
+        let label = if width >= 340. {
+            RunLabel::Text
+        } else {
+            RunLabel::Icon
+        };
+        row()
+            .w_full()
+            .h(DOCUMENT_TOOLBAR_HEIGHT)
+            .px_2()
+            .gap_2()
+            .border_b_1()
+            .border_color(hairline())
+            .overflow_hidden()
+            .flex_shrink_0()
+            .child(
+                self.run_button(running, label, cx)
+                    .when(!running, |button| {
+                        button.disabled(true).tooltip(tr("请先接受或放弃 AI 建议"))
+                    }),
+            )
+            .when_some(session.and_then(|s| s.active.as_ref()), |bar, active| {
+                let config = &active.config;
+                let database = config.target_name();
+                let name = if database.is_empty() || database == config.name {
+                    config.name.clone()
+                } else {
+                    format!("{} · {database}", config.name)
+                };
+                bar.child(glyph(I::Database, 14.).text_color(connection_color(config)))
+                    .child(div().truncate().min_w_0().text_sm().child(name))
+            })
+            .child(div().flex_1())
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_xs()
+                    .text_color(muted())
+                    .child(by_locale("只读预览", "Read-only preview")),
+            )
+    }
+
+    fn editor_line_height(&self) -> f32 {
+        (f32::from(self.editor_font_size) * EDITOR_LINE_HEIGHT).ceil()
+    }
+
     pub(super) fn render_sql_console(
         &self,
         tab: &QueryTab,
@@ -603,6 +721,22 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Div {
         let editor = tab.state.clone();
+        if let Some(panel) = &tab.ai.panel
+            && let Some(diff) = panel.read(cx).diff(cx)
+        {
+            return column()
+                .size_full()
+                .bg(paper())
+                .overflow_hidden()
+                .child(self.review_bar(tab, viewport_width, cx))
+                .child(inline::anchored(
+                    self.sql_field(tab, false, Some(diff.clone()), cx),
+                    diff,
+                    px(self.editor_line_height()),
+                    panel,
+                    cx,
+                ));
+        }
         let find_open = self.find_editor == Some(editor.entity_id());
         let find_layout = FindLayout::for_width(viewport_width);
         let find_height = if find_open { find_layout.height() } else { 0. };
@@ -610,8 +744,17 @@ impl Workspace {
         let minimum = minimum_result_height(self.grid_row_height);
         let toolbar = f32::from(DOCUMENT_TOOLBAR_HEIGHT.to_pixels(window.rem_size()));
         // Reserve a toolbar, the splitter, and at least one padded editor line.
-        let line_height = (f32::from(self.editor_font_size) * EDITOR_LINE_HEIGHT).ceil();
-        let short = remaining < minimum + toolbar + RESIZE_HANDLE_HEIGHT + line_height + 32.;
+        let line_height = self.editor_line_height();
+        // Reserve room for the request preview and buttons, including on a tab with results.
+        // Keep the user's result height and expansion choice for after the assistant closes.
+        let has_assistant = tab.ai.panel.is_some();
+        let assistant_room = if has_assistant {
+            f32::from(window.rem_size()) * 22.
+        } else {
+            0.
+        };
+        let short = remaining - assistant_room
+            < minimum + toolbar + RESIZE_HANDLE_HEIGHT + line_height + 32.;
         let plan = tab.execution_plan.lock().is_some();
         let has_output = plan
             || self.session.running_editor == Some(editor.entity_id())
@@ -626,9 +769,9 @@ impl Workspace {
         // Hide secondary surfaces during search without changing the tab's
         // saved expansion mode or the user's preferred result height.
         let search_only = find_open && remaining < minimum + line_height + 8.;
-        let show_results = has_output && !search_only;
-        let inline = search_only || (show_results && short && !collapsed);
-        let field = self.sql_field(tab, inline, cx).when(inline, |field| {
+        let show_results = has_output && !search_only && !(has_assistant && short);
+        let inline = !has_assistant && (search_only || (show_results && short && !collapsed));
+        let field = self.sql_field(tab, inline, None, cx).when(inline, |field| {
             let room = if search_only {
                 remaining
             } else {
@@ -651,16 +794,18 @@ impl Workspace {
                 window,
                 cx,
             ))
-            .children(tab.ai.panel.clone())
-            .child(if inline {
-                self.editor_bar(tab, viewport_width, Some(field), cx)
-            } else {
-                field
+            .child(match &tab.ai.panel {
+                _ if inline => self
+                    .editor_bar(tab, viewport_width, Some(field), cx)
+                    .into_any_element(),
+                Some(panel) => inline::anchored(field, editor.clone(), px(line_height), panel, cx)
+                    .into_any_element(),
+                None => field.into_any_element(),
             });
         if !show_results {
             return body;
         }
-        let limit = (remaining - 145.).clamp(minimum, 800.);
+        let limit = (remaining - assistant_room - 145.).clamp(minimum, 800.);
         let height = if collapsed {
             f32::from(TAB_STRIP_HEIGHT)
         } else if inline {
@@ -687,31 +832,53 @@ impl Workspace {
         )
     }
 
-    fn sql_field(&self, tab: &QueryTab, tight: bool, cx: &mut Context<Self>) -> Div {
+    fn sql_field(
+        &self,
+        tab: &QueryTab,
+        tight: bool,
+        diff: Option<Entity<EditorState>>,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let editor = tab.state.clone();
-        let diff = tab
-            .ai
-            .panel
-            .as_ref()
-            .and_then(|panel| panel.read(cx).diff(cx));
         let reviewing = diff.is_some();
         let vim_editor = editor.clone();
         div()
             .flex_1()
             .min_h_0()
             .min_w_0()
-            .when(!tight, |editor| editor.py_2())
+            .when(!tight, |editor| editor.py_1())
+            .when_some(
+                tab.ai.panel.as_ref().filter(|_| reviewing),
+                inline::review_keys,
+            )
             .when(!reviewing, |body| {
-                body.capture_action(cx.listener(|s, _: &Replace, window, cx| {
-                    cx.stop_propagation();
-                    s.set_find_open(true, window, cx);
-                }))
-                .capture_action(cx.listener(|s, _: &Search, window, cx| {
-                    cx.stop_propagation();
-                    s.set_find_open(true, window, cx);
-                }))
+                body.key_context("TabulaSqlEditor")
+                    .on_action(cx.listener(|s, prompt: &PrefillPrompt, window, cx| {
+                        if s.input
+                            .as_ref()
+                            .is_some_and(|input| !input.read(cx).is_composing())
+                        {
+                            s.prefill_assistant(&prompt.0, window, cx);
+                        }
+                    }))
+                    .on_action(cx.listener(|s, _: &InlineAssist, window, cx| {
+                        if !s
+                            .input
+                            .as_ref()
+                            .is_some_and(|input| input.read(cx).is_composing())
+                        {
+                            s.edit_with_ai(window, cx);
+                        }
+                    }))
+                    .capture_action(cx.listener(|s, _: &Replace, window, cx| {
+                        cx.stop_propagation();
+                        s.set_find_open(true, window, cx);
+                    }))
+                    .capture_action(cx.listener(|s, _: &Search, window, cx| {
+                        cx.stop_propagation();
+                        s.set_find_open(true, window, cx);
+                    }))
             })
-            .px_1()
             .overflow_hidden()
             .when(self.vim_mode_enabled && !reviewing, |body| {
                 if self.vim_insert_mode {

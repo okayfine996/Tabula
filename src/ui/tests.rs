@@ -31,13 +31,12 @@ use tokio::sync::Mutex;
 mod agent;
 mod ai_settings;
 mod inline;
-mod preferences;
+mod talk;
 mod workspace_layout;
 
 use super::{
     ShowAbout, TableChange, ToggleCommandPalette, Workspace, initialize_theme,
     plugins::PLUGIN_PANEL,
-    preferences::Page as SettingsPage,
     studio::{Page, Target},
 };
 use crate::{
@@ -60,7 +59,7 @@ use crate::{
 
 /// The first column of a SQLite table is the one after the row number.
 const NAME: usize = 1;
-static WORKSPACE_TURN: Mutex<()> = Mutex::const_new(());
+pub(super) static WORKSPACE_TURN: Mutex<()> = Mutex::const_new(());
 
 struct App {
     window: AnyWindowHandle,
@@ -131,7 +130,11 @@ impl App {
         cx: &mut TestAppContext,
         action: impl FnOnce(&mut Window, &mut gpui_kit::App) -> T,
     ) -> anyhow::Result<T> {
-        let result = cx.update_window(self.window, |_, window, cx| {
+        let target = self
+            .workspace
+            .read_with(cx, |s, _| s.settings_ui.window())
+            .unwrap_or(self.window);
+        let result = cx.update_window(target, |_, window, cx| {
             window.render_frame(cx);
             action(window, cx)
         })?;
@@ -149,8 +152,10 @@ impl App {
     }
 
     fn open_tool(&self, page: Page, cx: &mut TestAppContext) -> anyhow::Result<()> {
-        self.click("studio", cx)?;
-        self.point_at(page.info().0, cx, click_position)
+        let workspace = self.workspace.clone();
+        self.act(cx, |w, cx| {
+            workspace.update(cx, |s, cx| s.launch_tool(page, w, cx));
+        })
     }
 
     /// Waits until the window shows what the test needs next.
@@ -317,6 +322,24 @@ impl App {
                 && !workspace.session.is_running
                 && names(workspace).len() == 50
         })
+    }
+
+    /// Moves the focus with Tab until the control has it, then presses Enter.
+    fn press_control(&self, id: &str, cx: &mut TestAppContext) -> anyhow::Result<()> {
+        let id = SharedString::from(id.to_owned());
+        for _ in 0..60 {
+            let there = self.act(cx, |window, _| {
+                let element = window.try_find(id.clone());
+                element.is_some_and(|e| e.focused() == Some(true) && e.disabled() != Some(true))
+            })?;
+            self.act(cx, |window, cx| {
+                window.press(if there { "enter" } else { "tab" }, cx);
+            })?;
+            if there {
+                return Ok(());
+            }
+        }
+        anyhow::bail!("Tab does not reach {id}")
     }
 
     /// Chooses a language the way the settings do.
@@ -581,6 +604,7 @@ async fn test_should_mark_the_connection_field_that_is_wrong(cx: &mut TestAppCon
 async fn test_should_say_why_a_foreign_key_was_not_added(cx: &mut TestAppContext) {
     with_cities(cx, |app, cx| {
         app.click("new-table", cx)?;
+        app.point_at(crate::i18n::tr("新建表"), cx, click_position)?;
         let workspace = app.workspace.clone();
         app.act(cx, |_, cx| {
             workspace.update(cx, |workspace, cx| {
@@ -1419,11 +1443,11 @@ async fn test_should_dismiss_overlay_without_occluding_the_workspace(cx: &mut Te
         app.act(cx, |_, cx| assert!(!app.workspace.read(cx).has_overlay()))?;
         app.click("preferences", cx)?;
         app.act(cx, |_, cx| {
-            assert!(app.workspace.read(cx).settings_panel.is_some())
+            assert!(app.workspace.read(cx).settings_ui.is_open())
         })?;
         app.act(cx, |window, cx| window.press("escape", cx))?;
         app.act(cx, |_, cx| {
-            assert!(app.workspace.read(cx).settings_panel.is_none())
+            assert!(!app.workspace.read(cx).settings_ui.is_open())
         })
     })
     .await;
@@ -1492,13 +1516,8 @@ async fn test_should_reveal_and_collapse_find_and_grid_condition_bars(cx: &mut T
 async fn test_should_apply_motion_preference_setting(cx: &mut TestAppContext) {
     with_cities(cx, |app, cx| {
         app.click("preferences", cx)?;
-        app.wait("motion setting", cx, |window, _| {
-            window.try_find_by_label("动态效果 减弱").is_some()
-        })?;
-        app.act(cx, |window, cx| {
-            let reduced = window.find_by_label("动态效果 减弱").bounds().center();
-            click_position(window, reduced, cx);
-        })?;
+        app.click("pref-motion", cx)?;
+        app.point_at("减弱", cx, click_position)?;
         app.act(cx, |_, cx| {
             assert_eq!(
                 app.workspace.read(cx).settings_snapshot.motion,
@@ -1506,10 +1525,8 @@ async fn test_should_apply_motion_preference_setting(cx: &mut TestAppContext) {
             );
             assert!(cx.reduce_motion());
         })?;
-        app.act(cx, |window, cx| {
-            let standard = window.find_by_label("动态效果 标准").bounds().center();
-            click_position(window, standard, cx);
-        })?;
+        app.click("pref-motion", cx)?;
+        app.point_at("标准", cx, click_position)?;
         app.act(cx, |_, cx| {
             assert_eq!(
                 app.workspace.read(cx).settings_snapshot.motion,
@@ -1517,13 +1534,13 @@ async fn test_should_apply_motion_preference_setting(cx: &mut TestAppContext) {
             );
             assert!(!cx.reduce_motion());
         })?;
-        // Under reduced motion, opening and closing an overlay settles immediately.
-        app.act(cx, |window, cx| {
-            let reduced = window.find_by_label("动态效果 减弱").bounds().center();
-            click_position(window, reduced, cx);
-        })?;
+        // Escape after selecting an item should close the window.
+        app.click("pref-motion", cx)?;
+        app.point_at("减弱", cx, click_position)?;
         app.act(cx, |window, cx| window.press("escape", cx))?;
-        app.act(cx, |_, cx| assert!(!app.workspace.read(cx).has_overlay()))
+        app.act(cx, |_, cx| {
+            assert!(!app.workspace.read(cx).settings_ui.is_open())
+        })
     })
     .await;
 }
@@ -1536,7 +1553,7 @@ async fn test_should_keep_several_connections_open_with_their_own_tabs(cx: &mut 
         app.add_archive(cx)?;
         app.workspace.read_with(cx, |workspace, cx| {
             for tab in &workspace.query_tabs {
-                assert!(!tab.panel.read(cx).alone_in_group, "{}", tab.title);
+                assert!(tab.panel.read(cx).group_tab_count > 1, "{}", tab.title);
             }
         });
         app.write_query("SELECT id, name FROM city ORDER BY id", cx)?;
@@ -1799,7 +1816,7 @@ async fn test_should_keep_the_document_in_place_when_a_second_one_opens(cx: &mut
         let alone = |cx: &TestAppContext| {
             app.workspace.read_with(cx, |workspace, cx| {
                 let tab = &workspace.query_tabs[workspace.active_tab_index];
-                tab.panel.read(cx).alone_in_group
+                tab.panel.read(cx).group_tab_count == 1
             })
         };
         assert!(!alone(cx), "the start page is still open");
@@ -1813,31 +1830,41 @@ async fn test_should_keep_the_document_in_place_when_a_second_one_opens(cx: &mut
         })?;
         assert!(alone(cx));
         assert_eq!(toolbar(cx)?, beside_another);
+        let first = app.workspace.read_with(cx, |s, _| {
+            s.query_tabs[s.active_tab_index].state.entity_id()
+        });
+        let caption = |cx: &mut TestAppContext| {
+            app.act(cx, |w, _| w.find(("tab-title", first)).bounds().origin)
+        };
+        let before = caption(cx)?;
         app.act(cx, |window, cx| {
             app.workspace
                 .update(cx, |workspace, cx| workspace.new_query_tab(window, cx));
         })?;
         assert!(!alone(cx));
         assert_eq!(toolbar(cx)?, beside_another);
+        assert_eq!(caption(cx)?, before);
         Ok(())
     })
     .await;
 }
 
 #[gpui_kit::test]
-async fn test_should_keep_the_tab_key_inside_an_open_overlay(cx: &mut TestAppContext) {
+async fn test_should_keep_keyboard_focus_in_the_settings_window(cx: &mut TestAppContext) {
     with_cities(cx, |app, cx| {
         let inside = |cx: &mut TestAppContext| {
             app.act(cx, |window, cx| {
                 let workspace = app.workspace.read(cx);
-                workspace.overlay_focus.contains_focused(window, cx)
+                workspace
+                    .settings_ui
+                    .root_focus
+                    .contains_focused(window, cx)
             })
         };
         assert!(!inside(cx)?);
         app.act(cx, |window, cx| {
-            app.workspace.update(cx, |workspace, cx| {
-                workspace.preferences(SettingsPage::Appearance, window, cx)
-            });
+            app.workspace
+                .update(cx, |workspace, cx| workspace.preferences(0, window, cx));
         })?;
         app.act(cx, |window, cx| window.simulate_next_frame(cx))?;
         for step in 0..40 {
@@ -1859,20 +1886,30 @@ async fn test_should_press_a_drawn_control_with_the_keyboard(cx: &mut TestAppCon
     with_cities(cx, |app, cx| {
         let page = |cx: &TestAppContext| {
             app.workspace
-                .read_with(cx, |workspace, _| workspace.settings_page())
+                .read_with(cx, |workspace, _| workspace.preferences_page)
         };
         app.act(cx, |window, cx| {
-            app.workspace.update(cx, |workspace, cx| {
-                workspace.preferences(SettingsPage::Appearance, window, cx)
-            });
+            app.workspace
+                .update(cx, |workspace, cx| workspace.preferences(0, window, cx));
         })?;
         app.act(cx, |window, cx| window.simulate_next_frame(cx))?;
-        // The search field, the open page, then the next page.
-        for key in ["tab", "tab", "tab", "enter"] {
-            assert_eq!(page(cx), Some(SettingsPage::Appearance));
-            app.act(cx, |window, cx| window.press(key, cx))?;
-        }
-        assert_eq!(page(cx), Some(SettingsPage::Editor));
+        // The search field and expandable groups are also keyboard stops.
+        // Enter must activate the focused page even when that order changes.
+        assert_eq!(page(cx), 0);
+        app.press_control("settings-page-shortcuts", cx)?;
+        assert_eq!(page(cx), 1);
+        app.press_control("record-shortcut-command_palette", cx)?;
+        app.workspace
+            .read_with(cx, |s, _| assert!(s.shortcut_capture.is_some()));
+        app.keys(&["escape"], cx)?;
+        app.workspace.read_with(cx, |s, _| {
+            assert!(s.settings_ui.is_open());
+            assert!(s.shortcut_capture.is_none());
+            assert_eq!(s.shortcut_draft, s.settings_snapshot.shortcut_overrides);
+        });
+        app.keys(&["escape"], cx)?;
+        app.workspace
+            .read_with(cx, |s, _| assert!(!s.has_overlay()));
         Ok(())
     })
     .await;

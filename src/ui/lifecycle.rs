@@ -147,6 +147,7 @@ impl Workspace {
             ));
         }
         if messages.is_empty() {
+            self.close_settings_window(cx);
             self.close_tool_windows(cx);
             return true;
         }
@@ -195,6 +196,7 @@ impl Workspace {
                             .danger()
                             .label(tr("仍然退出"))
                             .on_click(cx.listener(|s, _, w, cx| {
+                                let _ = s.flush_session(cx);
                                 s.open_sessions()
                                     .flat_map(|session| {
                                         [&session.export_cancel, &session.query_cancel]
@@ -204,6 +206,7 @@ impl Workspace {
                                     .for_each(CancellationToken::cancel);
                                 s.job_hub.stop_all();
                                 let pending = s.stop_debuggers(cx);
+                                s.close_settings_window(cx);
                                 s.close_tool_windows(cx);
                                 if !pending.is_empty() {
                                     s.close_warning = None;

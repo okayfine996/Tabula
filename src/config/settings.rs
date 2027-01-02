@@ -25,9 +25,13 @@ use crate::{
 const SETTINGS_LIMIT: u64 = MIB;
 const LAYOUT_LIMIT: u64 = 8 * MIB;
 const DRAFT_LIMIT: u64 = 64 * MIB;
+/// The compact preset leaves room for a full result row even in a short split.
+pub(crate) const DEFAULT_GRID_ROW_HEIGHT: u8 = 28;
 
 static DRAFT_WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static SETTINGS_WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+/// Only used to order asynchronous callbacks within this running application.
+static AI_WRITE_ORDER: AtomicU64 = AtomicU64::new(0);
 static DOCK_LAYOUT_WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 /// Controls how Tabula responds to the operating system's reduced-motion setting.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,7 +81,7 @@ impl Default for AppSettings {
             formatter_lowercase_keywords: false,
             formatter_indent_width: 2,
             editor_font_size: 14,
-            grid_row_height: 36,
+            grid_row_height: DEFAULT_GRID_ROW_HEIGHT,
             cell_colors: CellColors::default(),
             result_panel_height: 0,
             editor_font_family: "monospace".into(),
@@ -122,6 +126,17 @@ pub fn load() -> AppSettings {
         tracing::warn!("无法读取本地设置，暂时使用默认值");
         AppSettings::default()
     })
+}
+
+/// Returns the `settings.toml` path, creating it with current settings if it does not exist yet.
+pub fn ensure_settings_file() -> Result<PathBuf> {
+    let _guard = SETTINGS_WRITE_LOCK.get_or_init(|| Mutex::new(())).lock();
+    let file = path()?;
+    if !file.try_exists()? {
+        let current = load_for_edit()?;
+        save_unlocked(&current)?;
+    }
+    Ok(file)
 }
 fn save_unlocked(settings: &AppSettings) -> Result<()> {
     write_limited(
@@ -171,7 +186,19 @@ pub(super) fn update_ai(change: &mut Change<'_>) -> Result<AiSettings> {
     let mut settings = load_for_edit()?;
     change(&mut settings.ai)?;
     save_unlocked(&settings)?;
+    settings.ai.write_order = AI_WRITE_ORDER
+        .fetch_add(1, Ordering::Relaxed)
+        .wrapping_add(1);
     Ok(settings.ai)
+}
+
+/// Re-read the committed AI state after a partially successful credential operation.
+/// On a load failure leave the current UI policy intact, including the master switch.
+pub(crate) fn reload_ai() -> Result<AiSettings> {
+    let _guard = SETTINGS_WRITE_LOCK.get_or_init(|| Mutex::new(())).lock();
+    let mut ai = load_for_edit()?.ai;
+    ai.write_order = AI_WRITE_ORDER.load(Ordering::Relaxed);
+    Ok(ai)
 }
 
 pub fn set_shortcut_overrides(overrides: BTreeMap<String, String>) -> Result<()> {
@@ -266,6 +293,16 @@ pub fn save_drafts_if_current(
 mod tests {
     use super::*;
     use crate::ai::Endpoint;
+
+    #[test]
+    fn test_should_use_compact_rows_only_when_no_height_was_saved() -> Result<()> {
+        assert_eq!(parse("")?.grid_row_height, 28);
+        for height in [28, 36, 44] {
+            let settings = parse(&format!("grid_row_height = {height}"))?;
+            assert_eq!(settings.grid_row_height, height);
+        }
+        Ok(())
+    }
 
     /// Reads old settings and writes them in the new form.
     fn migrated(text: &str) -> Result<AiSettings> {

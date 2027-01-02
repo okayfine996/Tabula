@@ -55,6 +55,7 @@ async fn perform(shop: &Shop, script: &str, refuses: bool) -> Result<Played> {
         pictures: true,
         skills: Vec::new(),
         plugins: Vec::new(),
+        guidance: Default::default(),
         limits: Limits::default(),
     };
     let conversation = Conversation::new(&setting.access)?;

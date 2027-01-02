@@ -40,6 +40,11 @@ impl Endpoint {
         }
     }
 
+    /// Only opt into sampling parameters for the Chat Completions protocol.
+    pub(crate) fn supports_temperature(&self) -> bool {
+        self.provider == Provider::ChatCompletions
+    }
+
     /// Whether the service counts the text of a streamed reply only when it is asked to. Ollama
     /// and other programs on this computer do so as well.
     pub(super) fn reports_usage_on_request(&self) -> bool {

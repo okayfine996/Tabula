@@ -1,6 +1,15 @@
+use std::{
+    hash::{DefaultHasher, Hash as _, Hasher as _},
+    mem::discriminant,
+};
+
 use gpui_kit::{
     base::Placement,
-    component::input::{Position, RopeExt as _},
+    component::{
+        ActiveTheme as _,
+        input::{Position, RopeExt as _},
+        kbd::Kbd,
+    },
 };
 
 use super::*;
@@ -34,7 +43,10 @@ enum Command {
     ToolSource(studio::Page, String),
     Table(String),
     ObjectLink(crate::studio::collections::ObjectLink),
-    OpenSql(String),
+    OpenSql {
+        sql: String,
+        favorite_id: Option<i64>,
+    },
     OpenScript,
     SaveScript,
     ReopenQuery,
@@ -42,6 +54,7 @@ enum Command {
     Document(EntityId),
     GoTo(EntityId, Position),
     Agent,
+    AgentThreads,
     Connection,
     Refresh,
     SearchObjects,
@@ -74,6 +87,27 @@ struct Choice {
     command: Command,
 }
 
+impl Choice {
+    /// Filtering reorders options. A document, a saved connection or a favorite
+    /// can have the same display text as another result, even within one group.
+    fn element_id(&self, connection: Option<&ConnectionConfig>) -> ElementId {
+        let mut key = DefaultHasher::new();
+        discriminant(&self.command).hash(&mut key);
+        match &self.command {
+            Command::Document(id) | Command::GoTo(id, _) => id.hash(&mut key),
+            Command::ToolSource(_, id) => id.hash(&mut key),
+            Command::OpenSql {
+                favorite_id: Some(id),
+                ..
+            } => id.hash(&mut key),
+            _ => connection
+                .map_or(&self.name, |config| &config.id)
+                .hash(&mut key),
+        }
+        ("command", key.finish()).into()
+    }
+}
+
 /// One-based line and optional column. Validate before handing a position
 /// to the editor so a typo cannot jump to an unrelated line.
 fn line_location(text: &str, editor: &EditorState) -> Option<Position> {
@@ -91,8 +125,12 @@ fn line_location(text: &str, editor: &EditorState) -> Option<Position> {
         .then_some(Position::new(row, col))
 }
 
-/// The height of the command palette with a full list.
-const PALETTE_HEIGHT: f32 = 406.;
+const PALETTE_LIMIT: usize = 300;
+const OPTION_HEIGHT: Rems = rems(2.125);
+const LIST_INSET: Rems = rems(0.5);
+/// Eight full options with both insets, plus the search field, rules and footer.
+const LIST_HEIGHT: Rems = rems(8. * OPTION_HEIGHT.0 + 2. * LIST_INSET.0);
+const PALETTE_HEIGHT: Rems = rems(LIST_HEIGHT.0 + 5.875);
 
 /// How well a command answers what was typed, from the best to the weakest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -168,11 +206,11 @@ impl Workspace {
         self.close_warning.is_some()
             || self.studio.is_some()
             || self.param_prompt.is_some()
+            || self.saved_query_dialog.is_some()
             || self.records.is_some()
             || self.cell_detail.is_some()
             || self.palette_open
             || self.connection_form_open
-            || self.settings_panel.is_some()
             || self.status_detail.is_some()
             || self.login_request.is_some()
             || self.danger_pending
@@ -183,15 +221,7 @@ impl Workspace {
             || self.import_preview.is_some()
             || self.grid_sql_preview.is_some()
     }
-    pub(super) fn cancel_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.overlay_kind() == Some("settings") && self.cancel_settings_search(window, cx) {
-            return;
-        }
-        self.dismiss_overlay(window, cx);
-    }
-
     pub(super) fn dismiss_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let mut settings_focus = None;
         if let Some(warning) = self.close_warning.take() {
             if let Some(focus) = warning.previous_focus {
                 // Retain the exact insertion point on return. The ordinary
@@ -217,6 +247,14 @@ impl Workspace {
             return;
         }
         if self.param_prompt.take().is_some() {
+            cx.notify();
+            return;
+        }
+        if let Some(dialog) = self.saved_query_dialog.take() {
+            if let Some(focus) = dialog.previous_focus() {
+                self.overlay_was_open = self.has_overlay();
+                window.focus(&focus, cx);
+            }
             cx.notify();
             return;
         }
@@ -283,11 +321,6 @@ impl Workspace {
             }
             self.palette_open = false;
             self.tool_source = None;
-            settings_focus = self
-                .settings_panel
-                .as_mut()
-                .and_then(|panel| panel.return_focus.take());
-            self.close_preferences(window, cx);
             self.connection_form_open = false;
             self.editing_connection_id = None;
             self.overlay_feedback = None;
@@ -301,10 +334,8 @@ impl Workspace {
         if let Some(handle) = self
             .agent_return_focus
             .take()
-            .or(settings_focus)
             .filter(|_| !self.has_overlay())
         {
-            self.overlay_was_open = false;
             window.focus(&handle, cx);
         } else if let Some(handle) = &self.workspace_focus {
             window.focus(handle, cx);
@@ -405,7 +436,7 @@ impl Workspace {
         } else if !matches!(self.palette_scope, Scope::Recent { .. }) {
             return;
         }
-        let count = self.choices(cx).len().min(300);
+        let count = self.choices(cx).len().min(PALETTE_LIMIT);
         if count > 0 {
             self.palette_index = if backwards {
                 (self.palette_index + count - 1) % count
@@ -484,7 +515,7 @@ impl Workspace {
                         command: Command::Document(tab.state.entity_id()),
                     })
                 })
-                .take(300)
+                .take(PALETTE_LIMIT)
                 .collect();
         }
         if self.palette_scope == Scope::Commands
@@ -677,6 +708,13 @@ impl Workspace {
                 Command::Agent,
                 "new agent ai chat conversation",
             );
+            add(
+                I::PanelLeft,
+                tr("聚焦 Agent 对话列表").into(),
+                self.shortcut_hint("focus_agent_threads", cx),
+                Command::AgentThreads,
+                "agent ai focus threads sidebar history",
+            );
         }
         let scope = self.tool_scope();
         for &page in studio::Page::ALL {
@@ -825,12 +863,8 @@ impl Workspace {
         if self
             .query_tabs
             .get(self.active_tab_index)
-            .is_some_and(QueryTab::is_sql)
-            && self
-                .session
-                .active
-                .as_ref()
-                .is_some_and(|a| a.dialect().is_sql())
+            .and_then(|tab| self.editor_dialect(tab))
+            .is_some()
         {
             add(
                 I::ListTree,
@@ -962,7 +996,10 @@ impl Workspace {
                 I::Bookmark,
                 snippet.name.clone(),
                 tr("SQL 片段").into(),
-                Command::OpenSql(snippet.sql.clone()),
+                Command::OpenSql {
+                    sql: snippet.sql.clone(),
+                    favorite_id: None,
+                },
                 &snippet.sql,
             );
         }
@@ -971,7 +1008,10 @@ impl Workspace {
                 I::Star,
                 one_line(&entry.sql),
                 tr("已收藏").into(),
-                Command::OpenSql(entry.sql.clone()),
+                Command::OpenSql {
+                    sql: entry.sql.clone(),
+                    favorite_id: Some(entry.id),
+                },
                 "favorite",
             );
         }
@@ -1008,9 +1048,10 @@ impl Workspace {
             Command::ObjectLink(link) => self.open_link(link, w, cx),
             Command::ReopenQuery => self.reopen_query(w, cx),
             Command::OpenScript => self.open_script(w, cx),
-            Command::SaveScript => self.save_script_as(cx),
+            Command::SaveScript => self.save_active_query(w, cx),
             Command::Query => self.new_query_tab(w, cx),
             Command::Agent => self.open_agent(None, w, cx),
+            Command::AgentThreads => self.focus_agent_threads(w, cx),
             Command::Connection => self.new_connection(w, cx),
             Command::Demo => self.open_demo(w, cx),
             Command::Refresh => self.refresh_objects(cx),
@@ -1035,7 +1076,7 @@ impl Workspace {
                 }
             }
             Command::NewTable => self.open_ddl_designer(true, w, cx),
-            Command::OpenSql(sql) => self.open_sql_copy(sql, w, cx),
+            Command::OpenSql { sql, .. } => self.open_sql_copy(sql, w, cx),
             Command::Export => self.export_current("csv", cx),
             Command::Output(mode) => self.show_output(*mode, w, cx),
             Command::Outline => self.show_sql_outline(w, cx),
@@ -1050,7 +1091,7 @@ impl Workspace {
             Command::Focus => self.toggle_focus(w, cx),
             Command::Theme => self.toggle_theme(cx),
             Command::SystemTheme => self.use_system_theme(cx),
-            Command::Preferences => self.preferences(preferences::Page::Appearance, w, cx),
+            Command::Preferences => self.preferences(0, w, cx),
             Command::Help(action) => w.dispatch_action(action(), cx),
             Command::ReadOnly => self.set_active_read_only(
                 !self
@@ -1073,60 +1114,62 @@ impl Workspace {
 
     fn palette(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let choices = self.choices(cx);
-        let count = choices.len();
+        let count = choices.len().min(PALETTE_LIMIT);
         let selected_index = self.palette_index.min(count.saturating_sub(1));
         let highlight_y = motion::spring_px(
             "palette-highlight-y",
-            px(8.0 + selected_index as f32 * 38.0),
+            LIST_INSET.to_pixels(window.rem_size())
+                + OPTION_HEIGHT.to_pixels(window.rem_size()) * selected_index as f32,
             window,
             cx,
         );
         let scroll_y = self.palette_scroll.offset().y;
-        let list = column()
-            .id("command-list")
-            .relative()
-            .max_h(px(312.))
-            .p_2()
-            .overflow_y_scroll()
-            .track_scroll(&self.palette_scroll)
-            .when(count == 0, |list| {
-                let text = self.fields.palette.read(cx).value();
-                let hint = if self.palette_scope == Scope::LayoutName {
-                    if self.memory.names().count() >= 24 {
+        let list =
+            column()
+                .id("command-list")
+                .test_support()
+                .relative()
+                .role(Role::ListBox)
+                .max_h(LIST_HEIGHT)
+                .p(LIST_INSET)
+                .overflow_y_scroll()
+                .track_scroll(&self.palette_scroll)
+                .when(count == 0, |list| {
+                    let text = self.fields.palette.read(cx).value();
+                    let hint = if self.palette_scope == Scope::LayoutName {
+                        if self.memory.names().count() >= 24 {
+                            tf!(
+                                "已保存 24 个布局。输入已有名称可替换布局。",
+                                "24 layouts saved. Enter an existing name to replace it."
+                            )
+                        } else {
+                            tf!(
+                                "输入布局名称，可用文字、数字、空格、短横线和下划线，最多 96 \
+                                 字节。",
+                                "Use letters, numbers, spaces, hyphens or underscores, up to 96 \
+                                 bytes."
+                            )
+                        }
+                    } else if self.palette_scope == Scope::Commands
+                        && text.trim().starts_with(':')
+                        && let Some(tab) = self
+                            .query_tabs
+                            .get(self.active_tab_index)
+                            .filter(|t| t.is_sql())
+                    {
+                        let lines = tab.state.read(cx).text().lines_len();
                         tf!(
-                            "已保存 24 个布局。输入已有名称可替换布局。",
-                            "24 layouts saved. Enter an existing name to replace it."
+                            "输入行号或行号和列号，例如 :12 或 :12:3。共 {lines} 行。",
+                            "Enter a line or a line and column, such as :12 or :12:3. Lines in \
+                             this editor: {lines}."
                         )
                     } else {
-                        tf!(
-                            "输入布局名称，可用文字、数字、空格、短横线和下划线，最多 96 字节。",
-                            "Use letters, numbers, spaces, hyphens or underscores, up to 96 bytes."
-                        )
-                    }
-                } else if self.palette_scope == Scope::Commands
-                    && text.trim().starts_with(':')
-                    && let Some(tab) = self
-                        .query_tabs
-                        .get(self.active_tab_index)
-                        .filter(|t| t.is_sql())
-                {
-                    let lines = tab.state.read(cx).text().lines_len();
-                    tf!(
-                        "输入行号或行号和列号，例如 :12 或 :12:3。共 {lines} 行。",
-                        "Enter a line or a line and column, such as :12 or :12:3. Lines in this \
-                         editor: {lines}."
-                    )
-                } else {
-                    tr("没有匹配项").to_owned()
-                };
-                list.child(div().p_4().text_color(muted()).child(hint))
-            })
-            .children(
-                choices
-                    .into_iter()
-                    .enumerate()
-                    .take(300)
-                    .map(|(ix, choice)| {
+                        tr("没有匹配项").to_owned()
+                    };
+                    list.child(div().p_4().text_color(muted()).child(hint))
+                })
+                .children(choices.into_iter().enumerate().take(PALETTE_LIMIT).map(
+                    |(ix, choice)| {
                         let selected_row = ix == selected_index;
                         // A connection looks as it does in the sidebar.
                         let connection = match &choice.command {
@@ -1135,50 +1178,58 @@ impl Workspace {
                             _ => None,
                         };
                         let icon = connection.map_or_else(
-                            || glyph(choice.icon, 16.),
-                            |config| engine_icon(&config.kind).size(px(16.)),
+                            || {
+                                glyph(choice.icon, 16.).text_color(if selected_row {
+                                    accent()
+                                } else {
+                                    muted()
+                                })
+                            },
+                            |config| engine_icon(&config.kind).size_4(),
                         );
                         row()
-                            .id(("command", ix))
+                            .id(choice.element_id(connection))
+                            .test_support()
+                            .role(Role::ListBoxOption)
+                            .aria_label(choice.name.clone())
+                            .aria_selected(selected_row)
                             .relative()
                             .flex_shrink_0()
-                            .h(px(38.))
+                            .h(OPTION_HEIGHT)
                             .gap_2()
                             .px_3()
-                            .rounded(px(6.))
-                            .cursor_pointer()
+                            .rounded(cx.theme().radius)
                             .when(selected_row, |r| r.text_color(accent()))
                             .when(!selected_row, |r| r.hover(|s| s.bg(hover())))
                             .child(icon)
                             .child(div().truncate().flex_1().child(choice.name))
                             .child(
                                 div()
-                                    .text_size(px(12.))
+                                    .text_xs()
                                     .text_color(muted())
                                     .max_w(rems(15.))
                                     .truncate()
                                     .child(choice.detail),
                             )
-                            .when(selected_row, |r| r.child(glyph(I::CornerDownLeft, 14.)))
                             .on_click(cx.listener(move |s, _, w, cx| {
                                 s.execute_command(&choice.command, w, cx)
                             }))
-                    }),
-            );
+                    },
+                ));
         let list_wrap = div()
             .relative()
-            .max_h(px(312.))
+            .max_h(LIST_HEIGHT)
             .overflow_hidden()
             .when(count > 0, |wrap| {
                 wrap.child(
                     div()
                         .absolute()
-                        .left(px(8.))
-                        .right(px(8.))
+                        .left(LIST_INSET)
+                        .right(LIST_INSET)
                         .top(highlight_y + scroll_y)
-                        .h(px(38.))
-                        .rounded(px(6.))
-                        .bg(selected()),
+                        .h(OPTION_HEIGHT)
+                        .rounded(cx.theme().radius)
+                        .bg(cx.theme().list_active),
                 )
             })
             .child(list)
@@ -1229,11 +1280,13 @@ impl Workspace {
                         ),
                     )
                     .child(
-                        chip("dismiss-palette")
-                            .h(px(22.))
-                            .bg(panel())
-                            .text_size(px(11.))
-                            .child("Esc")
+                        Button::new("dismiss-palette")
+                            .ghost()
+                            .xsmall()
+                            .h_6()
+                            .px_1()
+                            .accessibility_label(tr("关闭"))
+                            .child(Kbd::label("Esc").outline())
                             .on_click(cx.listener(|s, _, w, cx| s.dismiss_overlay(w, cx))),
                     ),
             )
@@ -1242,10 +1295,10 @@ impl Workspace {
             .child(
                 row()
                     .px_4()
-                    .h(px(36.))
+                    .h_9()
                     .text_color(muted())
-                    .text_size(px(12.))
-                    .bg(panel())
+                    .text_xs()
+                    .bg(cx.theme().sidebar)
                     .rounded_b(px(FRAME_RADIUS - 1.))
                     .gap_2()
                     .child(if self.tool_source.is_some() {
@@ -1275,16 +1328,14 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.has_overlay() {
-            return;
-        }
-        if self.overlay_kind() == Some("settings") && self.settings_key(event, w, cx) {
-            cx.stop_propagation();
+        // GPUI can still deliver the first capture listener after an interceptor
+        // consumed the key. Escape must cancel recording before it closes Settings.
+        if !self.has_overlay() || w.default_prevented() {
             return;
         }
         let key = event.keystroke.key.as_str();
         if key == "escape" {
-            self.cancel_overlay(w, cx);
+            self.dismiss_overlay(w, cx);
             cx.stop_propagation();
             return;
         }
@@ -1301,7 +1352,7 @@ impl Workspace {
         }
         cx.stop_propagation();
         let choices = self.choices(cx);
-        let n = choices.len().min(300);
+        let n = choices.len().min(PALETTE_LIMIT);
         if n == 0 {
             return;
         }
@@ -1361,6 +1412,8 @@ impl Workspace {
             Some("records")
         } else if self.param_prompt.is_some() {
             Some("param-prompt")
+        } else if self.saved_query_dialog.is_some() {
+            Some("saved-query")
         } else if self.studio.is_some() {
             Some("studio")
         } else if self.login_request.is_some() {
@@ -1377,8 +1430,6 @@ impl Workspace {
             Some("palette")
         } else if self.connection_form_open {
             Some("connection-form")
-        } else if self.settings_panel.is_some() {
-            Some("settings")
         } else if self.file_dialog.is_some() {
             Some("file-dialog")
         } else if self.import_proposal.is_some() {
@@ -1404,21 +1455,7 @@ impl Workspace {
             self.last_overlay.set(None);
             return None;
         }
-        let backdrop_color = if self.light_theme {
-            Rgba {
-                r: 0x14 as f32 / 255.0,
-                g: 0x23 as f32 / 255.0,
-                b: 0x37 as f32 / 255.0,
-                a: (0x45 as f32 / 255.0) * backdrop.progress,
-            }
-        } else {
-            Rgba {
-                r: 0x06 as f32 / 255.0,
-                g: 0x0a as f32 / 255.0,
-                b: 0x11 as f32 / 255.0,
-                a: (0x88 as f32 / 255.0) * backdrop.progress,
-            }
-        };
+        let backdrop_color = cx.theme().overlay.opacity(backdrop.progress);
         let layer = div()
             .absolute()
             .inset_0()
@@ -1454,11 +1491,8 @@ impl Workspace {
         self.focus_overlay(key, window);
         let h = f32::from(window.viewport_size().height);
         let (est_w, est_h) = match key {
-            "palette" => (540., PALETTE_HEIGHT),
-            "settings" => {
-                let frame = preferences::frame_size(window);
-                (frame.width.into(), frame.height.into())
-            }
+            "palette" => (540., f32::from(PALETTE_HEIGHT.to_pixels(window.rem_size()))),
+            "settings" => (920., (h - 68.).clamp(460., 640.)),
             "confirm" => (510., 260.),
             "status-detail" => (540., 260.),
             "grid-preview" => (680., 440.),
@@ -1479,6 +1513,8 @@ impl Workspace {
                 div().child(records.clone())
             } else if let Some(p) = &self.param_prompt {
                 self.parameter_dialog(p, h, cx)
+            } else if let Some(dialog) = &self.saved_query_dialog {
+                self.saved_query_dialog(dialog, cx)
             } else if let Some(tool) = &self.studio {
                 div().child(tool.clone())
             } else if let Some(login) = &self.login_request {
@@ -1524,8 +1560,6 @@ impl Workspace {
                 self.palette(window, cx)
             } else if self.connection_form_open {
                 self.connection_dialog(h, cx)
-            } else if let Some(settings) = &self.settings_panel {
-                self.settings_dialog(settings, window, cx)
             } else {
                 let (title, body) = if let Some(form) = &self.file_dialog {
                     (form.title(), self.file_dialog_body(form, h, cx))
@@ -1606,9 +1640,7 @@ impl Workspace {
             .child(dialog);
         // The search box stays in place while the list below it grows and shrinks.
         let layer = layer.when(key == "palette", |layer| {
-            layer
-                .items_start()
-                .pt(px(((h - PALETTE_HEIGHT) / 2.).max(21.)))
+            layer.items_start().pt(px(((h - est_h) / 2.).max(21.)))
         });
         let layer = layer.occlude().child(motion::enter_fade_slide(
             SharedString::from(format!("overlay-card-{key}")),

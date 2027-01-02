@@ -285,22 +285,25 @@ impl Workspace {
                 }
             },
         )
-        .submenu_with_icon(Some(glyph(I::Sparkles, 15.)), tr("AI 助手"), w, cx, {
-            let owner = owner.clone();
-            let name = table.clone();
-            move |mut submenu, _, _| {
-                for (label, action) in [
-                    (tr("补充注释…"), BuiltIn::Comment),
-                    (tr("生成样例数据…"), BuiltIn::SampleData),
-                    (tr("审查表结构…"), BuiltIn::DesignTable),
-                ] {
-                    let name = name.clone();
-                    submenu = submenu.item(item(&owner, label, I::Sparkles, move |s, w, cx| {
-                        s.ai_for_table(action, name.clone(), w, cx)
-                    }));
+        .when(owner.read(cx).offers_ai(), |menu| {
+            menu.submenu_with_icon(Some(glyph(I::Sparkles, 15.)), tr("AI 助手"), w, cx, {
+                let owner = owner.clone();
+                let name = table.clone();
+                move |mut submenu, _, _| {
+                    for (label, action) in [
+                        (tr("补充注释…"), BuiltIn::Comment),
+                        (tr("生成样例数据…"), BuiltIn::SampleData),
+                        (tr("审查表结构…"), BuiltIn::DesignTable),
+                    ] {
+                        let name = name.clone();
+                        submenu =
+                            submenu.item(item(&owner, label, I::Sparkles, move |s, w, cx| {
+                                s.ai_for_table(action, name.clone(), w, cx)
+                            }));
+                    }
+                    submenu
                 }
-                submenu
-            }
+            })
         })
         .submenu_with_icon(
             Some(glyph(I::Download, 15.)),

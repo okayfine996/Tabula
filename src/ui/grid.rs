@@ -1,6 +1,6 @@
 use std::num::NonZeroUsize;
 
-use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::{ActiveTheme as _, tooltip::Tooltip};
 
 use super::*;
 use crate::i18n::{count_text, reads_as_failure, rows_text, tf, tr};
@@ -468,15 +468,13 @@ impl Workspace {
                         .on_click(cx.listener(|s, _, w, cx| s.add_grid_row(w, cx))),
                 )
             })
-            .when(!read_only && !compact, |r| {
+            .when(!read_only && !compact && can_edit_row, |r| {
                 r.child(
                     icon_btn("duplicate-row", I::CopyPlus, tr("复制为新行"))
-                        .disabled(!can_edit_row)
                         .on_click(cx.listener(|s, _, w, cx| s.duplicate_grid_row(w, cx))),
                 )
                 .child(
                     icon_btn("delete-row", I::Trash, tr("标记删除行"))
-                        .disabled(!can_edit_row)
                         .on_click(cx.listener(|s, _, _, cx| s.stage_grid_row_delete(cx))),
                 )
             })
@@ -525,12 +523,7 @@ impl Workspace {
         let apply = if width < 224. {
             icon_btn("run-filter", I::Funnel, tr("筛选"))
         } else {
-            Button::new("run-filter")
-                .small()
-                .h(rems(1.875))
-                .text_size(rems(0.8125))
-                .icon(glyph(I::Funnel, 14.))
-                .label(tr("筛选"))
+            tool("run-filter", I::Funnel, tr("筛选"))
         };
         let actions = row()
             .flex_shrink_0()
@@ -991,12 +984,14 @@ impl Workspace {
             let layout = if stacked {
                 column().gap_1().px_2().py_1()
             } else {
-                row().gap_1().px_3().h(rems(2.75))
+                row().gap_1().px_3().h(rems(2.375))
             };
             layout
                 .flex_shrink_0()
-                .bg(selected())
-                .text_color(accent())
+                .border_t_1()
+                .border_color(cx.theme().border)
+                .bg(cx.theme().table_head)
+                .text_color(cx.theme().foreground)
                 .text_size(rems(0.8125))
                 .child(hint)
                 .child(actions)
@@ -1080,7 +1075,7 @@ impl Workspace {
             };
             bar(
                 I::CircleDot,
-                accent(),
+                warning(),
                 text,
                 actions
                     .child(

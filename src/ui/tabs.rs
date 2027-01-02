@@ -21,8 +21,10 @@ impl Workspace {
         }
         let changed = self.active_tab_index != index;
         if changed {
+            let selection = self.take_grid_selection();
             if let Some(current) = self.query_tabs.get_mut(self.active_tab_index) {
                 current.selected_result = self.selected_result;
+                current.presentation.selection = selection;
             }
             self.clear_grid_inspector_selection();
         }
@@ -98,10 +100,11 @@ impl Workspace {
             SqlEditorDockPanel {
                 cursor_status,
                 panel_size: None,
-                alone_in_group: false,
+                group_tab_count: 1,
                 visible_peer: None,
                 _group_changes: None,
                 _draft_changes: draft_changes,
+                saved_query: None,
                 script_path: None,
                 connection: None,
                 title,
@@ -311,6 +314,7 @@ impl Workspace {
             window.focus(handle, cx);
         }
         if self.query_tabs[index].is_sql() {
+            self.restore_grid_selection();
             self.analyze_editor(cx);
             window.focus(
                 self.query_tabs[index]
@@ -394,10 +398,16 @@ impl Workspace {
             *self.schema.lock() = None;
         }
         self.grid_query = session.loaded && self.results.lock().get(self.selected_result).is_some();
-        if !self.grid_query && !session.awaiting_refresh {
+        if self.grid_query {
+            self.restore_grid_selection();
+            if self.selected_grid_range.is_some() {
+                window.focus(&self.query_tabs[index].presentation.focus, cx);
+            }
+            if self.schema.lock().is_none() {
+                self.load_structure(cx);
+            }
+        } else if !session.awaiting_refresh {
             self.apply_filter(cx);
-        } else if self.grid_query && self.schema.lock().is_none() {
-            self.load_structure(cx);
         }
         cx.notify();
     }
@@ -778,14 +788,15 @@ impl Workspace {
             self.input = None;
         }
         self.next_tab_number += 1;
-        let provider = self.session.completion_provider.clone();
         let language = self.session.language();
         let state = cx.new(|cx| {
             let mut state = EditorState::new(window, cx)
                 .language(language)
                 .searchable(true)
                 .default_value("");
-            provider.attach(&mut state);
+            if self.session.active.is_some() {
+                self.session.completion_provider.attach(&mut state);
+            }
             state
         });
         let title = format!("Query {}", self.next_tab_number);
