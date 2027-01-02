@@ -113,7 +113,7 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = ["s
 libc = "0.2"
 
 [target.'cfg(all(target_os = "windows", not(target_arch = "aarch64")))'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading"] }
 
 [target.'cfg(windows)'.dependencies]
 odbc-api = { version = "30.1", default-features = false, features = ["odbc_version_3_80"] }
