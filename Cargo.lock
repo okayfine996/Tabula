@@ -11274,7 +11274,7 @@ dependencies = [
  "urlencoding",
  "validator",
  "webpki-roots 1.0.12",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
  "winnow 1.0.5",
  "zeroize",
  "zip",
